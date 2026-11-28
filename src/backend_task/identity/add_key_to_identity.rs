@@ -138,6 +138,7 @@ impl AppContext {
         expected_key_id: KeyID,
     ) -> Result<BackendTaskSuccessResult, TaskError> {
         self.validate_added_key_configuration(&key)?;
+        self.validate_added_key_contract(sdk, &key).await?;
         let (identity, key) = self
             .prepare_derived_identity_key(&identity.identity.id(), key, index)
             .await?;
@@ -151,7 +152,7 @@ impl AppContext {
     }
 
     /// Everything [`Self::add_derived_key_to_identity`] checks before it
-    /// touches the network: returns the reloaded identity and the key with its
+    /// prepares the derived key: returns the reloaded identity and the key with its
     /// seed-verified public data and wallet path filled in.
     async fn prepare_derived_identity_key(
         &self,
@@ -260,8 +261,10 @@ impl AppContext {
         // protected by its wallet), so it needs no identity password (SEC-105).
         self.validate_added_key_configuration(&public_key_to_add)?;
 
-        self.validate_added_key_contract(sdk, &public_key_to_add)
-            .await?;
+        if matches!(material, NewKeyMaterial::Private(_)) {
+            self.validate_added_key_contract(sdk, &public_key_to_add)
+                .await?;
+        }
 
         let verify_scope = match material {
             NewKeyMaterial::Private(_) => {
@@ -2128,6 +2131,7 @@ mod tests {
         document: Option<&str>,
         contract_present: Option<bool>,
         nonce_mocked: bool,
+        register_wallet: bool,
     ) -> Result<BackendTaskSuccessResult, TaskError> {
         use dash_sdk::dpp::data_contract::accessors::v0::{
             DataContractV0Getters, DataContractV0Setters,
@@ -2135,7 +2139,7 @@ mod tests {
         use dash_sdk::dpp::identity::IdentityPublicKey;
         use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
         use dash_sdk::platform::DataContract;
-        let stage = stage_derivation(true).await;
+        let stage = stage_derivation(register_wallet).await;
         let id = Identifier::random();
         let mut contract = (*stage.staged.ctx.dpns_contract()).clone();
         contract.set_id(id);
@@ -2170,8 +2174,17 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn derived_add_missing_contract_refused_before_preparation() {
+        let result = add_with_test_bound(None, Some(false), false, false).await;
+        assert!(
+            matches!(result, Err(TaskError::BoundContractNotFound { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bound_add_missing_contract_refused_before_nonce() {
-        let result = add_with_test_bound(None, Some(false), false).await;
+        let result = add_with_test_bound(None, Some(false), false, true).await;
         assert!(
             matches!(result, Err(TaskError::BoundContractNotFound { .. })),
             "{result:?}"
@@ -2180,7 +2193,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bound_add_unknown_document_refused_before_nonce() {
-        let result = add_with_test_bound(Some("unknownDocument"), Some(true), false).await;
+        let result = add_with_test_bound(Some("unknownDocument"), Some(true), false, true).await;
         assert!(
             matches!(result, Err(TaskError::BoundDocumentTypeNotFound { .. })),
             "{result:?}"
@@ -2189,7 +2202,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bound_add_malformed_document_refused_before_nonce() {
-        let result = add_with_test_bound(Some("bad name!"), None, false).await;
+        let result = add_with_test_bound(Some("bad name!"), None, false, true).await;
         assert!(
             matches!(result, Err(TaskError::InvalidBoundDocumentType(_))),
             "{result:?}"
@@ -2198,7 +2211,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bound_add_fetch_failure_refused_before_nonce() {
-        let result = add_with_test_bound(None, None, false).await;
+        let result = add_with_test_bound(None, None, false, true).await;
         let Err(TaskError::BoundContractFetchFailed { source, .. }) = result else {
             panic!("{result:?}")
         };
@@ -2210,7 +2223,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bound_add_valid_document_reaches_broadcast() {
-        let result = add_with_test_bound(Some("domain"), Some(true), true).await;
+        let result = add_with_test_bound(Some("domain"), Some(true), true, true).await;
         let Err(TaskError::SdkError { source_error }) = result else {
             panic!("expected unmocked broadcast: {result:?}")
         };

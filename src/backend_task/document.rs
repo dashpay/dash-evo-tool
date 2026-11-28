@@ -74,6 +74,7 @@ pub enum DocumentTask {
     /// named by the values it was created with: such a type keeps no stored
     /// document to delete by id.
     DeleteIndexOnlyDocument {
+        entry_owner_id: Identifier,
         /// The id the fetched entry carries. Platform matches the entry by
         /// its values, not by this id.
         document_id: Identifier,
@@ -386,6 +387,7 @@ impl AppContext {
                 .await
             }
             DocumentTask::DeleteIndexOnlyDocument {
+                entry_owner_id,
                 document_id,
                 values,
                 document_type,
@@ -395,6 +397,12 @@ impl AppContext {
                 token_payment_info,
                 action_fee_agreement,
             } => {
+                if entry_owner_id != qualified_identity.identity.id() {
+                    return Err(
+                        crate::model::index_only_document::IndexOnlyDeleteError::OwnerMismatch
+                            .into(),
+                    );
+                }
                 let builder = index_only_delete_builder(
                     data_contract,
                     &document_type,
@@ -898,6 +906,41 @@ mod tests {
             .await
             .expect_err("refused");
         assert!(matches!(error, TaskError::IndexOnlyDocumentReadOnly));
+    }
+
+    #[tokio::test]
+    async fn index_only_task_refuses_another_owner() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ctx = crate::context::test_support::test_app_context(tmp.path());
+        let contract = index_only_contract();
+        let identity =
+            crate::context::test_support::bare_user_identity(Identifier::new([2; 32]), ctx.network);
+        let task = DocumentTask::DeleteIndexOnlyDocument {
+            entry_owner_id: Identifier::new([3; 32]),
+            values: IndexOnlyDeleteValues::default(),
+            document_id: Identifier::new([1; 32]),
+            document_type: owned_type(&contract, "like"),
+            data_contract: Arc::new(contract),
+            qualified_identity: identity,
+            identity_key: IdentityPublicKey::random_ecdsa_high_level_authentication_key(
+                1,
+                Some(1),
+                pv(14),
+            )
+            .expect("a key")
+            .0,
+            token_payment_info: None,
+            action_fee_agreement: None,
+        };
+        let error = ctx
+            .run_document_task(task, &ctx.sdk())
+            .await
+            .expect_err("refused");
+        assert!(
+            error
+                .to_string()
+                .contains("Select the identity that owns this entry")
+        );
     }
 
     #[tokio::test]

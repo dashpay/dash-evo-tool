@@ -552,6 +552,7 @@ impl DocumentActionScreen {
             self.abandon_pending_fetch();
             self.no_documents_found = false;
             self.fetched_documents.clear();
+            self.clear_index_only_entry();
             if let Some(identity) = &self.selected_identity {
                 self.selected_key = auto_selected_document_key(
                     identity,
@@ -798,6 +799,13 @@ impl DocumentActionScreen {
     /// The values the selected indexOnly entry is deleted by, checked the
     /// way the backend checks them.
     fn index_only_delete_values(&self) -> Result<IndexOnlyDeleteValues, IndexOnlyDeleteError> {
+        if self.index_only_entry.as_ref().is_some_and(|entry| {
+            self.selected_identity
+                .as_ref()
+                .is_none_or(|identity| entry.owner_id() != identity.identity.id())
+        }) {
+            return Err(IndexOnlyDeleteError::OwnerMismatch);
+        }
         let values = IndexOnlyDeleteValues::from_json(&self.index_only_values_input)?;
         if let Some(doc_type) = &self.selected_document_type {
             validate_index_only_delete(
@@ -872,7 +880,7 @@ impl DocumentActionScreen {
             ui.add_space(10.0);
             ui.separator();
             ui.add_space(10.0);
-            ui.heading("4. Check the values of the entry:");
+            let values_label = ui.heading("4. Check the values of the entry:");
             ui.add_space(10.0);
             ui.label(INDEX_ONLY_VALUES_HINT);
             ui.add_space(10.0);
@@ -881,7 +889,8 @@ impl DocumentActionScreen {
                     .font(egui::TextStyle::Monospace)
                     .desired_rows(8)
                     .desired_width(f32::INFINITY),
-            );
+            )
+            .labelled_by(values_label.id);
             if let Err(error) = self.index_only_delete_values() {
                 ui.add_space(5.0);
                 ui.label(
@@ -1616,6 +1625,7 @@ impl DocumentActionScreen {
         let token_payment_info = self.token_payment_for(doc_type.document_deletion_token_cost());
 
         BackendTask::DocumentTask(Box::new(DocumentTask::DeleteIndexOnlyDocument {
+            entry_owner_id: entry.owner_id(),
             action_fee_agreement: self.agreed_action_fee,
             document_id: entry.id(),
             values,
@@ -3683,6 +3693,7 @@ mod tests {
         let _ = harness.state_mut().dispatch_fetch(fetch_query());
         assert!(harness.state().pending_fetch.is_pending());
 
+        harness.state_mut().select_index_only_entry(like_entry());
         harness.get_by_value(current).click();
         harness.run();
         harness.get_by_label_contains(other).click();
@@ -3693,6 +3704,8 @@ mod tests {
             screen.selected_identity.as_ref().map(|qi| qi.identity.id()),
             Some(other_id)
         );
+        assert!(screen.index_only_entry.is_none());
+        assert!(screen.index_only_values_input.is_empty());
         assert!(!screen.pending_fetch.is_pending());
         assert!(screen.broadcast_status == BroadcastStatus::NotBroadcasted);
     }
@@ -3971,6 +3984,36 @@ mod tests {
             ..Default::default()
         }
         .into()
+    }
+
+    #[test]
+    fn index_only_values_editor_has_a_label() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let (_dir, mut screen) = index_only_screen(DocumentActionType::Delete, 14);
+        screen.select_index_only_entry(like_entry());
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1200.0, 1000.0))
+            .build_ui_state(
+                |ui, screen: &mut DocumentActionScreen| {
+                    screen.render_index_only_delete_inputs(ui);
+                },
+                screen,
+            );
+        harness.run();
+        harness.get_by_label("4. Check the values of the entry:");
+    }
+
+    #[test]
+    fn index_only_delete_refuses_another_owner() {
+        let (_dir, mut screen) = index_only_screen(DocumentActionType::Delete, 14);
+        let mut entry = like_entry();
+        entry.set_owner_id(Identifier::new([9; 32]));
+        screen.select_index_only_entry(entry);
+        assert!(!screen.can_broadcast());
+        assert!(matches!(
+            screen.create_index_only_delete_task(),
+            BackendTask::None
+        ));
     }
 
     /// Replace, transfer, purchase and set price are never offered for an

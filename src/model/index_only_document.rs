@@ -49,6 +49,10 @@ pub fn index_only_delete_supported(platform_version: &PlatformVersion) -> bool {
 #[derive(Debug, Error)]
 pub enum IndexOnlyDeleteError {
     #[error(
+        "This entry belongs to another identity. Select the identity that owns this entry and try again."
+    )]
+    OwnerMismatch,
+    #[error(
         "This document type keeps full documents, so its documents are deleted by ID. Enter the document ID instead."
     )]
     NotIndexOnly,
@@ -97,6 +101,24 @@ pub struct IndexOnlyDeleteValues {
     pub created_at: Option<TimestampMillis>,
 }
 
+// Hex is unambiguous for the SDK's hex-first byte-array sanitizer.
+fn json_safe_value(value: &Value) -> Value {
+    match value {
+        Value::Bytes(bytes) => Value::Text(hex::encode(bytes)),
+        Value::Bytes20(bytes) => Value::Text(hex::encode(bytes)),
+        Value::Bytes32(bytes) => Value::Text(hex::encode(bytes)),
+        Value::Bytes36(bytes) => Value::Text(hex::encode(bytes)),
+        Value::Array(values) => Value::Array(values.iter().map(json_safe_value).collect()),
+        Value::Map(values) => Value::Map(
+            values
+                .iter()
+                .map(|(key, value)| (key.clone(), json_safe_value(value)))
+                .collect(),
+        ),
+        _ => value.clone(),
+    }
+}
+
 impl IndexOnlyDeleteValues {
     /// The values a fetched (rebuilt) row carries. A row fetched through an
     /// index that covers only some properties lacks the others, so these
@@ -114,7 +136,7 @@ impl IndexOnlyDeleteValues {
         for (name, value) in &self.values {
             // A platform value always has a JSON form; one that could not be
             // shown is left out, and the check reports it if it is required.
-            if let Ok(json) = serde_json::to_value(value) {
+            if let Ok(json) = serde_json::to_value(json_safe_value(value)) {
                 object.insert(name.clone(), json);
             }
         }
@@ -267,7 +289,7 @@ pub(crate) mod test_fixtures {
                         "code": {
                             "type": "array",
                             "byteArray": true,
-                            "minItems": 6,
+                            "minItems": 4,
                             "maxItems": 6,
                             "position": 0
                         }
@@ -426,10 +448,24 @@ mod tests {
         let parsed = IndexOnlyDeleteValues::from_json(&delete.to_json()).expect("parses");
         let mut sanitized = parsed.values;
         badge.sanitize_document_properties(&mut sanitized);
-        assert_eq!(
-            sanitized.get("code").and_then(|v| v.to_binary_bytes().ok()),
-            Some(code)
-        );
+        assert_eq!(sanitized.get("code"), Some(&Value::Bytes(code)));
+    }
+
+    #[test]
+    fn nested_binary_values_use_hex() {
+        let bytes = vec![0x69, 0xb7, 0x1d, 0x69, 0xb7, 0x1d];
+        let delete = IndexOnlyDeleteValues {
+            values: BTreeMap::from([(
+                "nested".into(),
+                Value::Array(vec![Value::Map(vec![(
+                    Value::Text("code".into()),
+                    Value::Bytes(bytes),
+                )])]),
+            )]),
+            created_at: None,
+        };
+        let json: serde_json::Value = serde_json::from_str(&delete.to_json()).unwrap();
+        assert_eq!(json["nested"][0]["code"], "69b71d69b71d");
     }
 
     #[test]

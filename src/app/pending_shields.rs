@@ -96,13 +96,24 @@ impl PendingShields {
                 hex::encode(seed),
                 pending.out_point
             );
-            self.offer(ctx, id, seed, &pending, fee);
+            self.offer(
+                ctx,
+                id,
+                seed,
+                &pending,
+                fee,
+                crate::context::feature_gate::FeatureGate::ShieldedOperations.is_available(app),
+            );
         }
         let mut tasks = Vec::new();
         while let Some(id) =
             MessageBanner::take_action_matching(ctx, |id| id.starts_with("pending-shield:"))
         {
-            if let Some(task) = self.activate(ctx, &id) {
+            if let Some(task) = self.activate(
+                ctx,
+                &id,
+                crate::context::feature_gate::FeatureGate::ShieldedOperations.is_available(app),
+            ) {
                 let context =
                     crate::backend_task::BackendTaskContext::for_dispatch_on(&task, app.network);
                 if let Some(dispatch_id) = context.dispatch_id() {
@@ -121,8 +132,35 @@ impl PendingShields {
         seed: WalletSeedHash,
         pending: &crate::model::pending_shield::PendingShield,
         fee: Option<u64>,
+        available: bool,
     ) {
         if self.runs.values().any(|(_, running_id)| running_id == &id) {
+            let live = self
+                .offers
+                .get(&id)
+                .and_then(|(_, _, handle, _)| handle.as_ref())
+                .is_some_and(BannerHandle::is_live);
+            if !live && MessageBanner::has_capacity(ctx) {
+                let progress = MessageBanner::set_global(
+                    ctx,
+                    "Shielding is in progress. Please wait.",
+                    MessageType::Info,
+                );
+                progress.with_elapsed();
+                self.offers
+                    .insert(id, (seed, pending.out_point, Some(progress), true));
+            }
+            return;
+        }
+        if !available {
+            if self
+                .offers
+                .get(&id)
+                .is_some_and(|(_, _, _, running)| !running)
+                && let Some((_, _, Some(handle), _)) = self.offers.remove(&id)
+            {
+                handle.clear();
+            }
             return;
         }
         let needs_offer = match self.offers.get(&id) {
@@ -140,7 +178,10 @@ impl PendingShields {
         }
     }
 
-    fn activate(&mut self, ctx: &egui::Context, id: &str) -> Option<BackendTask> {
+    fn activate(&mut self, ctx: &egui::Context, id: &str, available: bool) -> Option<BackendTask> {
+        if !available || self.runs.values().any(|(_, running_id)| running_id == id) {
+            return None;
+        }
         let (seed_hash, out_point, handle, running) = self.offers.get_mut(id)?;
         if *running {
             return None;
@@ -184,6 +225,72 @@ impl super::AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn pending() -> crate::model::pending_shield::PendingShield {
+        crate::model::pending_shield::PendingShield {
+            out_point: OutPoint::null(),
+            amount_duffs: 100_000_000,
+            recipient: [0; 43],
+        }
+    }
+
+    #[test]
+    fn pending_shield_role_change_withholds_offer_and_activation() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::context::test_support::test_app_context(dir.path());
+        let ctx = egui::Context::default();
+        let mut offers = PendingShields::default();
+        let available =
+            || crate::context::feature_gate::FeatureGate::ShieldedOperations.is_available(&app);
+        app.set_user_role(crate::model::user_role::UserRole::Developer);
+        offers.offer(&ctx, "role".into(), [0; 32], &pending(), None, available());
+        assert!(MessageBanner::has_global(&ctx));
+        app.set_user_role(crate::model::user_role::UserRole::Everyday);
+        assert!(offers.activate(&ctx, "role", available()).is_none());
+        offers.offer(&ctx, "role".into(), [0; 32], &pending(), None, available());
+        assert!(!MessageBanner::has_global(&ctx));
+        app.set_user_role(crate::model::user_role::UserRole::Developer);
+        offers.offer(&ctx, "role".into(), [0; 32], &pending(), None, available());
+        assert!(offers.activate(&ctx, "role", available()).is_some());
+    }
+
+    #[test]
+    fn pending_shield_running_restores_after_network_return() {
+        restore_running(false);
+    }
+
+    #[test]
+    fn pending_shield_running_restores_after_eviction() {
+        restore_running(true);
+    }
+
+    fn restore_running(evict: bool) {
+        let ctx = egui::Context::default();
+        let mut offers = PendingShields::default();
+        offers.offer(&ctx, "run".into(), [0; 32], &pending(), None, true);
+        assert!(offers.activate(&ctx, "run", true).is_some());
+        offers
+            .runs
+            .insert(1, (dash_sdk::dpp::dashcore::Network::Testnet, "run".into()));
+        if evict {
+            for n in 0..5 {
+                MessageBanner::set_global(&ctx, format!("Other {n}"), MessageType::Info);
+            }
+        } else {
+            for (_, (_, _, handle, _)) in std::mem::take(&mut offers.offers) {
+                handle.unwrap().clear();
+            }
+        }
+        MessageBanner::clear_all_global(&ctx);
+        offers.offer(&ctx, "run".into(), [0; 32], &pending(), None, true);
+        assert!(MessageBanner::has_global(&ctx));
+        assert_eq!(
+            offers.offers["run"].2.as_ref().unwrap().text().as_deref(),
+            Some("Shielding is in progress. Please wait.")
+        );
+        assert!(offers.activate(&ctx, "run", true).is_none());
+        assert_eq!(offers.runs.len(), 1);
+    }
+
     #[tokio::test]
     async fn pending_shield_wallet_removal_drops_banner_and_offer() {
         let dir = tempfile::tempdir().unwrap();
@@ -198,7 +305,7 @@ mod tests {
             amount_duffs: 100_000_000,
             recipient: [0; 43],
         };
-        offers.offer(&ctx, "removed".into(), [1; 32], &pending, None);
+        offers.offer(&ctx, "removed".into(), [1; 32], &pending, None, true);
         let handle = offers.offers["removed"].2.clone().unwrap();
         assert!(handle.is_live());
         app.wallet_backend()
@@ -207,7 +314,7 @@ mod tests {
             .unwrap();
         assert!(offers.update(&ctx, &app).is_empty());
         assert!(!handle.is_live());
-        assert!(offers.activate(&ctx, "removed").is_none());
+        assert!(offers.activate(&ctx, "removed", true).is_none());
         assert!(offers.update(&ctx, &app).is_empty());
         assert!(offers.offers.is_empty());
     }
@@ -222,12 +329,12 @@ mod tests {
                 amount_duffs: 100_000_000,
                 recipient: [0; 43],
             };
-            offers.offer(&ctx, "progress".into(), [0; 32], &pending, None);
-            assert!(offers.activate(&ctx, "progress").is_some());
-            assert!(offers.activate(&ctx, "progress").is_none());
+            offers.offer(&ctx, "progress".into(), [0; 32], &pending, None, true);
+            assert!(offers.activate(&ctx, "progress", true).is_some());
+            assert!(offers.activate(&ctx, "progress", true).is_none());
             // Leave the dispatched operation pending across reconciliation frames.
             for _ in 0..3 {
-                offers.offer(&ctx, "progress".into(), [0; 32], &pending, None);
+                offers.offer(&ctx, "progress".into(), [0; 32], &pending, None, true);
                 assert!(
                     MessageBanner::has_global(&ctx),
                     "Pending shielding must show progress"
@@ -240,13 +347,13 @@ mod tests {
             );
             offers.complete("progress", failed);
             assert!(!progress.is_live());
-            offers.offer(&ctx, "progress".into(), [0; 32], &pending, None);
+            offers.offer(&ctx, "progress".into(), [0; 32], &pending, None, true);
             if failed {
                 assert!(offers.offers["progress"].2.as_ref().unwrap().is_live());
-                assert!(offers.activate(&ctx, "progress").is_some());
+                assert!(offers.activate(&ctx, "progress", true).is_some());
             } else {
                 assert!(!MessageBanner::has_global(&ctx));
-                assert!(offers.activate(&ctx, "progress").is_none());
+                assert!(offers.activate(&ctx, "progress", true).is_none());
             }
         }
     }
@@ -271,9 +378,9 @@ mod tests {
             amount_duffs: 100_000_000,
             recipient: [0; 43],
         };
-        offers.offer(&ctx, "retry".into(), [0; 32], &pending, None);
-        assert!(offers.activate(&ctx, "retry").is_some());
-        assert!(offers.activate(&ctx, "retry").is_none());
+        offers.offer(&ctx, "retry".into(), [0; 32], &pending, None, true);
+        assert!(offers.activate(&ctx, "retry", true).is_some());
+        assert!(offers.activate(&ctx, "retry", true).is_none());
         let task = BackendTask::None;
         let context = crate::backend_task::BackendTaskContext::for_dispatch(&task);
         offers.runs.insert(
@@ -289,14 +396,14 @@ mod tests {
                 .settle(&result, dash_sdk::dpp::dashcore::Network::Testnet)
                 .is_some()
         );
-        offers.offer(&ctx, "retry".into(), [0; 32], &pending, None);
+        offers.offer(&ctx, "retry".into(), [0; 32], &pending, None, true);
         assert!(
             offers.offers["retry"]
                 .2
                 .as_ref()
                 .is_some_and(|h| h.is_live())
         );
-        assert!(offers.activate(&ctx, "retry").is_some());
+        assert!(offers.activate(&ctx, "retry", true).is_some());
     }
 
     #[test]
@@ -312,7 +419,7 @@ mod tests {
                     amount_duffs: 100_000_000,
                     recipient: [0; 43],
                 };
-                offers.offer(&ctx, vout.to_string(), [0; 32], &pending, None);
+                offers.offer(&ctx, vout.to_string(), [0; 32], &pending, None, true);
             }
         };
         offer_all(&mut offers);
@@ -334,8 +441,8 @@ mod tests {
             .offers
             .insert("test".into(), ([0; 32], out_point, None, false));
         assert!(
-            matches!(offers.activate(&ctx, "test"), Some(BackendTask::ShieldedTask(ShieldedTask::ResumeAssetLock { seed_hash: actual_seed, out_point: actual })) if actual == out_point && actual_seed == [0; 32])
+            matches!(offers.activate(&ctx, "test", true), Some(BackendTask::ShieldedTask(ShieldedTask::ResumeAssetLock { seed_hash: actual_seed, out_point: actual })) if actual == out_point && actual_seed == [0; 32])
         );
-        assert!(offers.activate(&ctx, "test").is_none());
+        assert!(offers.activate(&ctx, "test", true).is_none());
     }
 }

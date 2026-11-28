@@ -2,7 +2,7 @@
 use super::component_trait::{Component, ComponentResponse};
 use super::modal_chrome::{ModalChromeConfig, modal_chrome};
 use crate::model::error_report::AiAssistant;
-use crate::ui::theme::{ComponentStyles, Spacing};
+use crate::ui::theme::{ComponentStyles, DashColors, Spacing};
 use egui::{InnerResponse, Ui};
 
 /// The caller handles the confirmed assistant; this component never opens a URL.
@@ -92,17 +92,21 @@ impl Component for AskAi {
                 ui.set_max_width(560.0_f32.min((screen.width() - 64.0).max(0.0)));
                 let body_height = (screen.height() - 160.0).max(0.0);
                 let dark = ui.visuals().dark_mode;
+                let warning_frame = egui::Frame::group(ui.style())
+                    .stroke(egui::Stroke::new(1.0, DashColors::ERROR));
                 let warning = self.confirming.then(|| {
                     ui.painter().layout(
                         format!("This sends the question and its technical details to {name} ({operator}) as soon as it opens in your browser. Inspect the question for private or sensitive information before confirming. Do not share recovery phrases, keys or passwords.", name = self.assistant.name(), operator = self.assistant.operator()),
                         egui::TextStyle::Body.resolve(ui.style()),
-                        ui.visuals().text_color(),
-                        ui.available_width(),
+                        DashColors::error_color(dark),
+                        (ui.available_width() - warning_frame.total_margin().sum().x).max(0.0),
                     )
                 });
-                let warning_height = warning
-                    .as_ref()
-                    .map_or(0.0, |text| text.size().y + ui.spacing().item_spacing.y);
+                let warning_height = warning.as_ref().map_or(0.0, |text| {
+                    text.size().y
+                        + warning_frame.total_margin().sum().y
+                        + ui.spacing().item_spacing.y
+                });
                 egui::ScrollArea::vertical()
                     .id_salt("ask_ai_body")
                     .max_height((body_height - warning_height).max(0.0))
@@ -111,14 +115,23 @@ impl Component for AskAi {
                             "Read the question before sending it to {name}.",
                             name = self.assistant.name()
                         ));
-                        egui::ScrollArea::vertical()
-                            .max_height(240.0)
+                        egui::Frame::group(ui.style())
+                            .fill(DashColors::surface(dark))
+                            .stroke(egui::Stroke::new(1.0, DashColors::border(dark)))
                             .show(ui, |ui| {
-                                ui.add(egui::Label::new(&self.prompt).selectable(true).wrap());
+                                egui::ScrollArea::vertical()
+                                    .max_height(240.0)
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(&self.prompt).selectable(true).wrap(),
+                                        );
+                                    });
                             });
                     });
                 if let Some(warning) = warning {
-                    ui.label(warning);
+                    warning_frame.show(ui, |ui| {
+                        ui.label(warning);
+                    });
                 }
                 if self.confirming {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

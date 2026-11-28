@@ -5,6 +5,7 @@ use crate::backend_task::{BackendTask, BackendTaskContext, BackendTaskSuccessRes
 use crate::context::AppContext;
 use crate::model::amount::Amount;
 use crate::model::fee_estimation::format_credits_as_dash;
+use crate::model::identity_key_limits::parse_contract_bounds;
 use crate::model::identity_key_limits::{
     KeyLimitsError, contract_bounds_allowed, key_with_limits, limits_allowed, new_key_limits,
     parse_key_validity_days,
@@ -34,10 +35,10 @@ use dash_sdk::dpp::data_contract::accessors::v0::DataContractV0Getters;
 use dash_sdk::dpp::fee::Credits;
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
 use dash_sdk::dpp::identity::hash::IdentityPublicKeyHashMethodsV0;
-use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
 use dash_sdk::dpp::identity::identity_public_key::v0::IdentityPublicKeyV0;
 use dash_sdk::dpp::identity::{KeyType, Purpose, SecurityLevel};
 use dash_sdk::dpp::platform_value::string_encoding::Encoding;
+#[cfg(test)]
 use dash_sdk::dpp::prelude::Identifier;
 use eframe::egui::{self, Frame, Margin};
 use egui::{Color32, RichText, Ui};
@@ -309,32 +310,21 @@ impl AddKeyScreen {
 
     fn validate_and_add_key(&mut self) -> AppAction {
         let mut app_action = AppAction::None;
-        // Handle contract bounds if enabled
-        let contract_bounds = if self.enable_contract_bounds && !self.contract_id_input.is_empty() {
-            match Identifier::from_string(&self.contract_id_input, Encoding::Base58) {
-                Ok(contract_id) => {
-                    if self.document_type_input.is_empty() {
-                        Some(ContractBounds::SingleContract { id: contract_id })
-                    } else {
-                        Some(ContractBounds::SingleContractDocumentType {
-                            id: contract_id,
-                            document_type_name: self.document_type_input.clone(),
-                        })
-                    }
-                }
-                Err(error) => {
-                    self.add_key_status = AddKeyStatus::Error;
-                    MessageBanner::set_global(
-                        self.app_context.egui_ctx(),
-                        "The contract ID is not valid. Check the ID and try again.",
-                        MessageType::Error,
-                    )
-                    .with_details(error);
-                    return app_action;
-                }
+        let contract_bounds = match parse_contract_bounds(
+            self.enable_contract_bounds,
+            &self.contract_id_input,
+            &self.document_type_input,
+        ) {
+            Ok(bounds) => bounds,
+            Err(error) => {
+                self.add_key_status = AddKeyStatus::Error;
+                MessageBanner::set_global(
+                    self.app_context.egui_ctx(),
+                    error.to_string(),
+                    MessageType::Error,
+                );
+                return app_action;
             }
-        } else {
-            None
         };
 
         // A mistyped number of days is a note under its field, not an error
@@ -700,6 +690,15 @@ impl AddKeyScreen {
     fn add_blocked_reason(&self) -> Option<&'static str> {
         if self.add_key_status == AddKeyStatus::WaitingForResult {
             return Some("The key is being added. Wait for it to finish.");
+        }
+        if parse_contract_bounds(
+            self.enable_contract_bounds,
+            &self.contract_id_input,
+            &self.document_type_input,
+        )
+        .is_err()
+        {
+            return Some("The contract ID is not valid. Enter a valid contract ID and try again.");
         }
         if !self.derivation.derived() {
             return None;
@@ -1506,6 +1505,55 @@ mod derived_key_tests {
         assert_eq!(expected_key_id, 1);
         assert!(key.identity_public_key.data().is_empty());
         assert!(key.in_wallet_at_derivation_path.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enabled_contract_bounds_refuse_empty_id_before_dispatch() {
+        let (staged, identity) = staged_screen_parts(true).await;
+        for derived in [false, true] {
+            for input in ["", " ", "invalid"] {
+                let mut screen = AddKeyScreen::new(identity.clone(), &staged.ctx);
+                *screen.derivation.derived_mut() = derived;
+                screen.enable_contract_bounds = true;
+                screen.contract_id_input = input.to_owned();
+                assert!(screen.add_blocked_reason().is_some());
+                assert!(matches!(screen.validate_and_add_key(), AppAction::None));
+                assert!(screen.add_key_status == AddKeyStatus::Error);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enabled_contract_bounds_preserved_in_both_dispatch_paths() {
+        use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
+        let (staged, identity) = staged_screen_parts(true).await;
+        let id = Identifier::from([0x42; 32]);
+        for derived in [false, true] {
+            let mut screen = AddKeyScreen::new(identity.clone(), &staged.ctx);
+            *screen.derivation.derived_mut() = derived;
+            screen.enable_contract_bounds = true;
+            screen.contract_id_input = id.to_string(Encoding::Base58);
+            screen
+                .private_key_input
+                .set_text(hex::encode(crate::test_support::keys::secret_bytes()));
+            assert!(screen.add_blocked_reason().is_none());
+            let AppAction::BackendTaskWithContext {
+                task: BackendTask::IdentityTask(task),
+                ..
+            } = screen.validate_and_add_key()
+            else {
+                panic!("valid bounds must dispatch");
+            };
+            let key = match task {
+                IdentityTask::AddDerivedKeyToIdentity { key, .. } => key,
+                IdentityTask::AddKeyToIdentity(_, key, _) => key,
+                _ => panic!("unexpected task"),
+            };
+            assert_eq!(
+                key.identity_public_key.contract_bounds(),
+                Some(&ContractBounds::SingleContract { id })
+            );
+        }
     }
 
     /// CALL-001: an identity with no wallet path opens on manual entry, and the

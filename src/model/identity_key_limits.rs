@@ -456,6 +456,38 @@ impl KeyLimitsRaise {
     }
 }
 
+/// Parse requested bounds without silently broadening the key's authority.
+pub fn parse_contract_bounds(
+    enabled: bool,
+    contract_id: &str,
+    document_type: &str,
+) -> Result<
+    Option<dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds>,
+    InvalidContractBounds,
+> {
+    use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
+    use dash_sdk::dpp::platform_value::string_encoding::Encoding;
+    use dash_sdk::dpp::prelude::Identifier;
+    if !enabled {
+        return Ok(None);
+    }
+    let id = Identifier::from_string(contract_id, Encoding::Base58)
+        .map_err(|_| InvalidContractBounds)?;
+    Ok(Some(if document_type.is_empty() {
+        ContractBounds::SingleContract { id }
+    } else {
+        ContractBounds::SingleContractDocumentType {
+            id,
+            document_type_name: document_type.to_owned(),
+        }
+    }))
+}
+
+/// A requested contract restriction requires a valid contract identifier.
+#[derive(Debug, Error)]
+#[error("The contract ID is not valid. Enter a valid contract ID and try again.")]
+pub struct InvalidContractBounds;
+
 #[cfg(test)]
 mod tests {
     use super::*;

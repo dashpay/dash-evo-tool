@@ -28,6 +28,11 @@ impl PendingShields {
     }
 
     fn complete(&mut self, id: &str, failed: bool) {
+        if let Some((_, _, handle, _)) = self.offers.get_mut(id)
+            && let Some(handle) = handle.take()
+        {
+            handle.clear();
+        }
         if failed {
             self.offers.remove(id);
         }
@@ -97,7 +102,7 @@ impl PendingShields {
         while let Some(id) =
             MessageBanner::take_action_matching(ctx, |id| id.starts_with("pending-shield:"))
         {
-            if let Some(task) = self.activate(&id) {
+            if let Some(task) = self.activate(ctx, &id) {
                 let context =
                     crate::backend_task::BackendTaskContext::for_dispatch_on(&task, app.network);
                 if let Some(dispatch_id) = context.dispatch_id() {
@@ -135,15 +140,24 @@ impl PendingShields {
         }
     }
 
-    fn activate(&mut self, id: &str) -> Option<BackendTask> {
+    fn activate(&mut self, ctx: &egui::Context, id: &str) -> Option<BackendTask> {
         let (seed_hash, out_point, handle, running) = self.offers.get_mut(id)?;
         if *running {
             return None;
         }
         *running = true;
-        if let Some(handle) = handle.take() {
-            handle.clear();
-        }
+        let old_text = handle
+            .as_ref()
+            .and_then(BannerHandle::text)
+            .unwrap_or_default();
+        let progress = MessageBanner::replace_global(
+            ctx,
+            old_text,
+            "Shielding is in progress. Please wait.",
+            MessageType::Info,
+        );
+        progress.with_elapsed();
+        *handle = Some(progress);
         Some(BackendTask::ShieldedTask(ShieldedTask::ResumeAssetLock {
             seed_hash: *seed_hash,
             out_point: *out_point,
@@ -193,9 +207,48 @@ mod tests {
             .unwrap();
         assert!(offers.update(&ctx, &app).is_empty());
         assert!(!handle.is_live());
-        assert!(offers.activate("removed").is_none());
+        assert!(offers.activate(&ctx, "removed").is_none());
         assert!(offers.update(&ctx, &app).is_empty());
         assert!(offers.offers.is_empty());
+    }
+
+    #[test]
+    fn pending_shield_resume_shows_progress_until_completion() {
+        for failed in [false, true] {
+            let ctx = egui::Context::default();
+            let mut offers = PendingShields::default();
+            let pending = crate::model::pending_shield::PendingShield {
+                out_point: OutPoint::null(),
+                amount_duffs: 100_000_000,
+                recipient: [0; 43],
+            };
+            offers.offer(&ctx, "progress".into(), [0; 32], &pending, None);
+            assert!(offers.activate(&ctx, "progress").is_some());
+            assert!(offers.activate(&ctx, "progress").is_none());
+            // Leave the dispatched operation pending across reconciliation frames.
+            for _ in 0..3 {
+                offers.offer(&ctx, "progress".into(), [0; 32], &pending, None);
+                assert!(
+                    MessageBanner::has_global(&ctx),
+                    "Pending shielding must show progress"
+                );
+            }
+            let progress = offers.offers["progress"].2.clone().unwrap();
+            assert_eq!(
+                progress.text().as_deref(),
+                Some("Shielding is in progress. Please wait.")
+            );
+            offers.complete("progress", failed);
+            assert!(!progress.is_live());
+            offers.offer(&ctx, "progress".into(), [0; 32], &pending, None);
+            if failed {
+                assert!(offers.offers["progress"].2.as_ref().unwrap().is_live());
+                assert!(offers.activate(&ctx, "progress").is_some());
+            } else {
+                assert!(!MessageBanner::has_global(&ctx));
+                assert!(offers.activate(&ctx, "progress").is_none());
+            }
+        }
     }
 
     #[test]
@@ -219,8 +272,8 @@ mod tests {
             recipient: [0; 43],
         };
         offers.offer(&ctx, "retry".into(), [0; 32], &pending, None);
-        assert!(offers.activate("retry").is_some());
-        assert!(offers.activate("retry").is_none());
+        assert!(offers.activate(&ctx, "retry").is_some());
+        assert!(offers.activate(&ctx, "retry").is_none());
         let task = BackendTask::None;
         let context = crate::backend_task::BackendTaskContext::for_dispatch(&task);
         offers.runs.insert(
@@ -243,7 +296,7 @@ mod tests {
                 .as_ref()
                 .is_some_and(|h| h.is_live())
         );
-        assert!(offers.activate("retry").is_some());
+        assert!(offers.activate(&ctx, "retry").is_some());
     }
 
     #[test]
@@ -274,14 +327,15 @@ mod tests {
 
     #[test]
     fn pending_shield_click_dispatches_exact_outpoint_once() {
+        let ctx = egui::Context::default();
         let mut offers = PendingShields::default();
         let out_point = OutPoint::null();
         offers
             .offers
             .insert("test".into(), ([0; 32], out_point, None, false));
         assert!(
-            matches!(offers.activate("test"), Some(BackendTask::ShieldedTask(ShieldedTask::ResumeAssetLock { seed_hash: actual_seed, out_point: actual })) if actual == out_point && actual_seed == [0; 32])
+            matches!(offers.activate(&ctx, "test"), Some(BackendTask::ShieldedTask(ShieldedTask::ResumeAssetLock { seed_hash: actual_seed, out_point: actual })) if actual == out_point && actual_seed == [0; 32])
         );
-        assert!(offers.activate("test").is_none());
+        assert!(offers.activate(&ctx, "test").is_none());
     }
 }

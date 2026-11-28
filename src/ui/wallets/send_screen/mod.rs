@@ -1339,7 +1339,7 @@ impl WalletSendScreen {
         self.recipient_description(&self.destination_address_string())
     }
 
-    fn confirmation_ownership(&self) -> BTreeMap<String, String> {
+    fn confirmation_ownership(&self) -> BTreeMap<Vec<u8>, String> {
         use crate::model::wallet::DerivationPathHelpers;
         let mut owners = BTreeMap::new();
         for (wallet, _, _, _) in self.address_input_wallets() {
@@ -1353,18 +1353,22 @@ impl WalletSendScreen {
                 .map(|backend| backend.owned_address_paths(&seed_hash))
                 .unwrap_or_default();
             for (address, path) in paths {
-                owners.insert(address.to_string(), name.clone());
+                owners.insert(address.to_string().into_bytes(), name.clone());
                 if path.is_platform_payment(self.app_context.network)
                     && let Ok(platform) = PlatformAddress::try_from(address)
                 {
                     owners.insert(
-                        platform.to_bech32m_string(self.app_context.network),
+                        platform
+                            .to_bech32m_string(self.app_context.network)
+                            .into_bytes(),
                         name.clone(),
                     );
                 }
             }
-            if let Some(address) = self.app_context.shielded_receive_address(&seed_hash) {
-                owners.insert(address.to_ascii_lowercase(), name);
+            if let Some(address) = self.app_context.shielded_receive_address(&seed_hash)
+                && let Some(bytes) = parse_shielded_recipient(&address)
+            {
+                owners.insert(bytes, name);
             }
         }
         owners
@@ -1377,15 +1381,14 @@ impl WalletSendScreen {
     fn recipient_description_with_ownership(
         &self,
         address: &str,
-        owners: &BTreeMap<String, String>,
+        owners: &BTreeMap<Vec<u8>, String>,
     ) -> String {
         let mut labels = Vec::new();
         let key = match self.row_address(address) {
-            Some(ValidatedAddress::Platform { address, .. }) => {
-                address.to_bech32m_string(self.app_context.network)
-            }
-            _ if parse_shielded_recipient(address).is_some() => address.to_ascii_lowercase(),
-            _ => address.to_string(),
+            Some(ValidatedAddress::Platform { address, .. }) => address
+                .to_bech32m_string(self.app_context.network)
+                .into_bytes(),
+            _ => parse_shielded_recipient(address).unwrap_or_else(|| address.as_bytes().to_vec()),
         };
         if let Some(wallet) = owners.get(&key) {
             labels.push(wallet.clone());
@@ -10086,6 +10089,30 @@ mod tests {
             .insert(seed_hash, own_address.to_string());
         screen.amount = Some(Amount::new_dash(0.01));
         (screen, temp_dir)
+    }
+
+    #[test]
+    fn confirmation_names_own_private_address_in_all_encodings() {
+        let own = testnet_shielded_address(7);
+        let (screen, _dir) = send_screen_with_own_shielded_address(&own);
+        screen.app_context.wallet_context().insert_test_wallet(
+            screen.selected_wallet_seed_hash.unwrap(),
+            screen.selected_wallet.clone().unwrap(),
+        );
+        let name = screen.wallet_name(&screen.selected_wallet_seed_hash.unwrap());
+        for address in [
+            hex::encode(parse_shielded_recipient(&own).unwrap()),
+            own.to_uppercase(),
+            own,
+        ] {
+            assert_eq!(
+                screen.recipient_description(&address),
+                format!("{name}\n{address}")
+            );
+        }
+        let foreign = testnet_shielded_address(9);
+        let foreign_hex = hex::encode(parse_shielded_recipient(&foreign).unwrap());
+        assert_eq!(screen.recipient_description(&foreign_hex), foreign_hex);
     }
 
     fn non_shielded_sources() -> [SourceSelection; 2] {

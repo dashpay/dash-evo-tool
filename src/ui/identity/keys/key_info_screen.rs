@@ -4,7 +4,6 @@ use crate::backend_task::identity::IdentityTask;
 use crate::backend_task::wallet::WalletTask;
 use crate::backend_task::{BackendTask, BackendTaskContext, BackendTaskSuccessResult};
 use crate::context::AppContext;
-use crate::context::feature_gate::FeatureGate;
 use crate::model::amount::Amount;
 use crate::model::datetime::local_date_time_from_unix_millis;
 use crate::model::fee_estimation::format_credits_as_dash;
@@ -40,11 +39,11 @@ use crate::ui::state::legacy_recovery::LegacyRecoveryState;
 use crate::ui::theme::DashColors;
 use crate::ui::{MessageType, ScreenLike};
 use crate::wallet_backend::IdentityKeyView;
+use crate::wallet_backend::poison::RwLockRecover;
 use crate::wallet_backend::secret_seam::SecretScheme;
 use dash_sdk::dashcore_rpc::dashcore::PrivateKey as RPCPrivateKey;
 use dash_sdk::dpp::dashcore::address::Payload;
 use dash_sdk::dpp::dashcore::ecdsa::EcdsaSecretKey;
-use dash_sdk::dpp::dashcore::hashes::Hash;
 use dash_sdk::dpp::dashcore::{Address, PrivateKey, PubkeyHash, ScriptHash};
 use dash_sdk::dpp::fee::Credits;
 use dash_sdk::dpp::identity::KeyType::BIP13_SCRIPT_HASH;
@@ -53,7 +52,6 @@ use dash_sdk::dpp::identity::hash::IdentityPublicKeyHashMethodsV0;
 use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeyGettersV0;
 use dash_sdk::dpp::identity::identity_public_key::accessors::v1::IdentityPublicKeyGettersV1;
 use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
-use dash_sdk::dpp::identity::signer::Signer;
 use dash_sdk::dpp::identity::{KeyID, KeyType};
 use dash_sdk::dpp::key_wallet::bip32::DerivationPath;
 use dash_sdk::dpp::platform_value::string_encoding::Encoding;
@@ -132,9 +130,11 @@ pub struct KeyInfoScreen {
     parent: Option<&'static str>,
     /// What is left of this key's budget, for a key that has one.
     remaining_budget: RemainingBudget,
+    budget_request: crate::ui::state::PendingRequest,
     /// The amount to add to the key's spending limit (Raise Limits form).
     raise_budget_input: Option<AmountInput>,
     raise_budget: Option<Amount>,
+    raise_budget_valid: bool,
     /// The number of days to extend the key's expiry by (Raise Limits form).
     raise_days_input: String,
     /// Why the Raise Limits form cannot be sent, shown under it.
@@ -208,6 +208,8 @@ impl ScreenLike for KeyInfoScreen {
             )
         {
             self.reload_identity();
+            self.remaining_budget = RemainingBudget::NotRequested;
+            self.budget_request.clear();
             self.protection_status = None;
         }
     }
@@ -240,6 +242,22 @@ impl ScreenLike for KeyInfoScreen {
         self.protection_status = None;
         self.recovery.refresh_on_arrival();
         self.remaining_budget = RemainingBudget::NotRequested;
+        self.budget_request.clear();
+    }
+
+    fn display_backend_task_result(
+        &mut self,
+        context: &BackendTaskContext,
+        result: BackendTaskSuccessResult,
+    ) {
+        if matches!(
+            result,
+            BackendTaskSuccessResult::IdentityKeyRemainingBudgets { .. }
+        ) && self.budget_request.settle(context).is_none()
+        {
+            return;
+        }
+        self.display_task_result(result);
     }
 
     fn display_task_result(&mut self, backend_task_success_result: BackendTaskSuccessResult) {
@@ -307,15 +325,17 @@ impl ScreenLike for KeyInfoScreen {
                 ref key,
             } if identity_id == self.identity.identity.id() && key.id() == self.key.id() => {
                 self.raise_in_flight = false;
-                self.raise_banner.take_and_clear();
+                self.raise_banner.take();
                 self.raise_budget_input = None;
                 self.raise_budget = None;
+                self.raise_budget_valid = true;
                 self.raise_days_input.clear();
                 self.raise_form_error = None;
                 // The backend stored the raised key; show it and read what is
                 // left of the new budget.
                 self.reload_identity();
                 self.remaining_budget = RemainingBudget::NotRequested;
+                self.budget_request.clear();
                 MessageBanner::set_global(
                     self.app_context.egui_ctx(),
                     "The key's limits were raised.",
@@ -360,16 +380,19 @@ impl ScreenLike for KeyInfoScreen {
 
     fn display_backend_task_error(&mut self, context: &BackendTaskContext, _error: &TaskError) {
         self.recovery.absorb_error(context);
-        if context.key_remaining_budgets_identity() == Some(self.identity.identity.id()) {
+        if context.key_remaining_budgets_identity() == Some(self.identity.identity.id())
+            && self.budget_request.settle(context).is_some()
+        {
             self.remaining_budget = RemainingBudget::Unavailable;
         }
         if context.raise_key_limits_target() == Some((self.identity.identity.id(), self.key.id())) {
             self.raise_in_flight = false;
-            self.raise_banner.take_and_clear();
+            self.raise_banner.take();
             // A refused raise may have stored the key as Platform holds it:
             // show that, so the next quote starts from it.
             self.reload_identity();
             self.remaining_budget = RemainingBudget::NotRequested;
+            self.budget_request.clear();
         }
     }
 
@@ -731,7 +754,13 @@ impl ScreenLike for KeyInfoScreen {
                                 }
                                 self.render_sign_input(ui);
                             } else if self.wallet_open {
-                                ui.colored_label(Color32::DARK_RED, "Key is in encrypted wallet");
+                                let notice = wallet_key_notice(
+                                    self.selected_wallet
+                                        .as_ref()
+                                        .map(|wallet| wallet.read_recover())
+                                        .as_deref(),
+                                );
+                                ui.label(RichText::new(notice).color(text_primary));
                                 ui.add_space(10.0);
 
                                 if ui.button("View Private Key").clicked() {
@@ -753,7 +782,13 @@ impl ScreenLike for KeyInfoScreen {
                                 }
                                 self.render_sign_input(ui);
                             } else {
-                                ui.colored_label(Color32::DARK_RED, "Key is in encrypted wallet");
+                                let notice = wallet_key_notice(
+                                    self.selected_wallet
+                                        .as_ref()
+                                        .map(|wallet| wallet.read_recover())
+                                        .as_deref(),
+                                );
+                                ui.label(RichText::new(notice).color(text_primary));
                                 ui.add_space(10.0);
 
                                 if ui.button("View Private Key").clicked() {
@@ -858,7 +893,7 @@ impl ScreenLike for KeyInfoScreen {
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
                     let mut popup = InfoPopup::new(
-                        egui::Id::new("identity_key_sign_message_info_popup"),
+                        egui::Id::unique("identity_key_sign_message_info_popup"),
                         "Sign Message Info",
                         &show_pop_up_info_text,
                     );
@@ -998,12 +1033,14 @@ impl KeyInfoScreen {
         {
             if matches!(action, AppAction::None) {
                 self.remaining_budget = RemainingBudget::Loading;
-                action = self.owned_request(BackendTask::IdentityTask(
-                    IdentityTask::FetchKeyRemainingBudgets {
+                action = self.budget_request.dispatch_on_with(
+                    BackendTask::IdentityTask(IdentityTask::FetchKeyRemainingBudgets {
                         identity_id: self.identity.identity.id(),
                         key_ids: vec![self.key.id()],
-                    },
-                ));
+                    }),
+                    self.app_context.network(),
+                    (),
+                );
             } else {
                 self.app_context.egui_ctx().request_repaint();
             }
@@ -1016,6 +1053,17 @@ impl KeyInfoScreen {
     /// screen even if another screen covers it before the task finishes.
     fn owned_request(&self, task: BackendTask) -> AppAction {
         let context = BackendTaskContext::for_dispatch_on(&task, self.app_context.network());
+        if context.raise_key_limits_target().is_some()
+            && let Some(banner) = &self.raise_banner
+            && let Some(id) = context.dispatch_id()
+        {
+            self.app_context.egui_ctx().data_mut(|data| {
+                data.get_temp_mut_or_default::<std::collections::BTreeMap<u64, BannerHandle>>(
+                    egui::Id::unique("key_limits_raises"),
+                )
+                .insert(id, banner.clone());
+            });
+        }
         AppAction::BackendTaskWithContext { task, context }
     }
 
@@ -1073,8 +1121,10 @@ impl KeyInfoScreen {
             pending_recovery_restore: None,
             parent: None,
             remaining_budget: RemainingBudget::default(),
+            budget_request: Default::default(),
             raise_budget_input: None,
             raise_budget: None,
+            raise_budget_valid: true,
             raise_days_input: String::new(),
             raise_form_error: None,
             raise_in_flight: false,
@@ -1095,8 +1145,8 @@ impl KeyInfoScreen {
 
     /// The spending limit and expiry rows of the key details grid. A key
     /// without limits shows neither.
-    fn render_key_limits_rows(&self, ui: &mut egui::Ui, text_primary: Color32) {
-        let key = self.limits_key();
+    fn render_key_limits_rows(&mut self, ui: &mut egui::Ui, text_primary: Color32) {
+        let key = self.limits_key().clone();
         let dark_mode = ui.style().visuals.dark_mode;
 
         if let Some(total_budget) = key.total_budget() {
@@ -1120,7 +1170,7 @@ impl KeyInfoScreen {
                     total = format_credits_as_dash(total_budget)
                 ),
                 RemainingBudget::Known(None) | RemainingBudget::Unavailable => format!(
-                    "{total} in total. How much is left could not be read. Refresh to try again.",
+                    "{total} in total. How much is left could not be read. Select Retry to try again.",
                     total = format_credits_as_dash(total_budget)
                 ),
             };
@@ -1129,8 +1179,20 @@ impl KeyInfoScreen {
             } else {
                 text_primary
             };
-            ui.label(RichText::new(text).color(color));
+            ui.label(RichText::new(text).color(color)).on_hover_text(
+                "This budget covers credits charged to the identity. The final processing fee can exceed the remaining budget. It does not limit token values.",
+            );
             ui.end_row();
+            if matches!(
+                self.remaining_budget,
+                RemainingBudget::Known(None) | RemainingBudget::Unavailable
+            ) {
+                ui.label("");
+                if ui.button("Retry").clicked() {
+                    self.refresh();
+                }
+                ui.end_row();
+            }
         }
 
         if let Some(expires_at) = key.expires_at() {
@@ -1151,9 +1213,8 @@ impl KeyInfoScreen {
     }
 
     /// The Raise Limits section for a key with a spending limit or an expiry:
-    /// add to the limit and/or extend the expiry. Shown only when the network
-    /// supports key limits and this device holds a key allowed to sign the
-    /// change; otherwise it says which of the two is missing.
+    /// add to the limit and/or extend the expiry. Requires a key on this device
+    /// allowed to sign the change; otherwise it says which key to import.
     fn render_raise_limits(&mut self, ui: &mut egui::Ui, text_primary: Color32) {
         let key = self.limits_key().clone();
         if !key.has_limits() {
@@ -1167,15 +1228,6 @@ impl KeyInfoScreen {
         ui.heading(RichText::new("Raise Limits").color(text_primary));
         ui.add_space(6.0);
 
-        if !FeatureGate::IdentityKeyLimits.is_available(&self.app_context) {
-            ui.label(
-                RichText::new(
-                    "Raising key limits needs a network that supports them. Connect to such a network to raise this key's limits.",
-                )
-                .color(DashColors::text_secondary(dark_mode)),
-            );
-            return;
-        }
         if key.disabled_at().is_some() {
             ui.label(
                 RichText::new("This key is disabled, so its limits cannot be raised.")
@@ -1185,7 +1237,7 @@ impl KeyInfoScreen {
         }
         let signer_id =
             key_limits_update_signer(self.identity.identity.public_keys().values(), |candidate| {
-                self.identity.can_sign_with(candidate)
+                self.identity.holds_obtainable_key(candidate)
             })
             .map(|signer| signer.id());
         let Some(signer_id) = signer_id else {
@@ -1201,8 +1253,8 @@ impl KeyInfoScreen {
             .spacing([10.0, 10.0])
             .show(ui, |ui| {
                 if key.total_budget().is_some() {
-                    ui.label(
-                        RichText::new("Add to Spending Limit:")
+                    let budget_label = ui.label(
+                        RichText::new("Add to Spending Limit (DASH):")
                             .strong()
                             .color(text_primary),
                     );
@@ -1210,11 +1262,13 @@ impl KeyInfoScreen {
                         AmountInput::new(Amount::new_dash(0.0)).with_hint_text("0.1")
                     });
                     let response = input.show(ui);
+                    response.inner.response.clone().labelled_by(budget_label.id);
                     response.inner.update(&mut self.raise_budget);
+                    self.raise_budget_valid = response.inner.is_valid();
                     ui.end_row();
                 }
                 if key.expires_at().is_some() {
-                    ui.label(
+                    let expiry_label = ui.label(
                         RichText::new("Extend Expiry by (days):")
                             .strong()
                             .color(text_primary),
@@ -1225,6 +1279,7 @@ impl KeyInfoScreen {
                                 .hint_text("30")
                                 .desired_width(80.0),
                         )
+                        .labelled_by(expiry_label.id)
                         .on_hover_text(
                             "Counted from the current expiry, or from today if the key has already expired.",
                         );
@@ -1246,9 +1301,12 @@ impl KeyInfoScreen {
 
         ui.add_space(6.0);
         let clicked = ui
-            .add_enabled(!self.raise_in_flight, egui::Button::new("Raise Limits"))
+            .add_enabled(
+                !self.raise_in_flight && self.raise_budget_valid,
+                egui::Button::new("Raise Limits"),
+            )
             .clicked();
-        if clicked {
+        if clicked && self.raise_budget_valid {
             match self.quoted_raise(&key, signer_id) {
                 Ok(raise) => {
                     self.raise_form_error = None;
@@ -1606,13 +1664,14 @@ impl KeyInfoScreen {
         });
         ui.add_space(5.0);
 
-        ui.label(RichText::new("Enter message to sign:").color(text_primary));
+        let message_label = ui.label(RichText::new("Enter message to sign:").color(text_primary));
         ui.add_space(5.0);
         ui.add(
             egui::TextEdit::multiline(&mut self.message_input)
                 .desired_width(f32::INFINITY)
                 .desired_rows(3),
-        );
+        )
+        .labelled_by(message_label.id);
         ui.add_space(5.0);
 
         if ui.button("Sign Message").clicked() {
@@ -1627,13 +1686,15 @@ impl KeyInfoScreen {
             ui.separator();
             ui.add_space(10.0);
 
-            ui.label(RichText::new("Signed Message (Base64):").color(text_primary));
+            let signed_label =
+                ui.label(RichText::new("Signed Message (Base64):").color(text_primary));
             ui.add_space(5.0);
             ui.add(
                 egui::TextEdit::multiline(&mut signed_message.as_str().to_owned())
                     .desired_width(f32::INFINITY)
                     .desired_rows(3),
-            );
+            )
+            .labelled_by(signed_label.id);
         }
     }
 
@@ -2197,6 +2258,20 @@ fn raise_confirmation_text(raise: &KeyLimitsRaise) -> String {
     sentences.join(" ")
 }
 
+/// Where a wallet-derived key's private key comes from, phrased for the
+/// wallet's actual protection: only a password wallet is called protected.
+fn wallet_key_notice(wallet: Option<&Wallet>) -> &'static str {
+    match wallet {
+        Some(wallet) if wallet.requires_password_unlock() => {
+            "The private key is in your password-protected wallet. Unlock the wallet to view it."
+        }
+        Some(wallet) if wallet.uses_password => {
+            "The private key is in your password-protected wallet."
+        }
+        _ => "The private key is derived from your wallet's recovery phrase.",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2242,6 +2317,43 @@ mod tests {
     const MAIN: PrivateKeyTarget = PrivateKeyTarget::PrivateKeyOnMainIdentity;
     const VOTER: PrivateKeyTarget = PrivateKeyTarget::PrivateKeyOnVoterIdentity;
 
+    fn wallet_with_password(protected: bool) -> Wallet {
+        use crate::test_support::keys;
+        let password = protected.then(|| Secret::new(hex::encode(keys::secret_bytes())));
+        Wallet::new_from_seed(keys::seed(), Network::Testnet, None, password.as_ref())
+            .expect("wallet")
+    }
+
+    #[test]
+    fn a_passwordless_wallet_key_is_not_called_password_protected() {
+        let wallet = wallet_with_password(false);
+
+        assert_eq!(
+            wallet_key_notice(Some(&wallet)),
+            "The private key is derived from your wallet's recovery phrase."
+        );
+        assert_eq!(
+            wallet_key_notice(None),
+            "The private key is derived from your wallet's recovery phrase."
+        );
+    }
+
+    #[test]
+    fn a_password_wallet_key_asks_for_an_unlock_only_while_locked() {
+        let mut wallet = wallet_with_password(true);
+        assert_eq!(
+            wallet_key_notice(Some(&wallet)),
+            "The private key is in your password-protected wallet."
+        );
+
+        wallet.wallet_seed.close();
+
+        assert_eq!(
+            wallet_key_notice(Some(&wallet)),
+            "The private key is in your password-protected wallet. Unlock the wallet to view it."
+        );
+    }
+
     #[test]
     fn identity_password_form_names_the_identity_credential_when_too_long() {
         use platform_wallet_storage::secrets::MAX_PASSPHRASE_LEN;
@@ -2263,7 +2375,7 @@ mod tests {
     async fn offline_ctx() -> (Arc<AppContext>, tempfile::TempDir) {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let data_dir = temp_dir.path().to_path_buf();
-        ensure_env_file(&data_dir);
+        ensure_env_file(&data_dir).expect("write .env");
         let db = Arc::new(create_database_at_path(&data_dir.join("data.db")).expect("db"));
         let app_kv = AppContext::open_app_kv(&data_dir).expect("app kv");
         let secret_store = AppContext::open_secret_store(&data_dir).expect("secret store");
@@ -2332,6 +2444,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn protection_status_includes_retained_import_keys() {
+        let secret_9 = crate::test_support::keys::secret_bytes();
         let (ctx, _dir) = offline_ctx().await;
         let key = public_key(9, Purpose::AUTHENTICATION);
         let qi = identity_with(0x5C, &[]);
@@ -2347,7 +2460,7 @@ mod tests {
                 .store_protected(
                     &MAIN,
                     9,
-                    &[9; 32],
+                    &secret_9,
                     &platform_wallet_storage::secrets::SecretString::new(
                         "synthetic-protection-password",
                     ),
@@ -2425,6 +2538,8 @@ mod tests {
     /// private half, leaving the key the user asked about still on the device.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn removing_one_key_leaves_a_different_key_sharing_its_id_alone() {
+        let secret_11 = crate::test_support::keys::secret_bytes();
+        let secret_22 = crate::test_support::keys::secret_bytes();
         let (app_context, _dir) = offline_ctx().await;
 
         // Same id, different keys: purpose is what tells them apart.
@@ -2437,12 +2552,12 @@ mod tests {
             BinaryData::new(vec![0xEE; 20]),
         );
 
-        let mut stored = identity_with(0x5A, &[(on_screen.clone(), [0x11; 32])]);
+        let mut stored = identity_with(0x5A, &[(on_screen.clone(), secret_11)]);
         stored.private_keys.insert_at(
             (VOTER, other.id()),
             (
                 QualifiedIdentityPublicKey::from(other.clone()),
-                PrivateKeyData::Clear([0x22; 32]),
+                PrivateKeyData::Clear(secret_22),
             ),
         );
         app_context
@@ -2483,10 +2598,11 @@ mod tests {
     /// reads its delete set from that same map.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn removing_a_key_also_removes_its_vault_secret() {
+        let secret_33 = crate::test_support::keys::secret_bytes();
         let (app_context, _dir) = offline_ctx().await;
 
         let on_screen = public_key(3, Purpose::AUTHENTICATION);
-        let stored = identity_with(0x7C, &[(on_screen.clone(), [0x33; 32])]);
+        let stored = identity_with(0x7C, &[(on_screen.clone(), secret_33)]);
         let identity_id = stored.identity.id();
         app_context
             .insert_local_qualified_identity(&stored, &None)
@@ -2500,7 +2616,7 @@ mod tests {
                 .expect("vault read")
                 .as_deref()
                 .copied(),
-            Some([0x33; 32]),
+            Some(secret_33),
             "saving the key put its bytes in the vault",
         );
 
@@ -2551,10 +2667,11 @@ mod tests {
     /// right after a banner said they were back.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_finished_restore_refreshes_the_identity_this_screen_writes_back() {
+        let secret_11 = crate::test_support::keys::secret_bytes();
         let (app_context, _dir) = offline_ctx().await;
 
         let on_screen_key = public_key(1, Purpose::AUTHENTICATION);
-        let stored = identity_with(0x4E, &[(on_screen_key.clone(), [0x11; 32])]);
+        let stored = identity_with(0x4E, &[(on_screen_key.clone(), secret_11)]);
         let identity_id = stored.identity.id();
         app_context
             .insert_local_qualified_identity(&stored, &None)
@@ -2593,10 +2710,11 @@ mod tests {
     /// with no error to show for it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_restore_that_landed_off_screen_survives_the_next_key_edit() {
+        let secret_11 = crate::test_support::keys::secret_bytes();
         let (app_context, _dir) = offline_ctx().await;
 
         let on_screen_key = public_key(1, Purpose::AUTHENTICATION);
-        let stored = identity_with(0x4E, &[(on_screen_key.clone(), [0x11; 32])]);
+        let stored = identity_with(0x4E, &[(on_screen_key.clone(), secret_11)]);
         let identity_id = stored.identity.id();
         app_context
             .insert_local_qualified_identity(&stored, &None)
@@ -2748,10 +2866,11 @@ mod tests {
     /// the screen was open — for a private key, silently and irreversibly.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_write_behind_the_screen_survives_a_removal() {
+        let secret_11 = crate::test_support::keys::secret_bytes();
         let (app_context, _dir) = offline_ctx().await;
 
         let on_screen = public_key(1, Purpose::AUTHENTICATION);
-        let stored = identity_with(0x52, &[(on_screen.clone(), [0x11; 32])]);
+        let stored = identity_with(0x52, &[(on_screen.clone(), secret_11)]);
         let identity_id = stored.identity.id();
         app_context
             .insert_local_qualified_identity(&stored, &None)
@@ -2788,7 +2907,7 @@ mod tests {
     /// A key and the private key that opens it, so the paste path's validation
     /// passes and the placement check is what decides the outcome.
     fn keypair(id: KeyID, purpose: Purpose) -> (IdentityPublicKey, [u8; 32]) {
-        let secret_bytes = rand::random::<[u8; 32]>();
+        let secret_bytes = crate::test_support::keys::secret_bytes();
         let secret = SecretKey::from_secret_bytes(secret_bytes).expect("a valid secret key");
         let data = PrivateKey::from_byte_array(secret.as_secret_bytes(), Network::Testnet)
             .expect("valid secret key")
@@ -2857,12 +2976,13 @@ mod tests {
         sealed: &IdentityPublicKey,
         also_published: &[IdentityPublicKey],
     ) -> QualifiedIdentity {
+        let secret_31 = crate::test_support::keys::secret_bytes();
         let identifier = Identifier::from([id_byte; 32]);
         crate::wallet_backend::SecretSeam::new(&app_context.secret_store())
             .put_secret_protected(
                 &platform_wallet_storage::secrets::WalletId::from(identifier.to_buffer()),
                 &crate::wallet_backend::SecretScope::identity_key_label(&MAIN, sealed.id()),
-                &platform_wallet_storage::secrets::SecretBytes::from_slice(&[0x31; 32]),
+                &platform_wallet_storage::secrets::SecretBytes::from_slice(&secret_31),
                 &platform_wallet_storage::secrets::SecretString::new("identity-object-password"),
             )
             .expect("seal the existing key Tier-2");
@@ -3109,17 +3229,18 @@ mod tests {
     /// it still holds rather than declaring anything removed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_removal_that_cannot_persist_keeps_the_key_held() {
+        let secret_22 = crate::test_support::keys::secret_bytes();
         let (app_context, _dir) = offline_ctx().await;
 
         // Deliberately never inserted: the record is gone by the time the
         // removal runs, the way another screen's identity removal leaves it.
         let on_screen = public_key(1, Purpose::AUTHENTICATION);
-        let identity = identity_with(0x7D, &[(on_screen.clone(), [0x22; 32])]);
+        let identity = identity_with(0x7D, &[(on_screen.clone(), secret_22)]);
 
         let mut screen = KeyInfoScreen::new(
             identity,
             on_screen.clone(),
-            Some((PrivateKeyData::Clear([0x22; 32]), None)),
+            Some((PrivateKeyData::Clear(secret_22), None)),
             &app_context,
         );
         let error = screen
@@ -3229,10 +3350,11 @@ mod tests {
     /// "restored to this identity" about an identity that is not on screen.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_completion_for_another_identity_is_ignored() {
+        let secret_11 = crate::test_support::keys::secret_bytes();
         let (app_context, _dir) = offline_ctx().await;
 
         let on_screen_key = public_key(1, Purpose::AUTHENTICATION);
-        let on_screen = identity_with(0xB0, &[(on_screen_key.clone(), [0x11; 32])]);
+        let on_screen = identity_with(0xB0, &[(on_screen_key.clone(), secret_11)]);
         let on_screen_id = on_screen.identity.id();
         app_context
             .insert_local_qualified_identity(&on_screen, &None)
@@ -3288,17 +3410,150 @@ mod tests {
         )
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn opening_key_info_reads_the_budget_before_protocol_verification() {
+        use dash_sdk::platform::identity_keys_remaining_budgets::{
+            IdentityKeysRemainingBudgets, IdentityKeysRemainingBudgetsQuery,
+        };
+
+        let (app_context, _dir) = offline_ctx().await;
+        assert_eq!(app_context.protocol_version_info().verified_version, None);
+        let key = public_key(1, Purpose::AUTHENTICATION).with_limits(Some(5_000), None);
+        let identity = identity_with(
+            0xB9,
+            &[(key.clone(), crate::test_support::keys::secret_bytes())],
+        );
+        let mut sdk = dash_sdk::Sdk::new_mock();
+        sdk.mock()
+            .expect_fetch::<IdentityKeysRemainingBudgets, _>(
+                IdentityKeysRemainingBudgetsQuery {
+                    identity_id: identity.identity.id(),
+                    key_ids: vec![key.id()],
+                },
+                Some([(key.id(), Some(3_000))].into_iter().collect()),
+            )
+            .await
+            .expect("budget response");
+        let mut screen = KeyInfoScreen::new(identity, key, None, &app_context);
+        let AppAction::BackendTaskWithContext {
+            task: BackendTask::IdentityTask(task),
+            ..
+        } = screen.queued_requests(AppAction::None)
+        else {
+            panic!("opening Key Info must request the budget");
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let result = app_context
+            .run_identity_task(
+                task,
+                &sdk,
+                SenderAsync::new(tx, app_context.egui_ctx().clone()),
+            )
+            .await;
+        let result = result.expect("an unverified version must not reject the budget read");
+        screen.display_task_result(result);
+        assert_eq!(screen.remaining_budget, RemainingBudget::Known(Some(3_000)));
+        assert!(
+            crate::ui::components::message_banner::global_banner_texts(app_context.egui_ctx())
+                .is_empty()
+        );
+        app_context.wallet_backend().unwrap().shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_budget_read_is_inline_without_hiding_paid_task_errors() {
+        use crate::ui::task_feedback::{Feedback, ResultDelivery};
+        use egui_kittest::kittest::Queryable;
+
+        let (app_context, _dir) = offline_ctx().await;
+        let key = public_key(1, Purpose::AUTHENTICATION).with_limits(Some(5_000), None);
+        let identity = identity_with(
+            0xBA,
+            &[(key.clone(), crate::test_support::keys::secret_bytes())],
+        );
+        let mut screen = KeyInfoScreen::new(identity.clone(), key, None, &app_context);
+        let AppAction::BackendTaskWithContext { context, .. } =
+            screen.queued_requests(AppAction::None)
+        else {
+            panic!("budget request");
+        };
+        let error = TaskError::IdentityNotFoundLocally;
+        let paid =
+            BackendTaskContext::from(&BackendTask::IdentityTask(IdentityTask::RaiseKeyLimits {
+                identity: Box::new(identity),
+                raise: KeyLimitsRaise {
+                    key_id: 1,
+                    seen_total_budget: Some(5_000),
+                    seen_expires_at: None,
+                    total_budget: Some(10_000),
+                    expires_at: None,
+                    signing_key_id: 0,
+                },
+            }));
+        for (sender_in_view, sender_gone) in [(true, false), (false, false), (false, true)] {
+            let feedback = Feedback {
+                ctx: app_context.egui_ctx(),
+                contexts: &BTreeMap::new(),
+                delivery: ResultDelivery {
+                    sender_in_view,
+                    sender_gone,
+                },
+            };
+            assert!(crate::ui::task_feedback::on_error(
+                &feedback, &context, &error
+            ));
+            assert!(!crate::ui::task_feedback::on_error(
+                &feedback, &paid, &error
+            ));
+        }
+        screen.display_backend_task_error(&context, &error);
+        assert_eq!(screen.remaining_budget, RemainingBudget::Unavailable);
+        let mut harness = egui_kittest::Harness::builder().build_ui_state(
+            |ui, screen: &mut KeyInfoScreen| {
+                egui::Grid::new("budget").show(ui, |ui| {
+                    screen.render_key_limits_rows(ui, Color32::BLACK);
+                });
+            },
+            screen,
+        );
+        harness.run();
+        harness.get_by_label("Retry").click();
+        harness.run();
+        assert_eq!(
+            harness.state().remaining_budget,
+            RemainingBudget::NotRequested
+        );
+        assert!(requests_budget(
+            &harness.state_mut().queued_requests(AppAction::None)
+        ));
+        app_context.wallet_backend().unwrap().shutdown().await;
+    }
+
     /// The Raise Limits progress banner stays while the raise is in flight and
     /// goes once it settles, whether it succeeded or failed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_raise_progress_banner_goes_when_the_raise_settles() {
         use crate::ui::components::message_banner::global_banner_texts;
+        use crate::ui::identity::task_feedback::IdentityFeedback;
+        use crate::ui::task_feedback::{DomainFeedback, Feedback, ResultDelivery};
         const PROGRESS: &str = "Raising the key's limits. Please wait.";
 
         let (app_context, _dir) = offline_ctx().await;
         let ctx = app_context.egui_ctx().clone();
+        let contexts = BTreeMap::new();
+        let feedback = Feedback {
+            ctx: &ctx,
+            contexts: &contexts,
+            delivery: ResultDelivery {
+                sender_in_view: true,
+                sender_gone: false,
+            },
+        };
         let budgeted = public_key(1, Purpose::AUTHENTICATION).with_limits(Some(5_000), None);
-        let identity = identity_with(0xB8, &[(budgeted.clone(), [0x13; 32])]);
+        let identity = identity_with(
+            0xB8,
+            &[(budgeted.clone(), crate::test_support::keys::secret_bytes())],
+        );
         let identity_id = identity.identity.id();
         let mut screen = KeyInfoScreen::new(identity, budgeted.clone(), None, &app_context);
         let raise = KeyLimitsRaise {
@@ -3314,10 +3569,23 @@ mod tests {
         // Settled by success.
         screen.start_raise(raise);
         assert!(shows_progress());
+        let AppAction::BackendTaskWithContext { context, .. } =
+            screen.queued_requests(AppAction::None)
+        else {
+            panic!("raise dispatch")
+        };
         screen.display_task_result(BackendTaskSuccessResult::IdentityKeyLimitsRaised {
             identity_id,
             key: budgeted.clone(),
         });
+        IdentityFeedback.on_success(
+            &feedback,
+            &context,
+            &BackendTaskSuccessResult::IdentityKeyLimitsRaised {
+                identity_id,
+                key: budgeted.clone(),
+            },
+        );
         assert!(!shows_progress(), "got {:?}", global_banner_texts(&ctx));
 
         // Settled by an error.
@@ -3328,6 +3596,7 @@ mod tests {
             panic!("the raise goes out with a context");
         };
         screen.display_backend_task_error(&context, &TaskError::NoKeyLimitsSigningKey);
+        IdentityFeedback.on_error(&feedback, &context, &TaskError::NoKeyLimitsSigningKey);
         assert!(!shows_progress(), "got {:?}", global_banner_texts(&ctx));
 
         app_context
@@ -3344,7 +3613,10 @@ mod tests {
         let (app_context, _dir) = offline_ctx().await;
 
         let budgeted = public_key(1, Purpose::AUTHENTICATION).with_limits(Some(5_000), None);
-        let identity = identity_with(0xB7, &[(budgeted.clone(), [0x12; 32])]);
+        let identity = identity_with(
+            0xB7,
+            &[(budgeted.clone(), crate::test_support::keys::secret_bytes())],
+        );
         let mut screen = KeyInfoScreen::new(identity, budgeted.clone(), None, &app_context);
 
         let read = screen.queued_requests(AppAction::None);
@@ -3386,7 +3658,10 @@ mod tests {
         let (app_context, _dir) = offline_ctx().await;
 
         let budgeted = public_key(1, Purpose::AUTHENTICATION).with_limits(Some(5_000), None);
-        let identity = identity_with(0xB6, &[(budgeted.clone(), [0x11; 32])]);
+        let identity = identity_with(
+            0xB6,
+            &[(budgeted.clone(), crate::test_support::keys::secret_bytes())],
+        );
         let identity_id = identity.identity.id();
         let mut screen = KeyInfoScreen::new(identity, budgeted, None, &app_context);
         // Arm the recovery check, as on an install with legacy identities.
@@ -3422,7 +3697,10 @@ mod tests {
         let (app_context, _dir) = offline_ctx().await;
 
         let budgeted = public_key(1, Purpose::AUTHENTICATION).with_limits(Some(5_000), None);
-        let identity = identity_with(0xB7, &[(budgeted.clone(), [0x11; 32])]);
+        let identity = identity_with(
+            0xB7,
+            &[(budgeted.clone(), crate::test_support::keys::secret_bytes())],
+        );
         let identity_id = identity.identity.id();
         let mut screen = KeyInfoScreen::new(identity, budgeted, None, &app_context);
         screen.remaining_budget = RemainingBudget::Loading;
@@ -3453,10 +3731,11 @@ mod tests {
     /// failure may return the offer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn only_this_restores_own_failure_returns_it_to_its_offer() {
+        let secret_11 = crate::test_support::keys::secret_bytes();
         let (app_context, _dir) = offline_ctx().await;
 
         let on_screen_key = public_key(1, Purpose::AUTHENTICATION);
-        let on_screen = identity_with(0xB4, &[(on_screen_key.clone(), [0x11; 32])]);
+        let on_screen = identity_with(0xB4, &[(on_screen_key.clone(), secret_11)]);
         let on_screen_id = on_screen.identity.id();
         app_context
             .insert_local_qualified_identity(&on_screen, &None)
@@ -3531,5 +3810,235 @@ mod tests {
             .expect("backend")
             .shutdown()
             .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_1120_invalid_budget_cannot_confirm_expiry_only() {
+        use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeySettersV0;
+        use egui_kittest::kittest::Queryable;
+        let (ctx, _dir) = offline_ctx().await;
+        let key = public_key(1, Purpose::AUTHENTICATION)
+            .with_limits(Some(5_000), Some(now_ms() + 86_400_000));
+        let mut master = public_key(0, Purpose::AUTHENTICATION);
+        master.set_security_level(SecurityLevel::MASTER);
+        let mut identity = identity_with(
+            0xB9,
+            &[(master.clone(), crate::test_support::keys::secret_bytes())],
+        );
+        identity.identity.add_public_key(master);
+        identity.identity.add_public_key(key.clone());
+        let mut screen = KeyInfoScreen::new(identity, key, None, &ctx);
+        screen.raise_days_input = "30".into();
+        let mut harness = egui_kittest::Harness::builder().build_ui_state(
+            |ui, screen: &mut KeyInfoScreen| screen.render_raise_limits(ui, Color32::WHITE),
+            screen,
+        );
+        harness.run();
+        // Empty means the user intentionally requests only an expiry extension.
+        assert!(
+            harness
+                .state()
+                .quoted_raise(&harness.state().key, 0)
+                .is_ok()
+        );
+        for text in ["invalid", "0", ""] {
+            harness
+                .query_by_role_and_label(
+                    egui::accesskit::Role::TextInput,
+                    "Add to Spending Limit (DASH):",
+                )
+                .or_else(|| harness.query_by_label("Amount"))
+                .unwrap()
+                .set_text_value_accesskit(text);
+            harness.run();
+            let input = harness
+                .query_by_role_and_label(
+                    egui::accesskit::Role::TextInput,
+                    "Add to Spending Limit (DASH):",
+                )
+                .or_else(|| harness.query_by_label("Amount"))
+                .unwrap();
+            assert_eq!(
+                input.value().as_deref(),
+                Some(text),
+                "the repro must actually edit the amount field"
+            );
+            harness.get_by_role(egui::accesskit::Role::Button).click();
+            harness.run();
+            assert_eq!(
+                harness.state().raise_confirmation.is_some(),
+                text.is_empty()
+            );
+        }
+        ctx.wallet_backend().unwrap().shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_1120_closed_screen_settles_raise_banner() {
+        use crate::ui::components::message_banner::global_banner_texts;
+        use crate::ui::identity::task_feedback::IdentityFeedback;
+        use crate::ui::task_feedback::{DomainFeedback, Feedback, ResultDelivery};
+        let (ctx, _dir) = offline_ctx().await;
+        let key = public_key(1, Purpose::AUTHENTICATION).with_limits(Some(5_000), None);
+        let identity = identity_with(0xBA, &[]);
+        let id = identity.identity.id();
+        for success in [true, false] {
+            let mut screen = KeyInfoScreen::new(identity.clone(), key.clone(), None, &ctx);
+            screen.start_raise(KeyLimitsRaise::quote(&key, Some(100), None, 0, now_ms()).unwrap());
+            let AppAction::BackendTaskWithContext { context, .. } =
+                screen.queued_requests(AppAction::None)
+            else {
+                panic!("raise dispatch")
+            };
+            drop(screen);
+            let contexts = BTreeMap::new();
+            let feedback = Feedback {
+                ctx: ctx.egui_ctx(),
+                contexts: &contexts,
+                delivery: ResultDelivery {
+                    sender_in_view: false,
+                    sender_gone: true,
+                },
+            };
+            if success {
+                IdentityFeedback.on_success(
+                    &feedback,
+                    &context,
+                    &BackendTaskSuccessResult::IdentityKeyLimitsRaised {
+                        identity_id: id,
+                        key: key.clone(),
+                    },
+                );
+            } else {
+                IdentityFeedback.on_error(&feedback, &context, &TaskError::NoKeyLimitsSigningKey);
+            }
+            let texts = global_banner_texts(ctx.egui_ctx());
+            assert!(
+                !texts
+                    .iter()
+                    .any(|text| text == "Raising the key's limits. Please wait."),
+                "{texts:?}"
+            );
+            if success {
+                assert!(
+                    texts
+                        .iter()
+                        .any(|text| text == "The key's limits were raised.")
+                );
+            }
+        }
+        ctx.wallet_backend().unwrap().shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_1120_quote_skips_unobtainable_master() {
+        use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeySettersV0;
+        use egui_kittest::kittest::Queryable;
+        let (ctx, _dir) = offline_ctx().await;
+        let key =
+            public_key(1, Purpose::AUTHENTICATION).with_limits(None, Some(now_ms() + 86_400_000));
+        let mut master = public_key(0, Purpose::AUTHENTICATION);
+        master.set_security_level(SecurityLevel::MASTER);
+        let mut critical = public_key(2, Purpose::AUTHENTICATION);
+        critical.set_security_level(SecurityLevel::CRITICAL);
+        let mut identity = identity_with(
+            0xBB,
+            &[(critical.clone(), crate::test_support::keys::secret_bytes())],
+        );
+        identity.identity.add_public_key(critical);
+        identity.identity.add_public_key(key.clone());
+        hold_as_legacy(&mut identity, &master);
+        let mut screen = KeyInfoScreen::new(identity, key, None, &ctx);
+        screen.raise_days_input = "30".into();
+        let mut harness = egui_kittest::Harness::builder().build_ui_state(
+            |ui, screen: &mut KeyInfoScreen| screen.render_raise_limits(ui, Color32::WHITE),
+            screen,
+        );
+        harness.run();
+        harness.get_by_role(egui::accesskit::Role::Button).click();
+        harness.run();
+        assert_eq!(
+            harness
+                .state()
+                .quoted_raise
+                .as_ref()
+                .map(|raise| raise.signing_key_id),
+            Some(2)
+        );
+        ctx.wallet_backend().unwrap().shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_1120_old_budget_results_cannot_replace_a_new_read() {
+        let (ctx, _dir) = offline_ctx().await;
+        let key = public_key(1, Purpose::AUTHENTICATION).with_limits(Some(5_000), None);
+        let identity = identity_with(0xBC, &[]);
+        let id = identity.identity.id();
+        let mut screen = KeyInfoScreen::new(identity, key.clone(), None, &ctx);
+        let AppAction::BackendTaskWithContext { context: old, .. } =
+            screen.queued_requests(AppAction::None)
+        else {
+            panic!("budget read")
+        };
+        screen.display_task_result(BackendTaskSuccessResult::IdentityKeyLimitsRaised {
+            identity_id: id,
+            key,
+        });
+        let reply = |remaining| BackendTaskSuccessResult::IdentityKeyRemainingBudgets {
+            identity_id: id,
+            budgets: BTreeMap::from([(1, Some(remaining))]),
+        };
+        screen.display_backend_task_result(&old, reply(0));
+        assert_eq!(screen.remaining_budget, RemainingBudget::NotRequested);
+        let AppAction::BackendTaskWithContext { context: new, .. } =
+            screen.queued_requests(AppAction::None)
+        else {
+            panic!("replacement read")
+        };
+        screen.display_backend_task_result(&new, reply(6_000));
+        screen.display_backend_task_result(&old, reply(0));
+        screen.display_backend_task_error(&old, &TaskError::IdentityNotFoundLocally);
+        assert_eq!(screen.remaining_budget, RemainingBudget::Known(Some(6_000)));
+        screen.refresh();
+        screen.display_backend_task_result(&new, reply(0));
+        assert_eq!(screen.remaining_budget, RemainingBudget::NotRequested);
+        ctx.wallet_backend().unwrap().shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cache_reload_invalidates_budget_and_rejects_stale_results() {
+        let (ctx, _dir) = offline_ctx().await;
+        let key = public_key(1, Purpose::AUTHENTICATION).with_limits(Some(5_000), None);
+        let identity = identity_with(0xBC, &[]);
+        let id = identity.identity.id();
+        let mut screen = KeyInfoScreen::new(identity, key.clone(), None, &ctx);
+        let AppAction::BackendTaskWithContext { context: old, .. } =
+            screen.queued_requests(AppAction::None)
+        else {
+            panic!("budget read")
+        };
+        screen.cached_data_changed(crate::backend_task::CacheUpdate {
+            network: ctx.network,
+            domain: crate::backend_task::CacheDomain::Identities,
+        });
+        let reply = |remaining| BackendTaskSuccessResult::IdentityKeyRemainingBudgets {
+            identity_id: id,
+            budgets: BTreeMap::from([(1, Some(remaining))]),
+        };
+        screen.display_backend_task_result(&old, reply(0));
+        assert_eq!(screen.remaining_budget, RemainingBudget::NotRequested);
+        let AppAction::BackendTaskWithContext { context: new, .. } =
+            screen.queued_requests(AppAction::None)
+        else {
+            panic!("replacement read")
+        };
+        screen.display_backend_task_result(&new, reply(6_000));
+        screen.display_backend_task_result(&old, reply(0));
+        screen.display_backend_task_error(&old, &TaskError::IdentityNotFoundLocally);
+        assert_eq!(screen.remaining_budget, RemainingBudget::Known(Some(6_000)));
+        screen.refresh();
+        screen.display_backend_task_result(&new, reply(0));
+        assert_eq!(screen.remaining_budget, RemainingBudget::NotRequested);
+        ctx.wallet_backend().unwrap().shutdown().await;
     }
 }

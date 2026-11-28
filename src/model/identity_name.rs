@@ -35,9 +35,23 @@ pub fn display_label(display_name: Option<&str>, username: Option<&str>, id: &st
 
 /// Remove control, bidi and invisible format characters from rendered text, then trim surrounding whitespace.
 pub fn clean_display_text(text: &str) -> String {
+    let mut previous = None;
     let cleaned: String = text
         .chars()
-        .filter(|c| is_safe_display_character(*c))
+        .filter(|c| {
+            let shaping_selector = matches!(c, '\u{180b}'..='\u{180d}' | '\u{180f}')
+                && matches!(
+                    previous,
+                    Some(
+                        '\u{1820}'..='\u{1878}'
+                        | '\u{1880}'..='\u{1884}'
+                        | '\u{1887}'..='\u{18a8}'
+                        | '\u{18aa}',
+                    )
+                );
+            previous = Some(*c);
+            is_safe_display_character(*c) || shaping_selector
+        })
         .collect();
     if cleaned
         .chars()
@@ -53,7 +67,8 @@ pub fn clean_display_text(text: &str) -> String {
 /// and every Unicode default-ignorable code point (bidi directives, soft
 /// hyphen, ZWSP, word joiner, variation selectors, BOM, tag characters, …)
 /// plus the blank-rendering Hangul and braille fillers. ZWNJ and ZWJ stay:
-/// scripts and emoji sequences need them.
+/// scripts and emoji sequences need them. The cleaner separately preserves
+/// Mongolian variation selectors immediately following Mongolian letters.
 pub(super) fn is_safe_display_character(character: char) -> bool {
     !character.is_control()
         && !matches!(character,
@@ -79,6 +94,30 @@ pub fn shorten_id(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mongolian_variation_selectors_preserve_shaping_only_after_letters() {
+        let name = "\u{182d}\u{180b}\u{1820}\u{182f}";
+        assert_eq!(clean_display_text(name), name);
+        for selector in ['\u{180b}', '\u{180c}', '\u{180d}', '\u{180f}'] {
+            let shaped = format!("\u{182d}{selector}");
+            assert_eq!(clean_display_text(&shaped), shaped);
+            assert_eq!(
+                clean_display_text(&format!("{selector}Alice{selector}")),
+                "Alice"
+            );
+            assert_eq!(
+                display_label(
+                    Some(&format!(" {selector}{selector} ")),
+                    None,
+                    "abcdefghijk"
+                ),
+                "abcde…ijk"
+            );
+        }
+        assert_eq!(clean_display_text("\u{182d}\u{180e}"), "\u{182d}");
+        assert_eq!(clean_display_text("\u{182d} \u{180b}"), "\u{182d}");
+    }
 
     #[test]
     fn joiner_only_names_fall_back_but_visible_sequences_keep_joiners() {

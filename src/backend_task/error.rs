@@ -3021,61 +3021,6 @@ pub enum TaskError {
         source_error: Box<SdkError>,
     },
 
-    // ──────────────────────────────────────────────────────────────────────────
-    // Document action fees, moderation and gas sponsorship (protocol version 14)
-    // ──────────────────────────────────────────────────────────────────────────
-    /// A document action's fee agreement is missing or names another fee
-    /// than the document type declares; refused before anything is signed.
-    #[error(transparent)]
-    ActionFeeAgreement {
-        #[from]
-        source: crate::model::fee_estimation::ActionFeeAgreementError,
-    },
-
-    /// The document type charges an action fee and the transition carried no
-    /// agreement to it.
-    #[error("{}", crate::model::fee_estimation::ActionFeeAgreementError::NotConfirmed)]
-    DocumentActionFeeNotAgreed {
-        #[source]
-        source_error: Box<SdkError>,
-    },
-
-    /// The fee the transition agreed to differs from the one the document
-    /// type declares, typically because the contract changed meanwhile.
-    #[error("{}", crate::model::fee_estimation::ActionFeeAgreementError::Outdated)]
-    DocumentActionFeeChanged {
-        #[source]
-        source_error: Box<SdkError>,
-    },
-
-    /// Network fees rose past the increase the fee agreement tolerates.
-    /// Reported only after a proved epoch refresh updated the cached fee
-    /// multiplier; the node-reported multipliers here are unproven and are
-    /// never adopted (see `DocumentActionFeeMultiplierNotRefreshed`).
-    #[error(
-        "Network fees rose by more than {increase_tolerance_percent}% since you confirmed the contract fee, so the network refused the action. The contract fee has been updated to the current network fees. Try again to see and confirm the new amount."
-    )]
-    DocumentActionFeeMultiplierRose {
-        known_fee_multiplier_permille: u64,
-        current_fee_multiplier_permille: u64,
-        increase_tolerance_percent: u16,
-        #[source]
-        source_error: Box<SdkError>,
-    },
-
-    /// A document action was refused because network fees rose, and the
-    /// proved refresh of the current fees failed, so the cached fee
-    /// multiplier (and the next quote) keeps its previous value.
-    #[error(
-        "Network fees rose by more than {increase_tolerance_percent}% since you confirmed the contract fee, so the network refused the action. The current network fees could not be loaded, so the contract fee could not be updated. Check your connection, wait a moment, and then try again."
-    )]
-    DocumentActionFeeMultiplierNotRefreshed {
-        increase_tolerance_percent: u16,
-        /// Why the proved epoch refresh failed.
-        #[source]
-        source_error: Box<SdkError>,
-    },
-
     /// Key limits were requested that do not pass validation.
     #[error(transparent)]
     InvalidKeyLimits {
@@ -3201,6 +3146,56 @@ pub enum TaskError {
     // ──────────────────────────────────────────────────────────────────────────
     // Document action fees, moderation and gas sponsorship (protocol version 14)
     // ──────────────────────────────────────────────────────────────────────────
+    /// A document action's fee agreement is missing or names another fee
+    /// than the document type declares; refused before anything is signed.
+    #[error(transparent)]
+    ActionFeeAgreement {
+        #[from]
+        source: crate::model::fee_estimation::ActionFeeAgreementError,
+    },
+
+    /// The document type charges an action fee and the transition carried no
+    /// agreement to it.
+    #[error("{}", crate::model::fee_estimation::ActionFeeAgreementError::NotConfirmed)]
+    DocumentActionFeeNotAgreed {
+        #[source]
+        source_error: Box<SdkError>,
+    },
+
+    /// The fee the transition agreed to differs from the one the document
+    /// type declares.
+    #[error("{}", crate::model::fee_estimation::ActionFeeAgreementError::Outdated)]
+    DocumentActionFeeChanged {
+        #[source]
+        source_error: Box<SdkError>,
+    },
+
+    /// Network fees rose past the increase the fee agreement tolerates.
+    /// The node-reported multipliers are unproven and never enter the cache.
+    #[error(
+        "Network fees rose by more than {increase_tolerance_percent}% since you confirmed the contract fee, so the network refused the action. Create and confirm a new action after checking the current fee."
+    )]
+    DocumentActionFeeMultiplierRose {
+        known_fee_multiplier_permille: u64,
+        current_fee_multiplier_permille: u64,
+        increase_tolerance_percent: u16,
+        #[source]
+        source_error: Box<SdkError>,
+    },
+
+    /// A document action was refused because network fees rose, and the
+    /// proved refresh of the current fees failed, so the cached fee
+    /// multiplier (and the next quote) keeps its previous value.
+    #[error(
+        "Network fees rose by more than {increase_tolerance_percent}% since you confirmed the contract fee, so the network refused the action. The current network fees could not be loaded, so the contract fee could not be updated. Check your connection, wait a moment, and then try again."
+    )]
+    DocumentActionFeeMultiplierNotRefreshed {
+        increase_tolerance_percent: u16,
+        /// Why the proved epoch refresh failed.
+        #[source]
+        source_error: Box<SdkError>,
+    },
+
     /// The identity is banned on the contract.
     #[error(
         "This identity is banned from contract {} and cannot act on its documents. Use a different identity for this contract.",
@@ -8704,6 +8699,29 @@ mod tests {
             node_msg, generic_msg,
             "MasternodeNotFound must not reuse the IdentityNotFound message"
         );
+    }
+
+    #[test]
+    fn raw_multiplier_refusal_mapping_requires_new_action() {
+        use dash_sdk::dpp::consensus::state::document::document_action_fee_multiplier_not_tolerated_error::DocumentActionFeeMultiplierNotToleratedError;
+        use dash_sdk::dpp::data_contract::document_type::action_fees::agreement::AgreedFeeMultiplier;
+        let cause = DocumentActionFeeMultiplierNotToleratedError::new(
+            "post".into(),
+            "delete".into(),
+            AgreedFeeMultiplier {
+                known_permille: 1000,
+                increase_tolerance_percent: 20,
+            },
+            1500,
+        );
+        let error = TaskError::from(broadcast_rejection(cause.into()));
+        assert!(matches!(
+            error,
+            TaskError::DocumentActionFeeMultiplierRose { .. }
+        ));
+        let message = error.to_string();
+        assert!(!message.contains("has been updated"));
+        assert!(message.contains("new action"));
     }
 
     fn broadcast_rejection(cause: ConsensusError) -> SdkError {

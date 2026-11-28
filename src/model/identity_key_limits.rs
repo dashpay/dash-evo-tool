@@ -487,7 +487,7 @@ pub fn parse_contract_bounds(
 /// Why a requested contract restriction cannot be parsed.
 #[derive(Debug, Error)]
 pub enum InvalidContractBounds {
-    #[error("The contract ID is not valid. Enter a valid contract ID and try again.")]
+    #[error("{CONTRACT_ID_INVALID}")]
     ContractId,
     #[error(transparent)]
     DocumentType(#[from] InvalidBoundDocumentType),
@@ -495,8 +495,23 @@ pub enum InvalidContractBounds {
 
 /// A document restriction must name a valid Platform document type.
 #[derive(Debug, Error)]
-#[error("The document type is not valid. Enter 1 to 64 letters, digits, underscores or hyphens.")]
+#[error("{DOCUMENT_TYPE_INVALID}")]
 pub struct InvalidBoundDocumentType;
+
+const CONTRACT_ID_INVALID: &str =
+    "The contract ID is not valid. Enter a valid contract ID and try again.";
+const DOCUMENT_TYPE_INVALID: &str =
+    "The document type is not valid. Enter 1 to 64 letters, digits, underscores or hyphens.";
+
+impl InvalidContractBounds {
+    /// The user-facing reason, for callers that need a `&'static str`.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::ContractId => CONTRACT_ID_INVALID,
+            Self::DocumentType(_) => DOCUMENT_TYPE_INVALID,
+        }
+    }
+}
 
 /// Validate the document name without consulting network or application state.
 pub fn validate_bound_document_type(name: &str) -> Result<(), InvalidBoundDocumentType> {

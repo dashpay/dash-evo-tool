@@ -691,14 +691,12 @@ impl AddKeyScreen {
         if self.add_key_status == AddKeyStatus::WaitingForResult {
             return Some("The key is being added. Wait for it to finish.");
         }
-        if parse_contract_bounds(
+        if let Err(invalid) = parse_contract_bounds(
             self.enable_contract_bounds,
             &self.contract_id_input,
             &self.document_type_input,
-        )
-        .is_err()
-        {
-            return Some("The contract ID is not valid. Enter a valid contract ID and try again.");
+        ) {
+            return Some(invalid.reason());
         }
         if !self.derivation.derived() {
             return None;
@@ -1521,6 +1519,21 @@ mod derived_key_tests {
                 assert!(screen.add_key_status == AddKeyStatus::Error);
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invalid_document_type_blocks_add_with_its_own_reason() {
+        use crate::model::identity_key_limits::{InvalidBoundDocumentType, InvalidContractBounds};
+        let (staged, identity) = staged_screen_parts(true).await;
+        let mut screen = AddKeyScreen::new(identity, &staged.ctx);
+        screen.enable_contract_bounds = true;
+        screen.contract_id_input = Identifier::from([0x42; 32]).to_string(Encoding::Base58);
+        screen.document_type_input = "bad name".to_owned();
+        let expected = InvalidBoundDocumentType.to_string();
+        assert_eq!(screen.add_blocked_reason(), Some(expected.as_str()));
+        screen.contract_id_input = "invalid".to_owned();
+        let expected = InvalidContractBounds::ContractId.to_string();
+        assert_eq!(screen.add_blocked_reason(), Some(expected.as_str()));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

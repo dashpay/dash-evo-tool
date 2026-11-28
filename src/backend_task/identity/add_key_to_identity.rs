@@ -61,6 +61,44 @@ impl AppContext {
         Ok(())
     }
 
+    async fn validate_added_key_contract(
+        &self,
+        sdk: &Sdk,
+        key: &QualifiedIdentityPublicKey,
+    ) -> Result<(), TaskError> {
+        use crate::model::identity_key_limits::validate_bound_document_type;
+        use dash_sdk::dpp::data_contract::accessors::v0::DataContractV0Getters;
+        use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
+        use dash_sdk::platform::DataContract;
+
+        let (contract_id, document) = match key.identity_public_key.contract_bounds() {
+            // Group bounds name a group, not a data contract.
+            None | Some(ContractBounds::ContractGroup { .. }) => return Ok(()),
+            Some(ContractBounds::SingleContract { id }) => (*id, None),
+            Some(ContractBounds::SingleContractDocumentType {
+                id,
+                document_type_name,
+            }) => {
+                validate_bound_document_type(document_type_name)?;
+                (*id, Some(document_type_name))
+            }
+        };
+        // Fetch current state: a cached contract may predate an added document type.
+        let contract = DataContract::fetch(sdk, contract_id)
+            .await
+            .map_err(|source| TaskError::BoundContractFetchFailed {
+                contract_id,
+                source: Box::new(source),
+            })?
+            .ok_or(TaskError::BoundContractNotFound { contract_id })?;
+        if let Some(name) = document
+            && !contract.document_types().contains_key(name)
+        {
+            return Err(TaskError::BoundDocumentTypeNotFound { contract_id });
+        }
+        Ok(())
+    }
+
     pub(super) async fn add_key_to_identity(
         &self,
         sdk: &Sdk,
@@ -221,6 +259,9 @@ impl AppContext {
         // A wallet-derived key has no private bytes to seal (it stays
         // protected by its wallet), so it needs no identity password (SEC-105).
         self.validate_added_key_configuration(&public_key_to_add)?;
+
+        self.validate_added_key_contract(sdk, &public_key_to_add)
+            .await?;
 
         let verify_scope = match material {
             NewKeyMaterial::Private(_) => {
@@ -2082,5 +2123,105 @@ mod tests {
                 );
             }
         }
+    }
+    async fn add_with_test_bound(
+        document: Option<&str>,
+        contract_present: Option<bool>,
+        nonce_mocked: bool,
+    ) -> Result<BackendTaskSuccessResult, TaskError> {
+        use dash_sdk::dpp::data_contract::accessors::v0::{
+            DataContractV0Getters, DataContractV0Setters,
+        };
+        use dash_sdk::dpp::identity::IdentityPublicKey;
+        use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
+        use dash_sdk::platform::DataContract;
+        let stage = stage_derivation(true).await;
+        let id = Identifier::random();
+        let mut contract = (*stage.staged.ctx.dpns_contract()).clone();
+        contract.set_id(id);
+        assert!(contract.document_types().contains_key("domain"));
+        let mut sdk = if nonce_mocked {
+            mock_network(stage.identity.identity.clone()).await
+        } else {
+            Sdk::new_mock()
+        };
+        if let Some(present) = contract_present {
+            sdk.mock()
+                .expect_fetch::<DataContract, _>(id, present.then_some(contract))
+                .await
+                .unwrap();
+        }
+        let mut key = derived_request(KeyType::ECDSA_SECP256K1);
+        let IdentityPublicKey::V0(ref mut inner) = key.identity_public_key else {
+            panic!("v0 fixture")
+        };
+        inner.contract_bounds = Some(match document {
+            None => ContractBounds::SingleContract { id },
+            Some(name) => ContractBounds::SingleContractDocumentType {
+                id,
+                document_type_name: name.to_owned(),
+            },
+        });
+        stage
+            .staged
+            .ctx
+            .add_derived_key_to_identity(&sdk, stage.identity.clone(), key, 3, 1)
+            .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bound_add_missing_contract_refused_before_nonce() {
+        let result = add_with_test_bound(None, Some(false), false).await;
+        assert!(
+            matches!(result, Err(TaskError::BoundContractNotFound { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bound_add_unknown_document_refused_before_nonce() {
+        let result = add_with_test_bound(Some("unknownDocument"), Some(true), false).await;
+        assert!(
+            matches!(result, Err(TaskError::BoundDocumentTypeNotFound { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bound_add_malformed_document_refused_before_nonce() {
+        let result = add_with_test_bound(Some("bad name!"), None, false).await;
+        assert!(
+            matches!(result, Err(TaskError::InvalidBoundDocumentType(_))),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bound_add_fetch_failure_refused_before_nonce() {
+        let result = add_with_test_bound(None, None, false).await;
+        let Err(TaskError::BoundContractFetchFailed { source, .. }) = result else {
+            panic!("{result:?}")
+        };
+        assert!(
+            matches!(*source, SdkError::DapiClientError(_)),
+            "{source:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bound_add_valid_document_reaches_broadcast() {
+        let result = add_with_test_bound(Some("domain"), Some(true), true).await;
+        let Err(TaskError::SdkError { source_error }) = result else {
+            panic!("expected unmocked broadcast: {result:?}")
+        };
+        assert!(
+            matches!(
+                *source_error,
+                SdkError::DapiClientError(dash_sdk::dapi_client::DapiClientError::Mock(
+                    dash_sdk::dapi_client::mock::MockError::MockExpectationNotFound(_)
+                ))
+            ),
+            "{source_error:?}"
+        );
     }
 }

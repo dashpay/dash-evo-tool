@@ -472,10 +472,11 @@ pub fn parse_contract_bounds(
         return Ok(None);
     }
     let id = Identifier::from_string(contract_id, Encoding::Base58)
-        .map_err(|_| InvalidContractBounds)?;
+        .map_err(|_| InvalidContractBounds::ContractId)?;
     Ok(Some(if document_type.is_empty() {
         ContractBounds::SingleContract { id }
     } else {
+        validate_bound_document_type(document_type)?;
         ContractBounds::SingleContractDocumentType {
             id,
             document_type_name: document_type.to_owned(),
@@ -483,10 +484,32 @@ pub fn parse_contract_bounds(
     }))
 }
 
-/// A requested contract restriction requires a valid contract identifier.
+/// Why a requested contract restriction cannot be parsed.
 #[derive(Debug, Error)]
-#[error("The contract ID is not valid. Enter a valid contract ID and try again.")]
-pub struct InvalidContractBounds;
+pub enum InvalidContractBounds {
+    #[error("The contract ID is not valid. Enter a valid contract ID and try again.")]
+    ContractId,
+    #[error(transparent)]
+    DocumentType(#[from] InvalidBoundDocumentType),
+}
+
+/// A document restriction must name a valid Platform document type.
+#[derive(Debug, Error)]
+#[error("The document type is not valid. Enter 1 to 64 letters, digits, underscores or hyphens.")]
+pub struct InvalidBoundDocumentType;
+
+/// Validate the document name without consulting network or application state.
+pub fn validate_bound_document_type(name: &str) -> Result<(), InvalidBoundDocumentType> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+    {
+        return Err(InvalidBoundDocumentType);
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
@@ -951,6 +974,35 @@ mod tests {
         assert_eq!(
             reviewed_key_limits_signer(&keys, 1, |_| true).map(|k| k.id()),
             Ok(1)
+        );
+    }
+    #[test]
+    fn bound_document_format_matches_platform_names() {
+        for name in ["a", "Domain_1-test", &"x".repeat(64)] {
+            assert!(validate_bound_document_type(name).is_ok(), "{name}");
+        }
+        for name in ["", "a.b", "bad name", "é", &"x".repeat(65)] {
+            assert!(validate_bound_document_type(name).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn bound_parser_preserves_whole_contract_and_rejects_malformed_document() {
+        use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
+        let id = dash_sdk::platform::Identifier::random()
+            .to_string(dash_sdk::dpp::platform_value::string_encoding::Encoding::Base58);
+        assert!(matches!(
+            parse_contract_bounds(true, &id, ""),
+            Ok(Some(ContractBounds::SingleContract { .. }))
+        ));
+        assert!(matches!(
+            parse_contract_bounds(true, &id, "bad name"),
+            Err(InvalidContractBounds::DocumentType(_))
+        ));
+        assert!(
+            parse_contract_bounds(false, "", "bad name")
+                .unwrap()
+                .is_none()
         );
     }
 }

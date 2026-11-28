@@ -3759,13 +3759,27 @@ pub enum TaskError {
 
     /// No unspent shielded notes are available.
     #[error("You have no shielded funds available. Please shield some credits first.")]
-    ShieldedNoUnspentNotes,
+    ShieldedNoUnspentNotes {
+        #[source]
+        source: Box<platform_wallet::error::PlatformWalletError>,
+    },
 
     /// Insufficient shielded balance to cover the requested amount.
     #[error(
         "Insufficient shielded balance: you have {available} credits but need {required}. Please shield more credits."
     )]
-    ShieldedInsufficientBalance { available: u64, required: u64 },
+    ShieldedInsufficientBalance {
+        available: u64,
+        required: u64,
+        #[source]
+        source: Box<platform_wallet::error::PlatformWalletError>,
+    },
+
+    #[error("The withdrawal amount is too small. Enter at least {minimum} credits.", minimum = .source.minimum)]
+    ShieldedWithdrawalBelowMinimum {
+        #[source]
+        source: crate::model::validation::ShieldedWithdrawalAmountError,
+    },
 
     /// The platform address was not found in the wallet's platform address info.
     #[error("The platform address could not be found in your wallet. Please refresh and retry.")]

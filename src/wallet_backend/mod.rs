@@ -3644,6 +3644,12 @@ fn map_shielded_op_error(e: platform_wallet::error::PlatformWalletError) -> Task
     // Exhaustive match — no `_` arm.
     match e {
         P::ShieldedNotBound => TaskError::ShieldedNotBound,
+        other @ P::ShieldedInsufficientBalance { available, required } => {
+            TaskError::ShieldedInsufficientBalance { available, required, source: Box::new(other) }
+        }
+        other @ P::ShieldedNoUnspentNotes => TaskError::ShieldedNoUnspentNotes {
+            source: Box::new(other),
+        },
 
         other @ (P::AssetLockTooManyInputs { .. } | P::AssetLockFundsAwaitingFinality { .. }) => {
             payments::map_asset_lock_refusal_or(other, |other| TaskError::WalletBackend {
@@ -3783,8 +3789,6 @@ fn map_shielded_op_error(e: platform_wallet::error::PlatformWalletError) -> Task
         | P::NoWalletsConfigured
         | P::SpvError(_)
         | P::TokenError(_)
-        | P::ShieldedNoUnspentNotes
-        | P::ShieldedInsufficientBalance { .. }
         | P::ShieldedBuildError(_)
         | P::ShieldedBroadcastFailed(_)
         | P::ShieldedBroadcastUnconfirmed { .. }
@@ -5924,5 +5928,41 @@ mod spv_devnet_identity_tests {
         let config = with_devnet_identity(plain, None);
         assert!(config.devnet.is_none());
         assert_eq!(config.user_agent, user_agent);
+    }
+}
+
+#[cfg(test)]
+mod permanent_shielded_error_tests {
+    use super::*;
+
+    #[test]
+    fn permanent_shielded_balance_error_names_amounts() {
+        let error = map_shielded_op_error(
+            platform_wallet::error::PlatformWalletError::ShieldedInsufficientBalance {
+                available: 12,
+                required: 34,
+            },
+        );
+        assert!(matches!(
+            error,
+            TaskError::ShieldedInsufficientBalance { .. }
+        ));
+        assert!(error.to_string().contains("12"));
+        assert!(error.to_string().contains("34"));
+        #[cfg(feature = "mcp")]
+        {
+            let message = error.to_string();
+            let wire: rmcp::ErrorData = crate::mcp::error::McpToolError::TaskFailed(error).into();
+            assert!(wire.message.contains(&message));
+            assert_eq!(wire.code.0, -32004);
+        }
+    }
+
+    #[test]
+    fn permanent_shielded_empty_notes_names_remedy() {
+        let error = map_shielded_op_error(
+            platform_wallet::error::PlatformWalletError::ShieldedNoUnspentNotes,
+        );
+        assert!(error.to_string().contains("shield some credits"));
     }
 }

@@ -639,6 +639,31 @@ mod tests {
 #[cfg(test)]
 mod pending_shield_tests {
     use super::*;
+    #[tokio::test]
+    async fn pending_shield_wallet_removal_clears_only_its_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::context::test_support::wired_test_app_context(dir.path()).await;
+        let backend = app.wallet_backend().unwrap();
+        for seed in [[1; 32], [2; 32]] {
+            for vout in 0..2 {
+                let mut out_point = dash_sdk::dpp::dashcore::OutPoint::null();
+                out_point.vout = vout;
+                backend.inner.pending_shields.lock().unwrap().insert(
+                    (seed, out_point),
+                    crate::model::pending_shield::PendingShield {
+                        out_point,
+                        amount_duffs: 100_000_000,
+                        recipient: [0; 43],
+                    },
+                );
+            }
+        }
+        backend.forget_wallet_local_state(&[1; 32], None).unwrap();
+        let remaining = backend.pending_shields();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|(seed, _)| *seed == [2; 32]));
+    }
+
     #[test]
     fn pending_shield_duplicate_claim_does_not_release_running_claim() {
         let runs = std::sync::Mutex::new(std::collections::BTreeSet::new());

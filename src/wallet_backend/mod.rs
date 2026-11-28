@@ -1785,6 +1785,12 @@ impl WalletBackend {
             return Err(TaskError::WalletDataClearUnavailable);
         }
 
+        self.inner
+            .pending_shields
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(seed, _), _| seed != seed_hash);
+
         let mut first_error: Option<TaskError> = None;
 
         // Seed vault — delete BOTH the raw `seed.raw.v1` (the current form) and

@@ -74,7 +74,17 @@ impl PendingShields {
             .estimate_shield_from_core_fees_duffs(app.shield_from_core_protocol_version().1)
             .ok()
             .map(|fees| fees.0);
-        for (seed, pending) in backend.pending_shields() {
+        let snapshot = backend.pending_shields();
+        self.offers.retain(|_, (seed, out_point, handle, _)| {
+            let present = snapshot
+                .iter()
+                .any(|(s, pending)| s == seed && pending.out_point == *out_point);
+            if !present && let Some(handle) = handle.take() {
+                handle.clear();
+            }
+            present
+        });
+        for (seed, pending) in snapshot {
             let id = format!(
                 "pending-shield:{}:{}:{}",
                 app.network,
@@ -160,6 +170,34 @@ impl super::AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn pending_shield_wallet_removal_drops_banner_and_offer() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::context::test_support::wired_test_app_context(dir.path()).await;
+        let ctx = egui::Context::default();
+        let mut offers = PendingShields {
+            network: Some(app.network),
+            ..Default::default()
+        };
+        let pending = crate::model::pending_shield::PendingShield {
+            out_point: OutPoint::null(),
+            amount_duffs: 100_000_000,
+            recipient: [0; 43],
+        };
+        offers.offer(&ctx, "removed".into(), [1; 32], &pending, None);
+        let handle = offers.offers["removed"].2.clone().unwrap();
+        assert!(handle.is_live());
+        app.wallet_backend()
+            .unwrap()
+            .forget_wallet_local_state(&[1; 32], None)
+            .unwrap();
+        assert!(offers.update(&ctx, &app).is_empty());
+        assert!(!handle.is_live());
+        assert!(offers.activate("removed").is_none());
+        assert!(offers.update(&ctx, &app).is_empty());
+        assert!(offers.offers.is_empty());
+    }
+
     #[test]
     fn pending_shield_completion_does_not_deliver_to_another_form() {
         use super::super::request_routing::ScreenOwner;

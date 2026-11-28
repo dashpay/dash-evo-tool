@@ -356,6 +356,17 @@ pub(crate) const USERNAME_AVAILABILITY_CHECK_FAILED: &str =
 /// App-level error envelope for backend tasks.
 #[derive(Debug, Error)]
 pub enum TaskError {
+    #[error("This transfer is no longer available to finish. Restart your wallet to refresh pending transfers.")]
+    InterruptedShieldUnavailable { out_point: dash_sdk::dpp::dashcore::OutPoint },
+    #[error("This transfer is already being finished. Wait for it to complete.")]
+    InterruptedShieldInProgress { out_point: dash_sdk::dpp::dashcore::OutPoint },
+    #[error("Your funds are safe. Restart and unlock your wallet to finish shielding from the pending transfer banner.")]
+    ShieldFinalityCancelled {
+        out_point: dash_sdk::dpp::dashcore::OutPoint,
+        #[source]
+        source: Box<platform_wallet::error::PlatformWalletError>,
+    },
+
     /// A verified network is older than DET's supported range.
     #[error("This network is running an older version that this app no longer supports. Wait for the network to upgrade, or choose another network in Settings.")]
     PlatformNetworkTooOld { verified_version: u32 },

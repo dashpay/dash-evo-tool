@@ -432,6 +432,9 @@ As a developer, I want to shield DASH directly from my Core wallet so that I can
 - System creates an asset lock, waits for proof, and shields the credits.
 - The amount entered is the amount shielded: the fee the network takes is paid on top, shown before sending, and reserved by Max. When the wallet cannot cover that fee, the form says so instead of offering an amount.
 - Progress banner shows multi-step operation status.
+- Closing the app cancels pending Core finality waits and joins the shielding request before shutting down the wallet backend.
+- After restart and wallet unlock, each interrupted Broadcast shielding lock with a recorded recipient offers a Finish shielding banner. It quotes the locked amount, approximate amount to shield and estimated Platform fee; if unavailable, it explains that the fee is deducted from the locked amount.
+- Finishing reuses the exact asset lock and recorded recipient once at a time. Dismissal leaves the lock pending; reopening the network or restarting offers it again.
 - On a network confirmed to run a Platform protocol older than 14, shielding is refused before any funds are locked, with a message to wait for the upgrade or choose another network.
 - Available when Expert view or Developer view is selected (DET requires Platform protocol 14 or newer).
 

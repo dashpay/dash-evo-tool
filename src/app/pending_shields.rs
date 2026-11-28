@@ -1,0 +1,135 @@
+use crate::backend_task::{BackendTask, shielded::ShieldedTask};
+use crate::context::AppContext;
+use crate::model::wallet::WalletSeedHash;
+use crate::ui::{
+    MessageType,
+    components::{BannerHandle, MessageBanner},
+};
+use dash_sdk::dpp::dashcore::OutPoint;
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+pub(super) struct PendingShields {
+    network: Option<dash_sdk::dpp::dashcore::Network>,
+    offers: BTreeMap<String, (WalletSeedHash, OutPoint, Option<BannerHandle>, bool)>,
+}
+
+impl PendingShields {
+    pub(super) fn update(&mut self, ctx: &egui::Context, app: &AppContext) -> Vec<BackendTask> {
+        if self.network != Some(app.network) {
+            for (_, (_, _, handle, _)) in std::mem::take(&mut self.offers) {
+                if let Some(handle) = handle {
+                    handle.clear();
+                }
+            }
+            self.network = Some(app.network);
+        }
+        let Ok(backend) = app.wallet_backend() else {
+            return vec![];
+        };
+        let fee = app
+            .fee_estimator()
+            .estimate_shield_from_core_fees_duffs(app.shield_from_core_protocol_version().1)
+            .ok()
+            .map(|fees| fees.0);
+        for (seed, pending) in backend.pending_shields() {
+            let id = format!(
+                "pending-shield:{}:{}:{}",
+                app.network,
+                hex::encode(seed),
+                pending.out_point
+            );
+            self.offer(ctx, id, seed, &pending, fee);
+        }
+        let mut tasks = Vec::new();
+        while let Some(id) =
+            MessageBanner::take_action_matching(ctx, |id| id.starts_with("pending-shield:"))
+        {
+            if let Some(task) = self.activate(&id) {
+                tasks.push(task);
+            }
+        }
+        tasks
+    }
+
+    fn offer(
+        &mut self,
+        ctx: &egui::Context,
+        id: String,
+        seed: WalletSeedHash,
+        pending: &crate::model::pending_shield::PendingShield,
+        fee: Option<u64>,
+    ) {
+        let needs_offer = match self.offers.get(&id) {
+            None => true,
+            Some((_, _, Some(handle), false)) => handle.was_evicted(),
+            _ => false,
+        };
+        if needs_offer && MessageBanner::has_capacity(ctx) {
+            let handle =
+                MessageBanner::set_global(ctx, pending.banner_text(fee), MessageType::Info);
+            handle.with_action("Finish shielding", &id);
+            handle.disable_auto_dismiss();
+            self.offers
+                .insert(id, (seed, pending.out_point, Some(handle), false));
+        }
+    }
+
+    fn activate(&mut self, id: &str) -> Option<BackendTask> {
+        let (seed_hash, out_point, handle, running) = self.offers.get_mut(id)?;
+        if *running {
+            return None;
+        }
+        *running = true;
+        if let Some(handle) = handle.take() {
+            handle.clear();
+        }
+        Some(BackendTask::ShieldedTask(ShieldedTask::ResumeAssetLock {
+            seed_hash: *seed_hash,
+            out_point: *out_point,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pending_shield_banners_wait_for_space_without_losing_or_redisplaying_dismissed_locks() {
+        let ctx = egui::Context::default();
+        let mut offers = PendingShields::default();
+        let offer_all = |offers: &mut PendingShields| {
+            for vout in 0..6 {
+                let mut out_point = OutPoint::null();
+                out_point.vout = vout;
+                let pending = crate::model::pending_shield::PendingShield {
+                    out_point,
+                    amount_duffs: 100_000_000,
+                    recipient: [0; 43],
+                };
+                offers.offer(&ctx, vout.to_string(), [0; 32], &pending, None);
+            }
+        };
+        offer_all(&mut offers);
+        assert_eq!(offers.offers.len(), 5);
+        let first = offers.offers["0"].2.as_ref().unwrap();
+        assert!(first.is_live());
+        MessageBanner::clear_global_message(&ctx, first.text().unwrap());
+        offer_all(&mut offers);
+        assert!(!offers.offers["0"].2.as_ref().unwrap().is_live());
+        assert!(offers.offers["5"].2.as_ref().unwrap().is_live());
+    }
+
+    #[test]
+    fn pending_shield_click_dispatches_exact_outpoint_once() {
+        let mut offers = PendingShields::default();
+        let out_point = OutPoint::null();
+        offers
+            .offers
+            .insert("test".into(), ([0; 32], out_point, None, false));
+        assert!(
+            matches!(offers.activate("test"), Some(BackendTask::ShieldedTask(ShieldedTask::ResumeAssetLock { seed_hash: actual_seed, out_point: actual })) if actual == out_point && actual_seed == [0; 32])
+        );
+        assert!(offers.activate("test").is_none());
+    }
+}

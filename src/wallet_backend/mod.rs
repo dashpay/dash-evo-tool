@@ -390,6 +390,15 @@ struct Inner {
     /// `EventBridge`. See [`snapshot`]. DISPLAY-ONLY — never feeds coin
     /// selection (A04 fund-safety gate).
     snapshots: Arc<SnapshotStore>,
+    pending_shields: std::sync::Mutex<
+        std::collections::BTreeMap<
+            (WalletSeedHash, dash_sdk::dpp::dashcore::OutPoint),
+            crate::model::pending_shield::PendingShield,
+        >,
+    >,
+    pending_shield_runs: std::sync::Mutex<
+        std::collections::BTreeSet<(WalletSeedHash, dash_sdk::dpp::dashcore::OutPoint)>,
+    >,
     /// Lock-free per-`(identity, token)` balance snapshot, refreshed off the
     /// UI thread from the upstream `IdentitySyncManager` and read on the
     /// frame thread via [`Self::token_balances`]. See [`token_balance`].
@@ -745,6 +754,8 @@ impl WalletBackend {
                 pwm,
                 wallet_persister: persister,
                 snapshots,
+                pending_shields: Default::default(),
+                pending_shield_runs: Default::default(),
                 token_balances: Arc::new(TokenBalanceStore::new()),
                 id_map: std::sync::RwLock::new(std::collections::BTreeMap::new()),
                 #[cfg(test)]
@@ -2218,6 +2229,11 @@ impl WalletBackend {
         self.inner.start_latch.is_started()
     }
 
+    /// Wake finality waiters while SPV and the runtime are still available.
+    pub(crate) fn cancel_pending_asset_lock_waits(&self) {
+        self.inner.pwm.cancel_pending_asset_lock_waits();
+    }
+
     /// Stop all upstream background tasks. Idempotent.
     ///
     /// Drains metadata probes, stops the SPV run-loop task, then quiesces the
@@ -3610,8 +3626,15 @@ fn shield_capacity_exceeded_error(
 /// `&'static str` (not an enum): we copy it out without consuming `e`, then
 /// route to the correct per-op `*ConfirmationUnknown` variant.  Unknown
 /// `operation` values (future upstream ops) fall through to `WalletBackend`.
-fn map_shielded_op_error(e: platform_wallet::error::PlatformWalletError) -> TaskError {
+pub(crate) fn map_shielded_op_error(e: platform_wallet::error::PlatformWalletError) -> TaskError {
     use platform_wallet::error::PlatformWalletError as P;
+
+    if let P::FinalityCancelled(out_point) = &e {
+        return TaskError::ShieldFinalityCancelled {
+            out_point: *out_point,
+            source: Box::new(e),
+        };
+    }
 
     // Pre-flight: route ShieldedSpendUnconfirmed by operation name.
     // `operation` is `&'static str` (Copy) — extract without consuming `e`.
@@ -3851,6 +3874,11 @@ fn map_shielded_op_error(e: platform_wallet::error::PlatformWalletError) -> Task
         | P::TokenShieldedInsufficientBalance { .. }
         | P::TokenShieldedPoolSpendPending { .. }
         | P::ShieldedOperationInProgress
+        | P::FinalityCancelled(_)
+        | P::ShieldedPlanChanged { .. }
+        | P::ShieldedSpendTooManyNotes { .. }
+        | P::ShieldedWithdrawalAmountOutOfRange { .. }
+        | P::NetworkProtocolVersionUnsupported { .. }
         ) => TaskError::WalletBackend {
             source: Arc::new(other),
         },
@@ -4254,6 +4282,11 @@ fn identity_op_error_kind(e: &platform_wallet::error::PlatformWalletError) -> Id
         | P::TokenShieldedInsufficientBalance { .. }
         | P::TokenShieldedPoolSpendPending { .. }
         | P::ShieldedOperationInProgress
+        | P::FinalityCancelled(_)
+        | P::ShieldedPlanChanged { .. }
+        | P::ShieldedSpendTooManyNotes { .. }
+        | P::ShieldedWithdrawalAmountOutOfRange { .. }
+        | P::NetworkProtocolVersionUnsupported { .. }
         => IdentityOpErrorKind::Other,
     }
 }
@@ -5504,6 +5537,18 @@ mod tests {
         assert!(
             matches!(mapped, TaskError::WalletBackend { .. }),
             "{mapped:?}"
+        );
+    }
+
+    #[test]
+    fn cancelled_shield_finality_preserves_funds_and_offers_restart() {
+        let out_point = dash_sdk::dpp::dashcore::OutPoint::null();
+        let error = map_shielded_op_error(
+            platform_wallet::error::PlatformWalletError::FinalityCancelled(out_point),
+        );
+        assert_eq!(
+            error.to_string(),
+            "Your funds are safe. Restart and unlock your wallet to finish shielding from the pending transfer banner."
         );
     }
 

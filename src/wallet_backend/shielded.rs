@@ -33,7 +33,105 @@ fn hd_seed_for_shielded_spend<'a>(
         .ok_or(TaskError::WalletStateInconsistent)
 }
 
+type PendingShieldKey = (WalletSeedHash, dash_sdk::dpp::dashcore::OutPoint);
+struct PendingShieldClaim<'a> {
+    runs: &'a std::sync::Mutex<std::collections::BTreeSet<PendingShieldKey>>,
+    key: PendingShieldKey,
+}
+impl<'a> PendingShieldClaim<'a> {
+    fn new(
+        runs: &'a std::sync::Mutex<std::collections::BTreeSet<PendingShieldKey>>,
+        key: PendingShieldKey,
+    ) -> Option<Self> {
+        let inserted = runs.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+        inserted.then(|| Self { runs, key })
+    }
+}
+impl Drop for PendingShieldClaim<'_> {
+    fn drop(&mut self) {
+        self.runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
 impl WalletBackend {
+    /// Snapshot of interrupted shields discovered after Orchard binding.
+    pub(crate) fn pending_shields(
+        &self,
+    ) -> Vec<(WalletSeedHash, crate::model::pending_shield::PendingShield)> {
+        self.inner
+            .pending_shields
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|((seed, _), pending)| (*seed, pending.clone()))
+            .collect()
+    }
+
+    async fn discover_pending_shields(&self, seed_hash: &WalletSeedHash) -> Result<(), TaskError> {
+        let locks = self.list_tracked_asset_locks(seed_hash).await?;
+        let mut pending = self
+            .inner
+            .pending_shields
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for lock in locks {
+            if let Some(shield) =
+                crate::model::pending_shield::PendingShield::from_lock(true, &lock)
+            {
+                pending
+                    .entry((*seed_hash, shield.out_point))
+                    .or_insert(shield);
+            }
+        }
+        Ok(())
+    }
+
+    /// Resume only an interrupted shield discovered for this unlocked wallet.
+    pub(crate) async fn resume_pending_shield(
+        &self,
+        seed_hash: WalletSeedHash,
+        out_point: dash_sdk::dpp::dashcore::OutPoint,
+    ) -> Result<(), TaskError> {
+        let key = (seed_hash, out_point);
+        let pending = self
+            .inner
+            .pending_shields
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+            .ok_or(TaskError::InterruptedShieldUnavailable { out_point })?;
+        let _claim = PendingShieldClaim::new(&self.inner.pending_shield_runs, key)
+            .ok_or(TaskError::InterruptedShieldInProgress { out_point })?;
+        let current = self
+            .list_tracked_asset_locks(&seed_hash)
+            .await?
+            .into_iter()
+            .find(|lock| lock.out_point == out_point)
+            .ok_or(TaskError::InterruptedShieldUnavailable { out_point })?;
+        use platform_wallet::wallet::asset_lock::tracked::AssetLockStatus;
+        if current.shielded_recipient != Some(pending.recipient)
+            || current.funding_type != dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::asset_lock_builder::AssetLockFundingType::AssetLockShieldedAddressTopUp
+            || !matches!(current.status, AssetLockStatus::Broadcast | AssetLockStatus::InstantSendLocked | AssetLockStatus::ChainLocked)
+        {
+            return Err(TaskError::InterruptedShieldUnavailable { out_point });
+        }
+        let recipient =
+            dash_sdk::dpp::address_funds::OrchardAddress::from_raw_bytes(&pending.recipient)
+                .map_err(|_| TaskError::ShieldedInvalidRecipientAddress)?;
+        self.shield_from_asset_lock(&seed_hash, pending.funding(), recipient, 0, None)
+            .await?;
+        self.inner
+            .pending_shields
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        Ok(())
+    }
+
     /// Resolve the network-scoped shielded coordinator.
     ///
     /// Returns `ShieldedNotConfigured` when `configure_shielded` was not called
@@ -74,7 +172,8 @@ impl WalletBackend {
             .await
             .map_err(|e| TaskError::WalletBackend {
                 source: Arc::new(e),
-            })
+            })?;
+        self.discover_pending_shields(seed_hash).await
     }
 
     #[cfg(test)]
@@ -538,5 +637,20 @@ mod tests {
             matches!(err, TaskError::WalletStateInconsistent),
             "got {err:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod pending_shield_tests {
+    use super::*;
+    #[test]
+    fn pending_shield_duplicate_claim_does_not_release_running_claim() {
+        let runs = std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let key = ([0; 32], dash_sdk::dpp::dashcore::OutPoint::null());
+        let first = PendingShieldClaim::new(&runs, key).unwrap();
+        assert!(PendingShieldClaim::new(&runs, key).is_none());
+        assert!(PendingShieldClaim::new(&runs, key).is_none());
+        drop(first);
+        assert!(PendingShieldClaim::new(&runs, key).is_some());
     }
 }

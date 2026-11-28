@@ -1441,7 +1441,11 @@ impl AppContext {
             self.secret_prompt(),
         )
         .await?;
-        self.wallet_backend.store(Some(Arc::new(backend)));
+        let backend = Arc::new(backend);
+        self.wallet_backend.store(Some(Arc::clone(&backend)));
+        if self.subtasks.cancellation_token.is_cancelled() {
+            backend.cancel_pending_asset_lock_waits();
+        }
         drop(_build_guard);
         // Wallet storage is up: apply the retention policy to every database's
         // backups (the newest usable backup of each is always kept).

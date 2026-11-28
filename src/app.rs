@@ -2,6 +2,7 @@
 use crate::model::dpns_voting::{DpnsVoteOperation, DpnsVoteTargetStatus};
 #[cfg(test)]
 use crate::ui::dpns::copy::dpns_vote_feedback;
+mod pending_shields;
 mod reconcilers;
 mod shutdown;
 use shutdown::{ShutdownOutcome, ShutdownSession, shutdown_hard_deadline};
@@ -608,6 +609,8 @@ pub struct AppState {
     /// network's storage is prepared, so wiring, the legacy drain and chain sync
     /// are one ordering instead of three racing tasks.
     boot: StoragePrepGate,
+    /// Offers interrupted shielding after the wallet becomes available.
+    pending_shields: pending_shields::PendingShields,
     /// Watches payments whose broadcast outcome came back unverified and
     /// replaces their banner once the network demonstrably takes them.
     pending_confirmation: PendingConfirmation,
@@ -1201,6 +1204,7 @@ impl AppState {
             spv_manual_disconnects: Arc::default(),
             spv_teardowns: watch::Sender::new(0),
             migration: MigrationReconciler::new(),
+            pending_shields: Default::default(),
             pending_confirmation: PendingConfirmation::new(),
             boot: if network_selection_required {
                 StoragePrepGate::awaiting_network_choice()
@@ -2723,6 +2727,9 @@ impl App for AppState {
         crate::ui::identity::top_up_identity_screen::restore_top_up_background_banner(ctx);
         self.pending_confirmation.update(ctx, &active_context);
         if !self.network_selection_required {
+            for task in self.pending_shields.update(ctx, &active_context) {
+                self.handle_backend_task(task);
+            }
             self.migration.update_banner(
                 ctx,
                 &active_context,

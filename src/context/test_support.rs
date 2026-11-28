@@ -181,7 +181,7 @@ fn test_app_context_with_kv_and_network(
     app_kv: Arc<DetKv>,
     network: Network,
 ) -> Arc<AppContext> {
-    crate::app_dir::ensure_env_file(dir);
+    crate::app_dir::ensure_env_file(dir).expect("write .env");
     let db = Arc::new(crate::database::Database::new(dir.join("data.db")).expect("db"));
     db.create_tables(true).expect("create tables");
     db.set_default_version().expect("set version");
@@ -212,37 +212,114 @@ pub(crate) fn set_sdk_protocol_version(ctx: &AppContext, protocol_version: u32) 
     ctx.sdk.store(Arc::new(sdk));
 }
 
-/// Have `ctx`'s SDK learn `protocol_version` as it does from a response whose
-/// proof and quorum signature were verified. Only raises it, as the network
-/// does; an unknown version is recorded as proven, as upstream records it.
+/// Protocol versions tests declare proven, per SDK instance.
+///
+/// Upstream records a verified protocol version only from a response whose
+/// proof and quorum signature it checked itself, so a test cannot make an
+/// offline SDK prove one. [`AppContext::protocol_version_info`] folds this
+/// override into the SDK's answer in test builds only. It is bound to the SDK
+/// it was set for: a rebuilt connection is a new SDK and has proven nothing.
+///
+/// Reaches only reads through `AppContext`; code that asks an `Sdk` directly
+/// for `protocol_version_info()` sees the SDK's own answer.
+// TODO(upstream): replace with an SDK-level mock seam once one exists:
+// mock expectations raise only the stored version, never the verified one
+// (https://github.com/dashpay/platform/issues/5622).
+#[derive(Debug, Default)]
+pub(crate) struct ProvenProtocolVersionOverride(std::sync::Mutex<Option<(Arc<Sdk>, u32)>>);
+
+impl ProvenProtocolVersionOverride {
+    /// Record `protocol_version` as proven for `sdk`. Only raises it, as the
+    /// network does.
+    fn prove(&self, sdk: Arc<Sdk>, protocol_version: u32) {
+        let mut slot = self.0.lock().expect("override lock");
+        let proven = match slot.as_ref() {
+            Some((current, proven)) if Arc::ptr_eq(current, &sdk) => {
+                (*proven).max(protocol_version)
+            }
+            _ => protocol_version,
+        };
+        *slot = Some((sdk, proven));
+    }
+
+    /// `info` with the version proven for `sdk` folded in, as upstream
+    /// reports a version it verified itself.
+    pub(crate) fn apply(
+        &self,
+        sdk: &Arc<Sdk>,
+        mut info: dash_sdk::ProtocolVersionInfo,
+    ) -> dash_sdk::ProtocolVersionInfo {
+        let slot = self.0.lock().expect("override lock");
+        if let Some((current, proven)) = slot.as_ref()
+            && Arc::ptr_eq(current, sdk)
+        {
+            let verified = info.verified_version.unwrap_or(0).max(*proven);
+            info.verified_version = Some(verified);
+            info.newer_protocol_available = verified > info.maximum_supported_version;
+        }
+        info
+    }
+}
+
+/// Have `ctx`'s current SDK report `protocol_version` as proven by the
+/// network, as it does after a response whose proof and quorum signature were
+/// verified. Only raises it; an unknown version is recorded as proven, as
+/// upstream records it. Moves only the proven version
+/// ([`ProvenProtocolVersionOverride`]); use [`set_sdk_protocol_version`] for
+/// the version transitions are built at.
 pub(crate) fn prove_protocol_version(ctx: &AppContext, protocol_version: u32) {
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_millis() as u64;
-    ctx.sdk
-        .load()
-        .verify_response_metadata(
-            "test",
-            &dash_sdk::dapi_grpc::platform::v0::ResponseMetadata {
-                height: 1,
-                time_ms: now_ms,
-                protocol_version,
-                ..Default::default()
-            },
-        )
-        .expect("fresh proved metadata");
+    ctx.proven_protocol_version_for_tests
+        .prove(ctx.sdk.load_full(), protocol_version);
 }
 
 /// A mock SDK that reads data contracts through `ctx`, as the app's own SDK does.
 pub(crate) fn mock_sdk_for(ctx: &AppContext) -> Sdk {
-    let sdk = Sdk::new_mock();
+    let sdk = dash_sdk::SdkBuilder::new_mock()
+        .with_initial_version(crate::sdk_wrapper::MIN_PLATFORM_VERSION)
+        .build()
+        .expect("mock sdk");
     let provider = ctx
         .spv_context_provider
         .read()
         .expect("context provider lock")
         .clone();
-    sdk.set_context_provider(provider);
+    sdk.set_context_provider(provider)
+        .expect("a provider that declares no network pairs with any SDK");
+    sdk
+}
+
+/// [`mock_sdk_for`] on `ctx`'s network, for paths that derive keys for it.
+pub(crate) fn mock_network_sdk_for(ctx: &AppContext) -> Sdk {
+    let sdk = dash_sdk::SdkBuilder::new_mock()
+        .with_network(ctx.network)
+        .build()
+        .expect("mock sdk");
+    let provider = ctx
+        .spv_context_provider
+        .read()
+        .expect("context provider lock")
+        .clone();
+    sdk.set_context_provider(provider)
+        .expect("a provider that declares no network pairs with any SDK");
+    sdk
+}
+
+/// [`mock_sdk_for`], starting at `protocol_version` as the app's SDK starts at
+/// its network's version.
+pub(crate) fn mock_sdk_at_for(ctx: &AppContext, protocol_version: u32) -> Sdk {
+    let version = dash_sdk::dpp::version::PlatformVersion::get(protocol_version)
+        .expect("a protocol version this build knows");
+    let sdk = dash_sdk::SdkBuilder::new_mock()
+        .with_initial_version(version)
+        .build()
+        .expect("mock sdk");
+    let provider = ctx
+        .spv_context_provider
+        .read()
+        .expect("context provider lock")
+        .clone();
+    sdk.set_context_provider(provider)
+        .expect("a provider that declares no network pairs with any SDK");
     sdk
 }
 
@@ -335,7 +412,10 @@ pub(crate) fn identity_holding(
                         identity_public_key: key.clone(),
                         in_wallet_at_derivation_path: None,
                     },
-                    [key.id() as u8; 32],
+                    crate::test_support::keys::labelled_secret(
+                        "context::test_support::identity_holding",
+                        u64::from(key.id()),
+                    ),
                 ),
             )
             .expect("a free slot");
@@ -424,4 +504,60 @@ pub(crate) fn identity_with_bound_wallet_key(
         .associated_wallets
         .insert(seed_hash, Arc::clone(&wallet));
     (identity, wallet)
+}
+
+/// A user identity whose key 1 (HIGH AUTHENTICATION) is derived by wallet A
+/// and key 2 (likewise) by wallet B, and those two wallets, both open.
+pub(crate) fn identity_across_two_wallets() -> (
+    QualifiedIdentity,
+    Arc<std::sync::RwLock<crate::model::wallet::Wallet>>,
+    Arc<std::sync::RwLock<crate::model::wallet::Wallet>>,
+) {
+    identity_across_two_wallets_of(
+        dash_sdk::dpp::identity::Purpose::AUTHENTICATION,
+        dash_sdk::dpp::identity::SecurityLevel::HIGH,
+    )
+}
+
+/// [`identity_across_two_wallets`] with keys 1 and 2 of `purpose` at `level`.
+pub(crate) fn identity_across_two_wallets_of(
+    purpose: dash_sdk::dpp::identity::Purpose,
+    level: dash_sdk::dpp::identity::SecurityLevel,
+) -> (
+    QualifiedIdentity,
+    Arc<std::sync::RwLock<crate::model::wallet::Wallet>>,
+    Arc<std::sync::RwLock<crate::model::wallet::Wallet>>,
+) {
+    use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeySettersV0;
+    let key = |id| {
+        let mut key = auth_key(id, level);
+        key.set_purpose(purpose);
+        key
+    };
+    let mut identity = identity_holding(&[key(1), key(2)]);
+    let wallet = || {
+        Arc::new(std::sync::RwLock::new(
+            crate::model::wallet::test_support::open_wallet_on(crate::test_support::keys::seed()),
+        ))
+    };
+    let (wallet_a, wallet_b) = (wallet(), wallet());
+    let seed_a = wallet_a.read().unwrap().seed_hash();
+    let seed_b = wallet_b.read().unwrap().seed_hash();
+    hold_as_wallet_reference(&mut identity, 1, seed_a);
+    hold_as_wallet_reference(&mut identity, 2, seed_b);
+    identity
+        .associated_wallets
+        .insert(seed_a, Arc::clone(&wallet_a));
+    identity
+        .associated_wallets
+        .insert(seed_b, Arc::clone(&wallet_b));
+    (identity, wallet_a, wallet_b)
+}
+
+/// Locks `wallet` as a password wallet whose seed is closed, the state the
+/// screens' unlock prompt is for.
+pub(crate) fn lock_with_password(wallet: &Arc<std::sync::RwLock<crate::model::wallet::Wallet>>) {
+    let mut wallet = wallet.write().expect("wallet lock");
+    wallet.uses_password = true;
+    wallet.wallet_seed.close();
 }

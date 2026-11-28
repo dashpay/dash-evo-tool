@@ -21,7 +21,13 @@ impl PendingShield {
     pub(crate) fn from_lock(unlocked: bool, lock: &TrackedAssetLock) -> Option<Self> {
         if !unlocked
             || lock.operation_id.is_some()
-            || lock.status != AssetLockStatus::Broadcast
+            || !matches!(
+                lock.status,
+                AssetLockStatus::Broadcast
+                    | AssetLockStatus::InstantSendLocked
+                    | AssetLockStatus::ChainLocked
+                    | AssetLockStatus::RecoveredFromChain
+            )
             || lock.funding_type != AssetLockFundingType::AssetLockShieldedAddressTopUp
         {
             return None;
@@ -31,6 +37,18 @@ impl PendingShield {
             amount_duffs: lock.amount,
             recipient: lock.shielded_recipient?,
         })
+    }
+
+    pub(crate) fn can_resume(&self, current: &TrackedAssetLock) -> bool {
+        current.shielded_recipient == Some(self.recipient)
+            && current.funding_type == AssetLockFundingType::AssetLockShieldedAddressTopUp
+            && matches!(
+                current.status,
+                AssetLockStatus::Broadcast
+                    | AssetLockStatus::InstantSendLocked
+                    | AssetLockStatus::ChainLocked
+                    | AssetLockStatus::RecoveredFromChain
+            )
     }
 
     pub(crate) fn banner_text(&self, fee_duffs: Option<u64>) -> String {
@@ -77,6 +95,28 @@ mod tests {
             proof: None,
             shielded_recipient: Some([0; 43]),
         }
+    }
+
+    #[test]
+    fn pending_shield_finality_before_click_remains_recoverable() {
+        let mut lock = pending_lock();
+        let pending = PendingShield::from_lock(true, &lock).unwrap();
+        lock.status = AssetLockStatus::RecoveredFromChain;
+        assert!(pending.can_resume(&lock));
+        lock.status = AssetLockStatus::Consumed;
+        assert!(!pending.can_resume(&lock));
+        assert!(PendingShield::from_lock(true, &lock).is_none());
+        lock.status = AssetLockStatus::DrainCompleted;
+        assert!(!pending.can_resume(&lock));
+        assert!(PendingShield::from_lock(true, &lock).is_none());
+    }
+
+    #[test]
+    fn pending_shield_finality_before_unlock_remains_recoverable() {
+        let mut lock = pending_lock();
+        lock.status = AssetLockStatus::RecoveredFromChain;
+        assert!(PendingShield::from_lock(false, &lock).is_none());
+        assert!(PendingShield::from_lock(true, &lock).is_some());
     }
 
     #[test]

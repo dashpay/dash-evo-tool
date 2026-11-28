@@ -112,11 +112,7 @@ impl WalletBackend {
             .into_iter()
             .find(|lock| lock.out_point == out_point)
             .ok_or(TaskError::InterruptedShieldUnavailable { out_point })?;
-        use platform_wallet::wallet::asset_lock::tracked::AssetLockStatus;
-        if current.shielded_recipient != Some(pending.recipient)
-            || current.funding_type != dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::asset_lock_builder::AssetLockFundingType::AssetLockShieldedAddressTopUp
-            || !matches!(current.status, AssetLockStatus::Broadcast | AssetLockStatus::InstantSendLocked | AssetLockStatus::ChainLocked)
-        {
+        if !pending.can_resume(&current) {
             return Err(TaskError::InterruptedShieldUnavailable { out_point });
         }
         let recipient =

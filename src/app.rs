@@ -2727,8 +2727,8 @@ impl App for AppState {
         crate::ui::identity::top_up_identity_screen::restore_top_up_background_banner(ctx);
         self.pending_confirmation.update(ctx, &active_context);
         if !self.network_selection_required {
-            for task in self.pending_shields.update(ctx, &active_context) {
-                self.handle_backend_task(task);
+            for (task, context) in self.pending_shields.update(ctx, &active_context) {
+                self.handle_backend_task_with_context(task, context);
             }
             self.migration.update_banner(
                 ctx,

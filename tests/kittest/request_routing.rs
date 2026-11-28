@@ -1813,3 +1813,28 @@ fn a_wallet_search_refusal_banner_goes_once_readiness_moves_on() {
         });
     }
 }
+
+#[test]
+fn pending_shield_completion_leaves_an_unsent_form_alone() {
+    in_app(|| {
+        let mut harness = mount_app(RootScreenType::RootScreenWalletsBalances);
+        let dispatch = harness.state_mut().test_pending_shield_dispatch();
+        let form = Screen::WalletSendScreen(send_form(&harness));
+        harness.state_mut().screen_stack.push(form);
+        harness.run_steps(3);
+        deliver(
+            &mut harness,
+            TaskResult::Success {
+                context: dispatch,
+                result: Box::new(BackendTaskSuccessResult::ShieldedFromAssetLock {
+                    seed_hash: [0; 32],
+                    amount: None,
+                }),
+            },
+        );
+        assert_eq!(
+            harness.query_all_by_label_contains("Send Another").count(),
+            0
+        );
+    });
+}

@@ -10,12 +10,54 @@ use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub(super) struct PendingShields {
+    runs: BTreeMap<u64, (dash_sdk::dpp::dashcore::Network, String)>,
     network: Option<dash_sdk::dpp::dashcore::Network>,
     offers: BTreeMap<String, (WalletSeedHash, OutPoint, Option<BannerHandle>, bool)>,
 }
 
 impl PendingShields {
-    pub(super) fn update(&mut self, ctx: &egui::Context, app: &AppContext) -> Vec<BackendTask> {
+    fn completion_route(
+        network: dash_sdk::dpp::dashcore::Network,
+        active: dash_sdk::dpp::dashcore::Network,
+    ) -> super::request_routing::ResultRoute {
+        if network != active {
+            super::request_routing::ResultRoute::PreviousNetwork(None)
+        } else {
+            super::request_routing::ResultRoute::ClosedOwner
+        }
+    }
+
+    fn complete(&mut self, id: &str, failed: bool) {
+        if failed {
+            self.offers.remove(id);
+        }
+    }
+
+    pub(super) fn settle(
+        &mut self,
+        result: &crate::backend_task::TaskResult,
+        active: dash_sdk::dpp::dashcore::Network,
+    ) -> Option<super::request_routing::ResultRoute> {
+        use crate::backend_task::TaskResult;
+        let (context, failed) = match result {
+            TaskResult::Success { context, .. } => (context, false),
+            TaskResult::Error { context, .. } => (context, true),
+            _ => return None,
+        };
+        if let Some(request) = context.interim_request() {
+            let (network, _) = self.runs.get(&request.dispatch_id()?)?;
+            return Some(Self::completion_route(*network, active));
+        }
+        let (network, id) = self.runs.remove(&context.dispatch_id()?)?;
+        self.complete(&id, failed);
+        Some(Self::completion_route(network, active))
+    }
+
+    pub(super) fn update(
+        &mut self,
+        ctx: &egui::Context,
+        app: &AppContext,
+    ) -> Vec<(BackendTask, crate::backend_task::BackendTaskContext)> {
         if self.network != Some(app.network) {
             for (_, (_, _, handle, _)) in std::mem::take(&mut self.offers) {
                 if let Some(handle) = handle {
@@ -46,7 +88,12 @@ impl PendingShields {
             MessageBanner::take_action_matching(ctx, |id| id.starts_with("pending-shield:"))
         {
             if let Some(task) = self.activate(&id) {
-                tasks.push(task);
+                let context =
+                    crate::backend_task::BackendTaskContext::for_dispatch_on(&task, app.network);
+                if let Some(dispatch_id) = context.dispatch_id() {
+                    self.runs.insert(dispatch_id, (app.network, id));
+                }
+                tasks.push((task, context));
             }
         }
         tasks
@@ -60,6 +107,9 @@ impl PendingShields {
         pending: &crate::model::pending_shield::PendingShield,
         fee: Option<u64>,
     ) {
+        if self.runs.values().any(|(_, running_id)| running_id == &id) {
+            return;
+        }
         let needs_offer = match self.offers.get(&id) {
             None => true,
             Some((_, _, Some(handle), false)) => handle.was_evicted(),
@@ -91,9 +141,73 @@ impl PendingShields {
     }
 }
 
+#[cfg(feature = "testing")]
+impl super::AppState {
+    pub fn test_pending_shield_dispatch(&mut self) -> crate::backend_task::BackendTaskContext {
+        let network = self.current_app_context().network;
+        let task = BackendTask::ShieldedTask(ShieldedTask::ResumeAssetLock {
+            seed_hash: [0; 32],
+            out_point: OutPoint::null(),
+        });
+        let context = crate::backend_task::BackendTaskContext::for_dispatch_on(&task, network);
+        self.pending_shields
+            .runs
+            .insert(context.dispatch_id().unwrap(), (network, "test".into()));
+        context
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pending_shield_completion_does_not_deliver_to_another_form() {
+        use super::super::request_routing::ScreenOwner;
+        use dash_sdk::dpp::dashcore::Network;
+        let visible = ScreenOwner::Root(crate::ui::RootScreenType::RootScreenIdentityHub);
+        assert!(
+            !PendingShields::completion_route(Network::Testnet, Network::Testnet)
+                .delivers_to(visible, visible)
+        );
+    }
+
+    #[test]
+    fn pending_shield_failure_restores_retry_banner() {
+        let ctx = egui::Context::default();
+        let mut offers = PendingShields::default();
+        let pending = crate::model::pending_shield::PendingShield {
+            out_point: OutPoint::null(),
+            amount_duffs: 100_000_000,
+            recipient: [0; 43],
+        };
+        offers.offer(&ctx, "retry".into(), [0; 32], &pending, None);
+        assert!(offers.activate("retry").is_some());
+        assert!(offers.activate("retry").is_none());
+        let task = BackendTask::None;
+        let context = crate::backend_task::BackendTaskContext::for_dispatch(&task);
+        offers.runs.insert(
+            context.dispatch_id().unwrap(),
+            (dash_sdk::dpp::dashcore::Network::Testnet, "retry".into()),
+        );
+        let result = crate::backend_task::TaskResult::Error {
+            context,
+            error: crate::backend_task::error::TaskError::DataContractNotFound,
+        };
+        assert!(
+            offers
+                .settle(&result, dash_sdk::dpp::dashcore::Network::Testnet)
+                .is_some()
+        );
+        offers.offer(&ctx, "retry".into(), [0; 32], &pending, None);
+        assert!(
+            offers.offers["retry"]
+                .2
+                .as_ref()
+                .is_some_and(|h| h.is_live())
+        );
+        assert!(offers.activate("retry").is_some());
+    }
+
     #[test]
     fn pending_shield_banners_wait_for_space_without_losing_or_redisplaying_dismissed_locks() {
         let ctx = egui::Context::default();

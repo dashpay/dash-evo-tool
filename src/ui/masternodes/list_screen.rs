@@ -183,6 +183,11 @@ impl MasternodesScreen {
             self.votes_arrival_refresh = true;
         }
         if segment != self.segment {
+            if self.segment == MasternodesSegment::Nodes
+                && let MasternodesView::Detail(detail) = &mut self.view
+            {
+                detail.collapse_danger_zone();
+            }
             self.votes.release_list_focus();
         }
         self.segment = segment;
@@ -688,6 +693,10 @@ impl ScreenLike for MasternodesScreen {
             self.votes
                 .display_backend_task_result(context, result.clone());
         }
+        // A node removed from another screen may be the one open here.
+        if let BackendTaskSuccessResult::RemovedIdentities { .. } = result {
+            self.apply_node_result(result.clone());
+        }
     }
     fn observe_backend_error(
         &mut self,
@@ -966,6 +975,7 @@ mod tests {
     use super::*;
     use crate::app::TaskResult;
     use crate::app_dir::ensure_env_file;
+    use crate::backend_task::BackendTaskContext;
     use crate::backend_task::identity::IdentityInputToLoad;
     use crate::context::connection_status::ConnectionStatus;
     use crate::context::test_support::identity_public_key;
@@ -985,7 +995,7 @@ mod tests {
     async fn offline_ctx() -> (Arc<AppContext>, tempfile::TempDir) {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let data_dir = temp_dir.path().to_path_buf();
-        ensure_env_file(&data_dir);
+        ensure_env_file(&data_dir).expect("write .env");
         let db = Arc::new(create_database_at_path(&data_dir.join("data.db")).expect("db"));
         let app_kv = AppContext::open_app_kv(&data_dir).expect("app kv");
         let secret_store = AppContext::open_secret_store(&data_dir).expect("secret store");
@@ -1250,6 +1260,34 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn segment_round_trip_keeps_the_pending_voter_key_load() {
+        let (ctx, _tmp) = offline_ctx().await;
+        seed_masternode(&ctx, 0x23, Some("pending-node"));
+        let node = Identifier::from([0x23; 32]);
+        let mut screen = MasternodesScreen::new(&ctx);
+        screen.open_detail(node);
+        let token = ctx
+            .mark_identity_load_submitted(node)
+            .expect("pending load");
+        let MasternodesView::Detail(detail) = &mut screen.view else {
+            panic!("node detail");
+        };
+        detail.adopt_pending_voter_key_load(Some(token));
+        screen.select_segment(MasternodesSegment::Votes);
+        screen.select_segment(MasternodesSegment::Nodes);
+        assert_eq!(screen.selected_node_id(), Some(node));
+        let MasternodesView::Detail(detail) = &screen.view else {
+            panic!("keep the detail");
+        };
+        assert_eq!(detail.pending_voter_key_load(), Some(token));
+        assert_eq!(
+            ctx.identity_load_phase(&node, token),
+            Some(IdentityLoadPhase::Submitted)
+        );
+        ctx.wallet_backend().expect("backend").shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn masternode_removal_result_returns_the_screen_to_the_list() {
         let (ctx, _tmp) = offline_ctx().await;
         let node = Identifier::from([0x33; 32]);
@@ -1352,10 +1390,11 @@ mod tests {
                 cleanup_deferred: flags & 2 != 0,
                 local_data_cleanup_failed: flags & 4 != 0,
             };
-            // The app's delivery path has no dependency on root selection or its child stack.
-            let banner =
-                crate::app::deliver_identity_removal_result(ctx.egui_ctx(), &mut roots, &result)
-                    .unwrap();
+            // Hidden roots observe the removal; the identity feedback owns the banner.
+            for root in roots.values_mut() {
+                root.observe_backend_result(&BackendTaskContext::Unknown, &result);
+            }
+            let banner = crate::ui::identity::task_feedback::show(ctx.egui_ctx(), &result).unwrap();
             let Screen::MasternodesScreen(screen) = &roots[&RootScreenType::RootScreenMasternodes]
             else {
                 unreachable!()
@@ -1408,9 +1447,10 @@ mod tests {
             local_data_cleanup_failed: true,
             cleanup_deferred: true,
         };
-        let banner =
-            crate::app::deliver_identity_removal_result(ctx.egui_ctx(), &mut roots, &result)
-                .unwrap();
+        for root in roots.values_mut() {
+            root.observe_backend_result(&BackendTaskContext::Unknown, &result);
+        }
+        let banner = crate::ui::identity::task_feedback::show(ctx.egui_ctx(), &result).unwrap();
         assert!(banner.text().unwrap().contains("Mainnet"));
         let Screen::MasternodesScreen(screen) = &roots[&RootScreenType::RootScreenMasternodes]
         else {
@@ -2027,9 +2067,10 @@ mod tests {
         // Resubmit, then succeed: the form closes and drops back to the list.
         submit_load(&mut screen, target);
         claim_dispatched_load(&ctx, &screen).loaded();
-        screen.display_task_result(BackendTaskSuccessResult::LoadedIdentity(
-            masternode_identity(&ctx, target),
-        ));
+        screen.display_task_result(BackendTaskSuccessResult::LoadedIdentity {
+            identity: masternode_identity(&ctx, target),
+            warning: None,
+        });
         assert!(
             matches!(screen.view, MasternodesView::List),
             "a successful load must close the form and return to the list"
@@ -2055,9 +2096,10 @@ mod tests {
         let target = Identifier::from([0x33; 32]);
         submit_load(&mut screen, target);
 
-        screen.display_task_result(BackendTaskSuccessResult::LoadedIdentity(
-            masternode_identity(&ctx, Identifier::from([0x99; 32])),
-        ));
+        screen.display_task_result(BackendTaskSuccessResult::LoadedIdentity {
+            identity: masternode_identity(&ctx, Identifier::from([0x99; 32])),
+            warning: None,
+        });
 
         assert_eq!(
             screen.pending_identity(),

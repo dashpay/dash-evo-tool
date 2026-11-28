@@ -174,7 +174,7 @@ impl WalletUnlockPopup {
                 wallet.seed_hash(),
             )
         };
-        let modal_state_id = egui::Id::new("wallet_unlock_passphrase").with(seed_hash);
+        let modal_state_id = egui::Id::unique("wallet_unlock_passphrase").with(seed_hash);
         self.activate_modal(ctx, modal_state_id);
 
         let (window_title, body, submit_label, secondary_action_label, cancellable) = match mode {
@@ -338,6 +338,49 @@ pub fn wallet_needs_unlock(wallet: &Arc<RwLock<Wallet>>) -> bool {
     wallet_guard.requires_password_unlock()
 }
 
+/// The lock gate of a signing screen, drawn after its key chooser so that a
+/// locked wallet never hides the choice of a key held elsewhere.
+///
+/// Tries the no-password open of `wallet` once per wallet (`open_attempted`).
+/// While the wallet still needs its password, shows the lock notice with an
+/// Unlock button that opens `popup`, and returns `true`: the caller then stops
+/// drawing the rest of the form.
+pub fn show_wallet_lock_gate(
+    ui: &mut egui::Ui,
+    app_context: &Arc<AppContext>,
+    wallet: Option<&Arc<RwLock<Wallet>>>,
+    open_attempted: &mut bool,
+    popup: &mut WalletUnlockPopup,
+) -> bool {
+    let Some(wallet) = wallet else {
+        return false;
+    };
+    if !*open_attempted {
+        if let Err(e) = try_open_wallet_no_password(app_context, wallet) {
+            crate::ui::components::MessageBanner::set_global(
+                ui.ctx(),
+                &e,
+                crate::ui::MessageType::Error,
+            )
+            .disable_auto_dismiss();
+        }
+        *open_attempted = true;
+    }
+    if !wallet_needs_unlock(wallet) {
+        return false;
+    }
+    ui.add_space(10.0);
+    ui.colored_label(
+        egui::Color32::from_rgb(200, 150, 50),
+        "Wallet is locked. Please unlock to continue.",
+    );
+    ui.add_space(8.0);
+    if ui.button("Unlock Wallet").clicked() {
+        popup.open();
+    }
+    true
+}
+
 /// Open a no-password wallet for display.
 ///
 /// Flips the in-memory seed to `Open`. Signing pulls the seed just-in-time from
@@ -425,7 +468,7 @@ mod tests {
             EncryptedEnvelope, EncryptionError, encrypt_message,
         };
 
-        let seed = [0x42; 64];
+        let seed = crate::test_support::keys::seed();
         let password = "correct horse battery staple";
         let EncryptedEnvelope {
             mut ciphertext,
@@ -466,8 +509,8 @@ mod tests {
         use crate::ui::components::passphrase_modal::passphrase_modal_state_exists;
 
         let ctx = egui::Context::default();
-        let wallet_a = egui::Id::new("wallet_unlock_passphrase").with([0xA1u8; 32]);
-        let wallet_b = egui::Id::new("wallet_unlock_passphrase").with([0xB2u8; 32]);
+        let wallet_a = egui::Id::unique("wallet_unlock_passphrase").with([0xA1u8; 32]);
+        let wallet_b = egui::Id::unique("wallet_unlock_passphrase").with([0xB2u8; 32]);
         let config = PassphraseModalConfig {
             state_id: wallet_a,
             window_title: "Continue the storage update",

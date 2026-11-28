@@ -3,11 +3,12 @@ use crate::backend_task::TaskResult;
 use crate::backend_task::error::TaskError;
 use crate::context::AppContext;
 use crate::model::derived_identity_key::recovery_scan_bound;
+use crate::model::identity_balance::BalanceProvenance;
 use crate::model::identity_discovery::{
-    DiscoveryIntent, DiscoverySummary, IDENTITY_GAP_LIMIT, IDENTITY_SCAN_HARD_CAP,
-    should_continue_scan,
+    DiscoveryIntent, DiscoveryReadiness, DiscoverySummary, IDENTITY_GAP_LIMIT,
+    IDENTITY_SCAN_HARD_CAP, should_continue_scan,
 };
-use crate::model::wallet::Wallet;
+use crate::model::wallet::{Wallet, WalletSeedHash};
 use crate::utils::egui_mpsc::SenderAsync;
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
 use std::sync::{Arc, RwLock};
@@ -32,6 +33,31 @@ struct ScanSettings<'a> {
 }
 
 impl AppContext {
+    /// Whether this network's wallet identity lookups can be proof-verified now.
+    ///
+    /// Reads this network's backend quorum gate, the exact condition the SDK
+    /// context provider refuses proof reads on, rather than the connection
+    /// status flag, which is shared between network contexts.
+    pub(crate) fn wallet_identity_discovery_readiness(&self) -> DiscoveryReadiness {
+        let proofs_ready = self
+            .wallet_backend()
+            .is_ok_and(|backend| backend.quorum_keys_ready());
+        DiscoveryReadiness::assess(proofs_ready, self.connection_status.spv_status())
+    }
+
+    /// Admit an explicit identity search of the wallet `seed_hash`, or refuse it
+    /// before it prompts for a password or sends a lookup if the network cannot
+    /// answer yet. An admitted search is the retry the wallet's "cannot search
+    /// yet" notice asks for, so it removes that notice.
+    pub(super) fn admit_wallet_identity_search(
+        &self,
+        seed_hash: &WalletSeedHash,
+    ) -> Result<(), TaskError> {
+        discovery_admission(self.wallet_identity_discovery_readiness())?;
+        self.clear_wallet_search_notice(seed_hash);
+        Ok(())
+    }
+
     /// Discover and load identities derived from a wallet by checking the
     /// network, with a rolling gap-limited lookahead.
     ///
@@ -45,8 +71,15 @@ impl AppContext {
     ///
     /// `allow_prompt` controls the secret path: with `true` (the interactive
     /// search) a cold auth-key cache miss prompts for the passphrase; with
-    /// `false` (the background sweep) a locked, protected wallet is skipped
-    /// instead of prompting.
+    /// `false` (the background sweep) a locked, protected wallet ends the pass
+    /// with [`TaskError::AuthKeyUnlockRequired`] instead of prompting.
+    ///
+    /// A pass with failed lookups has not searched every index, so it returns
+    /// the first such error once it has stored what it found. A lookup refused
+    /// because it needs sync to finish ends the pass at once. Cancelling a
+    /// password prompt also ends the pass immediately and reports how many
+    /// identities were stored.
+    /// A complete pass removes the wallet's "cannot search yet" notice.
     ///
     /// `intent` is a separate question from `allow_prompt` — whether the user
     /// asked for these identities, which decides whether a pass may store one
@@ -99,6 +132,8 @@ impl AppContext {
         let mut summary = DiscoverySummary::default();
         let mut highest_found = seed_window;
         let mut current_index = 0u32;
+        let mut lookup_error: Option<TaskError> = None;
+        let mut unconfirmed_saves = false;
 
         while should_continue_scan(current_index, highest_found) {
             if let Some(sender) = progress {
@@ -111,7 +146,8 @@ impl AppContext {
                     .saturating_add(1)
                     .min(IDENTITY_SCAN_HARD_CAP);
                 sender
-                    .send(TaskResult::unattributed_success(
+                    .send(TaskResult::interim_success(
+                        self.network,
                         BackendTaskSuccessResult::Progress {
                             message: format!(
                                 "Searching wallet identity index {next} of about {soft_total}."
@@ -140,7 +176,13 @@ impl AppContext {
                             seed = %hex::encode(seed_hash),
                             "Skipping locked wallet during background identity discovery"
                         );
-                        return Ok(summary);
+                        return Err(TaskError::AuthKeyUnlockRequired);
+                    }
+                    Err(TaskError::SecretPromptCancelled) => {
+                        return Err(TaskError::WalletIdentityDiscoveryCancelled {
+                            stored: summary.stored,
+                            unconfirmed_saves,
+                        });
                     }
                     Err(e) => {
                         tracing::debug!(
@@ -149,6 +191,7 @@ impl AppContext {
                             key_index,
                             "Could not derive auth key during discovery"
                         );
+                        lookup_error.get_or_insert(e);
                         continue;
                     }
                 };
@@ -159,13 +202,13 @@ impl AppContext {
                     after: None,
                 };
 
-                match dash_sdk::platform::Identity::fetch(&sdk, query).await {
-                    Ok(Some(identity)) => {
-                        fetched_identity = Some(identity);
+                match dash_sdk::platform::Identity::fetch_with_metadata(&sdk, query, None).await {
+                    Ok((Some(identity), metadata)) => {
+                        fetched_identity = Some((identity, metadata.height));
                         matched_key_index = Some(key_index);
                         break;
                     }
-                    Ok(None) => continue,
+                    Ok((None, _)) => continue,
                     Err(e) => {
                         tracing::debug!(
                             error = %e,
@@ -173,12 +216,18 @@ impl AppContext {
                             key_index,
                             "Error querying identity during discovery"
                         );
+                        let error = TaskError::from(e);
+                        // Every later lookup fails the same way until sync ends.
+                        if matches!(error, TaskError::MasternodeListNotReady { .. }) {
+                            return Err(error);
+                        }
+                        lookup_error.get_or_insert(error);
                         continue;
                     }
                 }
             }
 
-            if let Some(identity) = fetched_identity {
+            if let Some((identity, fetched_height)) = fetched_identity {
                 let identity_id = identity.id();
                 tracing::info!(
                     identity_id = %identity_id,
@@ -191,7 +240,13 @@ impl AppContext {
                 highest_found = Some(highest_found.map_or(current_index, |h| h.max(current_index)));
 
                 match self
-                    .upsert_discovered_identity(&settings, identity, wallet, current_index)
+                    .upsert_discovered_identity(
+                        &settings,
+                        identity,
+                        fetched_height,
+                        wallet,
+                        current_index,
+                    )
                     .await
                 {
                     Ok(true) => summary.stored = summary.stored.saturating_add(1),
@@ -202,11 +257,32 @@ impl AppContext {
                         identity_id = %identity_id,
                         "Discovered identity left unstored"
                     ),
-                    Err(e) => self.report_discovered_identity_store_failure(identity_id, &e),
+                    Err(TaskError::SecretPromptCancelled) => {
+                        return Err(TaskError::WalletIdentityDiscoveryCancelled {
+                            stored: summary.stored,
+                            unconfirmed_saves,
+                        });
+                    }
+                    Err(e) => {
+                        // A failed store may already have written the identity record.
+                        unconfirmed_saves = true;
+                        self.report_discovered_identity_store_failure(identity_id, &e);
+                    }
                 }
             }
 
             current_index = current_index.saturating_add(1);
+        }
+
+        if let Some(error) = lookup_error {
+            tracing::warn!(
+                seed = %hex::encode(seed_hash),
+                found = summary.found,
+                stored = summary.stored,
+                %error,
+                "Gap-limited identity discovery incomplete: some lookups failed"
+            );
+            return Err(error);
         }
 
         tracing::info!(
@@ -215,14 +291,15 @@ impl AppContext {
             stored = summary.stored,
             "Gap-limited identity discovery complete"
         );
+        self.clear_wallet_search_notice(&seed_hash);
 
         Ok(summary)
     }
 
-    /// Report a discovered identity that could not be stored. A pass keeps
-    /// scanning either way; most failures are logged only. A refresh blocked
-    /// by partial password protection needs the user to act, and a background
-    /// pass has no screen to report it, so it also raises a warning banner
+    /// Report a discovered identity that could not be stored. Most failures
+    /// are logged only. A refresh blocked by partial password protection
+    /// needs the user to act. A background pass has no screen to report it,
+    /// so it also raises a warning banner
     /// that stays until dismissed (SEC-003).
     fn report_discovered_identity_store_failure(
         &self,
@@ -289,6 +366,7 @@ impl AppContext {
         self: &Arc<Self>,
         settings: &ScanSettings<'_>,
         identity: dash_sdk::platform::Identity,
+        fetched_height: u64,
         wallet: &Arc<RwLock<Wallet>>,
         identity_index: u32,
     ) -> Result<bool, TaskError> {
@@ -318,6 +396,7 @@ impl AppContext {
             &mut qualified_identity,
             &Some((seed_hash, identity_index)),
             settings.intent,
+            BalanceProvenance::ObservedAt(fetched_height),
         )?;
 
         adopt_discovered_identity(wallet, identity_index, &qualified_identity.identity, stored);
@@ -393,7 +472,8 @@ impl AppContext {
                     KeyDerivationType::ECDSA,
                     identity_index,
                     matched_index,
-                );
+                )
+                .ok()?;
 
                 let wallet_derivation_path = WalletDerivationPath {
                     wallet_seed_hash: seed_hash,
@@ -470,6 +550,15 @@ fn adopt_discovered_identity(
     }
 }
 
+/// The error an explicit wallet identity search returns at `readiness`, if any.
+fn discovery_admission(readiness: DiscoveryReadiness) -> Result<(), TaskError> {
+    match readiness {
+        DiscoveryReadiness::Ready => Ok(()),
+        DiscoveryReadiness::Syncing => Err(TaskError::WalletIdentityDiscoveryNotReady),
+        DiscoveryReadiness::SyncStopped => Err(TaskError::WalletIdentityDiscoverySyncStopped),
+    }
+}
+
 /// Exclusive key-index bound of the discovery scan: the shared seed-recovery
 /// window plus one index of extra margin (the historical discovery bound).
 pub(super) fn discovered_key_scan_bound(highest_key_id: u32) -> u32 {
@@ -483,6 +572,20 @@ mod tests {
     use dash_sdk::dpp::identity::Identity;
     use dash_sdk::dpp::version::PlatformVersion;
     use dash_sdk::platform::Identifier;
+
+    /// Only a network that verifies proofs admits an explicit search.
+    #[test]
+    fn explicit_search_admission_names_the_way_forward() {
+        assert!(discovery_admission(DiscoveryReadiness::Ready).is_ok());
+        assert!(matches!(
+            discovery_admission(DiscoveryReadiness::Syncing),
+            Err(TaskError::WalletIdentityDiscoveryNotReady)
+        ));
+        assert!(matches!(
+            discovery_admission(DiscoveryReadiness::SyncStopped),
+            Err(TaskError::WalletIdentityDiscoverySyncStopped)
+        ));
+    }
 
     fn identity(byte: u8) -> Identity {
         Identity::create_basic_identity(Identifier::from([byte; 32]), PlatformVersion::latest())
@@ -557,9 +660,11 @@ mod tests {
         use crate::model::identity_discovery::DiscoveryIntent;
         use crate::model::qualified_identity::PrivateKeyTarget::PrivateKeyOnMainIdentity;
         use crate::model::secret::Secret;
+        let secret_aa = crate::test_support::keys::secret_bytes();
+        let secret_bb = crate::test_support::keys::secret_bytes();
 
         const PW: &str = "identity-object-passwordpw";
-        let staged = stage_identity_with_vaulted_keys([0xAA; 32], [0xBB; 32]).await;
+        let staged = stage_identity_with_vaulted_keys(secret_aa, secret_bb).await;
         let ctx = &staged.ctx;
         // Keys 1 and 2 are manual keys; seal them Tier-2 behind a password.
         ctx.protect_identity_keys(staged.id, Secret::new(PW), None)
@@ -579,7 +684,12 @@ mod tests {
 
         let mut rebuilt = wallet_only_rebuild_of(&before);
         let stored = ctx
-            .store_discovered_identity(&mut rebuilt, &None, DiscoveryIntent::Automatic)
+            .store_discovered_identity(
+                &mut rebuilt,
+                &None,
+                DiscoveryIntent::Automatic,
+                BalanceProvenance::Unobserved,
+            )
             .expect("store the rediscovered identity");
         assert!(stored, "a listed identity is refreshed");
 
@@ -616,8 +726,10 @@ mod tests {
     async fn a_refresh_blocked_by_partial_protection_is_shown_to_the_user() {
         use crate::context::test_staging::stage_identity_with_vaulted_keys;
         use crate::ui::components::message_banner::global_banner_texts;
+        let secret_aa = crate::test_support::keys::secret_bytes();
+        let secret_bb = crate::test_support::keys::secret_bytes();
 
-        let staged = stage_identity_with_vaulted_keys([0xAA; 32], [0xBB; 32]).await;
+        let staged = stage_identity_with_vaulted_keys(secret_aa, secret_bb).await;
         let ctx = &staged.ctx;
 
         ctx.report_discovered_identity_store_failure(
@@ -646,8 +758,10 @@ mod tests {
     async fn automatic_discovery_still_refuses_an_unloaded_identity() {
         use crate::context::test_staging::stage_identity_with_vaulted_keys;
         use crate::model::identity_discovery::DiscoveryIntent;
+        let secret_aa = crate::test_support::keys::secret_bytes();
+        let secret_bb = crate::test_support::keys::secret_bytes();
 
-        let staged = stage_identity_with_vaulted_keys([0xAA; 32], [0xBB; 32]).await;
+        let staged = stage_identity_with_vaulted_keys(secret_aa, secret_bb).await;
         let ctx = &staged.ctx;
         let before = ctx
             .get_local_qualified_identity(&staged.id)
@@ -658,7 +772,12 @@ mod tests {
 
         let mut rebuilt = wallet_only_rebuild_of(&before);
         let stored = ctx
-            .store_discovered_identity(&mut rebuilt, &None, DiscoveryIntent::Automatic)
+            .store_discovered_identity(
+                &mut rebuilt,
+                &None,
+                DiscoveryIntent::Automatic,
+                BalanceProvenance::Unobserved,
+            )
             .expect("a refusal is not an error");
 
         assert!(

@@ -1,6 +1,7 @@
 use crate::app::AppAction;
 use crate::backend_task::BackendTaskContext;
 use crate::backend_task::BackendTaskSuccessResult;
+use crate::backend_task::CacheUpdate;
 use crate::backend_task::FeeResult;
 use crate::backend_task::error::TaskError;
 use crate::backend_task::{BackendTask, document::DocumentTask};
@@ -22,7 +23,7 @@ use crate::ui::components::wallet_unlock_popup::{
 use crate::ui::components::{BannerHandle, MessageBanner, OptionBannerExt};
 use crate::ui::helpers::{
     TransactionType, add_contract_doc_type_chooser_with_filtering, add_key_chooser_with_doc_type,
-    show_success_screen_with_info,
+    show_success_screen_with_info, signable_key_now,
 };
 use crate::ui::identity::wallet_for_signing_key;
 use crate::ui::state::PendingRequest;
@@ -46,6 +47,7 @@ use dash_sdk::dpp::platform_value::Value;
 use dash_sdk::dpp::platform_value::btreemap_extensions::BTreeValueMapHelper;
 use dash_sdk::dpp::platform_value::string_encoding::Encoding;
 use dash_sdk::dpp::tokens::gas_fees_paid_by::GasFeesPaidBy;
+use dash_sdk::dpp::tokens::token_amount_on_contract_token::DocumentActionTokenCost;
 use dash_sdk::dpp::tokens::token_amount_on_contract_token::DocumentActionTokenEffect;
 use dash_sdk::dpp::tokens::token_payment_info::TokenPaymentInfo;
 use dash_sdk::dpp::tokens::token_payment_info::v0::TokenPaymentInfoV0;
@@ -166,6 +168,9 @@ pub struct DocumentActionScreen {
     // Banner for in-progress operations
     refresh_banner: Option<BannerHandle>,
 
+    /// Whether to pay a document type's optional token cost. Off, the action
+    /// carries no token payment and its gas is paid in credits instead.
+    pay_optional_token_cost: bool,
     // The document fetch whose result the form waits for
     pending_fetch: PendingRequest,
 
@@ -175,8 +180,27 @@ pub struct DocumentActionScreen {
 }
 
 /// Shown when the selected identity holds no key this device can sign the
-/// chosen document action with.
-const NO_SIGNING_KEY_NOTICE: &str = "This identity has no key on this device that can sign this action. Add or load a suitable key from the identity's keys, or select another identity.";
+/// chosen document or contract action with.
+pub(super) const NO_SIGNING_KEY_NOTICE: &str = "This identity has no key on this device that can sign this action. Add or load a suitable key from the identity's keys, or select another identity.";
+
+/// The token payment a document action carries for `cost`: none without a
+/// cost, and none for an optional cost the user chose not to pay
+/// (`pay_optional`).
+fn token_payment(
+    cost: Option<DocumentActionTokenCost>,
+    pay_optional: bool,
+) -> Option<TokenPaymentInfo> {
+    cost.filter(|cost| !cost.optional || pay_optional)
+        .map(|cost| {
+            TokenPaymentInfo::V0(TokenPaymentInfoV0 {
+                payment_token_contract_id: cost.contract_id,
+                token_contract_position: cost.token_contract_position,
+                gas_fees_paid_by: cost.gas_fees_paid_by,
+                minimum_token_cost: None,
+                maximum_token_cost: Some(cost.token_amount),
+            })
+        })
+}
 
 impl DocumentActionScreen {
     pub fn new(
@@ -232,6 +256,7 @@ impl DocumentActionScreen {
             fetched_documents: IndexMap::new(),
             completed_fee_result: None,
             refresh_banner: None,
+            pay_optional_token_cost: true,
             pending_fetch: PendingRequest::default(),
             pending_broadcast: PendingRequest::default(),
         }
@@ -304,13 +329,14 @@ impl DocumentActionScreen {
 
     /// The document ID input of Purchase and Replace, where the fetched
     /// document belongs to the ID shown.
-    fn fetched_document_id_input(&mut self, ui: &mut Ui) {
+    fn fetched_document_id_input(&mut self, ui: &mut Ui, label_id: egui::Id) {
         let dark_mode = ui.style().visuals.dark_mode;
         if ui
             .add(styled_text_edit_singleline(
                 &mut self.document_id_input,
                 dark_mode,
             ))
+            .labelled_by(label_id)
             .changed()
         {
             self.document_id_changed();
@@ -320,6 +346,7 @@ impl DocumentActionScreen {
     /// Drop everything fetched or entered for the previous contract and
     /// document type, so no action can use it with the new selection.
     fn clear_selection_state(&mut self) {
+        self.pay_optional_token_cost = true;
         self.abandon_pending_fetch();
         self.clear_fetched_document_state();
         self.no_documents_found = false;
@@ -335,6 +362,7 @@ impl DocumentActionScreen {
     }
 
     fn reset_screen(&mut self) {
+        self.pay_optional_token_cost = true;
         self.refresh_banner.take_and_clear();
         self.no_documents_found = false;
         self.selected_identity = None;
@@ -399,6 +427,17 @@ impl DocumentActionScreen {
         wallet_for_signing_key(identity, self.selected_key.as_ref())
     }
 
+    fn sync_signing_wallet(&mut self) {
+        if crate::ui::identity::sync_signing_wallet(
+            self.selected_identity.as_ref(),
+            self.selected_key.as_ref(),
+            &mut self.wallet,
+            &mut self.wallet_open_attempted,
+        ) {
+            self.wallet_unlock_popup.close();
+        }
+    }
+
     /// The contract or document type changed: what was fetched for the old
     /// one no longer applies, and the key is picked again for the new scope
     /// (a key bound to the old contract or type cannot sign in the new one).
@@ -413,7 +452,7 @@ impl DocumentActionScreen {
         }
     }
 
-    fn render_identity_and_key_selection(&mut self, ui: &mut Ui) {
+    fn render_identity_and_key_selection(&mut self, ui: &mut Ui) -> AppAction {
         ui.horizontal(|ui| {
             ui.heading("2. Select an identity:");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -461,10 +500,11 @@ impl DocumentActionScreen {
         }
 
         // Key selector (only shown in advanced mode)
+        let mut action = AppAction::None;
         if self.show_advanced_options {
             ui.add_space(10.0);
             if let Some(identity) = &self.selected_identity {
-                add_key_chooser_with_doc_type(
+                action = add_key_chooser_with_doc_type(
                     ui,
                     &self.app_context,
                     identity,
@@ -480,6 +520,7 @@ impl DocumentActionScreen {
         }
 
         ui.add_space(10.0);
+        action
     }
 
     fn render_action_specific_inputs(&mut self, ui: &mut Ui) -> AppAction {
@@ -522,12 +563,13 @@ impl DocumentActionScreen {
         ui.add_space(10.0);
 
         ui.horizontal(|ui| {
-            ui.label("Document ID:");
+            let label = ui.label("Document ID:");
             let dark_mode = ui.style().visuals.dark_mode;
             ui.add(styled_text_edit_singleline(
                 &mut self.document_id_input,
                 dark_mode,
-            ));
+            ))
+            .labelled_by(label.id);
         });
 
         ui.add_space(10.0);
@@ -593,7 +635,7 @@ impl DocumentActionScreen {
                             self.document_id_input = doc_id_str.clone();
                         }
 
-                        let popup_id = egui::Id::new(format!("popup_{}", doc_id_str));
+                        let popup_id = egui::Id::unique(format!("popup_{}", doc_id_str));
                         egui::Popup::new(
                             popup_id,
                             ui.ctx().clone(),
@@ -608,7 +650,7 @@ impl DocumentActionScreen {
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show(|ui| {
                             ui.set_min_width(400.0);
-                            ui.label("Document JSON:");
+                            let json_label = ui.label("Document JSON:");
                             if let Ok(json) = serde_json::to_string_pretty(doc) {
                                 ui.add(
                                     egui::TextEdit::multiline(&mut json.clone())
@@ -616,7 +658,8 @@ impl DocumentActionScreen {
                                         .desired_rows(10)
                                         .desired_width(380.0)
                                         .interactive(false),
-                                );
+                                )
+                                .labelled_by(json_label.id);
                             } else {
                                 ui.label("Failed to serialize document.");
                             }
@@ -656,8 +699,8 @@ impl DocumentActionScreen {
         ui.add_space(10.0);
 
         ui.horizontal(|ui| {
-            ui.label("Document ID:");
-            self.fetched_document_id_input(ui);
+            let label = ui.label("Document ID:");
+            self.fetched_document_id_input(ui, label.id);
         });
 
         // Add fetch button
@@ -711,8 +754,8 @@ impl DocumentActionScreen {
         ui.add_space(10.0);
 
         ui.horizontal(|ui| {
-            ui.label("Document ID:");
-            self.fetched_document_id_input(ui);
+            let label = ui.label("Document ID:");
+            self.fetched_document_id_input(ui, label.id);
 
             if self.fetch_button(ui, "Fetch").clicked() && !self.document_id_input.is_empty() {
                 if let Ok(doc_id) =
@@ -787,21 +830,23 @@ impl DocumentActionScreen {
         ui.add_space(10.0);
 
         ui.horizontal(|ui| {
-            ui.label("Document ID:");
+            let label = ui.label("Document ID:");
             let dark_mode = ui.style().visuals.dark_mode;
             ui.add(styled_text_edit_singleline(
                 &mut self.document_id_input,
                 dark_mode,
-            ));
+            ))
+            .labelled_by(label.id);
         });
 
         ui.horizontal(|ui| {
-            ui.label("Price (credits):");
+            let label = ui.label("Price (credits):");
             let dark_mode = ui.style().visuals.dark_mode;
             ui.add(styled_text_edit_singleline(
                 &mut self.price_input,
                 dark_mode,
-            ));
+            ))
+            .labelled_by(label.id);
         });
 
         ui.add_space(10.0);
@@ -816,21 +861,23 @@ impl DocumentActionScreen {
         ui.add_space(10.0);
 
         ui.horizontal(|ui| {
-            ui.label("Document ID:");
+            let label = ui.label("Document ID:");
             let dark_mode = ui.style().visuals.dark_mode;
             ui.add(styled_text_edit_singleline(
                 &mut self.document_id_input,
                 dark_mode,
-            ));
+            ))
+            .labelled_by(label.id);
         });
 
         ui.horizontal(|ui| {
-            ui.label("Recipient Identity:");
+            let label = ui.label("Recipient Identity:");
             let dark_mode = ui.style().visuals.dark_mode;
             ui.add(styled_text_edit_singleline(
                 &mut self.recipient_id_input,
                 dark_mode,
-            ));
+            ))
+            .labelled_by(label.id);
         });
 
         ui.add_space(10.0);
@@ -858,7 +905,7 @@ impl DocumentActionScreen {
                     } else {
                         format!("{}:", prop_name)
                     };
-                    ui.label(label);
+                    let label_id = ui.label(label).id;
                     match &schema.property_type {
                         DocumentPropertyType::U128
                         | DocumentPropertyType::I128
@@ -877,7 +924,8 @@ impl DocumentActionScreen {
                                     .hint_text("integer")
                                     .text_color(DashColors::text_primary(dark_mode))
                                     .background_color(DashColors::input_background(dark_mode)),
-                            );
+                            )
+                            .labelled_by(label_id);
                         }
                         DocumentPropertyType::F64 => {
                             let dark_mode = ui.style().visuals.dark_mode;
@@ -886,7 +934,8 @@ impl DocumentActionScreen {
                                     .hint_text("floating-point")
                                     .text_color(DashColors::text_primary(dark_mode))
                                     .background_color(DashColors::input_background(dark_mode)),
-                            );
+                            )
+                            .labelled_by(label_id);
                         }
                         DocumentPropertyType::String(size) => {
                             let dark_mode = ui.style().visuals.dark_mode;
@@ -899,7 +948,8 @@ impl DocumentActionScreen {
                                 } else {
                                     text_edit
                                 }
-                            });
+                            })
+                            .labelled_by(label_id);
                         }
                         DocumentPropertyType::ByteArray(_size) => {
                             let dark_mode = ui.style().visuals.dark_mode;
@@ -908,7 +958,8 @@ impl DocumentActionScreen {
                                     .hint_text("hex or base64")
                                     .text_color(DashColors::text_primary(dark_mode))
                                     .background_color(DashColors::input_background(dark_mode)),
-                            );
+                            )
+                            .labelled_by(label_id);
                         }
                         DocumentPropertyType::Identifier
                         | DocumentPropertyType::IdentifierWithReference(_) => {
@@ -918,14 +969,19 @@ impl DocumentActionScreen {
                                     .hint_text("base58 identifier")
                                     .text_color(DashColors::text_primary(dark_mode))
                                     .background_color(DashColors::input_background(dark_mode)),
-                            );
+                            )
+                            .labelled_by(label_id);
                         }
                         DocumentPropertyType::Boolean => {
                             let mut checked = matches!(
                                 val.to_ascii_lowercase().as_str(),
                                 "true" | "1" | "yes" | "on"
                             );
-                            if ui.checkbox(&mut checked, "").changed() {
+                            if ui
+                                .checkbox(&mut checked, "")
+                                .labelled_by(label_id)
+                                .changed()
+                            {
                                 *val = checked.to_string();
                             }
                         }
@@ -936,7 +992,8 @@ impl DocumentActionScreen {
                                     .hint_text("unix-ms")
                                     .text_color(DashColors::text_primary(dark_mode))
                                     .background_color(DashColors::input_background(dark_mode)),
-                            );
+                            )
+                            .labelled_by(label_id);
                         }
                         DocumentPropertyType::TypedArray(_) => {
                             ui.label(UNEDITABLE_FIELD_NOTICE);
@@ -950,7 +1007,8 @@ impl DocumentActionScreen {
                                     .hint_text("JSON value")
                                     .text_color(DashColors::text_primary(dark_mode))
                                     .background_color(DashColors::input_background(dark_mode)),
-                            );
+                            )
+                            .labelled_by(label_id);
                         }
                     }
                     ui.end_row();
@@ -972,6 +1030,20 @@ impl DocumentActionScreen {
             DocumentActionType::Transfer => doc_type.document_transfer_token_cost(),
         };
         if let Some(token_creation_cost) = cost {
+            // Protocol version 14: an optional token cost may be left out, the
+            // action then paying its gas in credits with no sponsorship.
+            if token_creation_cost.optional {
+                ui.checkbox(&mut self.pay_optional_token_cost, "Pay the token cost")
+                    .on_hover_text(
+                        "Paying the token cost is optional for this action. Without it, you pay the network fee yourself in credits.",
+                    );
+            }
+            if self.token_payment_for(cost).is_none() {
+                ui.label(
+                    "The optional token cost will not be paid.\nYou will pay the network fee in credits.",
+                );
+                return;
+            }
             let token_amount = token_creation_cost.token_amount;
             let token_name = if let Some(contract) = &self.selected_contract {
                 let contract_id = contract.contract.id();
@@ -1018,7 +1090,15 @@ impl DocumentActionScreen {
                 ))
                 .color(Color32::DARK_RED),
             );
+        } else {
+            self.pay_optional_token_cost = true;
         }
+    }
+
+    /// The token payment for `cost`, or `None` when there is no cost or the
+    /// user chose not to pay an optional one.
+    fn token_payment_for(&self, cost: Option<DocumentActionTokenCost>) -> Option<TokenPaymentInfo> {
+        token_payment(cost, self.pay_optional_token_cost)
     }
 
     fn render_broadcast_button(&mut self, ui: &mut Ui) -> AppAction {
@@ -1067,7 +1147,13 @@ impl DocumentActionScreen {
         };
 
         // A second click while the first action is being sent would pay for it twice.
-        let idle = self.broadcast_status != BroadcastStatus::Broadcasting;
+        let idle = self.broadcast_status != BroadcastStatus::Broadcasting
+            && self.selected_identity.is_some()
+            && self.selected_key.is_some()
+            && self
+                .wallet
+                .as_ref()
+                .is_none_or(|wallet| !wallet_needs_unlock(wallet));
         if ComponentStyles::add_primary_button_enabled(ui, idle, button_text).clicked()
             && self.can_broadcast()
         {
@@ -1144,18 +1230,7 @@ impl DocumentActionScreen {
                 };
 
                 let token_payment_info =
-                    doc_type
-                        .document_creation_token_cost()
-                        .map(|token_creation_cost| {
-                            TokenPaymentInfo::V0(TokenPaymentInfoV0 {
-                                payment_token_contract_id: token_creation_cost.contract_id,
-                                token_contract_position: token_creation_cost
-                                    .token_contract_position,
-                                gas_fees_paid_by: token_creation_cost.gas_fees_paid_by,
-                                minimum_token_cost: None,
-                                maximum_token_cost: Some(token_creation_cost.token_amount),
-                            })
-                        });
+                    self.token_payment_for(doc_type.document_creation_token_cost());
 
                 BackendTask::DocumentTask(Box::new(DocumentTask::BroadcastDocument {
                     document: doc,
@@ -1195,18 +1270,7 @@ impl DocumentActionScreen {
             return BackendTask::None;
         };
 
-        let token_payment_info =
-            doc_type
-                .document_deletion_token_cost()
-                .map(|token_creation_cost| {
-                    TokenPaymentInfo::V0(TokenPaymentInfoV0 {
-                        payment_token_contract_id: token_creation_cost.contract_id,
-                        token_contract_position: token_creation_cost.token_contract_position,
-                        gas_fees_paid_by: token_creation_cost.gas_fees_paid_by,
-                        minimum_token_cost: None,
-                        maximum_token_cost: Some(token_creation_cost.token_amount),
-                    })
-                });
+        let token_payment_info = self.token_payment_for(doc_type.document_deletion_token_cost());
 
         BackendTask::DocumentTask(Box::new(DocumentTask::DeleteDocument {
             document_id,
@@ -1226,18 +1290,7 @@ impl DocumentActionScreen {
             return BackendTask::None;
         };
 
-        let token_payment_info =
-            doc_type
-                .document_purchase_token_cost()
-                .map(|token_creation_cost| {
-                    TokenPaymentInfo::V0(TokenPaymentInfoV0 {
-                        payment_token_contract_id: token_creation_cost.contract_id,
-                        token_contract_position: token_creation_cost.token_contract_position,
-                        gas_fees_paid_by: token_creation_cost.gas_fees_paid_by,
-                        minimum_token_cost: None,
-                        maximum_token_cost: Some(token_creation_cost.token_amount),
-                    })
-                });
+        let token_payment_info = self.token_payment_for(doc_type.document_purchase_token_cost());
 
         BackendTask::DocumentTask(Box::new(DocumentTask::PurchaseDocument {
             price: self.fetched_price.unwrap_or(0),
@@ -1260,18 +1313,7 @@ impl DocumentActionScreen {
                     };
 
                     let token_payment_info =
-                        doc_type
-                            .document_replacement_token_cost()
-                            .map(|token_creation_cost| {
-                                TokenPaymentInfo::V0(TokenPaymentInfoV0 {
-                                    payment_token_contract_id: token_creation_cost.contract_id,
-                                    token_contract_position: token_creation_cost
-                                        .token_contract_position,
-                                    gas_fees_paid_by: token_creation_cost.gas_fees_paid_by,
-                                    minimum_token_cost: None,
-                                    maximum_token_cost: Some(token_creation_cost.token_amount),
-                                })
-                            });
+                        self.token_payment_for(doc_type.document_replacement_token_cost());
 
                     BackendTask::DocumentTask(Box::new(DocumentTask::ReplaceDocument {
                         document: updated_doc,
@@ -1298,17 +1340,7 @@ impl DocumentActionScreen {
             };
 
             let token_payment_info =
-                doc_type
-                    .document_replacement_token_cost()
-                    .map(|token_creation_cost| {
-                        TokenPaymentInfo::V0(TokenPaymentInfoV0 {
-                            payment_token_contract_id: token_creation_cost.contract_id,
-                            token_contract_position: token_creation_cost.token_contract_position,
-                            gas_fees_paid_by: token_creation_cost.gas_fees_paid_by,
-                            minimum_token_cost: None,
-                            maximum_token_cost: Some(token_creation_cost.token_amount),
-                        })
-                    });
+                self.token_payment_for(doc_type.document_replacement_token_cost());
 
             BackendTask::DocumentTask(Box::new(DocumentTask::ReplaceDocument {
                 document: DocumentV0::default().into(),
@@ -1331,17 +1363,7 @@ impl DocumentActionScreen {
         };
 
         let token_payment_info =
-            doc_type
-                .document_update_price_token_cost()
-                .map(|token_creation_cost| {
-                    TokenPaymentInfo::V0(TokenPaymentInfoV0 {
-                        payment_token_contract_id: token_creation_cost.contract_id,
-                        token_contract_position: token_creation_cost.token_contract_position,
-                        gas_fees_paid_by: token_creation_cost.gas_fees_paid_by,
-                        minimum_token_cost: None,
-                        maximum_token_cost: Some(token_creation_cost.token_amount),
-                    })
-                });
+            self.token_payment_for(doc_type.document_update_price_token_cost());
 
         BackendTask::DocumentTask(Box::new(DocumentTask::SetDocumentPrice {
             price,
@@ -1364,18 +1386,7 @@ impl DocumentActionScreen {
             return BackendTask::None;
         };
 
-        let token_payment_info =
-            doc_type
-                .document_transfer_token_cost()
-                .map(|token_creation_cost| {
-                    TokenPaymentInfo::V0(TokenPaymentInfoV0 {
-                        payment_token_contract_id: token_creation_cost.contract_id,
-                        token_contract_position: token_creation_cost.token_contract_position,
-                        gas_fees_paid_by: token_creation_cost.gas_fees_paid_by,
-                        minimum_token_cost: None,
-                        maximum_token_cost: Some(token_creation_cost.token_amount),
-                    })
-                });
+        let token_payment_info = self.token_payment_for(doc_type.document_transfer_token_cost());
 
         BackendTask::DocumentTask(Box::new(DocumentTask::TransferDocument {
             document_id,
@@ -1854,8 +1865,35 @@ impl ScreenLike for DocumentActionScreen {
         action
     }
 
+    fn cached_data_changed(&mut self, update: CacheUpdate) {
+        if super::signing_identities_changed(&self.app_context, update) {
+            self.refresh();
+        }
+    }
+
     fn refresh(&mut self) {
-        // Task outcomes arrive in display_backend_task_result/_error.
+        let Some((identities, selected)) =
+            super::reload_signing_identities(&self.app_context, &mut self.selected_identity_string)
+        else {
+            return;
+        };
+        self.identities_map = identities
+            .into_iter()
+            .map(|identity| (identity.identity.id(), identity))
+            .collect();
+        self.selected_identity = selected;
+
+        let contract = self.selected_contract.as_ref();
+        let document_type = self.selected_document_type.as_ref();
+        let scope = signing_scope(contract, document_type);
+        self.selected_key = self.selected_identity.as_ref().and_then(|identity| {
+            self.selected_key
+                .as_ref()
+                .and_then(|key| signable_key_now(identity, key, scope))
+                .cloned()
+                .or_else(|| auto_selected_document_key(identity, contract, document_type))
+        });
+        self.sync_signing_wallet();
     }
 
     // No `display_message` override: a message may come from any task, such
@@ -2032,36 +2070,21 @@ impl DocumentActionScreen {
                 ui.add_space(10.0);
 
                 // Step 2: Identity and Key Selection
-                self.render_identity_and_key_selection(ui);
+                action |= self.render_identity_and_key_selection(ui);
 
-                if self.selected_identity.is_none() {
-                    return action;
-                }
                 if self.selected_key.is_none() {
                     let dark_mode = ui.style().visuals.dark_mode;
                     ui.label(
                         RichText::new(NO_SIGNING_KEY_NOTICE)
                             .color(DashColors::warning_color(dark_mode)),
                     );
-                    return action;
                 }
 
                 ui.separator();
                 ui.add_space(10.0);
 
                 // Wallet unlock
-                if self.selected_identity.is_some() {
-                    let new_wallet = self.signing_wallet();
-                    let wallet_changed = match (&self.wallet, &new_wallet) {
-                        (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
-                        (None, None) => false,
-                        _ => true,
-                    };
-                    if wallet_changed {
-                        self.wallet_open_attempted = false;
-                    }
-                    self.wallet = new_wallet;
-                }
+                self.sync_signing_wallet();
                 if let Some(wallet) = &self.wallet {
                     if !self.wallet_open_attempted {
                         if let Err(e) = try_open_wallet_no_password(&self.app_context, wallet) {
@@ -2085,7 +2108,6 @@ impl DocumentActionScreen {
                         if ui.button("Unlock Wallet").clicked() {
                             self.wallet_unlock_popup.open();
                         }
-                        return action;
                     }
                 }
 
@@ -2134,11 +2156,11 @@ fn signing_scope<'a>(
     document_type: Option<&'a DocumentType>,
 ) -> SigningScope<'a> {
     match (contract, document_type) {
-        (Some(contract), Some(document_type)) => SigningScope::DocumentType {
+        (Some(contract), Some(document_type)) => SigningScope::Document {
             contract_id: contract.contract.id(),
             document_type_name: document_type.name().as_str(),
         },
-        (Some(contract), None) => SigningScope::Contract {
+        (Some(contract), None) => SigningScope::ContractWide {
             contract_id: contract.contract.id(),
         },
         (None, _) => SigningScope::NonBatch,
@@ -2207,6 +2229,86 @@ mod tests {
             .document_type_for_name(name)
             .expect("document type")
             .to_owned_document_type()
+    }
+
+    async fn assert_document_action_recovers_signer_and_keeps_draft(
+        reload: impl FnOnce(&mut DocumentActionScreen),
+    ) {
+        use crate::context::test_support::{dashpay_contract, wired_test_app_context};
+        use dash_sdk::dpp::identity::SecurityLevel;
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = wired_test_app_context(dir.path()).await;
+        let master = auth_key(1, SecurityLevel::MASTER, None);
+        let identity = identity_holding(std::slice::from_ref(&master));
+        ctx.insert_local_qualified_identity(&identity, &None)
+            .expect("store identity");
+        let contract = QualifiedContract {
+            contract: dashpay_contract(),
+            alias: Some("dashpay".to_string()),
+        };
+        let doc_type = owned_document_type(&contract, "profile");
+        let signing_key = auth_key(2, doc_type.security_level_requirement(), None);
+        let mut screen =
+            DocumentActionScreen::new(ctx.clone(), Some(identity), DocumentActionType::Create);
+        screen.selected_contract = Some(contract);
+        screen.selected_document_type = Some(doc_type);
+        screen.show_advanced_options = true;
+        screen.contract_search = "dashpay".to_string();
+        screen
+            .field_inputs
+            .insert("displayName".into(), "Draft name".into());
+
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 1100.0))
+            .build_ui_state(
+                |ui, (screen, submitted): &mut (DocumentActionScreen, Option<u32>)| {
+                    if let AppAction::BackendTaskWithContext {
+                        task: BackendTask::DocumentTask(task),
+                        ..
+                    } = screen.ui(ui)
+                        && let DocumentTask::BroadcastDocument { identity_key, .. } = *task
+                    {
+                        *submitted = Some(identity_key.id());
+                    }
+                },
+                (screen, None),
+            );
+        harness.run();
+        harness.get_by_label("Broadcast document").click();
+        harness.run();
+        assert_eq!(harness.state().1, None);
+
+        ctx.insert_local_qualified_identity(&identity_holding(&[master, signing_key]), &None)
+            .expect("store the added signing key");
+        reload(&mut harness.state_mut().0);
+        harness.run();
+        let screen = &harness.state().0;
+        assert_eq!(screen.field_inputs["displayName"], "Draft name");
+        assert_eq!(screen.contract_search, "dashpay");
+        assert!(screen.show_advanced_options);
+        harness.get_by_label("Broadcast document").click();
+        harness.step();
+        assert_eq!(harness.state().1, Some(2), "Broadcast must use the new key");
+    }
+
+    #[tokio::test]
+    async fn document_action_recovers_signer_and_keeps_draft_on_return() {
+        assert_document_action_recovers_signer_and_keeps_draft(ScreenLike::refresh).await;
+    }
+
+    #[tokio::test]
+    async fn document_action_recovers_signer_and_keeps_draft_on_cache_update() {
+        use crate::backend_task::CacheDomain;
+
+        assert_document_action_recovers_signer_and_keeps_draft(|screen| {
+            screen.cached_data_changed(CacheUpdate {
+                network: screen.app_context.network(),
+                domain: CacheDomain::All,
+            });
+        })
+        .await;
     }
 
     /// Regression: automatic selection admitted every non-master level and
@@ -2964,7 +3066,7 @@ mod tests {
             .with_size(egui::vec2(1200.0, 800.0))
             .build_ui_state(
                 |ui, screen: &mut DocumentActionScreen| {
-                    screen.render_identity_and_key_selection(ui)
+                    screen.render_identity_and_key_selection(ui);
                 },
                 screen,
             );
@@ -3093,5 +3195,235 @@ mod tests {
             harness.query_by_label(NO_SIGNING_KEY_NOTICE).is_some(),
             "the missing key is explained"
         );
+    }
+
+    /// A required token cost is always paid; an optional one only while the
+    /// user keeps "Pay the token cost" on, and otherwise the action carries
+    /// no token payment at all.
+    #[test]
+    fn an_optional_token_cost_is_paid_only_when_the_user_chooses_to() {
+        let required = DocumentActionTokenCost {
+            token_contract_position: 2,
+            token_amount: 40,
+            ..Default::default()
+        };
+        let optional = DocumentActionTokenCost {
+            optional: true,
+            ..required
+        };
+        let paid = |cost: DocumentActionTokenCost| {
+            Some(TokenPaymentInfo::V0(TokenPaymentInfoV0 {
+                payment_token_contract_id: cost.contract_id,
+                token_contract_position: 2,
+                gas_fees_paid_by: cost.gas_fees_paid_by,
+                minimum_token_cost: None,
+                maximum_token_cost: Some(40),
+            }))
+        };
+
+        assert_eq!(token_payment(None, true), None);
+        assert_eq!(token_payment(Some(required), false), paid(required));
+        assert_eq!(token_payment(Some(optional), true), paid(optional));
+        assert_eq!(token_payment(Some(optional), false), None);
+    }
+
+    #[test]
+    fn optional_token_cost_defaults_to_pay_after_form_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let mut screen = DocumentActionScreen::new(context, None, DocumentActionType::Create);
+        screen.pay_optional_token_cost = false;
+        screen.broadcast_status = BroadcastStatus::Broadcasted;
+
+        screen.reset_screen();
+
+        assert!(screen.pay_optional_token_cost);
+    }
+
+    #[test]
+    fn optional_token_cost_defaults_to_pay_after_selection_change() {
+        use dash_sdk::dpp::data_contract::document_type::accessors::DocumentTypeV1Setters;
+
+        for change_contract in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let context = crate::context::test_support::test_app_context(dir.path());
+            let mut screen = DocumentActionScreen::new(context, None, DocumentActionType::Create);
+            let contract = dpns();
+            let cost = DocumentActionTokenCost {
+                optional: true,
+                token_amount: 40,
+                ..Default::default()
+            };
+            let mut first_type = owned_document_type(&contract, "domain");
+            first_type.set_document_creation_token_cost(Some(cost));
+            screen.selected_document_type = Some(first_type);
+            screen.selected_contract = Some(contract.clone());
+            screen.pay_optional_token_cost = false;
+            assert_eq!(screen.token_payment_for(Some(cost)), None);
+
+            let (next_contract, next_type) = if change_contract {
+                (
+                    QualifiedContract {
+                        contract: crate::context::test_support::dashpay_contract(),
+                        alias: None,
+                    },
+                    "profile",
+                )
+            } else {
+                (contract, "preorder")
+            };
+            let mut next_type = owned_document_type(&next_contract, next_type);
+            next_type.set_document_creation_token_cost(Some(cost));
+            screen.selected_contract = Some(next_contract);
+            screen.selected_document_type = Some(next_type);
+            screen.signing_scope_changed();
+
+            assert!(
+                screen.token_payment_for(Some(cost)).is_some(),
+                "contract changed: {change_contract}"
+            );
+        }
+    }
+
+    #[test]
+    fn optional_token_cost_choice_survives_failed_draft_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut screen, own) = screen_broadcasting(dir.path());
+        screen.pay_optional_token_cost = false;
+
+        screen.display_backend_task_error(&own, &TaskError::WalletStorageNotReady);
+        assert!(screen.can_broadcast());
+        assert!(!screen.pay_optional_token_cost);
+
+        let ctx = screen.app_context.egui_ctx().clone();
+        let _ = screen.start_broadcast(&ctx, BackendTask::None);
+        assert!(!screen.pay_optional_token_cost);
+    }
+
+    #[test]
+    fn optional_token_cost_summary_follows_payment_choice() {
+        use dash_sdk::dpp::data_contract::document_type::accessors::DocumentTypeV1Setters;
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        for gas_fees_paid_by in [
+            GasFeesPaidBy::DocumentOwner,
+            GasFeesPaidBy::ContractOwner,
+            GasFeesPaidBy::PreferContractOwner,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let context = crate::context::test_support::test_app_context(dir.path());
+            let screen = DocumentActionScreen::new(context, None, DocumentActionType::Create);
+            let cost = DocumentActionTokenCost {
+                optional: true,
+                token_amount: 40,
+                gas_fees_paid_by,
+                ..Default::default()
+            };
+            let mut doc_type = editor_document_type(false);
+            doc_type.set_document_creation_token_cost(Some(cost));
+            let mut harness = Harness::builder().build_ui_state(
+                |ui, screen: &mut DocumentActionScreen| {
+                    screen.render_token_cost_info(ui, &doc_type);
+                },
+                screen,
+            );
+            harness.run();
+            assert!(harness.query_by_label_contains("Tokens will be").is_some());
+
+            harness.get_by_label("Pay the token cost").click();
+            harness.run();
+            assert_eq!(harness.state().token_payment_for(Some(cost)), None);
+            assert!(
+                harness.query_by_label_contains("Tokens will be").is_none(),
+                "Skipping the optional cost must not claim a token payment or sponsored gas"
+            );
+            assert!(
+                harness
+                    .query_by_label("The optional token cost will not be paid.\nYou will pay the network fee in credits.")
+                    .is_some()
+            );
+
+            harness.get_by_label("Pay the token cost").click();
+            harness.run();
+            assert!(harness.state().token_payment_for(Some(cost)).is_some());
+            assert!(harness.query_by_label_contains("Tokens will be").is_some());
+            assert!(
+                harness
+                    .query_by_label_contains("The optional token cost will not be paid.")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn interop_document_purchase_reads_price_without_a_signing_key() {
+        use egui_kittest::{
+            Harness,
+            kittest::{NodeT, Queryable},
+        };
+        use std::cell::RefCell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::test_app_context(dir.path());
+        let contract = dpns();
+        let contract_id = contract.contract.id();
+        let mut screen = DocumentActionScreen::new(ctx, None, DocumentActionType::Purchase);
+        screen.selected_document_type = Some(owned_document_type(&contract, "domain"));
+        screen.selected_contract = Some(contract);
+        screen.selected_identity = Some(identity_holding(&[]));
+        let id = Identifier::new([9; 32]);
+        screen.document_id_input = id.to_string(Encoding::Base58);
+
+        let dispatch = RefCell::new(None);
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1200.0, 840.0))
+            .build_ui_state(
+                |ui, screen: &mut DocumentActionScreen| {
+                    let action = screen.render_main_content(ui);
+                    if !matches!(action, AppAction::None) {
+                        dispatch.replace(Some(action));
+                    }
+                },
+                screen,
+            );
+
+        harness.run_steps(4);
+        assert!(harness.state().selected_key.is_none());
+        let fetch = harness.get_by_label("Fetch Document Price");
+        assert!(!fetch.accesskit_node().is_disabled());
+        fetch.click();
+        harness.run_steps(4);
+        let Some(AppAction::BackendTaskWithContext { task, context }) = dispatch.take() else {
+            panic!("the price button must dispatch a contextual read");
+        };
+        let BackendTask::DocumentTask(task) = task else {
+            panic!("document task")
+        };
+        let DocumentTask::FetchDocuments(query) = *task else {
+            panic!("document fetch")
+        };
+        assert_eq!(query.data_contract.id(), contract_id);
+        assert_eq!(query.document_type_name, "domain");
+        assert!(query.where_clauses.iter().any(|where_clause| {
+            where_clause.field == "$id" && where_clause.value == Value::Identifier(id.into())
+        }));
+
+        harness
+            .state_mut()
+            .display_backend_task_result(&context, fetched(7));
+        harness.run_steps(4);
+        assert!(
+            harness
+                .query_by_label("Document price: 7 credits")
+                .is_some()
+        );
+        let send = harness.query_by_label("Purchase document");
+        assert!(send.is_none_or(|button| {
+            !button
+                .accesskit_node()
+                .data()
+                .supports_action(egui::accesskit::Action::Click)
+        }));
+        assert!(dispatch.take().is_none());
     }
 }

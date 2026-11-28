@@ -13,6 +13,8 @@
 //! the user about a key ([`KeyCaveat`]) and the argument bundle DET's callers
 //! pass ([`KeyRequirements`]).
 
+use dash_sdk::dpp::data_contract::document_type::DocumentTypeRef;
+use dash_sdk::dpp::data_contract::document_type::accessors::DocumentTypeV0Getters;
 use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeyGettersV0;
 use dash_sdk::dpp::identity::identity_public_key::accessors::v1::IdentityPublicKeyGettersV1;
 use dash_sdk::dpp::identity::identity_public_key::contract_bounds::BatchedTransitionBoundsCheck;
@@ -23,7 +25,7 @@ use dash_sdk::dpp::identity::{
 use dash_sdk::dpp::platform_value::BinaryData;
 use dash_sdk::dpp::{ProtocolError, address_funds::AddressWitness};
 use dash_sdk::platform::Identifier;
-pub use platform_wallet::{SigningScope, check_signing_key, usable_signing_key};
+pub use platform_wallet::{check_signing_key, usable_signing_key};
 
 /// The key types Platform verifies an identity-signed state transition's
 /// signature with (drive-abci's `SUPPORTED_KEY_TYPES`), all of which DET's
@@ -37,6 +39,61 @@ pub const PLATFORM_SIGNING_KEY_TYPES: &[KeyType] = &[
     KeyType::BLS12_381,
 ];
 
+/// What a signature authorizes, for contract bounds and key limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SigningScope<'a> {
+    /// A state transition outside a batch: identity update, credit transfer or
+    /// withdrawal or masternode vote. Platform refuses a contract-bound key
+    /// on any of them. Contract create/update uses `DataContract` instead.
+    NonBatch,
+    /// A contract create or update, using the network's proof-verified version.
+    /// Unknown versions use the rule shared by supported networks.
+    DataContract { protocol_version: Option<u32> },
+    /// A document transition on `document_type_name` of `contract_id`.
+    Document {
+        contract_id: Identifier,
+        document_type_name: &'a str,
+    },
+    /// Transitions spanning `contract_id` as a whole: a token transition (token
+    /// operations are contract-wide), or document transitions on several
+    /// document types of one contract (DPNS preorder + domain). A document-type
+    /// bound never covers them.
+    ContractWide { contract_id: Identifier },
+}
+
+impl<'a> SigningScope<'a> {
+    fn upstream(self) -> platform_wallet::SigningScope<'a> {
+        match self {
+            Self::NonBatch | Self::DataContract { .. } => platform_wallet::SigningScope::NonBatch,
+            Self::Document {
+                contract_id,
+                document_type_name,
+            } => platform_wallet::SigningScope::DocumentType {
+                contract_id,
+                document_type_name,
+            },
+            Self::ContractWide { contract_id } => {
+                platform_wallet::SigningScope::Contract { contract_id }
+            }
+        }
+    }
+
+    pub fn bounds_check(self, key: &IdentityPublicKey) -> BatchedTransitionBoundsCheck {
+        self.upstream().bounds_check(key)
+    }
+}
+
+/// Contract limits follow the proof-verified network version.
+pub fn limits_permit(key: &IdentityPublicKey, scope: SigningScope<'_>) -> bool {
+    !matches!(scope, SigningScope::DataContract { protocol_version } if protocol_version != Some(14))
+        || !key.has_limits()
+}
+
+/// Security levels accepted by the document type's requirement.
+pub fn document_security_levels(document_type: DocumentTypeRef<'_>) -> Vec<SecurityLevel> {
+    SecurityLevel::accepted_for_requirement(document_type.security_level_requirement())
+}
+
 /// Why a key cannot sign in a [`SigningScope`], or what the user should know
 /// before choosing it. Ordered by severity: the first applicable one is shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +104,8 @@ pub enum KeyCaveat {
     Expired { expired_at: TimestampMillis },
     /// The key is bound to a different contract or document type.
     OutOfBounds,
+    /// Contract authoring requires an unlimited key on this network.
+    ContractRequiresUnlimitedKey,
     /// The key is bound to a contract group; whether the group covers this
     /// contract is only known to Platform.
     ContractGroupBound { group_id: Identifier },
@@ -61,7 +120,10 @@ impl KeyCaveat {
     /// Whether Platform is certain to refuse a signature from the key.
     pub fn blocks_signing(&self) -> bool {
         match self {
-            KeyCaveat::Disabled | KeyCaveat::Expired { .. } | KeyCaveat::OutOfBounds => true,
+            KeyCaveat::Disabled
+            | KeyCaveat::Expired { .. }
+            | KeyCaveat::OutOfBounds
+            | KeyCaveat::ContractRequiresUnlimitedKey => true,
             KeyCaveat::ContractGroupBound { .. }
             | KeyCaveat::Budgeted { .. }
             | KeyCaveat::Expiring { .. } => false,
@@ -95,6 +157,9 @@ pub fn key_caveats(
         } => caveats.push(KeyCaveat::ContractGroupBound {
             group_id: contract_group_id,
         }),
+    }
+    if !limits_permit(key, scope) {
+        caveats.push(KeyCaveat::ContractRequiresUnlimitedKey);
     }
     if let Some(total_budget) = key.total_budget() {
         caveats.push(KeyCaveat::Budgeted { total_budget });
@@ -155,24 +220,35 @@ impl<'a> KeyRequirements<'a> {
 
     /// The key of `identity` upstream's [`usable_signing_key`] picks for these
     /// requirements among the keys `signer` can sign with: every qualifying
-    /// unlimited key at any accepted level before any limited one, then key id
-    /// order. `None` when no key qualifies or `signer` holds none of them.
+    /// unlimited key before any limited one, then key type, weakest qualifying
+    /// security level and key id. `None` when no key qualifies or `signer` holds none of them.
     pub fn select<'i>(
         &self,
         identity: &'i Identity,
         signer: &impl Signer<IdentityPublicKey>,
     ) -> Option<&'i IdentityPublicKey> {
         let all_key_types = KeyType::all_key_types();
-        usable_signing_key(
-            identity,
+        let mut eligible = identity.clone();
+        use dash_sdk::dpp::identity::accessors::{IdentityGettersV0, IdentitySettersV0};
+        eligible.set_public_keys(
+            identity
+                .public_keys()
+                .iter()
+                .filter(|(_, key)| limits_permit(key, self.scope))
+                .map(|(id, key)| (*id, key.clone()))
+                .collect(),
+        );
+        let selected = usable_signing_key(
+            &eligible,
             signer,
             self.purpose,
             self.security_levels,
             self.key_types.unwrap_or(&all_key_types),
-            self.scope,
+            self.scope.upstream(),
         )
         .ok()
-        .flatten()
+        .flatten()?;
+        identity.get_public_key_by_id(selected.id())
     }
 
     /// Upstream's [`check_signing_key`] for `key` under these requirements,
@@ -184,13 +260,18 @@ impl<'a> KeyRequirements<'a> {
         signer: &impl Signer<IdentityPublicKey>,
     ) -> Result<(), Box<dash_sdk::Error>> {
         let all_key_types = KeyType::all_key_types();
+        if !limits_permit(key, self.scope) {
+            return Err(Box::new(dash_sdk::Error::Config(
+                "Contract signing requires an unlimited key".to_string(),
+            )));
+        }
         check_signing_key(
             key,
             signer,
-            self.purpose,
+            &[self.purpose],
             self.security_levels,
             self.key_types.unwrap_or(&all_key_types),
-            self.scope,
+            self.scope.upstream(),
         )
         .map_err(Box::new)
     }
@@ -266,10 +347,54 @@ mod tests {
     }
 
     fn doc_scope() -> SigningScope<'static> {
-        SigningScope::DocumentType {
+        SigningScope::Document {
             contract_id: CONTRACT,
             document_type_name: "note",
         }
+    }
+
+    #[test]
+    fn contract_selection_and_checks_preserve_verified_protocol_limits() {
+        use crate::context::test_support::{auth_key, identity_holding};
+        let limited = auth_key(1, SecurityLevel::CRITICAL).with_limits(Some(1000), Some(u64::MAX));
+        let identity = identity_holding(std::slice::from_ref(&limited));
+        for (protocol_version, permitted) in [(None, false), (Some(14), true), (Some(15), false)] {
+            let requirements = KeyRequirements::new(
+                Purpose::AUTHENTICATION,
+                &[SecurityLevel::CRITICAL],
+                SigningScope::DataContract { protocol_version },
+            );
+            assert_eq!(
+                requirements
+                    .select(&identity.identity, &KeyLookupOnly)
+                    .is_some(),
+                permitted
+            );
+            assert_eq!(
+                requirements.check(&limited, &KeyLookupOnly).is_ok(),
+                permitted
+            );
+        }
+    }
+
+    #[test]
+    fn upstream_selection_prefers_the_weakest_qualifying_unlimited_key() {
+        use crate::context::test_support::{auth_key, identity_holding};
+        let identity = identity_holding(&[
+            auth_key(1, SecurityLevel::CRITICAL),
+            auth_key(2, SecurityLevel::HIGH),
+        ]);
+        let requirements = KeyRequirements::new(
+            Purpose::AUTHENTICATION,
+            &[SecurityLevel::CRITICAL, SecurityLevel::HIGH],
+            doc_scope(),
+        );
+        assert_eq!(
+            requirements
+                .select(&identity.identity, &KeyLookupOnly)
+                .map(|key| key.id()),
+            Some(2)
+        );
     }
 
     /// A key bound to a contract group may sign inside a batch only if the

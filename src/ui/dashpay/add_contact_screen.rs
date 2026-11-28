@@ -337,7 +337,7 @@ impl ScreenLike for AddContactScreen {
                             identity,
                             &mut self.selected_key,
                             TransactionType::ContactRequest,
-                            SigningScope::DocumentType {
+                            SigningScope::Document {
                                 contract_id: self.app_context.dashpay_contract().id(),
                                 document_type_name: "contactRequest",
                             },
@@ -347,6 +347,12 @@ impl ScreenLike for AddContactScreen {
                         }
                     }
                 }
+                crate::ui::identity::sync_signing_wallet(
+                    self.selected_identity.as_ref(),
+                    self.selected_key.as_ref(),
+                    &mut self.selected_wallet,
+                    &mut self.wallet_open_attempted,
+                );
             });
 
             ui.add_space(10.0);
@@ -607,7 +613,7 @@ impl ScreenLike for AddContactScreen {
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
                     let mut popup = InfoPopup::new(
-                        egui::Id::new("dashpay_add_contact_info_popup"),
+                        egui::Id::unique("dashpay_add_contact_info_popup"),
                         "About Contact Requests",
                         CONTACT_REQUEST_INFO_TEXT,
                     );

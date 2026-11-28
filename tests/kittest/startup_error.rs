@@ -215,17 +215,20 @@ fn copy_details_copies_technical_details() {
 /// carry the user's folder names.
 #[test]
 fn copy_details_hides_the_home_folder() {
-    let home = directories::BaseDirs::new()
-        .expect("home folder")
-        .home_dir()
-        .display()
-        .to_string();
+    let home = "/home/det-clipboard-test";
+    let environment = dash_evo_tool::model::error_report::QuestionEnvironment {
+        home_dir: Some(home.into()),
+        user_name: Some("det-clipboard-test".into()),
+        ..dash_evo_tool::model::error_report::QuestionEnvironment::current()
+    };
     let error = std::io::Error::other(format!("cannot open {home}/.config/det-test"));
     let failure = StartupFailure::from_error(&error, None);
     let mut harness = Harness::builder()
         .with_size(egui::vec2(900.0, 700.0))
         .build_ui(move |ui| {
-            StartupErrorDialog::new(&failure).show(ui);
+            StartupErrorDialog::new(&failure)
+                .with_environment(environment.clone())
+                .show(ui);
         });
     harness.run();
     harness.get_by_label("Copy details").click();
@@ -233,7 +236,7 @@ fn copy_details_hides_the_home_folder() {
 
     let copied = copied_text(&harness).expect("details copied");
     assert!(copied.contains("~/.config/det-test"), "{copied}");
-    assert!(!copied.contains(&home), "{copied}");
+    assert!(!copied.contains(home), "{copied}");
 }
 
 /// In a small window the dialog stays inside it: Quit is visible without

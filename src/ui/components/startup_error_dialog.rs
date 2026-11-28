@@ -42,12 +42,22 @@ pub enum StartupErrorDialogAction {
 /// else is built behind it.
 pub struct StartupErrorDialog<'a> {
     failure: &'a StartupFailure,
+    environment: QuestionEnvironment,
 }
 
 impl<'a> StartupErrorDialog<'a> {
     /// Dialog for `failure`; value-constructed each frame.
     pub fn new(failure: &'a StartupFailure) -> Self {
-        Self { failure }
+        Self {
+            failure,
+            environment: QuestionEnvironment::current(),
+        }
+    }
+
+    /// Override the environment used to redact copied details and AI questions.
+    pub fn with_environment(mut self, environment: QuestionEnvironment) -> Self {
+        self.environment = environment;
+        self
     }
 
     /// Show the dialog and report the user's action.
@@ -134,7 +144,7 @@ impl<'a> StartupErrorDialog<'a> {
             crate::VERSION,
             self.failure.report().details()
         );
-        let copy_text = redact_identity(&details, &QuestionEnvironment::current());
+        let copy_text = redact_identity(&details, &self.environment);
         TechnicalDetails::new("startup_error_details", &details)
             .copy_text(copy_text)
             .max_height(DETAILS_HEIGHT)
@@ -177,10 +187,6 @@ impl<'a> StartupErrorDialog<'a> {
 
     /// The redacted question about this failure for an AI assistant.
     fn question(&self) -> String {
-        ai_question(
-            self.failure.report(),
-            STARTUP_SITUATION,
-            &QuestionEnvironment::current(),
-        )
+        ai_question(self.failure.report(), STARTUP_SITUATION, &self.environment)
     }
 }

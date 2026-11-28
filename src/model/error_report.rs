@@ -245,9 +245,22 @@ pub fn ai_question(report: &ErrorReport, situation: &str, env: &QuestionEnvironm
     let redact = |text: &str| redact_identity(&redact_key_material(text), env);
     let message = redact(report.message());
     let details = redact(report.details());
+    // Bound caller context independently, reserving most of the URL for the failure and guidance.
+    let context = format!(
+        "version {} on {} {}. {situation}",
+        env.version,
+        env.os_name(),
+        env.arch,
+    );
+    let context = if urlencoding::encode(&context).len() <= 512 {
+        context
+    } else {
+        truncated_prefix(&context, |text| urlencoding::encode(text).len() <= 512)
+            .unwrap_or_default()
+    };
     let compose = |message: &str, details: &str| {
         format!(
-            "I use Dash Evo Tool (desktop wallet for the Dash network) version {version} on {os} {arch}. {situation}\n\n\
+            "I use Dash Evo Tool (desktop wallet for the Dash network) {context}\n\n\
              \"{message}\"\n\n\
              Technical details (home folder and user name removed):\n{details}\n\n\
              Please explain in simple terms what is wrong and give me step-by-step instructions to fix it on my system. \
@@ -259,9 +272,6 @@ pub fn ai_question(report: &ErrorReport, situation: &str, env: &QuestionEnvironm
              Background you can read:\n\
              - Dash Evo Tool user docs: https://docs.dash.org/en/stable/docs/user/network/dash-evo-tool/\n\
              - Source and issues: https://github.com/dashpay/dash-evo-tool\n",
-            version = env.version,
-            os = env.os_name(),
-            arch = env.arch,
         )
     };
     let prefix = AiAssistant::ALL
@@ -286,8 +296,7 @@ pub fn ai_question(report: &ErrorReport, situation: &str, env: &QuestionEnvironm
             return question;
         }
     }
-    // Caller-supplied context can itself exceed the budget.
-    truncated_prefix(&full, fits).unwrap_or_default()
+    compose(TRUNCATED, details)
 }
 
 fn truncated_prefix(text: &str, fits: impl Fn(&str) -> bool) -> Option<String> {
@@ -849,6 +858,17 @@ mod tests {
         let question = ai_question(&report, &"Situation! ".repeat(1_000), &env);
         for assistant in AiAssistant::ALL {
             assert!(assistant.question_url(&question).len() <= MAX_QUESTION_URL_LEN);
+        }
+        for required in [
+            "\"Message.\"",
+            "The app data folder holds my wallet keys.",
+            "Do not suggest deleting or resetting the app data folder.",
+            "Never suggest moving or deleting its secrets folder.",
+            "Never ask me for my recovery phrase, private keys or passwords.",
+            "https://docs.dash.org/en/stable/docs/user/network/dash-evo-tool/",
+            "https://github.com/dashpay/dash-evo-tool",
+        ] {
+            assert!(question.contains(required), "{required}: {question}");
         }
         assert!(question.contains(TRUNCATED));
     }

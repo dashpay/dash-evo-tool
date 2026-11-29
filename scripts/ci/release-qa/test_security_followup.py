@@ -37,9 +37,15 @@ def evaluate(expression, **overrides):
         "github.event.sender.login": "lklimek",
         "github.event.sender.type": "User",
         "github.run_id": 123,
+        "github.sha": "a" * 40,
+        "needs.resolve_builds.outputs.baseline_sha": "",
         "vars.RELEASE_QA_LABEL_ACTORS": "",
         "inputs.tag": "v1.0.0-weekly.test",
     } | overrides
+    expression = expression.replace(
+        "needs.*.result",
+        repr([value for key, value in values.items() if key.endswith(".result")]),
+    )
     expression = expression.removeprefix("${{").removesuffix("}}").strip()
     expression = re.sub(
         r"\b(?:github|vars|inputs|needs)\.[\w.]+",
@@ -51,7 +57,9 @@ def evaluate(expression, **overrides):
         expression.replace("&&", " and ").replace("||", " or "),
         {"__builtins__": {}},
         {
-            "contains": lambda text, part: part.lower() in text.lower(),
+            "contains": lambda text, part: (
+                part.lower() in (text.lower() if isinstance(text, str) else text)
+            ),
             "format": lambda template, *args: template.format(*args),
             "always": lambda: True,
             "cancelled": lambda: False,
@@ -80,7 +88,7 @@ def reachable(**event):
 
 class LabelAuthorizationTests(unittest.TestCase):
     def test_label_actor_allowlist_and_exact_membership(self):
-        condition = next(iter(workflow()["jobs"].values()))["if"]
+        condition = workflow()["jobs"]["prepare_pr"]["if"]
         for actors, sender, allowed in (
             ("", "lklimek", True),
             ("", "someone", False),
@@ -127,13 +135,16 @@ class LabelAuthorizationTests(unittest.TestCase):
                 reachable(
                     **{"github.event_name": event, "github.ref": "refs/heads/v1.0-dev"}
                 ),
-                ["prepare", "review", "report"],
+                (["resolve_builds"] if event == "workflow_dispatch" else [])
+                + ["prepare", "review", "report"],
             )
             self.assertEqual(
                 reachable(
                     **{"github.event_name": event, "github.ref": "refs/heads/feature"}
                 ),
-                [],
+                ["resolve_builds", "prepare", "review", "report"]
+                if event == "workflow_dispatch"
+                else [],
             )
 
     def test_non_qa_labels_have_unique_concurrency_groups(self):

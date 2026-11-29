@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -66,26 +67,36 @@ def main():
         run("gh", "api", f"repos/{repo}/releases", "--paginate", "--slurp")
     )
     releases = [r for page in releases for r in page]
-    new_release = select_new_release(releases, os.environ.get("NEW_TAG", ""))
-    new = tag(new_release["tag_name"])
+    new_ref = os.environ.get("NEW_REF", "")
+    new_release = (
+        {"tag_name": new_ref, "prerelease": True}
+        if new_ref
+        else select_new_release(releases, os.environ.get("NEW_TAG", ""))
+    )
+    new = new_ref or tag(new_release["tag_name"])
     if not new_release["prerelease"]:
         raise ValueError("Release QA requires a pre-release")
-    baseline = os.environ.get("BASELINE", "")
+    baseline = os.environ.get("BASELINE", "").removeprefix("refs/tags/")
     candidates = [
         r
         for r in releases
         if not r["draft"]
         and r["prerelease"]
         and r["tag_name"] != new
-        and r["created_at"] < new_release["created_at"]
+        and (new_ref or r["created_at"] < new_release["created_at"])
     ]
     candidates.sort(key=lambda r: r["published_at"], reverse=True)
-    run("git", "fetch", "origin", f"+refs/tags/{new}:refs/tags/{new}")
+    if not new_ref:
+        run("git", "fetch", "origin", f"+refs/tags/{new}:refs/tags/{new}")
     new_sha = run("git", "rev-parse", f"{new}^{{commit}}")
-    baseline, old_sha = select_baseline(candidates, baseline, new_sha)
+    old_sha = os.environ.get("BASELINE_SHA", "")
+    if not old_sha:
+        baseline, old_sha = select_baseline(candidates, baseline, new_sha)
     staging = Path(os.environ["QA_DOWNLOAD"])
     staging.mkdir(parents=True, exist_ok=True)
     binary = staging / "dash-evo-tool-linux-x86_64.zip"
+    if new_ref and not binary.exists():
+        raise ValueError("Missing dispatched-ref build artifact")
     if not binary.exists():
         run(
             "gh",
@@ -112,6 +123,22 @@ def main():
         new_sha,
     )
     shutil.copyfile(binary, root / binary.name)
+    if old_sha and os.environ.get("BASELINE_SHA"):
+        old_binary = staging / "baseline" / binary.name
+        run(
+            "gh",
+            "attestation",
+            "verify",
+            str(old_binary),
+            "-R",
+            repo,
+            "--signer-workflow",
+            repo + "/.github/workflows/release.yml",
+            "--source-digest",
+            old_sha,
+        )
+        (root / "baseline").mkdir()
+        shutil.copyfile(old_binary, root / "baseline" / binary.name)
     context = root / "context"
     context.mkdir(exist_ok=True)
     commits = run(
@@ -148,5 +175,24 @@ def main():
     )
 
 
+def resolve_builds():
+    baseline = os.environ.get("BASELINE", "")
+    if not baseline:
+        return
+    # Existing tags retain release validation and the ancestor requirement.
+    tag_ref = baseline.removeprefix("refs/tags/")
+    if tag_ref in run("git", "tag", "--list").splitlines():
+        return
+    run("git", "fetch", "origin", "--", baseline)
+    sha = run("git", "rev-parse", "--verify", "FETCH_HEAD^{commit}")
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ValueError("Invalid baseline commit")
+    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        output.write(f"baseline_sha={sha}\n")
+
+
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["resolve"]:
+        resolve_builds()
+    else:
+        main()

@@ -29,11 +29,11 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "NEW release tag (draft or published); this workflow never publishes"
+        description: "NEW release tag; empty builds the dispatched ref"
         type: string
-        required: true
+        required: false
       baseline:
-        description: "Older published pre-release; empty selects the previous one"
+        description: "Published pre-release tag or branch/ref; empty selects the previous release"
         type: string
         default: ""
       run_id:
@@ -43,7 +43,7 @@ on:
 
 permissions: {}
 concurrency:
-  group: release-qa-${{ github.event_name == 'pull_request' && (github.event.label.name == 'release-qa' && format('pr-{0}', github.event.pull_request.number) || format('ignored-{0}', github.run_id)) || inputs.tag }}
+  group: release-qa-${{ github.event_name == 'pull_request' && (github.event.label.name == 'release-qa' && format('pr-{0}', github.event.pull_request.number) || format('ignored-{0}', github.run_id)) || inputs.tag || github.ref || github.sha }}
   cancel-in-progress: false
 
 env:
@@ -51,6 +51,48 @@ env:
   QA_SOURCE: ${{ github.workspace }}
 
 jobs:
+  resolve_builds:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      baseline_sha: ${{ steps.resolve.outputs.baseline_sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: resolve
+        env:
+          BASELINE: ${{ inputs.baseline }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/release-qa/prepare.py resolve
+
+  build_new:
+    needs: resolve_builds
+    if: github.event_name == 'workflow_dispatch' && inputs.tag == ''
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/release.yml
+    with:
+      qa_ref: ${{ github.sha }}
+      qa_artifact: release-qa-new
+
+  build_baseline:
+    needs: resolve_builds
+    if: needs.resolve_builds.outputs.baseline_sha != ''
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/release.yml
+    with:
+      qa_ref: ${{ needs.resolve_builds.outputs.baseline_sha }}
+      qa_artifact: release-qa-baseline
+
   prepare_pr:
     if: >-
       github.event_name == 'pull_request' && github.event.action == 'labeled' &&
@@ -88,7 +130,11 @@ jobs:
           retention-days: 7
 
   prepare:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/v1.0-dev'
+    needs: [resolve_builds, build_new, build_baseline]
+    if: >-
+      !cancelled() && github.event_name != 'pull_request' &&
+      (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/v1.0-dev') &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
@@ -102,19 +148,27 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Download same-run or selected-run release zip
-        if: inputs.binary_artifact != '' || inputs.run_id != ''
+        if: inputs.binary_artifact != '' || inputs.run_id != '' || inputs.tag == ''
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: ${{ inputs.binary_artifact || 'dash-evo-tool-linux-x86_64.zip' }}
-          run-id: ${{ inputs.run_id || github.run_id }}
+          name: ${{ inputs.tag == '' && 'release-qa-new' || inputs.binary_artifact || 'dash-evo-tool-linux-x86_64.zip' }}
+          run-id: ${{ inputs.tag == '' && github.run_id || inputs.run_id || github.run_id }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/qa-download
+      - name: Download baseline build
+        if: needs.resolve_builds.outputs.baseline_sha != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-qa-baseline
+          path: ${{ runner.temp }}/qa-download/baseline
       - name: Verify zip and prepare changelog evidence
         env:
           GH_TOKEN: ${{ github.token }}
           NEW_TAG: ${{ inputs.tag }}
           QA_DOWNLOAD: ${{ runner.temp }}/qa-download
           BASELINE: ${{ inputs.baseline }}
+          NEW_REF: ${{ inputs.tag == '' && github.sha || '' }}
+          BASELINE_SHA: ${{ needs.resolve_builds.outputs.baseline_sha }}
         run: python3 scripts/ci/release-qa/prepare.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

@@ -26,7 +26,7 @@ RUNNER_KEYS = {
 def required_keys(source, entry):
     tree = ast.parse(source)
     functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
-    pending = [n for n in tree.body if not isinstance(n, ast.FunctionDef)]
+    pending = [n for n in tree.body if not isinstance(n, (ast.FunctionDef, ast.If))]
     pending.extend([functions[entry]] if entry in functions else functions.values())
     visited, required = set(), set()
     while pending:
@@ -50,7 +50,7 @@ class WorkflowEnvironmentTests(unittest.TestCase):
     def test_every_python_step_declares_required_environment(self):
         config = workflow()
         for job_name, job in config["jobs"].items():
-            for step in job["steps"]:
+            for step in job.get("steps", []):
                 command = step.get("run", "")
                 if not command.startswith("python3 "):
                     continue
@@ -64,6 +64,8 @@ class WorkflowEnvironmentTests(unittest.TestCase):
                         path = Path("scripts/ci/release-qa") / path.name
                     source = (SOURCE / path).read_text()
                     entry = args[2] if len(args) > 2 else "main"
+                    if entry == "resolve":
+                        entry = "resolve_builds"
                 available = RUNNER_KEYS | config.get("env", {}).keys()
                 available |= job.get("env", {}).keys() | step.get("env", {}).keys()
                 with self.subTest(job=job_name, step=step.get("name")):
@@ -88,6 +90,8 @@ class WorkflowEnvironmentTests(unittest.TestCase):
                         "github.token": "test-token",
                         "inputs.tag": "v1.0.0-weekly.20261117",
                         "inputs.baseline": "",
+                        "inputs.tag == '' && github.sha || ''": "",
+                        "needs.resolve_builds.outputs.baseline_sha": "",
                     }
                     env = {"GITHUB_REPOSITORY": "owner/repo"}
                     for name, value in (

@@ -3041,6 +3041,29 @@ pub enum TaskError {
     )]
     IdentityKeyNotFound { key_id: KeyID },
 
+    /// A key whose purpose or security level may never be bound to a
+    /// contract was requested with contract bounds.
+    #[error(
+        "Only encryption and decryption keys, and authentication keys below the master level, can be limited to one contract. Add this key without contract bounds, or choose another purpose or security level."
+    )]
+    KeyCannotBeBound,
+
+    #[error(transparent)]
+    InvalidBoundDocumentType(#[from] crate::model::identity_key_limits::InvalidBoundDocumentType),
+
+    #[error("The selected contract does not exist. Check the contract ID and try again.")]
+    BoundContractNotFound { contract_id: Identifier },
+
+    #[error("The selected contract does not define this document type. Choose a document type from that contract and try again.")]
+    BoundDocumentTypeNotFound { contract_id: Identifier },
+
+    #[error("The selected contract could not be checked. Check your connection and try again.")]
+    BoundContractFetchFailed {
+        contract_id: Identifier,
+        #[source]
+        source: Box<SdkError>,
+    },
+
     /// No key this device holds may sign a key limits update: that takes a
     /// MASTER key, or a CRITICAL authentication key with no limits and no
     /// contract bounds.

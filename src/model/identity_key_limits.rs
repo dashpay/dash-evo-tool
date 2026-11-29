@@ -1,6 +1,8 @@
 //! Spending limits and expiry of identity authentication keys (protocol
 //! version 14): pure validation for adding a key with limits and for raising
-//! the limits of an existing key.
+//! the limits of an existing key. It also holds which keys may be added with
+//! contract bounds ([`contract_bounds_allowed`]), the other restriction a
+//! new key can carry.
 //!
 //! The rules mirror Platform's so a request it would refuse — and still charge
 //! for — is refused here for free:
@@ -86,6 +88,24 @@ pub enum KeyLimitsError {
 /// Whether a key of this purpose and security level may carry limits.
 pub fn limits_allowed(purpose: Purpose, security_level: SecurityLevel) -> bool {
     purpose == Purpose::AUTHENTICATION && security_level != SecurityLevel::MASTER
+}
+
+/// Whether a key of this purpose and security level may be bound to a
+/// contract: encryption and decryption keys always (per the contract's own
+/// rules), authentication keys below MASTER only where the network admits
+/// bound authentication keys (`bound_authentication_supported`).
+pub fn contract_bounds_allowed(
+    purpose: Purpose,
+    security_level: SecurityLevel,
+    bound_authentication_supported: bool,
+) -> bool {
+    match purpose {
+        Purpose::ENCRYPTION | Purpose::DECRYPTION => true,
+        Purpose::AUTHENTICATION => {
+            bound_authentication_supported && security_level != SecurityLevel::MASTER
+        }
+        _ => false,
+    }
 }
 
 /// Check the limits a key to be added carries, as Platform will, and that
@@ -436,6 +456,76 @@ impl KeyLimitsRaise {
     }
 }
 
+/// Parse requested bounds without silently broadening the key's authority.
+pub fn parse_contract_bounds(
+    enabled: bool,
+    contract_id: &str,
+    document_type: &str,
+) -> Result<
+    Option<dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds>,
+    InvalidContractBounds,
+> {
+    use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
+    use dash_sdk::dpp::platform_value::string_encoding::Encoding;
+    use dash_sdk::dpp::prelude::Identifier;
+    if !enabled {
+        return Ok(None);
+    }
+    let id = Identifier::from_string(contract_id, Encoding::Base58)
+        .map_err(|_| InvalidContractBounds::ContractId)?;
+    Ok(Some(if document_type.is_empty() {
+        ContractBounds::SingleContract { id }
+    } else {
+        validate_bound_document_type(document_type)?;
+        ContractBounds::SingleContractDocumentType {
+            id,
+            document_type_name: document_type.to_owned(),
+        }
+    }))
+}
+
+/// Why a requested contract restriction cannot be parsed.
+#[derive(Debug, Error)]
+pub enum InvalidContractBounds {
+    #[error("{CONTRACT_ID_INVALID}")]
+    ContractId,
+    #[error(transparent)]
+    DocumentType(#[from] InvalidBoundDocumentType),
+}
+
+/// A document restriction must name a valid Platform document type.
+#[derive(Debug, Error)]
+#[error("{DOCUMENT_TYPE_INVALID}")]
+pub struct InvalidBoundDocumentType;
+
+const CONTRACT_ID_INVALID: &str =
+    "The contract ID is not valid. Enter a valid contract ID and try again.";
+const DOCUMENT_TYPE_INVALID: &str =
+    "The document type is not valid. Enter 1 to 64 letters, digits, underscores or hyphens.";
+
+impl InvalidContractBounds {
+    /// The user-facing reason, for callers that need a `&'static str`.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::ContractId => CONTRACT_ID_INVALID,
+            Self::DocumentType(_) => DOCUMENT_TYPE_INVALID,
+        }
+    }
+}
+
+/// Validate the document name without consulting network or application state.
+pub fn validate_bound_document_type(name: &str) -> Result<(), InvalidBoundDocumentType> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+    {
+        return Err(InvalidBoundDocumentType);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,6 +566,35 @@ mod tests {
         assert_eq!(with_limits.expires_at(), Some(NOW));
     }
 
+    /// A contract-bound key keeps its bounds through `key_with_limits`: a
+    /// bound key without limits is a version 0 key, which protocol 13
+    /// decodes, and a bound key with limits is a version 1 key.
+    #[test]
+    fn a_bound_key_keeps_its_bounds_with_or_without_limits() {
+        use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
+        use dash_sdk::platform::Identifier;
+        let bounds = ContractBounds::SingleContract {
+            id: Identifier::from([4; 32]),
+        };
+        let IdentityPublicKey::V0(mut v0) = key_with_limits(key(None, None), None, None) else {
+            unreachable!("a key without limits is a version 0 key");
+        };
+        v0.contract_bounds = Some(bounds.clone());
+        let bound = IdentityPublicKey::V0(v0);
+
+        let plain = key_with_limits(bound.clone(), None, None);
+        assert!(matches!(plain, IdentityPublicKey::V0(_)));
+        assert_eq!(plain.contract_bounds(), Some(&bounds));
+
+        let limited = key_with_limits(bound, Some(5), None);
+        assert!(matches!(limited, IdentityPublicKey::V1(_)));
+        assert_eq!(limited.contract_bounds(), Some(&bounds));
+
+        let unlimited_again = key_with_limits(limited, None, None);
+        assert!(matches!(unlimited_again, IdentityPublicKey::V0(_)));
+        assert_eq!(unlimited_again.contract_bounds(), Some(&bounds));
+    }
+
     #[test]
     fn limits_are_only_for_authentication_keys_below_master() {
         assert!(limits_allowed(
@@ -492,6 +611,35 @@ mod tests {
         ));
         assert!(!limits_allowed(Purpose::TRANSFER, SecurityLevel::CRITICAL));
         assert!(!limits_allowed(Purpose::ENCRYPTION, SecurityLevel::MEDIUM));
+    }
+
+    #[test]
+    fn authentication_keys_are_bound_only_where_the_network_admits_it() {
+        assert!(contract_bounds_allowed(
+            Purpose::ENCRYPTION,
+            SecurityLevel::MEDIUM,
+            false
+        ));
+        assert!(!contract_bounds_allowed(
+            Purpose::AUTHENTICATION,
+            SecurityLevel::HIGH,
+            false
+        ));
+        assert!(contract_bounds_allowed(
+            Purpose::AUTHENTICATION,
+            SecurityLevel::HIGH,
+            true
+        ));
+        assert!(!contract_bounds_allowed(
+            Purpose::AUTHENTICATION,
+            SecurityLevel::MASTER,
+            true
+        ));
+        assert!(!contract_bounds_allowed(
+            Purpose::TRANSFER,
+            SecurityLevel::CRITICAL,
+            true
+        ));
     }
 
     #[test]
@@ -841,6 +989,35 @@ mod tests {
         assert_eq!(
             reviewed_key_limits_signer(&keys, 1, |_| true).map(|k| k.id()),
             Ok(1)
+        );
+    }
+    #[test]
+    fn bound_document_format_matches_platform_names() {
+        for name in ["a", "Domain_1-test", &"x".repeat(64)] {
+            assert!(validate_bound_document_type(name).is_ok(), "{name}");
+        }
+        for name in ["", "a.b", "bad name", "é", &"x".repeat(65)] {
+            assert!(validate_bound_document_type(name).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn bound_parser_preserves_whole_contract_and_rejects_malformed_document() {
+        use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
+        let id = dash_sdk::platform::Identifier::random()
+            .to_string(dash_sdk::dpp::platform_value::string_encoding::Encoding::Base58);
+        assert!(matches!(
+            parse_contract_bounds(true, &id, ""),
+            Ok(Some(ContractBounds::SingleContract { .. }))
+        ));
+        assert!(matches!(
+            parse_contract_bounds(true, &id, "bad name"),
+            Err(InvalidContractBounds::DocumentType(_))
+        ));
+        assert!(
+            parse_contract_bounds(false, "", "bad name")
+                .unwrap()
+                .is_none()
         );
     }
 }

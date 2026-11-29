@@ -861,6 +861,7 @@ As a user handing a key to an app or a helper, I want to budget the credits that
 
 - The budget covers credits charged to the identity, not the value of tokens the key can act on. The final processing fee can exceed the remaining budget.
 - The Add Key screen offers "Spending Limit" and "Expires After (days)" for authentication keys below the master level.
+- Authentication keys below MASTER can be limited to one contract or document type, together with a spending limit and expiry.
 - Spending limits and expiry are available before the network version is verified, like other features supported by the app's minimum Platform version.
 - A zero limit, zero days, or an expiry too far in the future is refused before anything is sent.
 - The Key Info screen shows the limit with how much is left of it, and the expiry date; an expired or used-up key is marked.

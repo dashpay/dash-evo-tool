@@ -2,6 +2,7 @@ use crate::app::AppAction;
 use crate::backend_task::identity::{IdentityInputToLoad, IdentityTask};
 use crate::backend_task::{BackendTask, BackendTaskSuccessResult};
 use crate::context::AppContext;
+use crate::context::feature_gate::FeatureGate;
 use crate::model::address::AddressKind;
 use crate::model::identity_discovery::validate_search_index;
 use crate::model::qualified_identity::IdentityType;
@@ -360,11 +361,11 @@ impl AddExistingIdentityScreen {
                     if self.show_advanced_options {
                         let response = crate::ui::helpers::info_icon_button(
                             ui,
-                            "Enter the Identity ID in Hex or Base58 format. For masternodes/evonodes, use the ProTxHash.",
+                            "Enter the Identity ID in Hex or Base58 format. Load masternodes and evonodes in Masternodes → Nodes instead.",
                         );
                         if response.clicked() {
                             self.show_pop_up_info = Some(
-                                "Enter the Identity ID in Hex or Base58 format. For masternodes/evonodes, use the ProTxHash."
+                                "Enter the Identity ID in Hex or Base58 format. Load masternodes and evonodes in Masternodes → Nodes instead."
                                     .to_string(),
                             );
                         }
@@ -1011,6 +1012,11 @@ impl ScreenLike for AddExistingIdentityScreen {
                     });
                     ui.add_space(5.0);
                     ui.label("Load an identity that already exists on Dash Platform.");
+                    ui.add_space(crate::ui::theme::Spacing::SM);
+                    ui.label("To withdraw credits from a masternode or evonode, load it in Masternodes → Nodes with its payout or owner key.");
+                    if !FeatureGate::Masternodes.is_available(&self.app_context) {
+                        ui.label("To show Masternodes, select Expert view in Settings.");
+                    }
                     ui.add_space(15.0);
 
                     let mut mode_changed = false;

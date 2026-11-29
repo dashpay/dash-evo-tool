@@ -97,6 +97,28 @@ fn classify_node_import(synced: bool, listed: Option<bool>) -> Option<IdentityTy
 }
 
 impl AppContext {
+    /// Reject only node identities confirmed by a current, running SPV list.
+    pub(super) async fn ensure_generic_identity_import(
+        &self,
+        identity_id: dash_sdk::platform::Identifier,
+    ) -> Result<(), TaskError> {
+        if let Ok(backend) = self.wallet_backend()
+            && let Some(node_type) = classify_node_import(
+                backend.masternode_list_is_ready().await,
+                backend
+                    .masternode_list_membership()
+                    .await
+                    .and_then(|list| list.get(&identity_id).copied()),
+            )
+        {
+            return Err(TaskError::NodeRequiresMasternodeImport {
+                identity_id,
+                node_type,
+            });
+        }
+        Ok(())
+    }
+
     pub(super) async fn load_identity(
         &self,
         sdk: &Sdk,
@@ -155,20 +177,8 @@ impl AppContext {
         // The claim is made under this load's own token, so it reports into the
         // record its dispatcher is waiting on — never one another load owns.
         let load_guard = self.begin_identity_load(identity_id, load_token)?;
-        if identity_type == IdentityType::User
-            && let Ok(backend) = self.wallet_backend()
-            && let Some(node_type) = classify_node_import(
-                backend.chain_is_synced().await,
-                backend
-                    .masternode_list_membership()
-                    .await
-                    .and_then(|list| list.get(&identity_id).copied()),
-            )
-        {
-            return Err(TaskError::NodeRequiresMasternodeImport {
-                identity_id,
-                node_type,
-            });
+        if identity_type == IdentityType::User && load_mode != IdentityLoadMode::MergeIntoExisting {
+            self.ensure_generic_identity_import(identity_id).await?;
         }
 
         // Validate before the network fetch and again at the protected storage boundary.

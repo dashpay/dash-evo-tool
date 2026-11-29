@@ -76,6 +76,8 @@ impl AppContext {
             }
         };
 
+        self.ensure_generic_identity_import(identity.id()).await?;
+
         let queried_public_key =
             queried_public_key.expect("queried public key should exist when identity is fetched");
         let queried_wallet_key_index = queried_wallet_key_index

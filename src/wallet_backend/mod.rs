@@ -399,6 +399,8 @@ struct Inner {
     #[cfg(test)]
     registration_attempts: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
+    node_import_fixture: std::sync::Mutex<Option<(bool, dash_sdk::platform::Identifier)>>,
+    #[cfg(test)]
     registration_test_barrier: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
     registration_test_failure: std::sync::atomic::AtomicBool,
@@ -749,6 +751,8 @@ impl WalletBackend {
                 id_map: std::sync::RwLock::new(std::collections::BTreeMap::new()),
                 #[cfg(test)]
                 registration_attempts: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                node_import_fixture: std::sync::Mutex::new(None),
                 #[cfg(test)]
                 registration_test_barrier: std::sync::Mutex::new(None),
                 #[cfg(test)]
@@ -2733,18 +2737,26 @@ impl WalletBackend {
     pub async fn masternode_list_membership(
         &self,
     ) -> Option<std::collections::BTreeMap<dash_sdk::platform::Identifier, bool>> {
+        #[cfg(test)]
+        if let Some((_, id)) = *self.inner.node_import_fixture.lock().unwrap() {
+            return Some(std::collections::BTreeMap::from([(id, true)]));
+        }
         let summaries = self.inner.pwm.spv().masternode_list_summaries().await?;
         Some(membership_from_summaries(summaries))
     }
 
-    /// Whether this network's SPV backend confirms that chain sync reached the tip.
-    pub async fn chain_is_synced(&self) -> bool {
-        self.inner
-            .pwm
-            .spv()
-            .sync_progress()
-            .await
-            .is_some_and(|progress| progress.is_synced())
+    #[cfg(test)]
+    pub(crate) fn set_node_import_fixture(&self, ready: bool, id: dash_sdk::platform::Identifier) {
+        *self.inner.node_import_fixture.lock().unwrap() = Some((ready, id));
+    }
+
+    /// Whether the running SPV list follows the header tip.
+    pub async fn masternode_list_is_ready(&self) -> bool {
+        #[cfg(test)]
+        if let Some((ready, _)) = *self.inner.node_import_fixture.lock().unwrap() {
+            return ready;
+        }
+        self.inner.pwm.spv().is_ready().await
     }
 
     /// Whether chain sync has not yet reached the tip.

@@ -376,6 +376,13 @@ impl AppContext {
         }
 
         let identity_id = identity.id();
+        if let Err(error) = self.ensure_generic_identity_import(identity_id).await {
+            if matches!(error, TaskError::NodeRequiresMasternodeImport { .. }) {
+                tracing::debug!(%identity_id, "Skipping confirmed node identity during wallet discovery");
+                return Ok(false);
+            }
+            return Err(error);
+        }
         let seed_hash = wallet.read()?.seed_hash();
 
         let mut qualified_identity = self

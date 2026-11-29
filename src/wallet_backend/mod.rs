@@ -231,6 +231,18 @@ impl TokenSyncAdmission {
     }
 }
 
+async fn read_token_snapshot_if_admitted<T>(
+    admission: &TokenSyncAdmission,
+    admitted: u64,
+    read: impl std::future::Future<Output = T>,
+) -> Result<T, TokenBalanceSyncError> {
+    let snapshot = read.await;
+    if admitted & 1 == 1 || admission.current() != admitted {
+        return Err(TokenBalanceSyncError::SyncStopped);
+    }
+    Ok(snapshot)
+}
+
 /// How often a refresh checks whether upstream's own pass has finished.
 const UPSTREAM_PASS_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -3549,6 +3561,7 @@ impl WalletBackend {
             .filter(|(_, token_ids)| !token_ids.is_empty())
             .map(|(identity_id, _)| *identity_id)
             .collect();
+        let admitted = self.inner.token_sync_admission.current();
         let before = store.load();
         let (_, synced) = store
             .load_with(async {
@@ -3570,7 +3583,12 @@ impl WalletBackend {
                     UPSTREAM_PASS_WAIT_LIMIT,
                 )
                 .await?;
-                let (incoming, finished) = TokenBalanceStore::read_upstream(identity_sync).await;
+                let (incoming, finished) = read_token_snapshot_if_admitted(
+                    &self.inner.token_sync_admission,
+                    admitted,
+                    TokenBalanceStore::read_upstream(identity_sync),
+                )
+                .await?;
                 Ok((
                     pre_pass,
                     incoming,
@@ -4900,6 +4918,19 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o077, 0, "{} must be owner-only", dir.display());
         }
+    }
+
+    #[tokio::test]
+    async fn token_snapshot_read_refuses_stop_during_read() {
+        let admission = TokenSyncAdmission::default();
+        let admitted = admission.current();
+        let result = read_token_snapshot_if_admitted(&admission, admitted, async {
+            admission.close();
+            admission.reopen();
+            42
+        })
+        .await;
+        assert_eq!(result, Err(TokenBalanceSyncError::SyncStopped));
     }
 
     /// A refresh that meets upstream's own pass, before or right after its

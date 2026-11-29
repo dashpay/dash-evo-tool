@@ -1,3 +1,4 @@
+use dash_sdk::dpp::data_contract::GroupContractPosition;
 pub mod events;
 use crate::backend_task::contested_names::ContestedResourceTask;
 use crate::backend_task::contract::ContractTask;
@@ -251,13 +252,12 @@ fn identity_load_ticket(task: &BackendTask) -> Option<(Identifier, IdentityLoadT
     Some((identity_id, token))
 }
 
-/// Whether a wallet-backend build error is terminal (storage written by a
-/// newer/incompatible app build, an unwritable data folder, or data only an
-/// earlier release can upgrade). These
-/// must surface their actionable message instead of being logged-and-discarded
-/// as a transient deferral (F50); retrying cannot fix them. Every other init
-/// error is retried by the cold-boot bridge.
+/// Whether retrying in the app cannot fix a storage-open failure.
+/// An in-use lineage check can be retried once the other connection finishes.
 pub(crate) fn is_terminal_storage_open_error(error: &TaskError) -> bool {
+    if matches!(error, TaskError::WalletDataCheckFailed { .. }) {
+        return !error.is_wallet_data_check_in_use();
+    }
     matches!(
         error,
         TaskError::WalletDataTooNew { .. }
@@ -267,6 +267,9 @@ pub(crate) fn is_terminal_storage_open_error(error: &TaskError) -> bool {
             | TaskError::SecretStoreAccessDenied { .. }
             | TaskError::WalletDataNeedsUpgradeRelease { .. }
             | TaskError::AppDataNeedsUpgradeRelease { .. }
+            | TaskError::WalletDataCheckCorrupt { .. }
+            | TaskError::AppDataCheckCorrupt { .. }
+            | TaskError::WalletDataJournalRecoveryFailed { .. }
     )
 }
 
@@ -1114,7 +1117,7 @@ pub enum BackendTaskSuccessResult {
     ContractsWithDescriptions(
         BTreeMap<Identifier, (Option<ContractDescriptionInfo>, Vec<TokenInfo>)>,
     ),
-    ActiveGroupActions(IndexMap<Identifier, GroupAction>),
+    ActiveGroupActions(IndexMap<Identifier, (GroupContractPosition, GroupAction)>),
     TokenPricing {
         token_id: Identifier,
         prices: Option<TokenPricingSchedule>,
@@ -3799,6 +3802,12 @@ mod tests {
                 database: std::path::PathBuf::from("det-app.sqlite"),
             }
         ));
+        assert!(is_terminal_storage_open_error(
+            &TaskError::WalletDataCheckFailed {
+                database: std::path::PathBuf::from("det-testnet.sqlite"),
+                source: rusqlite::Error::InvalidQuery.into(),
+            }
+        ));
         // A transient pre-wire state must NOT be treated as terminal.
         assert!(!is_terminal_storage_open_error(
             &TaskError::WalletBackendNotYetWired
@@ -3806,6 +3815,18 @@ mod tests {
         assert!(!is_terminal_storage_open_error(
             &TaskError::WalletStorageNotReady
         ));
+    }
+
+    #[test]
+    fn pinned_lineage_sqlite_contention_can_be_retried() {
+        for code in [rusqlite::ffi::SQLITE_BUSY, rusqlite::ffi::SQLITE_LOCKED] {
+            let error = TaskError::WalletDataCheckFailed {
+                database: std::path::PathBuf::from("det-testnet.sqlite"),
+                source: rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None)
+                    .into(),
+            };
+            assert!(!is_terminal_storage_open_error(&error), "{error:?}");
+        }
     }
 
     #[test]

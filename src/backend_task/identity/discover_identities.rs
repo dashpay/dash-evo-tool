@@ -257,6 +257,12 @@ impl AppContext {
                         identity_id = %identity_id,
                         "Discovered identity left unstored"
                     ),
+                    Err(TaskError::NodeRequiresMasternodeImport {
+                        identity_id,
+                        node_type,
+                    }) => {
+                        summary.record_skipped_node(settings.intent, identity_id, node_type);
+                    }
                     Err(TaskError::SecretPromptCancelled) => {
                         return Err(TaskError::WalletIdentityDiscoveryCancelled {
                             stored: summary.stored,
@@ -376,13 +382,7 @@ impl AppContext {
         }
 
         let identity_id = identity.id();
-        if let Err(error) = self.ensure_generic_identity_import(identity_id).await {
-            if matches!(error, TaskError::NodeRequiresMasternodeImport { .. }) {
-                tracing::debug!(%identity_id, "Skipping confirmed node identity during wallet discovery");
-                return Ok(false);
-            }
-            return Err(error);
-        }
+        self.ensure_generic_identity_import(identity_id).await?;
         let seed_hash = wallet.read()?.seed_hash();
 
         let mut qualified_identity = self

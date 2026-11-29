@@ -356,6 +356,13 @@ pub(crate) const USERNAME_AVAILABILITY_CHECK_FAILED: &str =
 /// App-level error envelope for backend tasks.
 #[derive(Debug, Error)]
 pub enum TaskError {
+    #[error("Loaded {stored} identities from your wallet. Skipped {skipped} node identities. Open Masternodes to load the first skipped node.")]
+    WalletSearchSkippedNodes {
+        stored: u32,
+        skipped: u32,
+        #[source]
+        source: Box<TaskError>,
+    },
     #[error("This identity belongs to a masternode or evonode. Load it in Masternodes → Nodes with its payout or owner key.")]
     NodeRequiresMasternodeImport {
         identity_id: dash_sdk::platform::Identifier,

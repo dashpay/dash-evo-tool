@@ -892,6 +892,13 @@ impl AddExistingIdentityScreen {
 
 impl ScreenLike for AddExistingIdentityScreen {
     fn display_task_error(&mut self, error: &crate::backend_task::error::TaskError) -> bool {
+        if let crate::backend_task::error::TaskError::WalletSearchSkippedNodes { source, .. } =
+            error
+        {
+            let handled = self.display_task_error(source);
+            self.success_message = Some(error.to_string());
+            return handled;
+        }
         if let crate::backend_task::error::TaskError::NodeRequiresMasternodeImport {
             identity_id,
             node_type,
@@ -1036,6 +1043,9 @@ impl ScreenLike for AddExistingIdentityScreen {
                     ui.add_space(15.0);
 
                     if let Some((identity_id, node_type)) = self.blocked_node {
+                        if let Some(summary) = &self.success_message {
+                            ui.label(summary);
+                        }
                         ui.label("This identity belongs to a masternode or evonode. Load it in Masternodes → Nodes with its payout or owner key.");
                         if FeatureGate::Masternodes.is_available(&self.app_context) {
                             if crate::ui::components::styled::StyledButton::new("Open Masternodes").show(ui).clicked() {
@@ -1260,6 +1270,31 @@ mod node_import_handoff_tests {
     use crate::context::test_support::test_app_context;
     use crate::model::user_role::UserRole;
     use egui_kittest::{Harness, kittest::Queryable};
+
+    #[test]
+    fn node_import_rolling_summary_reuses_blocked_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_app_context(dir.path());
+        let id = Identifier::from([42; 32]);
+        for stored in [0, 2] {
+            let mut screen = AddExistingIdentityScreen::new(&ctx);
+            let error = TaskError::WalletSearchSkippedNodes {
+                stored,
+                skipped: 3,
+                source: Box::new(TaskError::NodeRequiresMasternodeImport {
+                    identity_id: id,
+                    node_type: IdentityType::Evonode,
+                }),
+            };
+            assert!(screen.display_task_error(&error));
+            assert_eq!(screen.blocked_node, Some((id, IdentityType::Evonode)));
+            assert_eq!(screen.success_message, Some(error.to_string()));
+            assert!(matches!(
+                screen.add_identity_status,
+                AddIdentityStatus::Error
+            ));
+        }
+    }
 
     #[test]
     fn node_import_block_respects_role_and_hands_off_public_fields() {

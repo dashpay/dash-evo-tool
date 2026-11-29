@@ -47,9 +47,8 @@ type IdentityBalances = BTreeMap<Identifier, u64>;
 /// When upstream last completed a pass per identity, in Unix seconds.
 pub(super) type SyncStamps = BTreeMap<Identifier, u64>;
 
-/// Timestamp fallback for a skipped pass. A changed stamp alone does not
-/// establish that every batch succeeded; completed passes use their summary.
-/// Any change counts here, including a clock step backwards.
+/// Compare timestamps for snapshot tests.
+#[cfg(test)]
 pub(super) fn refreshed_between(
     started: &SyncStamps,
     finished: &SyncStamps,
@@ -61,15 +60,14 @@ pub(super) fn refreshed_between(
         .collect()
 }
 
-/// Only fully read identities may publish the incoming snapshot. A skipped
-/// pass retains the existing timestamp-based admission behavior.
+/// Only identities fully read by this pass may publish the incoming snapshot.
 pub(super) fn refreshed_in_pass(
-    started: &SyncStamps,
-    finished: &SyncStamps,
+    _started: &SyncStamps,
+    _finished: &SyncStamps,
     summary: &platform_wallet::manager::identity_sync::IdentitySyncPassSummary,
 ) -> BTreeSet<Identifier> {
     if summary.sync_unix_seconds == 0 {
-        return refreshed_between(started, finished);
+        return BTreeSet::new();
     }
     summary
         .identity_results
@@ -636,7 +634,7 @@ mod tests {
     }
 
     #[test]
-    fn complete_pass_reads_same_second_and_skipped_pass_keeps_stamp_behavior() {
+    fn complete_pass_reads_same_second_and_skipped_pass_ignores_stamp_movement() {
         use platform_wallet::manager::identity_sync::{
             IdentitySyncPassSummary, IdentityTokenSyncOutcome,
         };
@@ -656,7 +654,7 @@ mod tests {
                 &stamps,
                 &IdentitySyncPassSummary::default()
             ),
-            BTreeSet::from([identity])
+            BTreeSet::new()
         );
     }
 

@@ -249,19 +249,20 @@ async fn run_token_balance_sync_if_idle<
     T,
     SyncNow,
     SyncFuture,
+    R,
 >(
     mut is_syncing: IsSyncing,
     mut baseline: Baseline,
     mut sync_now: SyncNow,
     admission: &TokenSyncAdmission,
     wait_limit: std::time::Duration,
-) -> Result<T, TokenBalanceSyncError>
+) -> Result<(T, R), TokenBalanceSyncError>
 where
     IsSyncing: FnMut() -> bool,
     Baseline: FnMut() -> BaselineFuture,
     BaselineFuture: std::future::Future<Output = T>,
     SyncNow: FnMut() -> SyncFuture,
-    SyncFuture: std::future::Future<Output = ()>,
+    SyncFuture: std::future::Future<Output = R>,
 {
     let admitted = admission.current();
     let stopped = || admission.current() != admitted;
@@ -269,11 +270,8 @@ where
         return Err(TokenBalanceSyncError::SyncStopped);
     }
     let deadline = tokio::time::Instant::now() + wait_limit;
-    // TODO(upstream): `IdentitySyncManager::sync_now()` should report whether
-    // it ran and which identities it read (dashpay/platform#5771); a busy
-    // `is_syncing()` after the call may mean another pass took the slot first,
-    // so the call is repeated. A call skipped by a quiesce looks like a
-    // finished pass, so `admission` covers DET's stops.
+    // A concurrent upstream pass may take the slot after the idle check.
+    // Retry while it is busy; admission also covers DET's stops.
     loop {
         while is_syncing() {
             if stopped() {
@@ -291,12 +289,12 @@ where
         if stopped() {
             return Err(TokenBalanceSyncError::SyncStopped);
         }
-        sync_now().await;
+        let summary = sync_now().await;
         if stopped() {
             return Err(TokenBalanceSyncError::SyncStopped);
         }
         if !is_syncing() {
-            return Ok(read);
+            return Ok((read, summary));
         }
     }
 }
@@ -3558,16 +3556,14 @@ impl WalletBackend {
             .load_with(async {
                 // The baseline is read right before this refresh's own call,
                 // so a pass upstream ran first does not count as this one.
-                let (pre_pass, started) = run_token_balance_sync_if_idle(
+                let ((pre_pass, started), summary) = run_token_balance_sync_if_idle(
                     || identity_sync.is_syncing(),
                     || async {
                         let baseline = TokenBalanceStore::read_upstream(identity_sync).await;
                         token_balance::after_latest_stamp_second(&baseline.1).await;
                         baseline
                     },
-                    || async {
-                        identity_sync.sync_now().await;
-                    },
+                    || identity_sync.sync_now(),
                     &self.inner.token_sync_admission,
                     UPSTREAM_PASS_WAIT_LIMIT,
                 )
@@ -3576,13 +3572,11 @@ impl WalletBackend {
                 Ok((
                     pre_pass,
                     incoming,
-                    token_balance::refreshed_between(&started, &finished),
+                    token_balance::refreshed_in_pass(&started, &finished, &summary),
                 ))
             })
             .await;
         let (pre_pass, incoming, refreshed) = synced?;
-        // TODO(upstream): `sync_now()` should report which identities it read
-        // (dashpay/platform#5771); a moved stamp stands in for that.
         store.replace(incoming, &pre_pass, &before, &refreshed);
         let unread: Vec<_> = requested.difference(&refreshed).copied().collect();
         if unread.is_empty() {
@@ -4922,7 +4916,7 @@ mod tests {
             UPSTREAM_PASS_WAIT_LIMIT,
         )
         .await;
-        assert_eq!(outcome, Ok(()));
+        assert_eq!(outcome, Ok(((), ())));
         assert_eq!(sync_calls.get(), 2);
     }
 

@@ -47,9 +47,9 @@ type IdentityBalances = BTreeMap<Identifier, u64>;
 /// When upstream last completed a pass per identity, in Unix seconds.
 pub(super) type SyncStamps = BTreeMap<Identifier, u64>;
 
-/// The identities an upstream pass that ran between `started` and `finished`
-/// read. Upstream leaves an identity's stamp alone when its read fails; a read
-/// after the clock stepped back stamps an earlier second, so any change counts.
+/// Timestamp fallback for a skipped pass. A changed stamp alone does not
+/// establish that every batch succeeded; completed passes use their summary.
+/// Any change counts here, including a clock step backwards.
 pub(super) fn refreshed_between(
     started: &SyncStamps,
     finished: &SyncStamps,
@@ -58,6 +58,24 @@ pub(super) fn refreshed_between(
         .iter()
         .filter(|(identity_id, at)| **at != started.get(*identity_id).copied().unwrap_or(0))
         .map(|(identity_id, _)| *identity_id)
+        .collect()
+}
+
+/// Only fully read identities may publish the incoming snapshot. A skipped
+/// pass retains the existing timestamp-based admission behavior.
+pub(super) fn refreshed_in_pass(
+    started: &SyncStamps,
+    finished: &SyncStamps,
+    summary: &platform_wallet::manager::identity_sync::IdentitySyncPassSummary,
+) -> BTreeSet<Identifier> {
+    if summary.sync_unix_seconds == 0 {
+        return refreshed_between(started, finished);
+    }
+    summary
+        .identity_results
+        .iter()
+        .filter(|(_, outcome)| outcome.is_ok())
+        .map(|(identity, _)| *identity)
         .collect()
 }
 
@@ -490,6 +508,88 @@ mod tests {
         store.replace(upstream.clone(), &upstream, &store.load(), &BTreeSet::new());
         assert_eq!(store.load().get(&identity, &token), Some(5));
         assert_eq!(store.load().get(&identity, &added), None);
+    }
+
+    #[test]
+    fn partial_batch_failure_is_not_fully_refreshed() {
+        use platform_wallet::manager::identity_sync::{
+            IdentitySyncPassSummary, IdentityTokenSyncOutcome, TokenBalanceBatchOutcome,
+            TokenBalanceReadError,
+        };
+        let identity = id(1);
+        let summary = IdentitySyncPassSummary {
+            identity_results: BTreeMap::from([(
+                identity,
+                IdentityTokenSyncOutcome {
+                    batches: vec![
+                        TokenBalanceBatchOutcome::Ok {
+                            balances: BTreeMap::new(),
+                            proved_at: platform_wallet::wallet::identity::BlockTime::new(1, 1, 1),
+                        },
+                        TokenBalanceBatchOutcome::Err {
+                            token_ids: vec![id(2)],
+                            error: TokenBalanceReadError::Fetch(dash_sdk::Error::Generic(
+                                "test failure".into(),
+                            )),
+                        },
+                    ],
+                },
+            )]),
+            sync_unix_seconds: 11,
+        };
+        let refreshed = refreshed_in_pass(
+            &SyncStamps::from([(identity, 10)]),
+            &SyncStamps::from([(identity, 11)]),
+            &summary,
+        );
+        assert!(!summary.identity_results[&identity].is_ok());
+        assert!(
+            !refreshed.contains(&identity),
+            "a failed batch must leave the identity unread"
+        );
+        let token = id(2);
+        let store = store_with([(identity, BTreeMap::from([(token, 5)]))]);
+        let before = store.load();
+        store.replace(
+            snapshot(identity, &[(token, 10)]),
+            &before,
+            &before,
+            &refreshed,
+        );
+        assert_eq!(store.load().get(&identity, &token), Some(5));
+        let requested = BTreeSet::from([identity]);
+        assert_eq!(
+            requested
+                .difference(&refreshed)
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![identity]
+        );
+    }
+
+    #[test]
+    fn complete_pass_reads_same_second_and_skipped_pass_keeps_stamp_behavior() {
+        use platform_wallet::manager::identity_sync::{
+            IdentitySyncPassSummary, IdentityTokenSyncOutcome,
+        };
+        let identity = id(1);
+        let stamps = SyncStamps::from([(identity, 10)]);
+        let summary = IdentitySyncPassSummary {
+            identity_results: BTreeMap::from([(identity, IdentityTokenSyncOutcome::default())]),
+            sync_unix_seconds: 10,
+        };
+        assert_eq!(
+            refreshed_in_pass(&stamps, &stamps, &summary),
+            BTreeSet::from([identity])
+        );
+        assert_eq!(
+            refreshed_in_pass(
+                &SyncStamps::new(),
+                &stamps,
+                &IdentitySyncPassSummary::default()
+            ),
+            BTreeSet::from([identity])
+        );
     }
 
     #[test]

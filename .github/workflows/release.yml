@@ -101,6 +101,7 @@ jobs:
           persist-credentials: false
 
       - name: Apply version override
+        if: inputs.version_override != ''
         uses: ./.github/actions/apply-version-override
         with:
           version: ${{ inputs.version_override }}
@@ -292,6 +293,7 @@ jobs:
           ref: ${{ steps.resolve_ref.outputs.ref }}
 
       - name: Apply version override
+        if: inputs.version_override != ''
         uses: ./.github/actions/apply-version-override
         with:
           version: ${{ inputs.version_override }}
@@ -651,6 +653,7 @@ jobs:
           ref: ${{ steps.resolve_ref.outputs.ref }}
 
       - name: Apply version override
+        if: inputs.version_override != ''
         uses: ./.github/actions/apply-version-override
         with:
           version: ${{ inputs.version_override }}

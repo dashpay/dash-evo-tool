@@ -135,7 +135,7 @@ jobs:
   prepare:
     needs: [resolve_builds, build_new, build_baseline]
     if: >-
-      !cancelled() && github.event_name != 'pull_request' &&
+      !cancelled() && inputs.tag != '' && github.event_name != 'pull_request' &&
       (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/v1.0-dev') &&
       !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     runs-on: ubuntu-26.04
@@ -144,7 +144,7 @@ jobs:
       contents: write # Draft-asset visibility only; no app or agent runs here.
       actions: read
       attestations: read
-    steps:
+    steps: &prepare_steps
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
@@ -180,10 +180,24 @@ jobs:
           path: ${{ env.QA_ROOT }}
           retention-days: 7
 
-  review:
-    needs: [prepare_pr, prepare]
+  prepare_source:
+    needs: [resolve_builds, build_new, build_baseline]
     if: >-
-      !cancelled() && (needs.prepare_pr.result == 'success' || needs.prepare.result == 'success')
+      !cancelled() && inputs.tag == '' && github.event_name != 'pull_request' &&
+      (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/v1.0-dev') &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    steps: *prepare_steps
+
+  review:
+    needs: [prepare_pr, prepare, prepare_source]
+    if: >-
+      !cancelled() && (needs.prepare_pr.result == 'success' || needs.prepare.result == 'success' || needs.prepare_source.result == 'success')
     runs-on: ubuntu-26.04
     timeout-minutes: 220
     permissions:
@@ -262,7 +276,7 @@ jobs:
         run: python3 /opt/release-qa/run.py finish
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         id: upload
-        if: always() && (needs.prepare_pr.result != 'skipped' || needs.prepare.result != 'skipped')
+        if: always() && (needs.prepare_pr.result != 'skipped' || needs.prepare.result != 'skipped' || needs.prepare_source.result != 'skipped')
         continue-on-error: true
         with:
           name: release-qa-report
@@ -272,8 +286,8 @@ jobs:
           retention-days: 90
 
   report:
-    needs: [prepare_pr, prepare, review]
-    if: always() && (needs.prepare_pr.result != 'skipped' || needs.prepare.result != 'skipped')
+    needs: [prepare_pr, prepare, prepare_source, review]
+    if: always() && (needs.prepare_pr.result != 'skipped' || needs.prepare.result != 'skipped' || needs.prepare_source.result != 'skipped')
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:

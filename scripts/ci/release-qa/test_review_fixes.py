@@ -205,6 +205,7 @@ class ReviewFixTests(unittest.TestCase):
                 "build_baseline",
                 "prepare_pr",
                 "prepare",
+                "prepare_source",
                 "review",
                 "report",
             },

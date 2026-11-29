@@ -3766,7 +3766,9 @@ pub enum TaskError {
 
     /// Insufficient shielded balance to cover the requested amount.
     #[error(
-        "Insufficient shielded balance: you have {available} credits but need {required}. Please shield more credits."
+        "Insufficient shielded balance: you have {available_dash} but need {required_dash}. Please shield more credits.",
+        available_dash = format_credits_as_dash(*.available),
+        required_dash = format_credits_as_dash(*.required)
     )]
     ShieldedInsufficientBalance {
         available: u64,
@@ -3775,7 +3777,10 @@ pub enum TaskError {
         source: Box<platform_wallet::error::PlatformWalletError>,
     },
 
-    #[error("The withdrawal amount is too small. Enter at least {minimum} credits.", minimum = .source.minimum)]
+    #[error(
+        "The withdrawal amount is too small. Enter at least {minimum_dash}.",
+        minimum_dash = format_credits_as_dash(.source.minimum)
+    )]
     ShieldedWithdrawalBelowMinimum {
         #[source]
         source: crate::model::validation::ShieldedWithdrawalAmountError,
@@ -7784,6 +7789,37 @@ mod tests {
         for msg in [&keys, &pending] {
             assert!(msg.contains("then try again"), "no action in: {msg}");
         }
+    }
+
+    #[test]
+    fn shielded_insufficient_balance_display_shows_dash() {
+        let err = TaskError::ShieldedInsufficientBalance {
+            available: 100_000_000_000,
+            required: 250_000_000_000,
+            source: Box::new(
+                platform_wallet::error::PlatformWalletError::ShieldedInsufficientBalance {
+                    available: 100_000_000_000,
+                    required: 250_000_000_000,
+                },
+            ),
+        };
+        assert_eq!(
+            err.to_string(),
+            "Insufficient shielded balance: you have 1 DASH but need 2.5 DASH. Please shield more credits."
+        );
+    }
+
+    #[test]
+    fn shielded_withdrawal_below_minimum_display_shows_dash() {
+        let err = TaskError::ShieldedWithdrawalBelowMinimum {
+            source: crate::model::validation::ShieldedWithdrawalAmountError {
+                minimum: 180_841_600,
+            },
+        };
+        assert_eq!(
+            err.to_string(),
+            "The withdrawal amount is too small. Enter at least 0.001808416 DASH."
+        );
     }
 
     #[test]

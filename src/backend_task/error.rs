@@ -356,6 +356,11 @@ pub(crate) const USERNAME_AVAILABILITY_CHECK_FAILED: &str =
 /// App-level error envelope for backend tasks.
 #[derive(Debug, Error)]
 pub enum TaskError {
+    #[error("This identity belongs to a masternode or evonode. Load it in Masternodes → Nodes with its payout or owner key.")]
+    NodeRequiresMasternodeImport {
+        identity_id: dash_sdk::platform::Identifier,
+        node_type: crate::model::qualified_identity::IdentityType,
+    },
     /// A verified network is older than DET's supported range.
     #[error("This network is running an older version that this app no longer supports. Wait for the network to upgrade, or choose another network in Settings.")]
     PlatformNetworkTooOld { verified_version: u32 },

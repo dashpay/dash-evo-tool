@@ -2737,6 +2737,16 @@ impl WalletBackend {
         Some(membership_from_summaries(summaries))
     }
 
+    /// Whether this network's SPV backend confirms that chain sync reached the tip.
+    pub async fn chain_is_synced(&self) -> bool {
+        self.inner
+            .pwm
+            .spv()
+            .sync_progress()
+            .await
+            .is_some_and(|progress| progress.is_synced())
+    }
+
     /// Whether chain sync has not yet reached the tip.
     pub async fn is_syncing(&self) -> bool {
         match self.inner.pwm.spv().sync_progress().await {

@@ -83,6 +83,19 @@ struct StoredLoad {
     warning: Option<IdentitySaveWarning>,
 }
 
+fn classify_node_import(synced: bool, listed: Option<bool>) -> Option<IdentityType> {
+    if !synced {
+        return None;
+    }
+    listed.map(|evonode| {
+        if evonode {
+            IdentityType::Evonode
+        } else {
+            IdentityType::Masternode
+        }
+    })
+}
+
 impl AppContext {
     pub(super) async fn load_identity(
         &self,
@@ -142,6 +155,21 @@ impl AppContext {
         // The claim is made under this load's own token, so it reports into the
         // record its dispatcher is waiting on — never one another load owns.
         let load_guard = self.begin_identity_load(identity_id, load_token)?;
+        if identity_type == IdentityType::User
+            && let Ok(backend) = self.wallet_backend()
+            && let Some(node_type) = classify_node_import(
+                backend.chain_is_synced().await,
+                backend
+                    .masternode_list_membership()
+                    .await
+                    .and_then(|list| list.get(&identity_id).copied()),
+            )
+        {
+            return Err(TaskError::NodeRequiresMasternodeImport {
+                identity_id,
+                node_type,
+            });
+        }
 
         // Validate before the network fetch and again at the protected storage boundary.
         if let Some(password) = &encryption_password {
@@ -3548,5 +3576,30 @@ mod tests {
             TaskError::WalletStorageNotReady.to_string()
         );
         assert!(banners.is_empty(), "{banners:?}");
+    }
+}
+
+#[cfg(test)]
+mod node_import_classification_tests {
+    use super::*;
+
+    #[test]
+    fn confirmed_nodes_block_generic_import() {
+        assert_eq!(
+            classify_node_import(true, Some(false)),
+            Some(IdentityType::Masternode)
+        );
+        assert_eq!(
+            classify_node_import(true, Some(true)),
+            Some(IdentityType::Evonode)
+        );
+    }
+
+    #[test]
+    fn uncertain_nodes_allow_generic_import() {
+        assert_eq!(classify_node_import(true, None), None);
+        assert_eq!(classify_node_import(false, None), None);
+        assert_eq!(classify_node_import(false, Some(true)), None);
+        assert_eq!(classify_node_import(false, Some(false)), None);
     }
 }

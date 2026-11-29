@@ -798,9 +798,11 @@ As an everyday user, I can fund a new identity or a top-up by receiving a Dash d
 As a user, I want my wallet's identities to be found and loaded automatically once the app finishes connecting, so that I do not have to open the "Load Identity → By Wallet" screen and search manually.
 
 - After the network is ready, every unlocked wallet is searched automatically once per session.
+- A wallet import waits for its own network to finish connecting and keeps the chosen identity search depth, even if another network becomes ready first.
 - The search uses a rolling five-index lookahead, going deeper each time an identity is found, so identities at non-contiguous indices are discovered.
 - Already-loaded identities are refreshed with new keys and DPNS names.
 - Locked, password-protected wallets are skipped without prompting; they are searched after the user unlocks them.
+- While a wallet with no listed identity is locked, the Identities hub says so in a short hint and offers to unlock it; the hint disappears once no such wallet is locked.
 
 ### IDN-016: Identities and their keys preserved across an app upgrade [Implemented]
 **Persona:** Alex, Priya
@@ -853,6 +855,53 @@ As a user, I want to remove an identity from this device from the identity's own
 - Loading the identity again ends the exclusion, so later automatic passes keep its public record up to date. Loading does not restore private keys deleted by the unload: using the identity for signed actions again requires the user's own backup, either an unlocked wallet that can derive a matching key or a key the user imports. Loading does not bring back DPNS votes reviewed before the unload either, including votes that were still being checked when the identity was unloaded: they end as cancelled and are sent only if the user reviews them again.
 
 ---
+
+### IDN-022: Add a key with a spending limit or an expiry [Implemented]
+**Persona:** Priya, Jordan
+
+As a user handing a key to an app or a helper, I want to budget the credits that key can charge to my identity and set when it stops working, so that a leaked or forgotten key can do limited damage.
+
+- The budget covers credits charged to the identity, not the value of tokens the key can act on. The final processing fee can exceed the remaining budget.
+- The Add Key screen offers "Spending Limit" and "Expires After (days)" for authentication keys below the master level.
+- Authentication keys below MASTER can be limited to one contract or document type, together with a spending limit and expiry.
+- Spending limits and expiry are available before the network version is verified, like other features supported by the app's minimum Platform version.
+- A zero limit, zero days, or an expiry too far in the future is refused before anything is sent.
+- The Key Info screen shows the limit with how much is left of it, and the expiry date; an expired or used-up key is marked.
+- If the remaining budget cannot be read, the budget row asks the user to refresh; the passive read does not raise a global error banner.
+
+### IDN-023: Raise a key's spending limit or extend its expiry [Implemented]
+**Persona:** Priya, Jordan
+
+As a user whose limited key is running out, I want to add to its spending limit or extend its expiry so that I can keep using it without adding a new key.
+
+- The Key Info screen of a limited key offers "Raise Limits" with an amount to add and a number of days to extend by.
+- An expiry is extended from its current date, or from today when the key has already expired.
+- An expired key cannot be topped up on its own; the screen also asks to extend its expiry.
+- Before anything is sent, a confirmation shows the resulting total spending limit and expiry and the key that signs the change; exactly that is sent.
+- If the preflight read detects changed limits or an unusable reviewed signer, nothing is sent and the screen asks for a new review. The app never substitutes another amount or signer; a reviewed signer that remains eligible is kept.
+- Another device can change the key after preflight. The network then decides whether to accept the reviewed raise and can charge a fee even if it refuses it.
+- The change is signed by the identity's master key, or a critical key that has no limits and is not limited to a contract; without either on this device, the screen says which key to import.
+- After the change, the screen shows the key as the network stores it and its new remaining limit.
+
+### IDN-024: Signing avoids keys that cannot sign [Implemented]
+**Persona:** Alex, Priya
+
+As a user, I want the app to sign with a key that can actually sign the action, so that my actions are not refused because of an expired, used-up or out-of-scope key.
+
+- On supported Platform networks (protocol 14 and newer), automatic key choice skips disabled and expired keys, keys limited to other contracts or document types, and keys bound to a contract group.
+- Only keys this device holds the private key of are chosen; among those, one without limits is preferred over a limited one.
+- Creating or updating a contract (including registering a token contract) accepts a key with a spending limit or future expiry on verified protocol 14. On protocol 15, or before the network version is verified, both automatic and manual selection require a key without either restriction. Open forms follow newly verified network rules; the backend confirms them again before signing and sending.
+- Signing eligibility never hides imported identities, keys, contracts, documents, token prices or configuration. Disabled voting keys remain importable for history and key management but cannot cast votes.
+- For other actions where the user picks the key, limited and expired keys stay selectable, the key list marks them, and the key chooser shows a warning explaining the limit. Keys bound to another contract or document type are not offered.
+
+### IDN-025: Check wallet identity search readiness before unlocking [Implemented]
+**Persona:** Alex, Priya
+
+As a user, I want to know whether my wallet's identities can be searched before entering its password, so that I do not unlock it only to be told to wait.
+
+- In Load Existing Identity → From my wallet, a disconnected or still-syncing network shows guidance to connect and wait before offering wallet unlock or search.
+- When the network becomes ready, the guidance disappears and the locked wallet can be unlocked without reopening the form.
+- Both the default search and the advanced specific-index search still check readiness when submitted.
 
 ## DPNS (DPN)
 
@@ -1113,7 +1162,8 @@ As a user, I want to view past payments sent and received through DashPay so tha
 
 As an everyday user, I want to generate a DashPay QR code so that someone nearby can scan it to add me as a contact or send a payment.
 
-- QR code encodes DashPay profile or payment info.
+- The QR code is a DashPay contact code in the standard DashPay format (DIP-15), so other DashPay wallets can scan it. It shows the identity's username and works for one hour.
+- Scanning another wallet's contact QR code sends that contact a request it can accept automatically. An expired or unreadable code is refused before anything is sent.
 
 ### DPY-009: Edit contact info [Implemented]
 **Persona:** Alex, Priya
@@ -1358,6 +1408,7 @@ As a user, I want token transactions to use the wallet that holds my identity, a
 - Token transactions (transfer, mint, burn, freeze, unfreeze, destroy frozen funds, pause, resume, claim, set price, purchase, settings update) of an identity that a wallet in this app holds are sent through that wallet.
 - An identity that no wallet in this app holds (masternode, evonode and key-only identities) sends them signed with its own keys; it needs no wallet.
 - When the identity's wallet is known but not loaded yet, My Tokens marks the identity "View only" with its transaction buttons disabled, and token action screens show the reason (unlock the wallet or wait for it to load) instead of the form.
+- Token action and direct purchase confirmations identify the signing key and its wallet when applicable, even with Advanced Options off; after a signer change closes a confirmation, the next prompt identifies the replacement.
 
 ## Contracts and Documents (DOC)
 
@@ -1434,6 +1485,26 @@ As a developer, I want to set a price on a document and allow others to purchase
 - Another identity can purchase at the set price.
 
 ---
+
+### DOC-010: Agree to a contract's fee for a document action [Implemented]
+**Persona:** Alex, Priya
+
+As a user acting on a document whose contract charges a fee, I want to see that fee and agree to it before anything is sent, so that I am never charged more than I accepted.
+
+- The estimated-fee panel shows the contract fee next to the network fee, split between the contract owner and its moderators. The owner portion is waived when the selected payer owns the contract; the agreement still carries the full declaration. Sponsorship makes the final charge conditional on the actual payer.
+- Sending asks for confirmation naming the fee and, for a fee that follows network fees, the most that can be charged ("up to N DASH") and the tolerated increase.
+- If network fees rise past that tolerance, the network refuses the action. Before another confirmation, the app requires a successful proved fee read. An unchanged multiplier is reported as unchanged; a failed read remains retryable without resubmitting the action.
+- A local agreement mismatch is refused before signing. A network mismatch is reported after submission: the contract fee is not collected, but rejection processed in a block can still incur gas. The user is asked to verify the selected contract and fee; a mismatch does not prove that the immutable fee declaration changed.
+
+---
+
+### DOC-011: Skip an optional token cost [Implemented]
+**Persona:** Alex, Priya
+
+As a user, when a document action's token cost is optional, I want to choose not to pay it, so that I can pay the network fee in credits instead.
+
+- A "Pay the token cost" option appears only when the token cost is optional.
+- Without it, the action carries no token payment and its network fee is paid from the identity's credits.
 
 ## Developer and Power Tools (DEV)
 
@@ -1810,6 +1881,8 @@ As a user with more than one wallet, I want every wallet picker to show each wal
 As a user whose app fails to start, I want a window that explains what happened so that I can fix it myself or ask for help with the right information.
 
 - When startup fails after the app window can open, the app shows a window instead of closing silently; the app itself does not open behind it.
+- An unexpected internal error while the app is being set up shows the same window with the general message. This includes building and first refreshing the opening screens after saved data is ready; the incomplete app is discarded and its background work is shut down within a time limit. If the shutdown takes longer, the window opens anyway and some background work may still be running.
+- When the app window itself cannot be opened, a system dialog says so with advice that fits the cause (updating the graphics drivers, or reconnecting to the desktop), names the log file when there is one, and links the issue page with a warning that it is public.
 - The window says in plain language what happened and what to try. A known cause (for example, a data folder other accounts can change) gets its own message; any other cause gets a general one.
 - It suggests reporting the problem on the project's issue page if the user cannot solve it, shows that address so it can be copied, and can open it in the browser.
 - It shows the technical details, selectable and with a Copy details button, and where the log file is.
@@ -1904,7 +1977,7 @@ As a masternode operator, I want to load my masternode by its ProTxHash and DIP3
 
 As a masternode operator, I want a card list of my loaded masternodes showing type, voter readiness, key status, and voting status, so that I can assess each node in seconds.
 
-- Each card shows a shortened ProTxHash (or alias as heading), a Masternode/Evonode type badge, voter-identity readiness ("Voting ready" / "No voting key"), a compact Voting/Owner/Payout key-status indicator, a username-voting status line, and an identity status dot with a text label.
+- Each card shows a shortened ProTxHash (or alias as heading), a Masternode/Evonode type badge, voting-key presence ("Voting key loaded" / "No voting key"), a compact Voting/Owner/Payout key-status indicator, a username-voting status line, and an identity status dot with a text label.
 - An empty state explains what a masternode identity is for and offers a primary "Load a masternode" action when none are loaded.
 - The Masternodes tab and its nav entry are visible only at the Detailed view interface mode or above; dropping below Detailed view while the tab is active falls back to the Identities screen.
 
@@ -1914,6 +1987,7 @@ As a masternode operator, I want a card list of my loaded masternodes showing ty
 As a masternode operator, I want to open a node, see its votes, and jump to voting with just that node when needed, so that I can fulfil and check my node's governance role.
 
 - Clicking a card opens a detail view with the keys summary, node actions, the node's type and voting weight, its masternode-list status, and a "This node's votes" table (name, choice, changes left, deadline).
+- Everything above the vote rows — the back row, the node header, its actions, the Keys and Danger zone sections, and the votes heading with `Vote with this node` — stays in place; only the vote rows scroll. The sections above take the height they need, up to about 60% of the page when the vote rows need the rest; beyond that they scroll on their own.
 - `Vote with this node` opens Masternodes ▸ Votes with the node set limited to that node, shown on the node-set chip. No draft is carried.
 - Voting uses the shared durable voting-operation path.
 - When no loaded node has a voting key, Votes explains what is missing and offers `Add a voting key` (or `Load a masternode` when no node is loaded).
@@ -1923,7 +1997,7 @@ As a masternode operator, I want to open a node, see its votes, and jump to voti
 
 As a masternode operator, I want to remove a masternode from DET, so that I can stop tracking a node I no longer operate.
 
-- The detail view's "Remove masternode" action shows a confirmation dialog before proceeding.
+- The detail view's "Remove masternode" action sits in a "Danger zone" section, collapsed on every visit to the node, which when opened turns red and states that the action affects this device only and the masternode stays on the network. The action shows a confirmation dialog before proceeding.
 - The confirmation explains that removal deletes local private keys and that loading the node again requires its ProTxHash and a private-key backup.
 - Confirming forgets the masternode and its associated voter identity, and the card disappears from the list.
 - Removal completes off the UI thread. Its outcome and any cleanup warnings remain visible after navigation, identify the affected network, and update the retained node view without affecting another network's nodes.
@@ -1943,7 +2017,7 @@ As a masternode operator, I want to set an optional password when I load my node
 
 - Leaving the load form's "Encryption password" field blank loads the node's keys unprotected (Tier-1), same as before; a password can be added later from the Key Info screen or the node's detail view.
 - Entering a password seals the entered voting/owner/payout keys encrypted-at-rest (Tier-2) at load time.
-- The detail view's Keys section shows the current protection tier ("Unprotected" / "Password-protected") and offers "Add password protection…" only while unprotected.
+- The detail view's Keys section is collapsed by default to a one-line summary: the key-role letters, the current protection tier ("Not password protected" / "Password protected"), and a warning when the voting key is missing. Opened, it offers "Add password protection…" only while unprotected.
 
 ### MN-007: Withdraw a node's credits [Implemented]
 **Persona:** Priya
@@ -1959,7 +2033,7 @@ As a masternode operator, I want to withdraw a node's Platform credits from its 
 
 As a masternode operator, I want to open the key screen for a node, so that I can view a private key/WIF, sign a message, or add/remove a key.
 
-- The detail view's "Manage keys ›" opens the existing Key Info screen scoped to the node.
+- The detail view's Keys section, once opened, lists a "Manage keys" button per key, each opening the existing Key Info screen scoped to the node.
 - The add-key purpose selector excludes OWNER and VOTING (Core-registered roles that cannot be added via Platform); TRANSFER/AUTHENTICATION/ENCRYPTION/DECRYPTION remain available.
 
 ### MN-009: Claim an evonode's token rewards [Implemented]

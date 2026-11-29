@@ -4,7 +4,8 @@ use crate::backend_task::{BackendTask, BackendTaskSuccessResult, FeeResult};
 use crate::context::AppContext;
 use crate::model::amount::Amount;
 use crate::model::fee_estimation::{format_credits_as_dash, max_spendable_credits};
-use crate::model::qualified_identity::QualifiedIdentity;
+use crate::model::identity_key_usability::{KeyRequirements, SigningScope};
+use crate::model::qualified_identity::{QualifiedIdentity, SigningKeyStatus};
 use crate::model::user_role::UserRole;
 use crate::model::wallet::Wallet;
 use crate::ui::components::amount_input::AmountInput;
@@ -24,7 +25,7 @@ use dash_sdk::dpp::address_funds::PlatformAddress;
 use dash_sdk::dpp::fee::Credits;
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
 use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeyGettersV0;
-use dash_sdk::dpp::identity::{KeyType, Purpose, SecurityLevel};
+use dash_sdk::dpp::identity::{Purpose, SecurityLevel};
 use dash_sdk::dpp::platform_value::string_encoding::Encoding;
 use dash_sdk::platform::{Identifier, IdentityPublicKey};
 use eframe::egui::{self, Frame, Margin, Ui};
@@ -32,10 +33,10 @@ use egui::{Color32, RichText};
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
-use super::get_selected_wallet;
 use super::keys::add_key_screen::AddKeyScreen;
+use super::{follow_signing_key_wallet, get_selected_wallet};
 use crate::ui::components::wallet_unlock_popup::{
-    WalletUnlockPopup, WalletUnlockResult, try_open_wallet_no_password, wallet_needs_unlock,
+    WalletUnlockPopup, WalletUnlockResult, show_wallet_lock_gate,
 };
 use crate::ui::helpers::{TransactionType, add_key_chooser};
 use crate::ui::theme::{ComponentStyles, DashColors, ResponseExt};
@@ -92,15 +93,13 @@ impl TransferScreen {
             .unwrap_or_default();
 
         let max_amount = identity.identity.balance();
-        let identity_clone = identity.identity.clone();
-        let selected_key = identity_clone.get_first_public_key_matching(
-            Purpose::TRANSFER,
-            SecurityLevel::full_range().into(),
-            KeyType::all_key_types().into(),
-            false,
-        );
-        let selected_wallet =
-            get_selected_wallet(&identity, None, selected_key).unwrap_or_else(|e| {
+        let identity_clone = identity.clone();
+        let selected_key = identity_clone.transfer_signing_key();
+        let selected_wallet = selected_key
+            .map_or(Ok(None), |key| {
+                get_selected_wallet(&identity, None, Some(key))
+            })
+            .unwrap_or_else(|e| {
                 MessageBanner::set_global(app_context.egui_ctx(), &e, MessageType::Error)
                     .disable_auto_dismiss();
                 None
@@ -133,13 +132,21 @@ impl TransferScreen {
     }
 
     fn render_key_selection(&mut self, ui: &mut Ui) -> AppAction {
-        add_key_chooser(
+        let action = add_key_chooser(
             ui,
             &self.app_context,
             &self.identity,
             &mut self.selected_key,
             TransactionType::Transfer,
-        )
+            SigningScope::NonBatch,
+        );
+        follow_signing_key_wallet(
+            &self.identity,
+            self.selected_key.as_ref(),
+            &mut self.selected_wallet,
+            &mut self.wallet_open_attempted,
+        );
+        action
     }
 
     fn render_amount_input(&mut self, ui: &mut Ui) {
@@ -572,6 +579,21 @@ impl ScreenLike for TransferScreen {
             self.max_amount = self.identity.identity.balance();
         }
         self.known_identities = identities;
+        let key_changed = super::reselect_unusable_key(
+            &self.identity,
+            &mut self.selected_key,
+            self.identity.transfer_signing_key(),
+        );
+        let wallet_changed = super::sync_signing_wallet(
+            Some(&self.identity),
+            self.selected_key.as_ref(),
+            &mut self.selected_wallet,
+            &mut self.wallet_open_attempted,
+        );
+        if key_changed || wallet_changed {
+            self.confirmation_popup = false;
+            self.confirmation_dialog = None;
+        }
     }
 
     /// Renders the UI components for the withdrawal screen
@@ -603,30 +625,41 @@ impl ScreenLike for TransferScreen {
                 return inner_action;
             }
 
-            let has_keys = if self.app_context.user_role().at_least(UserRole::Developer) {
-                !self.identity.identity.public_keys().is_empty()
+            // Outside developer mode the form opens exactly when the key its
+            // constructor pre-selects can sign, as the backend's own choice.
+            let key_status = if self.app_context.user_role().at_least(UserRole::Developer) {
+                if self.identity.identity.public_keys().is_empty() {
+                    SigningKeyStatus::NoneHeld
+                } else {
+                    SigningKeyStatus::Usable
+                }
             } else {
-                !self.identity.available_transfer_keys().is_empty()
+                self.identity.transfer_key_status()
             };
+            let has_keys = key_status == SigningKeyStatus::Usable;
 
             let key_for_info = key_info_when_available(
                 has_keys,
-                self.identity.identity.get_first_public_key_matching(
+                self.identity.matching_key_now(KeyRequirements::new(
                     Purpose::TRANSFER,
-                    SecurityLevel::full_range().into(),
-                    KeyType::all_key_types().into(),
-                    false,
-                ),
+                    &SecurityLevel::full_range(),
+                    SigningScope::NonBatch,
+                )),
             );
 
             if !has_keys {
-                ui.colored_label(
-                    egui::Color32::DARK_RED,
+                let message = if key_status == SigningKeyStatus::HeldButUnusable {
+                    "No transfer key on this device can sign a transfer from this identity. \
+                     Its transfer keys are disabled, expired, or not available on this device. \
+                     Add a new key, or load the wallet that holds one, then try again."
+                        .to_string()
+                } else {
                     format!(
                         "You do not have any transfer keys loaded for this {identity_type} identity.",
                         identity_type = self.identity.identity_type
-                    ),
-                );
+                    )
+                };
+                ui.colored_label(egui::Color32::DARK_RED, message);
                 ui.add_space(10.0);
 
                 ui.horizontal(|ui| {
@@ -663,30 +696,6 @@ impl ScreenLike for TransferScreen {
                             )));
                     }
                     ui.add_space(5.0);
-                }
-
-                if self.selected_wallet.is_some()
-                    && let Some(wallet) = &self.selected_wallet
-                {
-                    if !self.wallet_open_attempted {
-                        if let Err(e) = try_open_wallet_no_password(&self.app_context, wallet) {
-                            MessageBanner::set_global(ui.ctx(), &e, MessageType::Error)
-                                .disable_auto_dismiss();
-                        }
-                        self.wallet_open_attempted = true;
-                    }
-                    if wallet_needs_unlock(wallet) {
-                        ui.add_space(10.0);
-                        ui.colored_label(
-                            egui::Color32::from_rgb(200, 150, 50),
-                            "Wallet is locked. Please unlock to continue.",
-                        );
-                        ui.add_space(8.0);
-                        if ui.button("Unlock Wallet").clicked() {
-                            self.wallet_unlock_popup.open();
-                        }
-                        return inner_action;
-                    }
                 }
 
                 // Heading with checkbox on the same line
@@ -747,6 +756,15 @@ impl ScreenLike for TransferScreen {
                     ui.heading("4. Select the key to sign the transaction with");
                     ui.add_space(10.0);
                     inner_action |= self.render_key_selection(ui);
+                }
+                if show_wallet_lock_gate(
+                    ui,
+                    &self.app_context,
+                    self.selected_wallet.as_ref(),
+                    &mut self.wallet_open_attempted,
+                    &mut self.wallet_unlock_popup,
+                ) {
+                    return inner_action;
                 }
 
                 ui.add_space(10.0);
@@ -861,7 +879,128 @@ impl ScreenLike for TransferScreen {
 
 #[cfg(test)]
 mod tests {
-    use super::key_info_when_available;
+    use super::*;
+    use crate::context::test_support::{auth_key, identity_holding, test_app_context};
+    use crate::ui::helpers::format_key_label;
+    use egui_kittest::kittest::Queryable;
+
+    /// An unbound, unlimited CRITICAL `TRANSFER` key `id`.
+    fn transfer_key(id: u32) -> IdentityPublicKey {
+        let IdentityPublicKey::V0(mut key) = auth_key(id, SecurityLevel::CRITICAL) else {
+            panic!("auth_key builds a version 0 key");
+        };
+        key.purpose = Purpose::TRANSFER;
+        key.into()
+    }
+
+    /// Regression: picking a transfer key by hand left the signing wallet as
+    /// it was, so the unlock prompt did not follow the chosen key.
+    #[test]
+    fn picking_a_transfer_key_by_hand_follows_its_wallet() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let context = test_app_context(dir.path());
+        let (first, second) = (transfer_key(1), transfer_key(2));
+        let mut identity = identity_holding(&[first.clone(), second.clone()]);
+        let wallet = crate::model::wallet::test_support::open_wallet_on(
+            crate::test_support::keys::labelled_seed("manual_transfer_key_wallet", 0),
+        );
+        let seed_hash = wallet.seed_hash();
+        crate::context::test_support::hold_as_wallet_reference(&mut identity, 2, seed_hash);
+        identity
+            .associated_wallets
+            .insert(seed_hash, Arc::new(RwLock::new(wallet)));
+        let mut screen = TransferScreen::new(identity, &context);
+        assert_eq!(screen.selected_key.as_ref().map(|key| key.id()), Some(1));
+        assert!(screen.selected_wallet.is_none());
+        screen.show_advanced_options = true;
+
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 1600.0))
+            .build_ui_state(
+                |ui, screen: &mut TransferScreen| {
+                    screen.ui(ui);
+                },
+                screen,
+            );
+        harness.run();
+        harness.get_by_value(&format_key_label(&first)).click();
+        harness.run();
+        harness.get_by_label(&format_key_label(&second)).click();
+        harness.run();
+
+        let screen = harness.state();
+        assert_eq!(screen.selected_key.as_ref().map(|key| key.id()), Some(2));
+        let wallet = screen
+            .selected_wallet
+            .as_ref()
+            .expect("the chosen key's wallet");
+        assert_eq!(wallet.read().expect("wallet").seed_hash(), seed_hash);
+    }
+
+    /// Regression: after a transfer key was added, a refresh reloaded the
+    /// identity but kept no key selected, so Transfer stayed disabled.
+    #[test]
+    fn a_refresh_picks_the_transfer_key_that_became_usable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let context = test_app_context(dir.path());
+        let mut screen = TransferScreen::new(
+            identity_holding(&[auth_key(1, SecurityLevel::CRITICAL)]),
+            &context,
+        );
+        assert!(screen.selected_key.is_none());
+        screen.confirmation_dialog = Some(ConfirmationDialog::new("Transfer", "Transfer 1?"));
+        let seed_hash = crate::ui::tokens::tests::store_identity_with_wallet_key(
+            &context,
+            identity_holding(&[auth_key(1, SecurityLevel::CRITICAL), transfer_key(2)]),
+            2,
+        );
+
+        screen.refresh();
+        assert_eq!(screen.selected_key.as_ref().map(|key| key.id()), Some(2));
+        let wallet = screen.selected_wallet.as_ref().expect("the key's wallet");
+        assert_eq!(wallet.read().expect("wallet").seed_hash(), seed_hash);
+        assert!(screen.confirmation_dialog.is_none());
+    }
+
+    /// Regression: the lock notice returned before the key chooser, so with
+    /// the default key's wallet locked the user could not pick a key held in
+    /// another wallet without first unlocking the unrelated one.
+    #[test]
+    fn a_locked_default_wallet_leaves_the_key_choice_open() {
+        use crate::context::test_support::{
+            identity_across_two_wallets_of, lock_with_password, test_app_context,
+        };
+        use crate::ui::ScreenLike;
+        use dash_sdk::dpp::identity::{Purpose, SecurityLevel};
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_app_context(dir.path());
+        let (identity, wallet_a, _wallet_b) =
+            identity_across_two_wallets_of(Purpose::TRANSFER, SecurityLevel::CRITICAL);
+        lock_with_password(&wallet_a);
+        let mut screen = super::TransferScreen::new(identity, &ctx);
+
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 1400.0))
+            .build_ui(|ui| {
+                screen.ui(ui);
+            });
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label_contains("Wallet is locked")
+                .is_some()
+        );
+        harness.get_by_label("Show Advanced Options").click();
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label_contains("Select the key to sign")
+                .is_some()
+        );
+    }
 
     #[test]
     fn key_info_is_offered_only_when_a_key_exists() {

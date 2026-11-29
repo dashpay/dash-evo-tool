@@ -1,11 +1,12 @@
 use super::AppContext;
 use crate::backend_task::error::TaskError;
 use crate::model::qualified_contract::{InsertTokensToo, QualifiedContract};
-use crate::model::token::TokenActionAvailability;
-use crate::model::wallet::WalletSeedHash;
-use crate::ui::tokens::tokens_screen::{
-    IdentityTokenBalance, IdentityTokenIdentifier, TokenInfo, TokenInfoWithDataContract,
+use crate::model::token::{
+    IdentityTokenBalance, IdentityTokenIdentifier, IdentityTokensViewPrefs,
+    TokenActionAvailability, token_display_name,
 };
+use crate::model::wallet::WalletSeedHash;
+use crate::ui::tokens::tokens_screen::{TokenInfo, TokenInfoWithDataContract};
 use crate::wallet_backend::{DetKv, DetScope, KvAdapterError, UpstreamTokenBalances};
 use bincode::config;
 use dash_sdk::dpp::dashcore::Network;
@@ -476,7 +477,7 @@ impl AppContext {
                 },
                 IdentityTokenBalance {
                     token_id,
-                    token_alias: stored.alias.clone(),
+                    token_alias: token_display_name(&stored.alias, &token_id),
                     token_config,
                     identity_id,
                     balance,
@@ -593,6 +594,31 @@ impl AppContext {
             .map_err(token_err)
     }
 
+    /// Refresh a token configuration while retaining its saved alias.
+    pub fn refresh_token_configuration(
+        &self,
+        token_id: &Identifier,
+        fallback_name: &str,
+        token_configuration: TokenConfiguration,
+        contract_id: &Identifier,
+        token_position: u16,
+    ) -> std::result::Result<(), TaskError> {
+        let stored = self
+            .det_kv()?
+            .get::<StoredToken>(DetScope::Global, &token_key(token_id))
+            .map_err(token_err)?;
+        let alias = stored
+            .as_ref()
+            .map_or(fallback_name, |token| token.alias.as_str());
+        self.insert_token(
+            token_id,
+            alias,
+            token_configuration,
+            contract_id,
+            token_position,
+        )
+    }
+
     /// Reflect a proof-derived post-transaction balance for one
     /// `(identity, token)` pair in the upstream-fed snapshot immediately.
     /// Token mutation tasks (mint / transfer / burn / purchase / claim) call
@@ -684,7 +710,7 @@ impl AppContext {
             let cfg = decode_token_config(&stored.config_bytes)?;
             sorted.push((token_id, stored, cfg));
         }
-        sorted.sort_by(|a, b| a.1.alias.cmp(&b.1.alias));
+        sorted.sort_by_cached_key(|(id, stored, _)| token_display_name(&stored.alias, id));
         Ok(sorted)
     }
 
@@ -709,7 +735,7 @@ impl AppContext {
                 token_id,
                 TokenInfoWithDataContract {
                     token_id,
-                    token_name: stored.alias,
+                    token_name: token_display_name(&stored.alias, &token_id),
                     data_contract: qc.contract,
                     token_position: stored.position,
                     token_configuration: token_config,
@@ -732,7 +758,7 @@ impl AppContext {
                 token_id,
                 TokenInfo {
                     token_id,
-                    token_name: stored.alias,
+                    token_name: token_display_name(&stored.alias, &token_id),
                     data_contract_id: Identifier::from(stored.data_contract_id),
                     token_position: stored.position,
                     token_configuration: token_config,
@@ -775,6 +801,44 @@ impl AppContext {
             .into_iter()
             .map(|(t, i)| (Identifier::from(t), Identifier::from(i)))
             .collect())
+    }
+
+    /// How the Identity Hub's Tokens tab lists tokens on this device. A
+    /// missing or unreadable blob yields the defaults; the read failure is
+    /// logged, never shown.
+    pub fn identity_tokens_view_prefs(&self) -> IdentityTokensViewPrefs {
+        match self.try_identity_tokens_view_prefs() {
+            Ok(prefs) => prefs,
+            Err(error) => {
+                tracing::warn!(
+                    error = ?error,
+                    "Could not read the Identity Hub token list preferences; using defaults"
+                );
+                IdentityTokensViewPrefs::default()
+            }
+        }
+    }
+
+    fn try_identity_tokens_view_prefs(
+        &self,
+    ) -> std::result::Result<IdentityTokensViewPrefs, TaskError> {
+        let kv = self.app_kv();
+        Ok(kv
+            .get(DetScope::Global, IdentityTokensViewPrefs::KV_KEY)
+            .map_err(token_err)?
+            .unwrap_or_default())
+    }
+
+    /// Remember how the Identity Hub's Tokens tab lists tokens on this device.
+    pub fn save_identity_tokens_view_prefs(
+        &self,
+        prefs: &IdentityTokensViewPrefs,
+    ) -> std::result::Result<(), TaskError> {
+        let kv = self.app_kv();
+        let mut prefs = prefs.clone();
+        prefs.clamp_filter();
+        kv.put(DetScope::Global, IdentityTokensViewPrefs::KV_KEY, &prefs)
+            .map_err(token_err)
     }
 
     /// Devnet-only sweep: drop the token registry, every balance entry,
@@ -1016,6 +1080,41 @@ mod tests {
 
     fn ident(b: u8) -> Identifier {
         Identifier::from([b; 32])
+    }
+
+    #[test]
+    fn identity_token_view_preferences_follow_the_device() {
+        let dir = tempfile::tempdir().expect("device data dir");
+        let testnet = crate::context::test_support::test_app_context(dir.path());
+        let mainnet = AppContext::new(
+            dir.path().to_path_buf(),
+            Network::Mainnet,
+            testnet.db.clone(),
+            Default::default(),
+            Default::default(),
+            egui::Context::default(),
+            testnet.app_kv(),
+            testnet.secret_store(),
+            Default::default(),
+        )
+        .expect("second network context");
+        testnet.set_det_kv_override_for_test(empty_kv());
+        mainnet.set_det_kv_override_for_test(empty_kv());
+
+        let mut prefs = IdentityTokensViewPrefs {
+            filter: "Coffee".into(),
+            hide_zero_balances: true,
+            sort: crate::model::token::TokenListSort::NameAToZ,
+        };
+        testnet
+            .save_identity_tokens_view_prefs(&prefs)
+            .expect("save");
+        assert_eq!(mainnet.identity_tokens_view_prefs(), prefs);
+        prefs.filter = "Tea".into();
+        mainnet
+            .save_identity_tokens_view_prefs(&prefs)
+            .expect("save");
+        assert_eq!(testnet.identity_tokens_view_prefs(), prefs);
     }
 
     /// The once-per-identity claim hint is per (identity, token) and holds
@@ -1424,7 +1523,7 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
                 let bytes = hex::decode(pinned.trim()).expect("hex fixture");
 
-                for read_at in written_at..=*PINNED_CONTRACT_PROTOCOLS.end() {
+                for read_at in written_at..=PlatformVersion::latest().protocol_version {
                     crate::context::test_support::set_sdk_protocol_version(&ctx, read_at);
                     let decoded = ctx
                         .decode_stored_contract(StoredContract {
@@ -1548,6 +1647,124 @@ mod tests {
     // ----------------------------------------------------------------
     // Token order: prune helper rewrites the list only when it shrinks.
     // ----------------------------------------------------------------
+
+    /// Every screen listing known tokens gets the registry name cleaned of
+    /// invisible and direction characters, like identity names.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn known_token_names_are_cleaned_for_display() {
+        use dash_sdk::dpp::data_contract::accessors::v0::DataContractV0Getters;
+        use dash_sdk::dpp::data_contract::associated_token::token_configuration::v0::TokenConfigurationV0;
+        use dash_sdk::dpp::version::PlatformVersion;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = crate::context::test_support::wired_test_app_context(dir.path()).await;
+        let contract = user_contract_at(PlatformVersion::latest(), None);
+        ctx.insert_contract_if_not_exists(&contract, None, InsertTokensToo::NoTokensShouldBeAdded)
+            .expect("contract");
+        let token_id = ident(9);
+        ctx.insert_token(
+            &token_id,
+            "\u{202E}Dash\u{200B}Coffee",
+            TokenConfiguration::V0(TokenConfigurationV0::default_most_restrictive()),
+            &contract.id(),
+            0,
+        )
+        .expect("token");
+        let names: Vec<String> = ctx
+            .get_all_known_tokens_with_data_contract()
+            .expect("known tokens")
+            .into_values()
+            .map(|token| token.token_name)
+            .collect();
+        assert_eq!(names, ["DashCoffee"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn saved_token_filter_is_capped_at_unicode_character_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::wired_test_app_context(dir.path()).await;
+        let prefs = IdentityTokensViewPrefs {
+            filter: "é".repeat(65),
+            ..Default::default()
+        };
+        ctx.save_identity_tokens_view_prefs(&prefs).unwrap();
+        assert_eq!(ctx.identity_tokens_view_prefs().filter, "é".repeat(64));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn token_list_order_uses_visible_names() {
+        use dash_sdk::dpp::data_contract::associated_token::token_configuration::v0::TokenConfigurationV0;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::wired_test_app_context(dir.path()).await;
+        for (id, name) in [(ident(8), "Banana"), (ident(9), "\u{200b}Apple")] {
+            ctx.insert_token(
+                &id,
+                name,
+                TokenConfiguration::V0(TokenConfigurationV0::default_most_restrictive()),
+                &ident(1),
+                0,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            ctx.get_all_known_tokens()
+                .unwrap()
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![ident(9), ident(8)]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lightweight_token_listing_uses_clean_names_and_id_fallback() {
+        use dash_sdk::dpp::data_contract::associated_token::token_configuration::v0::TokenConfigurationV0;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::wired_test_app_context(dir.path()).await;
+        let contract = user_contract_at(PlatformVersion::latest(), None);
+        ctx.insert_contract_if_not_exists(&contract, None, InsertTokensToo::NoTokensShouldBeAdded)
+            .unwrap();
+        for (id, name) in [(ident(8), "\u{200b}Apple"), (ident(9), "")] {
+            ctx.insert_token(
+                &id,
+                name,
+                TokenConfiguration::V0(TokenConfigurationV0::default_most_restrictive()),
+                &contract.id(),
+                0,
+            )
+            .unwrap();
+        }
+        let light = ctx.get_all_known_tokens().unwrap();
+        let full = ctx.get_all_known_tokens_with_data_contract().unwrap();
+        for id in [ident(8), ident(9)] {
+            assert_eq!(light[&id].token_name, full[&id].token_name);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn configuration_refresh_preserves_raw_saved_alias() {
+        use dash_sdk::dpp::data_contract::associated_token::token_configuration::v0::TokenConfigurationV0;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::wired_test_app_context(dir.path()).await;
+        let id = ident(9);
+        let config = TokenConfiguration::V0(TokenConfigurationV0::default_most_restrictive());
+        ctx.insert_token(&id, "\u{200b}Apple", config.clone(), &ident(1), 0)
+            .unwrap();
+        let TokenConfiguration::V0(mut updated) = config else {
+            panic!("version 0");
+        };
+        updated.max_supply = Some(1000);
+        let updated = TokenConfiguration::V0(updated);
+        ctx.refresh_token_configuration(&id, "Apple", updated.clone(), &ident(1), 0)
+            .unwrap();
+        let saved = ctx
+            .det_kv()
+            .unwrap()
+            .get::<StoredToken>(DetScope::Global, &token_key(&id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.alias, "\u{200b}Apple");
+        assert_eq!(decode_token_config(&saved.config_bytes).unwrap(), updated);
+    }
 
     #[test]
     fn prune_token_order_drops_only_filtered_pairs() {
@@ -1795,5 +2012,158 @@ mod tests {
             vec![format!("put {key}"), format!("delete {key}")],
             "a mutation that reads the dismissal set before writing it back would race a concurrent one"
         );
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interop_contract_created_with_a_limited_v14_key_can_be_read_and_shown() {
+        use crate::backend_task::BackendTaskSuccessResult;
+        use crate::backend_task::contract::ContractTask;
+        use crate::context::test_support::{
+            auth_key, bound_to, identity_holding, mock_sdk_at_for, prove_protocol_version,
+            wired_test_app_context,
+        };
+        use crate::ui::{
+            ScreenLike, contracts_documents::contracts_documents_screen::DocumentQueryScreen,
+        };
+        use crate::utils::egui_mpsc::SenderAsync;
+        use dash_sdk::dpp::bls::native_bls::NativeBlsModule;
+        use dash_sdk::dpp::data_contract::accessors::v0::DataContractV0Setters;
+        use dash_sdk::dpp::identity::accessors::{IdentityGettersV0, IdentitySettersV0};
+        use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeySettersV0;
+        use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
+        use dash_sdk::dpp::identity::{KeyType, PartialIdentity, SecurityLevel};
+        use dash_sdk::dpp::platform_value::string_encoding::Encoding;
+        use dash_sdk::dpp::serialization::{PlatformDeserializableUntrusted, PlatformSerializable};
+        use dash_sdk::dpp::state_transition::{
+            StateTransition,
+            data_contract_create_transition::{
+                DataContractCreateTransition, accessors::DataContractCreateTransitionAccessorsV0,
+                methods::DataContractCreateTransitionMethodsV0,
+            },
+        };
+        use dash_sdk::query_types::DataContracts;
+        use egui_kittest::kittest::Queryable;
+        use std::{collections::BTreeMap, sync::Arc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = wired_test_app_context(dir.path()).await;
+        let pv14 = PlatformVersion::get(14).unwrap();
+
+        // Use the same generated secret that identity_holding files for key 1.
+        let public_key = |id: u32, level| {
+            let secret = crate::test_support::keys::labelled_secret(
+                "context::test_support::identity_holding",
+                u64::from(id),
+            );
+            let mut key = auth_key(id, level);
+            let public_data = KeyType::ECDSA_SECP256K1
+                .public_key_data_from_private_key_data(&secret, ctx.network())
+                .expect("generated key");
+            key.set_data(public_data.into());
+            key
+        };
+        let signer_key =
+            public_key(1, SecurityLevel::CRITICAL).with_limits(Some(1_000_000_000), None);
+        let mut disabled =
+            public_key(4, SecurityLevel::HIGH).with_limits(Some(1_000_000_000), None);
+        disabled.set_disabled_at(2);
+        let mut owner = identity_holding(&[
+            signer_key.clone(),
+            public_key(2, SecurityLevel::HIGH).with_limits(None, Some(1)),
+            bound_to(
+                public_key(3, SecurityLevel::HIGH),
+                ContractBounds::SingleContract {
+                    id: ctx.dashpay_contract().id(),
+                },
+            ),
+            disabled,
+        ]);
+        let owner_id = owner.identity.id();
+        let mut keys = owner.identity.public_keys().clone();
+        keys.insert(0, public_key(0, SecurityLevel::MASTER)); // Public only.
+        owner.identity.set_public_keys(keys);
+        let nonce = 1;
+        let id = DataContract::generate_data_contract_id_v0(owner_id, nonce);
+        let mut contract = user_contract_at(pv14, None);
+        contract.set_id(id);
+        contract.set_owner_id(owner_id);
+        let partial = PartialIdentity {
+            id: owner_id,
+            loaded_public_keys: BTreeMap::from([(1, signer_key.clone())]),
+            balance: None,
+            revision: None,
+            not_found_public_keys: Default::default(),
+        };
+        let tx = DataContractCreateTransition::new_from_data_contract(
+            contract.clone(),
+            nonce,
+            &partial,
+            1,
+            &owner,
+            pv14,
+            None,
+        )
+        .await
+        .expect("limited signer creates a v14 transition");
+        let wire = tx
+            .serialize_to_bytes()
+            .expect("serialize signed transition");
+        let tx =
+            StateTransition::deserialize_from_bytes_untrusted(&wire).expect("parse transition");
+        assert_eq!(tx.signature_public_key_id(), Some(1));
+        tx.verify_identity_signed_signature(&signer_key, &NativeBlsModule, pv14)
+            .expect("real PV14 signature by the limited key");
+        let StateTransition::DataContractCreate(create) = &tx else {
+            panic!("contract creation transition expected");
+        };
+        assert_eq!(create.data_contract().id(), id);
+        assert_eq!(create.data_contract().owner_id(), owner_id);
+
+        ctx.insert_local_qualified_identity(&owner, &None)
+            .expect("store owner");
+        ctx.set_selected_identity(Some(owner_id));
+        let mut sdk = mock_sdk_at_for(&ctx, 14);
+        sdk.mock()
+            .expect_fetch_many::<Identifier, DataContract, _, DataContracts>(
+                vec![id],
+                Some(DataContracts::from_iter([(id, Some(contract))])),
+            )
+            .await
+            .expect("mock contract read");
+        let sdk = Arc::new(sdk);
+        ctx.sdk.store(sdk.clone());
+        prove_protocol_version(&ctx, 14);
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let sender = SenderAsync::new(tx, ctx.egui_ctx().clone());
+        let result = ctx
+            .run_contract_task(ContractTask::FetchContracts(vec![id]), &sdk, sender)
+            .await
+            .expect("contract loads through the SDK query");
+        let BackendTaskSuccessResult::FetchedContracts(contracts) = result else {
+            panic!("unexpected read result");
+        };
+        assert_eq!(contracts[0].as_ref().unwrap().owner_id(), owner_id);
+        let stored = ctx.get_contract_by_id(&id).unwrap().expect("DB read");
+        assert_eq!(stored.contract.owner_id(), owner_id);
+        assert!(stored.contract.document_types().contains_key("note"));
+
+        let label = id.to_string(Encoding::Base58);
+        let mut harness = crate::test_support::harness_builder_with_app_fonts()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .build_ui_state(
+                |ui, screen: &mut DocumentQueryScreen| {
+                    let _ = screen.ui(ui);
+                },
+                DocumentQueryScreen::new(&ctx),
+            );
+        harness.run_steps(4);
+        assert!(harness.query_by_label(&label).is_some());
+        harness.state_mut().refresh();
+        harness.run_steps(4);
+        harness.get_by_label(&label).click();
+        harness.run_steps(4);
+        harness.get_by_label("Contract JSON").click();
+        harness.run_steps(4);
+        assert!(harness.query_by_label_contains("\"note\"").is_some());
+        ctx.wallet_backend().unwrap().shutdown().await;
     }
 }

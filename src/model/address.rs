@@ -162,7 +162,9 @@ impl AddressKind {
         }
 
         // 1. Shielded (dash1z... / tdash1z...)
-        if trimmed.starts_with("dash1z") || trimmed.starts_with("tdash1z") {
+        if starts_with_ignore_ascii_case(trimmed, "dash1z")
+            || starts_with_ignore_ascii_case(trimmed, "tdash1z")
+        {
             return Some(AddressKind::Shielded);
         }
 

@@ -3549,11 +3549,13 @@ impl WalletBackend {
             .filter(|(_, token_ids)| !token_ids.is_empty())
             .map(|(identity_id, _)| *identity_id)
             .collect();
-        for (identity_id, token_ids) in watch_sets {
-            self.register_identity_tokens(identity_id, token_ids).await;
-        }
-        let (before, synced) = store
+        let before = store.load();
+        let (_, synced) = store
             .load_with(async {
+                for (identity_id, token_ids) in watch_sets {
+                    store.restore_tracking(identity_id, &token_ids, &before);
+                    self.register_identity_tokens(identity_id, token_ids).await;
+                }
                 // The baseline is read right before this refresh's own call,
                 // so a pass upstream ran first does not count as this one.
                 let ((pre_pass, started), summary) = run_token_balance_sync_if_idle(

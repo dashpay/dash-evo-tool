@@ -282,6 +282,27 @@ impl TokenBalanceStore {
         self.write_local(identity_id, token_id, None);
     }
 
+    /// Retire an old deletion when tracking resumes, without clearing a newer removal.
+    pub(super) fn restore_tracking(
+        &self,
+        identity_id: Identifier,
+        token_ids: &[Identifier],
+        before: &TokenBalanceSnapshot,
+    ) {
+        self.snapshot.rcu(|current| {
+            let mut next = (**current).clone();
+            for token_id in token_ids {
+                let pair = (identity_id, *token_id);
+                if current.get(&identity_id, token_id).is_none()
+                    && !current.locally_written_since(before, pair)
+                {
+                    next.local_writes.remove(&pair);
+                }
+            }
+            next
+        });
+    }
+
     fn write_local(&self, identity_id: Identifier, token_id: Identifier, amount: Option<u64>) {
         self.snapshot.rcu(|current| {
             let mut next = (**current).clone();
@@ -374,6 +395,53 @@ mod tests {
         let refreshed = backend.token_balances().get(&identity_id, &token_id);
         backend.shutdown().await;
         assert_eq!(refreshed, Some(20));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retracking_a_zero_balance_publishes_checked_zero() {
+        use crate::context::test_support::test_app_context_for_network;
+        use crate::utils::egui_mpsc::SenderAsync;
+        use dash_sdk::dpp::dashcore::Network;
+        use dash_sdk::platform::tokens::identity_token_balances::{
+            IdentityTokenBalances, IdentityTokenBalancesQuery,
+        };
+
+        let directory = tempfile::tempdir().expect("app data directory");
+        let network = Network::Regtest;
+        let ctx = test_app_context_for_network(directory.path(), network);
+        let (identity_id, token_id) = (id(1), id(2));
+        let mut sdk = dash_sdk::SdkBuilder::new_mock()
+            .with_network(network)
+            .build()
+            .expect("mock Platform SDK");
+        sdk.mock()
+            .expect_fetch_many::<Identifier, u64, _, IdentityTokenBalances>(
+                IdentityTokenBalancesQuery {
+                    identity_id,
+                    token_ids: vec![token_id],
+                },
+                Some([(token_id, Some(0))].into_iter().collect()),
+            )
+            .await
+            .expect("token balance mock response");
+        ctx.sdk.store(Arc::new(sdk));
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        ctx.ensure_wallet_backend(SenderAsync::new(tx, ctx.egui_ctx().clone()))
+            .await
+            .expect("wallet backend");
+        let backend = ctx.wallet_backend().expect("wired wallet backend");
+        backend.mark_masternodes_ready_for_test();
+
+        backend.apply_known_token_balance(identity_id, token_id, 0);
+        backend.unwatch_identity_token(identity_id, token_id).await;
+        assert_eq!(backend.token_balances().get(&identity_id, &token_id), None);
+        backend
+            .sync_token_balances_now(vec![(identity_id, vec![token_id])])
+            .await
+            .expect("refresh");
+        let refreshed = backend.token_balances().get(&identity_id, &token_id);
+        backend.shutdown().await;
+        assert_eq!(refreshed, Some(0));
     }
 
     /// A transaction's proof-derived balance stays until an upstream pass
@@ -630,6 +698,23 @@ mod tests {
             &BTreeSet::from([identity]),
         );
         assert_eq!(store.load().get(&identity, &token), Some(20));
+    }
+
+    #[test]
+    fn removal_during_retracking_wins_over_a_successful_read() {
+        let (identity, token) = (id(1), id(2));
+        let store = store_with([(identity, BTreeMap::from([(token, 0)]))]);
+        store.remove(identity, token);
+        let before = store.load();
+        store.remove(identity, token);
+        store.restore_tracking(identity, &[token], &before);
+        store.replace(
+            snapshot(identity, &[(token, 5)]),
+            &snapshot(identity, &[(token, 0)]),
+            &before,
+            &BTreeSet::from([identity]),
+        );
+        assert_eq!(store.load().get(&identity, &token), None);
     }
 
     /// TB1: a synced identity's balance is readable through the view.

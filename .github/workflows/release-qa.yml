@@ -1,5 +1,6 @@
 name: Release GUI QA
 # TODO: validate hosted label and dispatch runs, typed-input assertion, turn usage, OAuth, sync and refund.
+# TODO: validate source-build attestations and nested permissions on hosted Actions.
 
 on:
   pull_request:
@@ -72,8 +73,9 @@ jobs:
   build_new:
     needs: resolve_builds
     if: github.event_name == 'workflow_dispatch' && inputs.tag == ''
+    # The callee declares a guarded publisher; executable build jobs reduce this to read.
     permissions:
-      contents: read
+      contents: write
       id-token: write
       attestations: write
     uses: ./.github/workflows/release.yml
@@ -84,8 +86,9 @@ jobs:
   build_baseline:
     needs: resolve_builds
     if: needs.resolve_builds.outputs.baseline_sha != ''
+    # The callee declares a guarded publisher; executable build jobs reduce this to read.
     permissions:
-      contents: read
+      contents: write
       id-token: write
       attestations: write
     uses: ./.github/workflows/release.yml

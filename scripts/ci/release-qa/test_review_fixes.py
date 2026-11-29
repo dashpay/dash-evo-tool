@@ -211,7 +211,7 @@ class ReviewFixTests(unittest.TestCase):
         )
         self.assertIn("needs.prepare_pr.result != 'skipped'", jobs["report"]["if"])
         for name, job in jobs.items():
-            if name != "prepare":
+            if name not in {"prepare", "build_new", "build_baseline"}:
                 self.assertNotEqual(job.get("permissions", {}).get("contents"), "write")
             for step in job.get("steps", []):
                 self.assertNotRegex(

@@ -17,6 +17,8 @@ from test_process_and_export import SOURCE
 RUNNER_KEYS = {
     "PATH",
     "GITHUB_REPOSITORY",
+    "GITHUB_SHA",
+    "GITHUB_REF",
     "GITHUB_RUN_ID",
     "GITHUB_OUTPUT",
     "GITHUB_STEP_SUMMARY",

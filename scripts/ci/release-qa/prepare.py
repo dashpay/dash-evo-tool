@@ -1,11 +1,13 @@
 """Resolve release provenance and immutable GUI-review context before Claude runs."""
 
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 
@@ -59,6 +61,34 @@ def select_new_release(releases, explicit):
     return max(candidates, key=lambda r: r["published_at"])
 
 
+def verify_source_build(binary, source_sha, repo):
+    # Authenticate the manifest before trusting its checkout-to-archive binding.
+    manifest = binary.with_name("qa-source.json")
+    run(
+        "gh",
+        "attestation",
+        "verify",
+        str(manifest),
+        "-R",
+        repo,
+        "--signer-workflow",
+        repo + "/.github/workflows/release.yml",
+        "--signer-digest",
+        os.environ["GITHUB_SHA"],
+        "--source-digest",
+        os.environ["GITHUB_SHA"],
+        "--source-ref",
+        os.environ["GITHUB_REF"],
+    )
+    expected = {
+        "source_sha": source_sha,
+        "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        "run_id": os.environ["GITHUB_RUN_ID"],
+    }
+    if json.loads(manifest.read_text()) != expected:
+        raise ValueError("QA source manifest mismatch")
+
+
 def main():
     root = Path(os.environ["QA_ROOT"])
     root.mkdir(parents=True, exist_ok=False)
@@ -110,35 +140,30 @@ def main():
             "-D",
             str(staging),
         )
-    run(
-        "gh",
-        "attestation",
-        "verify",
-        str(binary),
-        "-R",
-        repo,
-        "--signer-workflow",
-        repo + "/.github/workflows/release.yml",
-        "--source-digest",
-        new_sha,
-    )
-    shutil.copyfile(binary, root / binary.name)
-    if old_sha and os.environ.get("BASELINE_SHA"):
-        old_binary = staging / "baseline" / binary.name
+    if new_ref:
+        verify_source_build(binary, new_sha, repo)
+    else:
         run(
             "gh",
             "attestation",
             "verify",
-            str(old_binary),
+            str(binary),
             "-R",
             repo,
             "--signer-workflow",
             repo + "/.github/workflows/release.yml",
             "--source-digest",
-            old_sha,
+            new_sha,
         )
-        (root / "baseline").mkdir()
-        shutil.copyfile(old_binary, root / "baseline" / binary.name)
+    shutil.copyfile(binary, root / binary.name)
+    if os.environ.get("BASELINE_SHA"):
+        # OLD is verified in staging; the runtime bundle contains only NEW.
+        verify_source_build(staging / "baseline" / binary.name, old_sha, repo)
+    new_version = (
+        tomllib.loads(run("git", "show", f"{new_sha}:Cargo.toml"))["package"]["version"]
+        if new_ref
+        else new.removeprefix("v")
+    )
     context = root / "context"
     context.mkdir(exist_ok=True)
     commits = run(
@@ -165,7 +190,8 @@ def main():
     (context / "inputs.json").write_text(
         json.dumps(
             {
-                "new_tag": new,
+                "new_tag": "" if new_ref else new,
+                "new_version": new_version,
                 "new_sha": new_sha,
                 "baseline": baseline,
                 "baseline_sha": old_sha,

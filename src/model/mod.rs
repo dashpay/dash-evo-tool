@@ -46,3 +46,5 @@ pub mod user_role;
 pub mod validation;
 pub mod wallet;
 pub mod wallet_association;
+
+pub(crate) mod pending_shield;

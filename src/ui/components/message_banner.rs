@@ -556,12 +556,30 @@ impl MessageBanner {
         update_banners(ctx, Vec::clear);
     }
 
+    /// Whether another banner fits without evicting an existing message.
+    pub(crate) fn has_capacity(ctx: &egui::Context) -> bool {
+        get_banners(ctx).len() < MAX_BANNERS
+    }
+
     /// Returns whether any global banner messages exist.
     // Exercised by the `kittest` integration tests (a separate crate the lib
     // build does not see), so it is dead in a plain lib build.
     #[allow(dead_code)]
     pub fn has_global(ctx: &egui::Context) -> bool {
         !get_banners(ctx).is_empty()
+    }
+
+    /// Drain one matching action while retaining actions owned by other reconcilers.
+    pub(crate) fn take_action_matching(
+        ctx: &egui::Context,
+        predicate: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        update_actions(ctx, |queue| {
+            queue
+                .iter()
+                .position(|id| predicate(id))
+                .map(|index| queue.remove(index))
+        })
     }
 
     /// Drain and return the next pending action id queued by an

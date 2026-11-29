@@ -3571,19 +3571,15 @@ impl WalletBackend {
                 }
                 // The baseline is read right before this refresh's own call,
                 // so a pass upstream ran first does not count as this one.
-                let ((pre_pass, started), summary) = run_token_balance_sync_if_idle(
+                let (pre_pass, summary) = run_token_balance_sync_if_idle(
                     || identity_sync.is_syncing(),
-                    || async {
-                        let baseline = TokenBalanceStore::read_upstream(identity_sync).await;
-                        token_balance::after_latest_stamp_second(&baseline.1).await;
-                        baseline
-                    },
+                    || TokenBalanceStore::read_upstream(identity_sync),
                     || identity_sync.sync_now(),
                     &self.inner.token_sync_admission,
                     UPSTREAM_PASS_WAIT_LIMIT,
                 )
                 .await?;
-                let (incoming, finished) = read_token_snapshot_if_admitted(
+                let incoming = read_token_snapshot_if_admitted(
                     &self.inner.token_sync_admission,
                     admitted,
                     TokenBalanceStore::read_upstream(identity_sync),
@@ -3592,7 +3588,7 @@ impl WalletBackend {
                 Ok((
                     pre_pass,
                     incoming,
-                    token_balance::refreshed_in_pass(&started, &finished, &summary),
+                    token_balance::refreshed_in_pass(&summary),
                 ))
             })
             .await;
@@ -5018,7 +5014,7 @@ mod tests {
         assert!(!pass_ran.get());
     }
 
-    /// A stop while the baseline is read (or its stamp second waited out)
+    /// A stop while the baseline is read
     /// ends the refresh before upstream's pass runs.
     #[tokio::test]
     async fn a_stop_during_the_baseline_read_runs_no_pass() {

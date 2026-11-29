@@ -44,26 +44,8 @@ use platform_wallet_storage::SqlitePersister;
 /// least one sync pass; an unsynced identity is simply absent.
 type IdentityBalances = BTreeMap<Identifier, u64>;
 
-/// When upstream last completed a pass per identity, in Unix seconds.
-pub(super) type SyncStamps = BTreeMap<Identifier, u64>;
-
-/// Compare timestamps for snapshot tests.
-#[cfg(test)]
-pub(super) fn refreshed_between(
-    started: &SyncStamps,
-    finished: &SyncStamps,
-) -> BTreeSet<Identifier> {
-    finished
-        .iter()
-        .filter(|(identity_id, at)| **at != started.get(*identity_id).copied().unwrap_or(0))
-        .map(|(identity_id, _)| *identity_id)
-        .collect()
-}
-
 /// Only identities fully read by this pass may publish the incoming snapshot.
 pub(super) fn refreshed_in_pass(
-    _started: &SyncStamps,
-    _finished: &SyncStamps,
     summary: &platform_wallet::manager::identity_sync::IdentitySyncPassSummary,
 ) -> BTreeSet<Identifier> {
     if summary.sync_unix_seconds == 0 {
@@ -75,22 +57,6 @@ pub(super) fn refreshed_in_pass(
         .filter(|(_, outcome)| outcome.is_ok())
         .map(|(identity, _)| *identity)
         .collect()
-}
-
-/// Start a pass after the second of the latest stamp in `started`: upstream
-/// stamps in whole seconds, so a pass ending in that second would look unread.
-/// Waits at most a second: a stamp further ahead means the clock stepped
-/// back, and the pass then stamps an earlier, different second anyway.
-pub(super) async fn after_latest_stamp_second(started: &SyncStamps) {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    if let Some(latest) = started.values().max()
-        && *latest >= now.as_secs()
-    {
-        let wait = std::time::Duration::from_secs(latest + 1).saturating_sub(now);
-        tokio::time::sleep(wait.min(std::time::Duration::from_secs(1))).await;
-    }
 }
 
 /// DET-typed, lock-free token-balance snapshot. Maps each *synced* identity
@@ -242,17 +208,12 @@ impl TokenBalanceStore {
         }
     }
 
-    /// Read the upstream cache: its DET-facing balance fields and when each
-    /// identity was last read.
+    /// Read the upstream cache into DET-facing balance fields.
     pub(super) async fn read_upstream(
         sync: &IdentitySyncManager<SqlitePersister>,
-    ) -> (TokenBalanceSnapshot, SyncStamps) {
+    ) -> TokenBalanceSnapshot {
         let state = sync.all_state().await;
-        let stamps = state
-            .values()
-            .map(|state| (state.identity_id, state.last_sync_unix))
-            .collect();
-        let snapshot = Self::snapshot_from(state.into_values().filter_map(|state| {
+        Self::snapshot_from(state.into_values().filter_map(|state| {
             if state.last_sync_unix == 0 {
                 return None;
             }
@@ -262,8 +223,7 @@ impl TokenBalanceStore {
                 .map(|info| (info.token_id, info.balance))
                 .collect();
             Some((state.identity_id, balances))
-        }));
-        (snapshot, stamps)
+        }))
     }
 
     /// Surgically set one `(identity, token)` balance in the published
@@ -547,23 +507,6 @@ mod tests {
         assert_eq!(store.load().get(&identity, &token), Some(7));
     }
 
-    /// The wait for the next stamp second is at most a second, even when
-    /// the clock stepped back behind a stamp.
-    #[tokio::test]
-    async fn the_wait_for_the_next_stamp_second_is_bounded() {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_secs();
-        let ahead = SyncStamps::from([(id(1), now + 3_600)]);
-        tokio::time::timeout(
-            std::time::Duration::from_millis(1_500),
-            after_latest_stamp_second(&ahead),
-        )
-        .await
-        .expect("waits at most a second");
-    }
-
     /// An identity the pass did not read keeps what was published: upstream's
     /// placeholder zero for a newly watched token is never shown.
     #[test]
@@ -603,11 +546,7 @@ mod tests {
             )]),
             sync_unix_seconds: 11,
         };
-        let refreshed = refreshed_in_pass(
-            &SyncStamps::from([(identity, 10)]),
-            &SyncStamps::from([(identity, 11)]),
-            &summary,
-        );
+        let refreshed = refreshed_in_pass(&summary);
         assert!(!summary.identity_results[&identity].is_ok());
         assert!(
             !refreshed.contains(&identity),
@@ -639,41 +578,14 @@ mod tests {
             IdentitySyncPassSummary, IdentityTokenSyncOutcome,
         };
         let identity = id(1);
-        let stamps = SyncStamps::from([(identity, 10)]);
         let summary = IdentitySyncPassSummary {
             identity_results: BTreeMap::from([(identity, IdentityTokenSyncOutcome::default())]),
             sync_unix_seconds: 10,
         };
+        assert_eq!(refreshed_in_pass(&summary), BTreeSet::from([identity]));
         assert_eq!(
-            refreshed_in_pass(&stamps, &stamps, &summary),
-            BTreeSet::from([identity])
-        );
-        assert_eq!(
-            refreshed_in_pass(
-                &SyncStamps::new(),
-                &stamps,
-                &IdentitySyncPassSummary::default()
-            ),
+            refreshed_in_pass(&IdentitySyncPassSummary::default()),
             BTreeSet::new()
-        );
-    }
-
-    #[test]
-    fn refreshed_between_names_the_identities_whose_stamp_moved() {
-        let (same, newer, new, gone) = (id(1), id(2), id(3), id(4));
-        let started = SyncStamps::from([(same, 10), (newer, 10), (gone, 10)]);
-        let finished = SyncStamps::from([(same, 10), (newer, 11), (new, 5)]);
-        assert_eq!(
-            refreshed_between(&started, &finished),
-            BTreeSet::from([newer, new])
-        );
-        let never_read = SyncStamps::from([(new, 0)]);
-        assert!(refreshed_between(&SyncStamps::new(), &never_read).is_empty());
-        // A read after the clock stepped back stamps an earlier second.
-        let stepped_back = SyncStamps::from([(same, 9)]);
-        assert_eq!(
-            refreshed_between(&started, &stepped_back),
-            BTreeSet::from([same])
         );
     }
 

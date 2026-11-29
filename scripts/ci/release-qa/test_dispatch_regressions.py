@@ -173,6 +173,112 @@ class DispatchRegressionTests(unittest.TestCase):
         for name in ("build_new", "build_baseline"):
             self.assertNotIn("secrets", workflow()["jobs"][name])
 
+    def test_qa_attests_only_source_manifest(self):
+        steps = release_workflow()["jobs"]["build-and-release"]["steps"]
+        for qa_ref, subjects in (
+            (OLD_SHA, ["qa-source.json"]),
+            (NEW_SHA, ["qa-source.json"]),
+            ("", ["dash-evo-tool-${{ matrix.platform }}.zip"]),
+        ):
+            with self.subTest(qa_ref=qa_ref):
+                self.assertEqual(
+                    [
+                        step["with"]["subject-path"]
+                        for step in steps
+                        if step.get("uses", "").startswith(
+                            "actions/attest-build-provenance@"
+                        )
+                        and evaluate(
+                            step.get("if", "True"), **{"inputs.qa_ref": qa_ref}
+                        )
+                    ],
+                    subjects,
+                )
+
+    def test_prepare_fetches_absent_baseline_commit_and_history(self):
+        origin, checkout = self.base / "origin", self.base / "checkout"
+
+        def git(directory, *args):
+            return subprocess.check_output(
+                ["git", "-C", str(directory), *args], text=True, timeout=30
+            ).strip()
+
+        origin.mkdir()
+        git(origin, "init", "-b", "main")
+        git(origin, "config", "user.name", "QA test")
+        git(origin, "config", "user.email", "qa@example.invalid")
+        (origin / "Cargo.toml").write_text('[package]\nversion = "1.0.0-dev"\n')
+        git(origin, "add", "Cargo.toml")
+        git(origin, "commit", "-m", "common ancestor")
+        common = git(origin, "rev-parse", "HEAD")
+        git(origin, "commit", "--allow-empty", "-m", "new change")
+        new_sha = git(origin, "rev-parse", "HEAD")
+        git(origin, "checkout", "-b", "baseline", common)
+        git(origin, "commit", "--allow-empty", "-m", "baseline parent")
+        old_parent = git(origin, "rev-parse", "HEAD")
+        (origin / "baseline.txt").write_text("baseline only\n")
+        git(origin, "add", "baseline.txt")
+        git(origin, "commit", "-m", "baseline change")
+        old_sha = git(origin, "rev-parse", "HEAD")
+        git(origin, "update-ref", "refs/pull/123/head", old_sha)
+        git(origin, "checkout", "main")
+        git(origin, "branch", "-D", "baseline")
+        git(
+            self.base,
+            "clone",
+            "--no-local",
+            "--single-branch",
+            "--branch",
+            "main",
+            str(origin),
+            str(checkout),
+        )
+        for sha in (old_sha, old_parent):
+            with self.assertRaises(subprocess.CalledProcessError):
+                git(checkout, "cat-file", "-e", sha)
+
+        self.manifest(self.baseline(), old_sha)
+        self.manifest(self.staging, new_sha)
+        self.environment.update(
+            NEW_TAG="",
+            NEW_REF=new_sha,
+            GITHUB_SHA=new_sha,
+            BASELINE="refs/pull/123/head",
+            BASELINE_SHA=old_sha,
+        )
+
+        def execute(*args):
+            if args[0] == "git":
+                return git(checkout, *args[1:])
+            if args[:3] == ("gh", "api", "repos/owner/repo/releases"):
+                return "[]"
+            if args[:3] == ("gh", "attestation", "verify"):
+                return ""
+            if args[0] == "gh" and args[-1].endswith("/pulls"):
+                return "[]"
+            self.fail(f"Unexpected command: {args}")
+
+        with (
+            patch.dict(os.environ, self.environment),
+            patch.object(prepare, "run", side_effect=execute) as commands,
+        ):
+            prepare.main()
+        commands.assert_any_call("git", "fetch", "origin", "--", old_sha)
+        self.assertEqual(git(checkout, "rev-parse", old_sha + "^"), old_parent)
+        context = self.root / "context"
+        self.assertEqual((context / "commits.txt").read_text(), new_sha + " new change")
+        self.assertIn("-baseline only", (context / "changes.diff").read_text())
+        self.assertEqual(
+            json.loads((context / "inputs.json").read_text())["baseline_sha"], old_sha
+        )
+        job = workflow()["jobs"]["prepare"]
+        step = next(s for s in job["steps"] if s.get("run", "").endswith("/prepare.py"))
+        self.assertEqual(
+            step["env"]["BASELINE_SHA"],
+            "${{ needs.resolve_builds.outputs.baseline_sha }}",
+        )
+        self.assertNotIn("${{", step["run"])
+
     def test_empty_tag_preparation_initializes_with_package_version(self):
         self.environment.update(NEW_TAG="", NEW_REF=NEW_SHA)
         inputs = self.prepare()

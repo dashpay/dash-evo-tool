@@ -207,6 +207,7 @@ jobs:
           zip -r dash-evo-tool-${{ matrix.platform }}.zip dash-evo-tool/
 
       - name: Attest
+        if: inputs.qa_ref == ''
         uses: actions/attest-build-provenance@v1
         with:
           subject-path: "dash-evo-tool-${{ matrix.platform }}.zip"

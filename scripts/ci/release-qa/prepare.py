@@ -122,6 +122,9 @@ def main():
     old_sha = os.environ.get("BASELINE_SHA", "")
     if not old_sha:
         baseline, old_sha = select_baseline(candidates, baseline, new_sha)
+    else:
+        # Full history is needed even when the resolved commit exists only in a PR ref.
+        run("git", "fetch", "origin", "--", old_sha)
     staging = Path(os.environ["QA_DOWNLOAD"])
     staging.mkdir(parents=True, exist_ok=True)
     binary = staging / "dash-evo-tool-linux-x86_64.zip"

@@ -270,26 +270,11 @@ python3 scripts/gui/gui.py --session local/evidence/session.json \
   --execute --record local/captures/03.mkv
 ```
 
-`list`, `wait`, screenshots and scenes refuse a screen showing a password
-field or credential label (recovery or seed phrase, mnemonic, private key,
-password, passphrase) when detected by the helper's periodic sampling.
-The helper does not protect every frame or the interval between inspection and
-capture. Keep credential views closed throughout recording and inspection;
-review captures before publication. Scene dry-run reads JSON without touching a GUI. Supported steps are exact-label
+Scene dry-run reads JSON without touching a GUI. Supported steps are exact-label
 `wait`, `wait_absent`, `click`, `screenshot` and bounded `hold`. Capture uses real
 Full HD X11 frames. Missing/ambiguous accessibility state stops the action;
 absence cannot succeed after losing the app. The helper intentionally does not
 automate secret entry. Prepare fields manually with recording stopped as needed.
-
-A recorded scene refuses to click controls that open credential prompts (for
-example `Unlock Wallet`): stop recording, unlock or import, then record the next
-scene. While recording, waits, holds and step boundaries periodically check for visible password
-fields or credential labels without reading their values; the screen is checked
-again after capture stops, and an element that cannot be inspected counts as a
-password field. A detected prompt stops capture and deletes the clip. The clip is written as `NAME.incomplete.mkv`
-and appears at the requested path only after the whole scene passes; an
-interrupted clip may keep the `.incomplete` name; media validation rejects that
-filename marker. Loss of readable accessibility state deletes the unverified clip.
 
 For a future separately authorized recording, use scenes 03–49 and 51–52 from
 the current JSON's screen/control plan. The default scene 50 mapping in
@@ -314,6 +299,32 @@ with an external editor/ffmpeg into a reviewed scene file and set that path.
 The historical edit includes manual zooms, cuts and captions; this toolkit does
 not promise bit-identical recreation of those edits without their original
 composed clips. The fresh capture manifest is an executable path to a new edit.
+
+### Known limitation: sampled credential checks
+
+`list`, `wait`, screenshots and scenes refuse detected password fields or
+credential labels (recovery or seed phrase, mnemonic, private key, password,
+passphrase). The helper samples accessibility state periodically without reading
+field values. During recording, checks run at waits, holds and step boundaries,
+and again after capture stops. An element that cannot be inspected counts as a
+password field. A recorded scene also refuses to click controls that open
+credential prompts (for example `Unlock Wallet`): stop recording, unlock or
+import, then record the next scene.
+
+**Sampling cannot guarantee that a clip contains no credential views.** A
+credential or recovery dialog that appears and disappears between samples can
+be recorded, and the clip can still pass the helper's checks. Checks also do not
+protect the interval between inspection and capture.
+
+**Keep credential views closed throughout recording and inspection. Watch every
+clip in full or frame by frame before adding it to media inputs or publishing
+it. Discard any clip that shows a credential view.**
+
+A detected prompt stops capture and deletes the clip. The clip is written as
+`NAME.incomplete.mkv` and appears at the requested path only after the whole scene
+passes; an interrupted clip may keep the `.incomplete` name; media validation
+rejects that filename marker. Loss of readable accessibility state deletes the
+unverified clip.
 
 ## Assemble, verify and export
 
@@ -355,8 +366,9 @@ coverage, streams, actual durations, chapter markers against the chapter ranges,
 bounded speaker captions, embedded SRT parity and the silent lead. AAC may produce a
 boundary pre-echo up to 32/32768 amplitude; the first 2.98 seconds must be exactly
 zero. These synthetic checks do not validate real GUI behavior or human audio
-quality. Watch and listen to the final video and verify no secrets or misleading
-states appear before publication.
+quality. Complete the [required clip review](#known-limitation-sampled-credential-checks)
+before using real footage. Watch and listen to the final video and verify no
+secrets or misleading states appear before publication.
 
 For local preview, serve only the reviewed `ready/` directory with
 `python3 -m http.server --bind 127.0.0.1 8000 --directory local/delivery/ready`.

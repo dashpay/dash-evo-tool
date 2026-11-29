@@ -854,6 +854,32 @@ As a user, I want to remove an identity from this device from the identity's own
 
 ---
 
+### IDN-022: Add a key with a spending limit or an expiry [Implemented]
+**Persona:** Priya, Jordan
+
+As a user handing a key to an app or a helper, I want to budget the credits that key can charge to my identity and set when it stops working, so that a leaked or forgotten key can do limited damage.
+
+- The budget covers credits charged to the identity, not the value of tokens the key can act on. The final processing fee can exceed the remaining budget.
+- The Add Key screen offers "Spending Limit" and "Expires After (days)" for authentication keys below the master level.
+- Spending limits and expiry are available before the network version is verified, like other features supported by the app's minimum Platform version.
+- A zero limit, zero days, or an expiry too far in the future is refused before anything is sent.
+- The Key Info screen shows the limit with how much is left of it, and the expiry date; an expired or used-up key is marked.
+- If the remaining budget cannot be read, the budget row asks the user to refresh; the passive read does not raise a global error banner.
+
+### IDN-023: Raise a key's spending limit or extend its expiry [Implemented]
+**Persona:** Priya, Jordan
+
+As a user whose limited key is running out, I want to add to its spending limit or extend its expiry so that I can keep using it without adding a new key.
+
+- The Key Info screen of a limited key offers "Raise Limits" with an amount to add and a number of days to extend by.
+- An expiry is extended from its current date, or from today when the key has already expired.
+- An expired key cannot be topped up on its own; the screen also asks to extend its expiry.
+- Before anything is sent, a confirmation shows the resulting total spending limit and expiry and the key that signs the change; exactly that is sent.
+- If the preflight read detects changed limits or an unusable reviewed signer, nothing is sent and the screen asks for a new review. The app never substitutes another amount or signer; a reviewed signer that remains eligible is kept.
+- Another device can change the key after preflight. The network then decides whether to accept the reviewed raise and can charge a fee even if it refuses it.
+- The change is signed by the identity's master key, or a critical key that has no limits and is not limited to a contract; without either on this device, the screen says which key to import.
+- After the change, the screen shows the key as the network stores it and its new remaining limit.
+
 ### IDN-024: Signing avoids keys that cannot sign [Implemented]
 **Persona:** Alex, Priya
 
@@ -863,7 +889,7 @@ As a user, I want the app to sign with a key that can actually sign the action, 
 - Only keys this device holds the private key of are chosen; among those, one without limits is preferred over a limited one.
 - Creating or updating a contract (including registering a token contract) accepts a key with a spending limit or future expiry on verified protocol 14. On protocol 15, or before the network version is verified, both automatic and manual selection require a key without either restriction. Open forms follow newly verified network rules; the backend confirms them again before signing and sending.
 - Signing eligibility never hides imported identities, keys, contracts, documents, token prices or configuration. Disabled voting keys remain importable for history and key management but cannot cast votes.
-- For other actions where the user picks the key, limited and expired keys stay selectable, and the key chooser shows a warning explaining the limit. Keys bound to another contract or document type are not offered.
+- For other actions where the user picks the key, limited and expired keys stay selectable, the key list marks them, and the key chooser shows a warning explaining the limit. Keys bound to another contract or document type are not offered.
 
 ## DPNS (DPN)
 
@@ -1377,6 +1403,7 @@ As a user, I want token transactions to use the wallet that holds my identity, a
 - Token transactions (transfer, mint, burn, freeze, unfreeze, destroy frozen funds, pause, resume, claim, set price, purchase, settings update) of an identity that a wallet in this app holds are sent through that wallet.
 - An identity that no wallet in this app holds (masternode, evonode and key-only identities) sends them signed with its own keys; it needs no wallet.
 - When the identity's wallet is known but not loaded yet, My Tokens marks the identity "View only" with its transaction buttons disabled, and token action screens show the reason (unlock the wallet or wait for it to load) instead of the form.
+- Token action and direct purchase confirmations identify the signing key and its wallet when applicable, even with Advanced Options off; after a signer change closes a confirmation, the next prompt identifies the replacement.
 
 ## Contracts and Documents (DOC)
 
@@ -1943,6 +1970,7 @@ As a masternode operator, I want a card list of my loaded masternodes showing ty
 As a masternode operator, I want to open a node, see its votes, and jump to voting with just that node when needed, so that I can fulfil and check my node's governance role.
 
 - Clicking a card opens a detail view with the keys summary, node actions, the node's type and voting weight, its masternode-list status, and a "This node's votes" table (name, choice, changes left, deadline).
+- Everything above the vote rows — the back row, the node header, its actions, the Keys and Danger zone sections, and the votes heading with `Vote with this node` — stays in place; only the vote rows scroll. The sections above take the height they need, up to about 60% of the page when the vote rows need the rest; beyond that they scroll on their own.
 - `Vote with this node` opens Masternodes ▸ Votes with the node set limited to that node, shown on the node-set chip. No draft is carried.
 - Voting uses the shared durable voting-operation path.
 - When no loaded node has a voting key, Votes explains what is missing and offers `Add a voting key` (or `Load a masternode` when no node is loaded).
@@ -1952,7 +1980,7 @@ As a masternode operator, I want to open a node, see its votes, and jump to voti
 
 As a masternode operator, I want to remove a masternode from DET, so that I can stop tracking a node I no longer operate.
 
-- The detail view's "Remove masternode" action shows a confirmation dialog before proceeding.
+- The detail view's "Remove masternode" action sits in a "Danger zone" section, collapsed on every visit to the node, which when opened turns red and states that the action affects this device only and the masternode stays on the network. The action shows a confirmation dialog before proceeding.
 - The confirmation explains that removal deletes local private keys and that loading the node again requires its ProTxHash and a private-key backup.
 - Confirming forgets the masternode and its associated voter identity, and the card disappears from the list.
 - Removal completes off the UI thread. Its outcome and any cleanup warnings remain visible after navigation, identify the affected network, and update the retained node view without affecting another network's nodes.
@@ -1972,7 +2000,7 @@ As a masternode operator, I want to set an optional password when I load my node
 
 - Leaving the load form's "Encryption password" field blank loads the node's keys unprotected (Tier-1), same as before; a password can be added later from the Key Info screen or the node's detail view.
 - Entering a password seals the entered voting/owner/payout keys encrypted-at-rest (Tier-2) at load time.
-- The detail view's Keys section shows the current protection tier ("Unprotected" / "Password-protected") and offers "Add password protection…" only while unprotected.
+- The detail view's Keys section is collapsed by default to a one-line summary: the key-role letters, the current protection tier ("Not password protected" / "Password protected"), and a warning when the voting key is missing. Opened, it offers "Add password protection…" only while unprotected.
 
 ### MN-007: Withdraw a node's credits [Implemented]
 **Persona:** Priya
@@ -1988,7 +2016,7 @@ As a masternode operator, I want to withdraw a node's Platform credits from its 
 
 As a masternode operator, I want to open the key screen for a node, so that I can view a private key/WIF, sign a message, or add/remove a key.
 
-- The detail view's "Manage keys ›" opens the existing Key Info screen scoped to the node.
+- The detail view's Keys section, once opened, lists a "Manage keys" button per key, each opening the existing Key Info screen scoped to the node.
 - The add-key purpose selector excludes OWNER and VOTING (Core-registered roles that cannot be added via Platform); TRANSFER/AUTHENTICATION/ENCRYPTION/DECRYPTION remain available.
 
 ### MN-009: Claim an evonode's token rewards [Implemented]

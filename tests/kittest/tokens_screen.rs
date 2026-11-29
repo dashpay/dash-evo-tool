@@ -1869,10 +1869,9 @@ fn a_completed_token_operation_stays_done_when_its_refresh_fails() {
 }
 
 /// Importing a token by ID refreshes balances after the import with the
-/// quiet post-operation refresh, so a refresh that misses adds no red
-/// banner beside the imported token.
+/// explicit balance query, so a failed check is visible to the user.
 #[test]
-fn importing_a_token_by_id_refreshes_balances_quietly() {
+fn importing_a_token_by_id_queries_balances_explicitly() {
     use dash_evo_tool::app::AppAction;
     use dash_evo_tool::backend_task::BackendTask;
     use dash_evo_tool::backend_task::tokens::TokenTask;
@@ -1925,7 +1924,7 @@ fn importing_a_token_by_id_refreshes_balances_quietly() {
         assert!(matches!(
             tasks.last(),
             Some(BackendTask::TokenTask(task))
-                if matches!(**task, TokenTask::RefreshBalancesAfterOperation)
+                if matches!(**task, TokenTask::QueryMyTokenBalances)
         ));
     });
 }

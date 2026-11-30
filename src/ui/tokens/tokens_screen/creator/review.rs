@@ -72,12 +72,20 @@ impl TokensScreen {
                         ui.label("The token was created, but a local save did not finish. Restore the local receipt to save it and the token again; this does not create or pay for another token.");
                     }
                     if ui.button("Open contract").clicked() {
-                        self.tokens_subscreen = super::super::TokensSubscreen::SearchTokens;
-                        self.selected_contract_id = Some(record.contract_id);
-                        self.contract_details_loading = true;
-                        self.selected_contract_description = None;
-                        self.selected_token_infos.clear();
-                        action=AppAction::BackendTask(BackendTask::ContractTask(Box::new(crate::backend_task::contract::ContractTask::FetchContractsWithDescriptions(vec![record.contract_id]))));
+                        let mut details = TokensScreen::new(
+                            &self.app_context,
+                            super::super::TokensSubscreen::SearchTokens,
+                        );
+                        details.selected_contract_id = Some(record.contract_id);
+                        details.contract_details_loading = true;
+                        details.pending_backend_task = Some(BackendTask::ContractTask(Box::new(
+                            crate::backend_task::contract::ContractTask::FetchContractsWithDescriptions(
+                                vec![record.contract_id],
+                            ),
+                        )));
+                        action = AppAction::AddScreen(crate::ui::Screen::TokensScreen(Box::new(
+                            details,
+                        )));
                     }
                     if ui
                         .add_enabled(
@@ -797,6 +805,42 @@ mod tests {
         harness.get_by_label("Create another token").click();
         harness.run_steps(2);
         assert!(harness.state().creator_workspace.recovery.is_none());
+    }
+
+    #[test]
+    fn open_contract_then_return_to_creator_preserves_receipt() {
+        use crate::ui::ScreenLike;
+        use egui_kittest::kittest::Queryable;
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let (screen, record) = confirmed_but_unsaved(&context);
+        let (mut harness, actions) = render_review(screen);
+        harness.get_by_label("Open contract").click();
+        harness.run_steps(2);
+        harness.state_mut().reset_to_root_view();
+        harness.state_mut().refresh_on_arrival();
+        assert!(matches!(
+            harness.state().tokens_subscreen,
+            super::super::super::TokensSubscreen::TokenCreator
+        ));
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Token created").is_some());
+        assert!(
+            harness
+                .query_by_label("Restore local receipt · no payment")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Create another token").is_some());
+        assert_eq!(
+            harness.state().creator_workspace.recovery.as_ref(),
+            Some(&record)
+        );
+        let actions = actions.borrow();
+        assert!(actions.iter().any(|action| matches!(action,
+            AppAction::AddScreen(crate::ui::Screen::TokensScreen(details))
+                if details.selected_contract_id == Some(record.contract_id)
+                    && details.contract_details_loading
+        )));
     }
 
     #[test]

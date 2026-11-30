@@ -83,20 +83,6 @@ struct StoredLoad {
     warning: Option<IdentitySaveWarning>,
 }
 
-#[cfg(test)]
-fn classify_node_import(synced: bool, listed: Option<bool>) -> Option<IdentityType> {
-    if !synced {
-        return None;
-    }
-    listed.map(|evonode| {
-        if evonode {
-            IdentityType::Evonode
-        } else {
-            IdentityType::Masternode
-        }
-    })
-}
-
 impl AppContext {
     /// Reject only node identities confirmed by a current, running SPV list.
     pub(super) async fn ensure_generic_identity_import(
@@ -3592,24 +3578,69 @@ mod tests {
 #[cfg(test)]
 mod node_import_classification_tests {
     use super::*;
+    use crate::model::secret::Secret;
+    use dash_sdk::dpp::platform_value::string_encoding::Encoding;
+    use dash_sdk::platform::Identifier;
 
-    #[test]
-    fn confirmed_nodes_block_generic_import() {
-        assert_eq!(
-            classify_node_import(true, Some(false)),
-            Some(IdentityType::Masternode)
-        );
-        assert_eq!(
-            classify_node_import(true, Some(true)),
-            Some(IdentityType::Evonode)
-        );
-    }
-
-    #[test]
-    fn uncertain_nodes_allow_generic_import() {
-        assert_eq!(classify_node_import(true, None), None);
-        assert_eq!(classify_node_import(false, None), None);
-        assert_eq!(classify_node_import(false, Some(true)), None);
-        assert_eq!(classify_node_import(false, Some(false)), None);
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn node_import_production_classification_and_direct_load() {
+        let staged = crate::context::test_staging::stage_identity_with_vaulted_keys(
+            crate::test_support::keys::secret_bytes(),
+            crate::test_support::keys::secret_bytes(),
+        )
+        .await;
+        let ctx = &staged.ctx;
+        let target = Identifier::from(std::array::from_fn::<_, 32, _>(|i| i as u8));
+        let backend = ctx.wallet_backend().unwrap();
+        let sdk = crate::context::test_support::mock_sdk_for(ctx);
+        for (evonode, expected) in [
+            (false, IdentityType::Masternode),
+            (true, IdentityType::Evonode),
+        ] {
+            backend.set_node_import_type_fixture(true, target, evonode);
+            let result = ctx.ensure_generic_identity_import(target).await;
+            assert!(
+                matches!(result,
+                    Err(TaskError::NodeRequiresMasternodeImport { identity_id, node_type })
+                        if identity_id == target && node_type == expected
+                ),
+                "{result:?}"
+            );
+            for load_mode in [
+                IdentityLoadMode::Overwrite,
+                IdentityLoadMode::RejectIfExists,
+            ] {
+                let input = IdentityInputToLoad {
+                    identity_id_input: target.to_string(Encoding::Base58),
+                    identity_type: IdentityType::User,
+                    alias_input: String::new(),
+                    voting_private_key_input: Secret::default(),
+                    owner_private_key_input: Secret::default(),
+                    payout_address_private_key_input: Secret::default(),
+                    keys_input: vec![],
+                    derive_keys_from_wallets: false,
+                    selected_wallet_seed_hash: None,
+                    encryption_password: None,
+                    load_mode,
+                    load_token: None,
+                };
+                let result = ctx.load_identity(&sdk, input).await;
+                assert!(
+                    matches!(result,
+                        Err(TaskError::NodeRequiresMasternodeImport { identity_id, node_type })
+                            if identity_id == target && node_type == expected
+                    ),
+                    "{result:?}"
+                );
+                assert!(ctx.get_local_qualified_identity(&target).unwrap().is_none());
+            }
+            assert!(
+                ctx.ensure_generic_identity_import(Identifier::from([42; 32]))
+                    .await
+                    .is_ok()
+            );
+            backend.set_node_import_type_fixture(false, target, evonode);
+            assert!(ctx.ensure_generic_identity_import(target).await.is_ok());
+        }
     }
 }

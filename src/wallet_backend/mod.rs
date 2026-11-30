@@ -406,7 +406,7 @@ struct Inner {
     #[cfg(test)]
     registration_attempts: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
-    node_import_fixture: std::sync::Mutex<Option<(bool, dash_sdk::platform::Identifier)>>,
+    node_import_fixture: std::sync::Mutex<Option<(bool, dash_sdk::platform::Identifier, bool)>>,
     #[cfg(test)]
     registration_test_barrier: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
@@ -2911,8 +2911,8 @@ impl WalletBackend {
         &self,
     ) -> Option<std::collections::BTreeMap<dash_sdk::platform::Identifier, bool>> {
         #[cfg(test)]
-        if let Some((_, id)) = *self.inner.node_import_fixture.lock().unwrap() {
-            return Some(std::collections::BTreeMap::from([(id, true)]));
+        if let Some((_, id, evonode)) = *self.inner.node_import_fixture.lock().unwrap() {
+            return Some(std::collections::BTreeMap::from([(id, evonode)]));
         }
         let summaries = self.inner.pwm.spv().masternode_list_summaries().await?;
         Some(membership_from_summaries(summaries))
@@ -2920,7 +2920,17 @@ impl WalletBackend {
 
     #[cfg(test)]
     pub(crate) fn set_node_import_fixture(&self, ready: bool, id: dash_sdk::platform::Identifier) {
-        *self.inner.node_import_fixture.lock().unwrap() = Some((ready, id));
+        *self.inner.node_import_fixture.lock().unwrap() = Some((ready, id, true));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_node_import_type_fixture(
+        &self,
+        ready: bool,
+        id: dash_sdk::platform::Identifier,
+        evonode: bool,
+    ) {
+        *self.inner.node_import_fixture.lock().unwrap() = Some((ready, id, evonode));
     }
 
     /// Classify membership only across an unchanged, fully current SPV session.
@@ -2929,11 +2939,11 @@ impl WalletBackend {
         identity_id: dash_sdk::platform::Identifier,
     ) -> NodeImportMembership {
         #[cfg(test)]
-        if let Some((ready, id)) = *self.inner.node_import_fixture.lock().unwrap() {
+        if let Some((ready, id, evonode)) = *self.inner.node_import_fixture.lock().unwrap() {
             return if !ready {
                 NodeImportMembership::Unknown
             } else if id == identity_id {
-                NodeImportMembership::Confirmed(true)
+                NodeImportMembership::Confirmed(evonode)
             } else {
                 NodeImportMembership::NotListed
             };

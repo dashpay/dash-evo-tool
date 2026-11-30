@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -119,7 +120,11 @@ class Gui:
                     node.queryComponent().getExtents(self.spi.DESKTOP_COORDS)
                 )
             except (NotImplementedError, RuntimeError):
-                secret_field = secret_field or role == "password text"
+                secret_field = (
+                    secret_field
+                    or role == "password text"
+                    or any(word in (name or "").lower() for word in SENSITIVE_WORDS)
+                )
                 continue
             visible = bounds[2] > 0 and bounds[3] > 0
             if role in ("text", "password text", "entry"):
@@ -292,6 +297,7 @@ class Gui:
             sensitive = True
             raise
         finally:
+            pending_error = sys.exc_info()[0] is not None
             killed = False
             try:
                 if recorder and recorder.poll() is None:
@@ -303,19 +309,20 @@ class Gui:
                         recorder.wait()
                         killed = True
             finally:
-                if (sensitive or killed) and partial:
-                    # A flagged or killed clip may show a prompt; it is never kept.
-                    partial.unlink(missing_ok=True)
+                if partial:
+                    try:
+                        time.sleep(STOP_SETTLE_SECONDS)
+                        self.guard()
+                    except Exception:
+                        partial.unlink(missing_ok=True)
+                        if not pending_error:
+                            raise
+                    finally:
+                        if sensitive or killed:
+                            partial.unlink(missing_ok=True)
         if recorder and recorder.returncode not in (0, 255):
             raise RuntimeError("Recording failed")
         if partial:
-            # Prompts persist: re-check after capture stops, before publishing.
-            time.sleep(STOP_SETTLE_SECONDS)
-            try:
-                self.guard()
-            except SensitiveScreen:
-                partial.unlink(missing_ok=True)
-                raise
             os.link(partial, output)
             partial.unlink()
 

@@ -266,7 +266,7 @@ fn wallet_search_result(
         });
     }
 
-    if summary.stored == 0 {
+    if summary.found == 0 {
         return Err(TaskError::NoWalletIdentitiesFound {
             max_index: seed_identity_index,
         });

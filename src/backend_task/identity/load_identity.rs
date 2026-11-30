@@ -83,6 +83,7 @@ struct StoredLoad {
     warning: Option<IdentitySaveWarning>,
 }
 
+#[cfg(test)]
 fn classify_node_import(synced: bool, listed: Option<bool>) -> Option<IdentityType> {
     if !synced {
         return None;
@@ -103,17 +104,16 @@ impl AppContext {
         identity_id: dash_sdk::platform::Identifier,
     ) -> Result<(), TaskError> {
         if let Ok(backend) = self.wallet_backend()
-            && let Some(node_type) = classify_node_import(
-                backend.masternode_list_is_ready().await,
-                backend
-                    .masternode_list_membership()
-                    .await
-                    .and_then(|list| list.get(&identity_id).copied()),
-            )
+            && let crate::wallet_backend::NodeImportMembership::Confirmed(evonode) =
+                backend.node_import_membership(identity_id).await
         {
             return Err(TaskError::NodeRequiresMasternodeImport {
                 identity_id,
-                node_type,
+                node_type: if evonode {
+                    IdentityType::Evonode
+                } else {
+                    IdentityType::Masternode
+                },
             });
         }
         Ok(())

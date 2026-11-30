@@ -318,9 +318,8 @@ impl AppContext {
         let kv = backend.kv();
         let key = contract_key(&data_contract.id());
 
-        // Only write the contract entry if none exists yet (INSERT OR IGNORE),
-        // readable or not.
-        if !kv.contains(DetScope::Global, &key).map_err(contract_err)? {
+        // Validate existing bytes before adding tokens that depend on this contract.
+        if self.get_contract_by_id(&data_contract.id())?.is_none() {
             let contract_bytes = data_contract
                 .serialize_to_bytes_with_platform_version(self.platform_version())
                 .map_err(|source| TaskError::ContractEncoding {
@@ -1127,6 +1126,34 @@ mod tests {
     use crate::wallet_backend::kv_test_support::{InMemoryKv, StallingReadKv};
     use platform_wallet_storage::{KvError, KvStore, ObjectId};
     use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn unreadable_contract_rejects_token_import_for_every_mode() {
+        for envelope in [false, true] {
+            for mode in [
+                InsertTokensToo::AllTokensShouldBeAdded,
+                InsertTokensToo::SomeTokensShouldBeAdded(vec![0]),
+                InsertTokensToo::NoTokensShouldBeAdded,
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let ctx = crate::context::test_support::wired_test_app_context(dir.path()).await;
+                let contract = rich_user_contract_at(PlatformVersion::latest());
+                let token_id = contract.token_id(0).unwrap();
+                ctx.put_unreadable_contract_entry_for_test(&contract.id(), envelope);
+                assert!(
+                    ctx.insert_contract_if_not_exists(&contract, None, mode)
+                        .is_err()
+                );
+                assert!(!ctx.has_token_entry(&token_id).unwrap());
+                assert!(ctx.get_contract_by_id(&contract.id()).is_err());
+                assert!(
+                    ctx.get_all_known_tokens_with_data_contract()
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+    }
 
     fn empty_kv() -> DetKv {
         DetKv::from_store(Arc::new(InMemoryKv::default()))

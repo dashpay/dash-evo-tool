@@ -1153,8 +1153,8 @@ mod wallet_search_readiness_tests {
     use crate::context::test_support::test_app_context;
     use crate::model::secret::Secret;
     use crate::model::spv_status::SpvStatus;
+    use crate::test_support::harness_builder_with_app_fonts;
     use crate::utils::egui_mpsc::SenderAsync;
-    use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
 
     async fn locked_wallet_waits_for_readiness(status: SpvStatus, guidance: &str) {
@@ -1179,7 +1179,7 @@ mod wallet_search_readiness_tests {
         ctx.wallet_context()
             .insert_test_wallet(wallet.read_recover().seed_hash(), wallet.clone());
         let screen = AddExistingIdentityScreen::new(&ctx);
-        let mut harness = Harness::builder()
+        let mut harness = harness_builder_with_app_fonts()
             .with_size(egui::vec2(1200.0, 900.0))
             .build_ui_state(
                 |ui, screen: &mut AddExistingIdentityScreen| {
@@ -1295,11 +1295,11 @@ mod load_identity_mode_tests {
 mod wallet_picker_tests {
     use super::*;
     use crate::context::test_support::{bare_user_identity, test_app_context};
+    use crate::test_support::harness_builder_with_app_fonts;
     use crate::ui::components::message_banner::global_banner_texts;
     use crate::wallet_backend::DetKv;
     use crate::wallet_backend::kv_test_support::{FailingKv, InMemoryKv};
     use dash_sdk::dpp::identity::accessors::IdentitySettersV0;
-    use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
 
     const BALANCES_UNREADABLE: &str = "Could not read the balances of your identities, so the wallet totals here do not include them. Reopen this screen to try again.";
@@ -1319,7 +1319,7 @@ mod wallet_picker_tests {
 
     /// Render the screen and return what hovering the wallet picker shows.
     fn picker_breakdown(screen: &mut AddExistingIdentityScreen, closed_text: &str) -> Vec<String> {
-        let mut harness = Harness::builder()
+        let mut harness = harness_builder_with_app_fonts()
             .with_size(egui::vec2(1200.0, 900.0))
             .build_ui(|ui| {
                 screen.ui(ui);

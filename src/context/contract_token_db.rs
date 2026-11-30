@@ -319,17 +319,20 @@ impl AppContext {
         let kv = backend.kv();
         let key = contract_key(&data_contract.id());
 
-        // Repair decoding failures only; storage failures must remain visible.
-        let needs_write = match self.get_contract_by_id(&data_contract.id()) {
-            Ok(existing) => existing.is_none(),
-            Err(TaskError::ContractEncoding { .. })
-            | Err(TaskError::ContractStorage {
-                source:
-                    KvAdapterError::Decode(_)
-                    | KvAdapterError::Truncated
-                    | KvAdapterError::SchemaVersion { .. },
-            }) => true,
-            Err(error) => return Err(error),
+        // Preserve readable envelope metadata; unknown schemas are not repairable.
+        let mut alias = contract_alias.map(str::to_string);
+        let needs_write = match kv.get::<StoredContract>(DetScope::Global, &key) {
+            Ok(Some(stored)) => {
+                alias = stored.alias.clone();
+                match Self::decode_stored_contract_at(stored, self.platform_version()) {
+                    Ok(_) => false,
+                    Err(TaskError::ContractEncoding { .. }) => true,
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(None) => true,
+            Err(KvAdapterError::Decode(_) | KvAdapterError::Truncated) => true,
+            Err(error) => return Err(contract_err(error)),
         };
         if needs_write {
             let contract_bytes = data_contract
@@ -339,7 +342,7 @@ impl AppContext {
                 })?;
             let stored = StoredContract {
                 contract_bytes,
-                alias: contract_alias.map(str::to_string),
+                alias,
             };
             kv.put(DetScope::Global, &key, &stored)
                 .map_err(contract_err)?;
@@ -1179,6 +1182,83 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn future_schema_contract_is_preserved_without_token_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::wired_test_app_context(dir.path()).await;
+        let contract = repair_test_contract(&ctx);
+        let store = ctx.wallet_backend().unwrap().kv().failing_store();
+        let key = contract_key(&contract.id());
+        ctx.wallet_backend()
+            .unwrap()
+            .kv()
+            .put(DetScope::Global, &key, &0u8)
+            .unwrap();
+        let future = store.get(&ObjectId::Global, &key).unwrap().unwrap()[0] + 1;
+        let raw = vec![future, 1, 2, 3];
+        store.put(&ObjectId::Global, &key, &raw).unwrap();
+        let result = ctx.insert_contract_if_not_exists(
+            &contract,
+            None,
+            InsertTokensToo::AllTokensShouldBeAdded,
+        );
+        assert!(matches!(result, Err(TaskError::ContractStorage {
+            source: KvAdapterError::SchemaVersion { found, .. },
+        }) if found == future));
+        assert_eq!(store.get(&ObjectId::Global, &key).unwrap(), Some(raw));
+        assert!(!ctx.has_token_entry(&contract.token_id(0).unwrap()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn contract_bytes_repair_preserves_stored_alias() {
+        check_repair_alias(false, Some("Custom alias")).await;
+    }
+
+    #[tokio::test]
+    async fn envelope_repair_uses_caller_alias() {
+        check_repair_alias(true, Some("Caller alias")).await;
+    }
+
+    async fn check_repair_alias(envelope: bool, expected: Option<&str>) {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::wired_test_app_context(dir.path()).await;
+        let contract = repair_test_contract(&ctx);
+        ctx.put_unreadable_contract_entry_for_test(&contract.id(), envelope);
+        if !envelope {
+            ctx.wallet_backend()
+                .unwrap()
+                .kv()
+                .put(
+                    DetScope::Global,
+                    &contract_key(&contract.id()),
+                    &StoredContract {
+                        contract_bytes: vec![0xff; 4],
+                        alias: Some("Custom alias".into()),
+                    },
+                )
+                .unwrap();
+        }
+        ctx.insert_contract_if_not_exists(
+            &contract,
+            if envelope { Some("Caller alias") } else { None },
+            InsertTokensToo::AllTokensShouldBeAdded,
+        )
+        .unwrap();
+        let stored = ctx.get_contract_by_id(&contract.id()).unwrap().unwrap();
+        assert_eq!(stored.contract, contract);
+        assert_eq!(stored.alias.as_deref(), expected);
+    }
+
+    fn repair_test_contract(ctx: &AppContext) -> DataContract {
+        let version = PlatformVersion::latest();
+        let owner = ident(7);
+        let params = crate::model::token_creator::TokenDraft::example(false)
+            .parse(owner, ctx.network, version, 0)
+            .unwrap();
+        crate::model::token_creator::contract::canonical_contract(owner, 7, params, version)
+            .unwrap()
     }
 
     fn empty_kv() -> DetKv {

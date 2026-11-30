@@ -305,7 +305,8 @@ impl AppContext {
         Ok(self.get_contract_by_id(contract_id)?.map(|qc| qc.contract))
     }
 
-    /// Insert a contract entry if no record exists under its ID, mirroring
+    /// Insert or repair a contract entry using a Platform-confirmed contract.
+    /// Readable existing records retain
     /// the pre-C6 `INSERT OR IGNORE` semantics. Also persists token
     /// metadata for the requested positions in the local `token` table.
     pub fn insert_contract_if_not_exists(
@@ -318,8 +319,19 @@ impl AppContext {
         let kv = backend.kv();
         let key = contract_key(&data_contract.id());
 
-        // Validate existing bytes before adding tokens that depend on this contract.
-        if self.get_contract_by_id(&data_contract.id())?.is_none() {
+        // Repair decoding failures only; storage failures must remain visible.
+        let needs_write = match self.get_contract_by_id(&data_contract.id()) {
+            Ok(existing) => existing.is_none(),
+            Err(TaskError::ContractEncoding { .. })
+            | Err(TaskError::ContractStorage {
+                source:
+                    KvAdapterError::Decode(_)
+                    | KvAdapterError::Truncated
+                    | KvAdapterError::SchemaVersion { .. },
+            }) => true,
+            Err(error) => return Err(error),
+        };
+        if needs_write {
             let contract_bytes = data_contract
                 .serialize_to_bytes_with_platform_version(self.platform_version())
                 .map_err(|source| TaskError::ContractEncoding {
@@ -1128,7 +1140,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[tokio::test]
-    async fn unreadable_contract_rejects_token_import_for_every_mode() {
+    async fn unreadable_contract_is_repaired_for_every_token_import_mode() {
         for envelope in [false, true] {
             for mode in [
                 InsertTokensToo::AllTokensShouldBeAdded,
@@ -1137,19 +1149,33 @@ mod tests {
             ] {
                 let dir = tempfile::tempdir().unwrap();
                 let ctx = crate::context::test_support::wired_test_app_context(dir.path()).await;
-                let contract = rich_user_contract_at(PlatformVersion::latest());
+                let version = PlatformVersion::latest();
+                let owner = ident(7);
+                let params = crate::model::token_creator::TokenDraft::example(false)
+                    .parse(owner, ctx.network, version, 0)
+                    .unwrap();
+                let contract = crate::model::token_creator::contract::canonical_contract(
+                    owner, 7, params, version,
+                )
+                .unwrap();
                 let token_id = contract.token_id(0).unwrap();
                 ctx.put_unreadable_contract_entry_for_test(&contract.id(), envelope);
-                assert!(
-                    ctx.insert_contract_if_not_exists(&contract, None, mode)
-                        .is_err()
+                let adds_tokens = !matches!(mode, InsertTokensToo::NoTokensShouldBeAdded);
+                ctx.insert_contract_if_not_exists(&contract, None, mode)
+                    .unwrap();
+                assert_eq!(ctx.has_token_entry(&token_id).unwrap(), adds_tokens);
+                assert_eq!(
+                    ctx.get_contract_by_id(&contract.id())
+                        .unwrap()
+                        .unwrap()
+                        .contract,
+                    contract
                 );
-                assert!(!ctx.has_token_entry(&token_id).unwrap());
-                assert!(ctx.get_contract_by_id(&contract.id()).is_err());
-                assert!(
+                assert_eq!(
                     ctx.get_all_known_tokens_with_data_contract()
                         .unwrap()
-                        .is_empty()
+                        .contains_key(&token_id),
+                    adds_tokens
                 );
             }
         }

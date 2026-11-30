@@ -1700,6 +1700,41 @@ mod tests {
     }
 
     #[test]
+    fn shielded_address_uppercase_accepted_and_mixed_case_rejected() {
+        use crate::model::address::parse_shielded_recipient;
+        for network in [Network::Mainnet, Network::Testnet] {
+            let keys = platform_wallet::wallet::shielded::OrchardKeySet::from_seed(
+                &crate::test_support::keys::seed(),
+                network,
+                0,
+            )
+            .unwrap();
+            let raw = keys.address_at(0).to_raw_address_bytes();
+            let lower = crate::model::address::encode_shielded_address(&raw, network).unwrap();
+            let upper = lower.to_ascii_uppercase();
+            assert_eq!(
+                parse_shielded_recipient(&upper),
+                parse_shielded_recipient(&lower)
+            );
+            assert_eq!(
+                parse_shielded_recipient(&upper).as_deref(),
+                Some(raw.as_slice())
+            );
+            let mut input = AddressInput::new(network);
+            for address in [&lower, &upper] {
+                input.input_text = address.clone();
+                let (error, value) = input.validate_input();
+                assert!(error.is_none(), "{error:?}");
+                assert_eq!(value, Some(ValidatedAddress::Shielded(address.clone())));
+            }
+            let mixed = format!("{}{}", &upper[..1], &lower[1..]);
+            input.input_text = mixed.clone();
+            assert!(input.validate_input().1.is_none());
+            assert_eq!(parse_shielded_recipient(&mixed), None);
+        }
+    }
+
+    #[test]
     fn shielded_address_wrong_network_rejected() {
         let input = AddressInput::new(Network::Mainnet);
         let (err, val) = input.validate_shielded("tdash1z_test_addr");

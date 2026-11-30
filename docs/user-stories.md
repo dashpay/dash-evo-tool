@@ -798,6 +798,7 @@ As an everyday user, I can fund a new identity or a top-up by receiving a Dash d
 As a user, I want my wallet's identities to be found and loaded automatically once the app finishes connecting, so that I do not have to open the "Load Identity → By Wallet" screen and search manually.
 
 - After the network is ready, every unlocked wallet is searched automatically once per session.
+- A wallet import waits for its own network to finish connecting and keeps the chosen identity search depth, even if another network becomes ready first.
 - The search uses a rolling five-index lookahead, going deeper each time an identity is found, so identities at non-contiguous indices are discovered.
 - Already-loaded identities are refreshed with new keys and DPNS names.
 - Locked, password-protected wallets are skipped without prompting; they are searched after the user unlocks them.
@@ -892,6 +893,15 @@ As a user, I want the app to sign with a key that can actually sign the action, 
 - Creating or updating a contract (including registering a token contract) accepts a key with a spending limit or future expiry on verified protocol 14. On protocol 15, or before the network version is verified, both automatic and manual selection require a key without either restriction. Open forms follow newly verified network rules; the backend confirms them again before signing and sending.
 - Signing eligibility never hides imported identities, keys, contracts, documents, token prices or configuration. Disabled voting keys remain importable for history and key management but cannot cast votes.
 - For other actions where the user picks the key, limited and expired keys stay selectable, the key list marks them, and the key chooser shows a warning explaining the limit. Keys bound to another contract or document type are not offered.
+
+### IDN-025: Check wallet identity search readiness before unlocking [Implemented]
+**Persona:** Alex, Priya
+
+As a user, I want to know whether my wallet's identities can be searched before entering its password, so that I do not unlock it only to be told to wait.
+
+- In Load Existing Identity → From my wallet, a disconnected or still-syncing network shows guidance to connect and wait before offering wallet unlock or search.
+- When the network becomes ready, the guidance disappears and the locked wallet can be unlocked without reopening the form.
+- Both the default search and the advanced specific-index search still check readiness when submitted.
 
 ## DPNS (DPN)
 
@@ -1878,7 +1888,7 @@ As a user with more than one wallet, I want every wallet picker to show each wal
 As a user whose app fails to start, I want a window that explains what happened so that I can fix it myself or ask for help with the right information.
 
 - When startup fails after the app window can open, the app shows a window instead of closing silently; the app itself does not open behind it.
-- An unexpected internal error while the app is being set up shows the same window with the general message.
+- An unexpected internal error while the app is being set up shows the same window with the general message. This includes building and first refreshing the opening screens after saved data is ready; the incomplete app is discarded and its background work is shut down within a time limit. If the shutdown takes longer, the window opens anyway and some background work may still be running.
 - When the app window itself cannot be opened, a system dialog says so with advice that fits the cause (updating the graphics drivers, or reconnecting to the desktop), names the log file when there is one, and links the issue page with a warning that it is public.
 - The window says in plain language what happened and what to try. A known cause (for example, a data folder other accounts can change) gets its own message; any other cause gets a general one.
 - It suggests reporting the problem on the project's issue page if the user cannot solve it, shows that address so it can be copied, and can open it in the browser.

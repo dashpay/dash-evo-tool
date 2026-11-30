@@ -1,6 +1,7 @@
 """Manual source builds reuse release packaging without publishing."""
 
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -44,18 +45,71 @@ class DispatchTests(unittest.TestCase):
             == "./.github/workflows/release.yml"
         )
 
-    def test_baseline_ref_resolves_to_immutable_sha(self):
+    def test_repository_branches_resolve_to_immutable_sha(self):
+        for baseline in ("topic", "refs/heads/topic"):
+            with self.subTest(baseline=baseline), tempfile.TemporaryDirectory() as temp:
+                output = Path(temp) / "output"
+                with patch.dict(
+                    os.environ, BASELINE=baseline, GITHUB_OUTPUT=str(output)
+                ):
+                    with patch.object(
+                        prepare, "run", side_effect=["", "", "a" * 40]
+                    ) as run:
+                        prepare.resolve_builds()
+                self.assertEqual(output.read_text(), "baseline_sha=" + "a" * 40 + "\n")
+                self.assertIn(
+                    ("git", "fetch", "origin", "--", "refs/heads/topic"),
+                    [c.args for c in run.call_args_list],
+                )
+
+    def test_rejects_non_repository_branch_refs(self):
+        for baseline in (
+            "refs/pull/123/head",
+            "refs/remotes/origin/topic",
+            "refs/notes/topic",
+            "a" * 40,
+        ):
+            with self.subTest(baseline=baseline), tempfile.TemporaryDirectory() as temp:
+                with patch.dict(
+                    os.environ,
+                    BASELINE=baseline,
+                    GITHUB_OUTPUT=str(Path(temp) / "output"),
+                ):
+                    with patch.object(
+                        prepare, "run", side_effect=["", "", "a" * 40]
+                    ) as run:
+                        with self.assertRaisesRegex(
+                            ValueError, "repository branch or release tag"
+                        ):
+                            prepare.resolve_builds()
+                        self.assertFalse(
+                            any(
+                                c.args[:2] == ("git", "fetch")
+                                for c in run.call_args_list
+                            )
+                        )
+
+    def test_name_available_only_as_pr_ref_is_rejected(self):
+        def execute(*args):
+            if args[:2] == ("git", "tag"):
+                return ""
+            if args[:2] == ("git", "fetch"):
+                if args[-1] == "refs/heads/pull/123/head":
+                    raise subprocess.CalledProcessError(128, args)
+                return ""
+            return "a" * 40
+
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp) / "output"
-            with patch.dict(os.environ, BASELINE="topic", GITHUB_OUTPUT=str(output)):
-                with patch.object(
-                    prepare, "run", side_effect=["", "", "a" * 40]
-                ) as run:
-                    prepare.resolve_builds()
-            assert output.read_text() == "baseline_sha=" + "a" * 40 + "\n"
-            assert ("git", "fetch", "origin", "--", "topic") in [
-                c.args for c in run.call_args_list
-            ]
+            with patch.dict(
+                os.environ, BASELINE="pull/123/head", GITHUB_OUTPUT=str(output)
+            ):
+                with patch.object(prepare, "run", side_effect=execute):
+                    with self.assertRaisesRegex(
+                        ValueError, "repository branch or release tag"
+                    ):
+                        prepare.resolve_builds()
+            self.assertFalse(output.exists())
 
     def test_tag_baseline_does_not_schedule_build(self):
         with patch.dict(os.environ, BASELINE="v1.0.0-weekly.20261117"):

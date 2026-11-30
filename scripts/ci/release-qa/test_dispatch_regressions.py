@@ -124,7 +124,7 @@ class DispatchRegressionTests(unittest.TestCase):
             unittest.defaultTestLoader.loadTestsFromModule(
                 test_dispatch
             ).countTestCases(),
-            6,
+            8,
         )
 
     def test_nested_permissions_for_every_existing_caller(self):
@@ -220,9 +220,7 @@ class DispatchRegressionTests(unittest.TestCase):
         git(origin, "add", "baseline.txt")
         git(origin, "commit", "-m", "baseline change")
         old_sha = git(origin, "rev-parse", "HEAD")
-        git(origin, "update-ref", "refs/pull/123/head", old_sha)
         git(origin, "checkout", "main")
-        git(origin, "branch", "-D", "baseline")
         git(
             self.base,
             "clone",
@@ -243,7 +241,7 @@ class DispatchRegressionTests(unittest.TestCase):
             NEW_TAG="",
             NEW_REF=new_sha,
             GITHUB_SHA=new_sha,
-            BASELINE="refs/pull/123/head",
+            BASELINE="baseline",
             BASELINE_SHA=old_sha,
         )
 

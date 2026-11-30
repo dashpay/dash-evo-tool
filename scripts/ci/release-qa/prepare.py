@@ -208,11 +208,23 @@ def resolve_builds():
     baseline = os.environ.get("BASELINE", "")
     if not baseline:
         return
+    error = "Baseline must be a repository branch or release tag; PR refs and raw SHAs are not allowed"
+    if re.fullmatch(r"[0-9a-fA-F]{40}", baseline) or (
+        baseline.startswith("refs/")
+        and not baseline.startswith(("refs/heads/", "refs/tags/"))
+    ):
+        raise ValueError(error)
     # Existing tags retain release validation and the ancestor requirement.
     tag_ref = baseline.removeprefix("refs/tags/")
     if tag_ref in run("git", "tag", "--list").splitlines():
         return
-    run("git", "fetch", "origin", "--", baseline)
+    if baseline.startswith("refs/tags/"):
+        raise ValueError(error)
+    branch_ref = "refs/heads/" + baseline.removeprefix("refs/heads/")
+    try:
+        run("git", "fetch", "origin", "--", branch_ref)
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(error) from exc
     sha = run("git", "rev-parse", "--verify", "FETCH_HEAD^{commit}")
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise ValueError("Invalid baseline commit")

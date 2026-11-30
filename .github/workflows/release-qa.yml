@@ -34,7 +34,7 @@ on:
         type: string
         required: false
       baseline:
-        description: "Published pre-release tag or branch/ref; empty selects the previous release"
+        description: "Release tag or repository branch; PR refs are rejected; empty selects the previous release"
         type: string
         default: ""
       run_id:

@@ -60,6 +60,11 @@ jobs:
     outputs:
       baseline_sha: ${{ steps.resolve.outputs.baseline_sha }}
     steps:
+      - name: Reject tagged QA outside the development branch
+        if: inputs.tag != '' && github.ref != 'refs/heads/v1.0-dev'
+        run: |
+          echo "::error::Tagged release QA must run from v1.0-dev. Select that branch or leave tag empty for source QA."
+          exit 1
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           fetch-depth: 0
@@ -136,7 +141,7 @@ jobs:
     needs: [resolve_builds, build_new, build_baseline]
     if: >-
       !cancelled() && inputs.tag != '' && github.event_name != 'pull_request' &&
-      (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/v1.0-dev') &&
+      github.ref == 'refs/heads/v1.0-dev' &&
       !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     runs-on: ubuntu-26.04
     timeout-minutes: 15

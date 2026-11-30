@@ -15,7 +15,11 @@ class PreparationPermissionsTests(unittest.TestCase):
         self.assertEqual(tag["permissions"]["contents"], "write")
         self.assertEqual(source["steps"], tag["steps"])
         for value in ("", "v1.0.0-weekly.test"):
-            event = {"github.event_name": "workflow_dispatch", "inputs.tag": value}
+            event = {
+                "github.event_name": "workflow_dispatch",
+                "inputs.tag": value,
+                "github.ref": "refs/heads/v1.0-dev",
+            }
             self.assertEqual(bool(evaluate(source["if"], **event)), value == "")
             self.assertEqual(bool(evaluate(tag["if"], **event)), value != "")
         self.assertEqual(
@@ -24,6 +28,40 @@ class PreparationPermissionsTests(unittest.TestCase):
         )
         self.assertIn("prepare_source", jobs["review"]["needs"])
         self.assertIn("prepare_source", jobs["report"]["needs"])
+
+    def test_tag_dispatch_rejects_untrusted_ref_before_checkout(self):
+        steps = workflow()["jobs"]["resolve_builds"]["steps"]
+        guard = steps[0]
+        for ref, tag, rejected in (
+            ("refs/heads/v1.0-dev", "v1.0.0", False),
+            ("refs/heads/feature", "v1.0.0", True),
+            ("refs/heads/feature", "", False),
+        ):
+            with self.subTest(ref=ref, tag=tag):
+                self.assertEqual(
+                    bool(
+                        evaluate(
+                            guard.get("if", "False"),
+                            **{"github.ref": ref, "inputs.tag": tag},
+                        )
+                    ),
+                    rejected,
+                )
+        self.assertIn("::error::", guard["run"])
+        self.assertIn("exit 1", guard["run"])
+        self.assertNotIn("${{", guard["run"])
+
+    def test_feature_source_dispatch_reaches_review_and_report(self):
+        self.assertEqual(
+            reachable(
+                **{
+                    "github.event_name": "workflow_dispatch",
+                    "github.ref": "refs/heads/feature",
+                    "inputs.tag": "",
+                }
+            ),
+            ["resolve_builds", "build_new", "prepare_source", "review", "report"],
+        )
 
     def test_empty_version_override_skips_checkout_local_action(self):
         steps = release_workflow()["jobs"]["build-and-release"]["steps"]

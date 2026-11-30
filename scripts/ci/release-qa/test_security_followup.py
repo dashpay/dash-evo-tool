@@ -142,9 +142,7 @@ class LabelAuthorizationTests(unittest.TestCase):
                 reachable(
                     **{"github.event_name": event, "github.ref": "refs/heads/feature"}
                 ),
-                ["resolve_builds", "prepare", "review", "report"]
-                if event == "workflow_dispatch"
-                else [],
+                ["resolve_builds"] if event == "workflow_dispatch" else [],
             )
 
     def test_non_qa_labels_have_unique_concurrency_groups(self):

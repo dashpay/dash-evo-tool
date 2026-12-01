@@ -495,6 +495,8 @@ pub enum BackendTaskContext {
         identity_id: Identifier,
         kind: crate::model::dashpay::ContactsLoadKind,
     },
+    /// A Load Identity form's search or import.
+    IdentityLoad,
     /// A top-up of one identity's balance.
     IdentityTopUp(Identifier),
     /// A perpetual-reward estimate for one identity-token pair.
@@ -972,6 +974,12 @@ impl From<&BackendTask> for BackendTaskContext {
                 },
                 _ => Self::Other,
             },
+            BackendTask::IdentityTask(
+                IdentityTask::LoadIdentity(_)
+                | IdentityTask::SearchIdentityFromWallet(..)
+                | IdentityTask::SearchIdentitiesUpToIndex(..)
+                | IdentityTask::SearchIdentityByDpnsName(..),
+            ) => Self::IdentityLoad,
             BackendTask::IdentityTask(IdentityTask::CheckLegacyRecovery { identity_id }) => {
                 Self::LegacyRecoveryCheck(*identity_id)
             }

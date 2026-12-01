@@ -46,9 +46,9 @@ impl TokensScreen {
                 ui.heading(match record.status {
                     RegistrationStatus::Confirmed => "Token created",
                     RegistrationStatus::Conflict => "Creation conflict",
+                    RegistrationStatus::ReportedExistingContract => "Contract already exists",
                     RegistrationStatus::ReportedRejection
                     | RegistrationStatus::ReportedContractIssue(_)
-                    | RegistrationStatus::ReportedExistingContract
                     | RegistrationStatus::ReportedMissingGroupMember(_) => {
                         "Network reported a rejection"
                     }
@@ -1053,6 +1053,20 @@ mod tests {
             journal_saved: false,
         });
         (screen, record)
+    }
+
+    #[test]
+    fn reported_existing_contract_offers_to_check_whether_it_was_accepted() {
+        use egui_kittest::kittest::Queryable;
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let (mut screen, mut record) = confirmed_but_unsaved(&context);
+        record.status = RegistrationStatus::ReportedExistingContract;
+        screen.creator_workspace.recovery = Some(record);
+        screen.creator_workspace.outcome = None;
+        let (harness, _) = render_review(screen);
+        harness.get_by_label("Contract already exists");
+        harness.get_by_label("Check status · no payment");
     }
 
     fn render_review(

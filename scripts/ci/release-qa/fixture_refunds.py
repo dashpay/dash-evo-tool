@@ -16,6 +16,7 @@ PLATFORM = "https://testnet.platform-explorer.pshenmic.dev/"
 # withdrawal and 190-duff Core fee. Smaller balances cannot withdraw to Core.
 WITHDRAW_FEE = 400_000_000
 MIN_WITHDRAW = 1_190_000
+MIN_TRANSFER_AMOUNT = 100_000
 ERRORS = (
     ValueError,
     KeyError,
@@ -327,7 +328,11 @@ def combine_balances(state, entries, multiplier, call, save, remaining):
     large, target = balances.pop()
     reserve = max(9_631_292, 9_631_292 * multiplier // 1000)
     withdrawal_fee = max(WITHDRAW_FEE, WITHDRAW_FEE * multiplier // 1000)
-    donors = [(small - reserve, key) for small, key in balances if small > reserve]
+    donors = [
+        (small - reserve, key)
+        for small, key in balances
+        if small - reserve >= MIN_TRANSFER_AMOUNT
+    ]
     if large + sum(amount for amount, _ in donors) < withdrawal_fee + MIN_WITHDRAW:
         return
     for amount, source in donors:
@@ -380,7 +385,7 @@ def withdraw_identity(state, entry, call, save, remaining, withdrawal_fee=WITHDR
     if amount < MIN_WITHDRAW:
         require(
             entry["balance_credits"] == balance
-            and balance < WITHDRAW_FEE + MIN_WITHDRAW
+            and balance < withdrawal_fee + MIN_WITHDRAW
         )
         records[identifier] = {"unwithdrawable_credits": balance}
         save(state)
@@ -404,7 +409,7 @@ def withdraw_identity(state, entry, call, save, remaining, withdrawal_fee=WITHDR
         return
 
 
-def settle_identities(state, call, save, remaining):
+def settle_identities(state, call, save, remaining, withdrawal_fee=WITHDRAW_FEE):
     pending = {
         key: rec
         for key, rec in state.get("identity_refunds", {}).items()
@@ -438,7 +443,7 @@ def settle_identities(state, call, save, remaining):
                     residual = identity_balance(key, remaining)
                 except TRANSIENT_READ:
                     continue
-                if residual >= WITHDRAW_FEE + MIN_WITHDRAW:
+                if residual >= withdrawal_fee + MIN_WITHDRAW:
                     continue
                 record.update(
                     document_id=doc["document_id"], unwithdrawable_credits=residual
@@ -461,12 +466,17 @@ def sweep(state, root, deadline, det, save):
         return seconds
 
     def call(tool, *, budget=remaining, **params):
-        return det(
-            tool,
-            "network=testnet",
-            *(f"{key}={value}" for key, value in params.items()),
-            timeout=budget(),
+        return det(tool, timeout=budget(), **params)
+
+    def core_balance(budget):
+        balance = call("core-balances-get", wallet_id=state["wallet_id"], budget=budget)
+        require(
+            all(
+                type(balance[k]) is int and balance[k] >= 0
+                for k in ("total_duffs", "unconfirmed_duffs")
+            )
         )
+        return balance
 
     state["refund"] = "unknown"
     save(state)
@@ -475,6 +485,7 @@ def sweep(state, root, deadline, det, save):
     path = root / "data/det-testnet.sqlite"
     owned = wallet_domains(path)
     errors = []
+    warmed = False
     try:
         # A stalled Core sync must leave time for independent Platform refunds.
         core_deadline = time.monotonic() + remaining() * (0.50 if owned else 1)
@@ -482,16 +493,15 @@ def sweep(state, root, deadline, det, save):
         core_remaining = partial(remaining, core_deadline)
         core_call = partial(call, budget=core_remaining)
 
+        balance = core_balance(core_remaining)
+        warmed = True
         payout = retry_read(lambda: payout_seen(state, core_remaining), core_remaining)
-        balance = core_call("core-balances-get", wallet_id=state["wallet_id"])
         rows = inventory(path, state["txid"], payout)
         coins = retry_read(lambda: core_inputs(rows, core_remaining), core_remaining)
         total = sum(coins.values())
         require(
             total <= state["payout_duffs"]
-            and type(balance["total_duffs"]) is int
             and total == balance["total_duffs"]
-            and type(balance["unconfirmed_duffs"]) is int
             and balance["unconfirmed_duffs"] == 0
         )
         send_core(state, coins, core_call, save, core_remaining)
@@ -503,6 +513,10 @@ def sweep(state, root, deadline, det, save):
         errors.append("identity_inventory")
     withdrawal_fee = WITHDRAW_FEE
     if owned:
+        # This read starts chain sync and the proof verifier in this same
+        # server. A failing Core payout check need not prevent identity refunds.
+        if not warmed:
+            core_balance(remaining)
         network = retry_read(
             lambda: insight.read_json(PLATFORM + "status", min(5, remaining())),
             remaining,
@@ -564,12 +578,12 @@ def sweep(state, root, deadline, det, save):
             )
         except ERRORS as error:
             errors.append(type(error).__name__)
-    settle_identities(state, call, save, remaining)
+    settle_identities(state, call, save, remaining, withdrawal_fee)
     residuals = [
         row["unwithdrawable_credits"]
         for row in state.get("identity_refunds", {}).values()
     ]
-    if len(residuals) > 1 and sum(residuals) >= WITHDRAW_FEE + MIN_WITHDRAW:
+    if len(residuals) > 1 and sum(residuals) >= withdrawal_fee + MIN_WITHDRAW:
         errors.append("combined_identity_residual")
     try:
         errors.extend(unsupported_funds(path))

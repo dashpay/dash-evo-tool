@@ -2,7 +2,7 @@
 
 import os
 import unittest
-from contextlib import closing
+from contextlib import closing, nullcontext
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("QA_ROOT", "/tmp/release-qa-tests-unused")
@@ -12,6 +12,92 @@ from test_wallet import ADDRESS, REFUND_ADDRESS
 
 
 class FixtureRefundTests(unittest.TestCase):
+    def test_subminimum_donor_does_not_block_an_individual_withdrawal(self):
+        import fixture_refunds as cleanup
+
+        ids = ("1" * 32, "1" * 31 + "2")
+        for extra in (99_999, 100_000):
+            entries = [
+                {
+                    "id": key,
+                    "identity_type": "User",
+                    "wallet_index": index,
+                    "wallet_seed_hashes": ["id"],
+                    "balance_credits": balance,
+                }
+                for index, (key, balance) in enumerate(
+                    zip(ids, (9_631_292 + extra, 1_000_000_000))
+                )
+            ]
+            with (
+                self.subTest(extra=extra),
+                patch.object(
+                    cleanup,
+                    "identity_balance",
+                    side_effect=[e["balance_credits"] for e in entries],
+                ),
+                patch.object(cleanup, "transfer_and_verify") as transfer,
+            ):
+                cleanup.combine_balances(
+                    {"wallet_id": "id", "payout_duffs": 125_000_000},
+                    entries,
+                    1000,
+                    Mock(),
+                    Mock(),
+                    lambda: 10,
+                )
+                self.assertEqual(transfer.call_count, int(extra == 100_000))
+
+    def test_scaled_withdrawal_reserve_applies_to_small_balances_and_settlement(self):
+        import fixture_refunds as cleanup
+
+        identifier = "1" * 32
+        balance = 600_000_000
+        state = {
+            "wallet_id": "id",
+            "payout_duffs": 125_000_000,
+            "refund_address": REFUND_ADDRESS,
+        }
+        entry = {
+            "id": identifier,
+            "identity_type": "User",
+            "wallet_index": 0,
+            "wallet_seed_hashes": ["id"],
+            "balance_credits": balance,
+        }
+        with patch.object(cleanup, "identity_balance", return_value=balance):
+            write = Mock()
+            cleanup.withdraw_identity(
+                state, entry, write, Mock(), lambda: 5, 800_000_000
+            )
+            write.assert_not_called()
+            self.assertEqual(
+                state["identity_refunds"][identifier]["unwithdrawable_credits"], balance
+            )
+            state["identity_refunds"][identifier] = {
+                "amount_credits": 100_000_000,
+                "started_ms": 1,
+            }
+            page = Mock(
+                return_value={
+                    "withdrawals": [
+                        {
+                            "owner_id": identifier,
+                            "address": REFUND_ADDRESS,
+                            "amount_credits": 100_000_000,
+                            "status": "complete",
+                            "created_at_ms": 2,
+                            "document_id": "1" * 31 + "2",
+                        }
+                    ],
+                    "next_cursor": None,
+                }
+            )
+            cleanup.settle_identities(state, page, Mock(), lambda: 5, 800_000_000)
+            self.assertEqual(
+                state["identity_refunds"][identifier]["unwithdrawable_credits"], balance
+            )
+
     def test_core_read_failure_still_withdraws_verified_identity(self):
         from pathlib import Path
         import fixture_refunds as cleanup
@@ -31,16 +117,25 @@ class FixtureRefundTests(unittest.TestCase):
             "refund_address": REFUND_ADDRESS,
         }
 
-        def det(tool, *args, timeout):
+        warmed = False
+
+        def det(tool, *, timeout, **args):
+            nonlocal warmed
             self.assertGreater(timeout, 0)
             if tool == "core-wallets-list":
                 return {"wallets": [{"seed_hash": "wallet"}]}
+            if tool == "core-balances-get":
+                self.assertEqual(args, {"wallet_id": "wallet"})
+                warmed = True
+                return {"total_duffs": 0, "unconfirmed_duffs": 0}
             if tool == "identity-list":
                 return {"identities": [entry]}
             if tool == "identity-credits-withdraw":
-                self.assertIn("amount_credits=600000000", args)
+                self.assertTrue(warmed)
+                self.assertEqual(args["amount_credits"], 600_000_000)
                 return {}
             self.assertEqual(tool, "platform-withdrawals-get")
+            self.assertTrue(warmed)
             return {
                 "withdrawals": [
                     {
@@ -443,16 +538,15 @@ class FixtureRefundTests(unittest.TestCase):
                 )
                 sends = []
 
-                def det(tool, *args, timeout):
-                    self.assertIn("network=testnet", args)
+                def det(tool, *, timeout, **args):
                     self.assertGreater(timeout, 0)
                     if tool == "core-funds-send":
                         self.assertEqual(
                             json.loads(path.read_text())["refund"], "unknown"
                         )
                         sends.append(tool)
-                        self.assertIn("amount_duffs=89999626", args)
-                        self.assertIn("address=" + REFUND_ADDRESS, args)
+                        self.assertEqual(args["amount_duffs"], 89_999_626)
+                        self.assertEqual(args["address"], REFUND_ADDRESS)
                         return {"txid": sent}
                     return {
                         "core-wallets-list": {"wallets": [{"seed_hash": "id"}]},
@@ -467,7 +561,9 @@ class FixtureRefundTests(unittest.TestCase):
                 with (
                     patch.object(wallet, "ROOT", root),
                     patch.object(wallet, "STATE", path),
-                    patch.object(wallet, "det", side_effect=det),
+                    patch.object(
+                        wallet, "session", return_value=nullcontext(det)
+                    ) as opened,
                     patch.object(cleanup.insight, "query", side_effect=query),
                 ):
                     if case == "complete":
@@ -482,6 +578,7 @@ class FixtureRefundTests(unittest.TestCase):
                             json.loads(path.read_text())["refund"], "unknown"
                         )
                     wallet.refund()
+                    opened.assert_called_once()
                     self.assertEqual(
                         len(sends), int(case not in ("missing_payout", "cold_snapshot"))
                     )

@@ -150,7 +150,9 @@ flow needs its prerequisites. Core payments and identity transfers stay within
 this run. Registrations and network fees are consumed. Tokens and public
 documents have no tDASH redemption value.
 
-POST stops the GUI and inspects the isolated wallet with the release's own CLI.
+POST stops the GUI and keeps one `det-cli serve` stdio session open for fixture
+cleanup. The Testnet balance read initializes the wallet and chain proof verifier
+used by subsequent writes and completed-withdrawal queries in the same process.
 It checks even change and multiple Core outputs against public testnet transactions
 and the synchronized wallet balance, then makes one fee-adjusted send to the
 saved faucet address. The public columns of `det-testnet.sqlite` supply the

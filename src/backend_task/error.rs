@@ -420,10 +420,12 @@ pub enum TaskError {
     TokenCreatorNotSent { #[source] source: Box<dash_sdk::Error> },
     #[error("The network could not find group member {member_id}. Correct the member ID and prepare the token again.")]
     RegistrationGroupMemberNotFound { member_id: Identifier, #[source] source: Box<SdkError> },
+    #[error("Registration failed for contract {contract_id} on {network}. {source}")]
+    TokenCreatorRejected { network: Network, owner: Identifier, contract_id: Identifier, #[source] source: std::sync::Arc<TaskError> },
     #[error("{}", crate::model::token_creator::registration::RegistrationStatus::reported(source.consensus_error()).pending_message(*network, *contract_id))]
     TokenCreatorUnconfirmed { network: Network, contract_id: dash_sdk::platform::Identifier, #[source] source: Box<dash_sdk::Error> },
-    #[error("Contract {contract_id} contains different settings from this review. Inspect the existing contract before preparing any new token.")]
-    TokenCreatorConflict { contract_id: dash_sdk::platform::Identifier },
+    #[error("Contract {contract_id} on {network} contains different settings from this review. Inspect the existing contract before preparing any new token.")]
+    TokenCreatorConflict { network: Network, contract_id: dash_sdk::platform::Identifier },
     /// A verified network is older than DET's supported range.
     #[error("This network is running an older version that this app no longer supports. Wait for the network to upgrade, or choose another network in Settings.")]
     PlatformNetworkTooOld { verified_version: u32 },
@@ -3872,7 +3874,7 @@ pub enum TaskError {
 
     /// Wallet scan completed but no identities were found up to the requested index.
     #[error("No identities found up to wallet index {max_index}. Try a higher search range.")]
-    NoWalletIdentitiesFound { max_index: u32 },
+    NoWalletIdentitiesFound { max_index: u32, wallet_seed_hash: crate::model::wallet::WalletSeedHash },
 
     /// An identity-authentication key could not be derived without unlocking the
     /// wallet, and the caller asked not to prompt. The background identity sweep

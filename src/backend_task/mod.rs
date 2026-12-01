@@ -480,6 +480,8 @@ pub enum BackendTaskContext {
     FetchDocumentsPage(Box<DocumentQuery>),
     /// A refresh of all tracked token balances.
     TokenBalanceRefresh,
+    /// A specific issuer’s draft may outlive its form.
+    TokenCreatorDraft { network: Network, owner: Identifier },
     /// A DashPay social-profile update for one identity.
     DashPayProfileUpdate(Identifier),
     /// A direct contact-details write, including failures before its handler runs.
@@ -633,6 +635,20 @@ impl BackendTaskContext {
             {
                 Self::WalletPaymentBroadcast { network }
             }
+            BackendTask::TokenTask(token) => match token.as_ref() {
+                TokenTask::PrepareTokenCreation { owner, .. } => Self::TokenCreatorDraft {
+                    network,
+                    owner: *owner,
+                },
+                TokenTask::SubmitTokenCreation { prepared } => {
+                    use dash_sdk::dpp::data_contract::accessors::v0::DataContractV0Getters;
+                    Self::TokenCreatorDraft {
+                        network,
+                        owner: prepared.contract.owner_id(),
+                    }
+                }
+                _ => Self::from(task),
+            },
             other => Self::from(other),
         }
     }

@@ -37,7 +37,31 @@ use dash_sdk::platform::transition::{
 #[derive(Debug, Default)]
 pub(crate) struct TokenCreationAcceptance {
     accepted: arc_swap::ArcSwapOption<RegistrationRecord>,
-    not_sent: arc_swap::ArcSwapOption<RegistrationRecord>,
+    refused: arc_swap::ArcSwapOption<RefusedRegistration>,
+}
+
+#[derive(Debug)]
+struct RefusedRegistration {
+    record: RegistrationRecord,
+    rejection: Option<Arc<TaskError>>,
+}
+
+impl RefusedRegistration {
+    fn error(&self) -> TaskError {
+        match &self.rejection {
+            Some(source) => TaskError::TokenCreatorRejected {
+                network: self.record.network,
+                owner: self.record.owner,
+                contract_id: self.record.contract_id,
+                source: source.clone(),
+            },
+            None => TaskError::TokenCreatorNotSent {
+                source: Box::new(dash_sdk::Error::DapiClientError(
+                    dash_sdk::dapi_client::DapiClientError::NoAvailableAddresses,
+                )),
+            },
+        }
+    }
 }
 
 async fn claim_after_preflight(
@@ -343,8 +367,8 @@ impl AppContext {
             || chrono::Utc::now().timestamp_millis().max(0) as u64,
         )
         .await?;
-        // A corrected retry may reuse the immutable record; its previous no-send proof is spent.
-        self.token_creation_acceptance.not_sent.store(None);
+        // A corrected retry may reuse the immutable record. The previous refusal no longer applies.
+        self.token_creation_acceptance.refused.store(None);
         if let Err(error) = transition.broadcast(sdk, settings()).await {
             return self.creator_broadcast_error(&journal, record, error);
         }
@@ -365,45 +389,54 @@ impl AppContext {
     ) -> Result<BackendTaskSuccessResult, TaskError> {
         // With retries=0 the bare variant occurs before transport initialization. The
         // NoAvailableAddressesToRetry wrapper can follow a send and is deliberately excluded.
-        if matches!(
+        let rejection = if matches!(
             source,
             dash_sdk::Error::DapiClientError(
                 dash_sdk::dapi_client::DapiClientError::NoAvailableAddresses
             )
         ) {
             record.status = RegistrationStatus::NotSubmitted;
-            self.token_creation_acceptance
-                .not_sent
-                .store(Some(Arc::new(record.clone())));
-            journal.update(&record)?;
-            self.token_creation_acceptance.not_sent.store(None);
-            return Err(TaskError::TokenCreatorNotSent {
-                source: Box::new(source),
-            });
-        }
-        // With retries disabled, a bare CheckTx refusal precedes acceptance. A later
-        // result-stream report or uncertain-delivery wrapper cannot release this claim.
-        if let dash_sdk::Error::Protocol(ProtocolError::ConsensusError(cause)) = &source {
+            None
+        } else if let dash_sdk::Error::Protocol(ProtocolError::ConsensusError(cause)) = &source {
+            // A bare CheckTx refusal precedes acceptance. An existing contract still needs a read.
             let report = RegistrationStatus::reported(Some(cause));
             if report == RegistrationStatus::ReportedExistingContract {
                 return self.creator_unknown(journal, record, source);
             }
             record.status = RegistrationStatus::Rejected;
-            journal.update(&record)?;
-            if let RegistrationStatus::ReportedMissingGroupMember(member_id) = report {
-                return Err(TaskError::RegistrationGroupMemberNotFound {
-                    member_id,
-                    source: Box::new(source),
-                });
-            }
-            return Err(match TaskError::from(source) {
-                TaskError::SdkError { source_error } => {
-                    TaskError::PlatformRejected { source_error }
-                }
-                classified => classified,
-            });
-        }
-        self.creator_unknown(journal, record, source)
+            let rejection =
+                if let RegistrationStatus::ReportedMissingGroupMember(member_id) = report {
+                    TaskError::RegistrationGroupMemberNotFound {
+                        member_id,
+                        source: Box::new(source),
+                    }
+                } else {
+                    match TaskError::from(source) {
+                        TaskError::SdkError { source_error } => {
+                            TaskError::PlatformRejected { source_error }
+                        }
+                        classified => classified,
+                    }
+                };
+            Some(Arc::new(rejection))
+        } else {
+            return self.creator_unknown(journal, record, source);
+        };
+        let refused = Arc::new(RefusedRegistration { record, rejection });
+        self.token_creation_acceptance
+            .refused
+            .store(Some(refused.clone()));
+        self.settle_creator_refusal(journal, &refused)
+    }
+
+    fn settle_creator_refusal(
+        &self,
+        journal: &TokenRegistrationJournal,
+        refused: &RefusedRegistration,
+    ) -> Result<BackendTaskSuccessResult, TaskError> {
+        journal.update(&refused.record)?;
+        self.token_creation_acceptance.refused.store(None);
+        Err(refused.error())
     }
 
     fn creator_unknown(
@@ -436,6 +469,7 @@ impl AppContext {
             record.status = RegistrationStatus::Conflict;
             journal.update(&record)?;
             return Err(TaskError::TokenCreatorConflict {
+                network: record.network,
                 contract_id: record.contract_id,
             });
         }
@@ -544,17 +578,11 @@ impl AppContext {
             let accepted = record.contract().map_err(protocol)?;
             return self.creator_accept(&journal, record, accepted);
         }
-        if let Some(proven) = self.token_creation_acceptance.not_sent.load_full() {
+        if let Some(refused) = self.token_creation_acceptance.refused.load_full() {
             let mut expected = record.clone();
-            expected.status = RegistrationStatus::NotSubmitted;
-            if expected == *proven {
-                journal.update(&proven)?;
-                self.token_creation_acceptance.not_sent.store(None);
-                return Err(TaskError::TokenCreatorNotSent {
-                    source: Box::new(dash_sdk::Error::DapiClientError(
-                        dash_sdk::dapi_client::DapiClientError::NoAvailableAddresses,
-                    )),
-                });
+            expected.status = refused.record.status;
+            if expected == refused.record {
+                return self.settle_creator_refusal(&journal, &refused);
             }
         }
         if record.status.can_retry() {
@@ -817,7 +845,7 @@ mod tests {
             assert!(
                 context
                     .token_creation_acceptance
-                    .not_sent
+                    .refused
                     .load_full()
                     .is_none()
             );
@@ -930,7 +958,7 @@ mod tests {
                 assert!(
                     context
                         .token_creation_acceptance
-                        .not_sent
+                        .refused
                         .load_full()
                         .is_none()
                 );
@@ -944,6 +972,45 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn creator_review_feedback_rejection_survives_a_transient_journal_failure() {
+        use dash_sdk::dpp::consensus::state::group::IdentityMemberOfGroupNotFoundError;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::wallet_backend::kv_test_support::FailingKv::default());
+        let context = crate::context::test_support::test_app_context_with_kv(
+            dir.path(),
+            Arc::new(crate::wallet_backend::DetKv::from_store(store.clone())),
+        );
+        let (mut record, _) = fixture(&context);
+        record.status = RegistrationStatus::Submitted;
+        let journal = context.token_registration_journal().unwrap();
+        journal.claim(&record).unwrap();
+        store.fail_next_puts_containing("token-registration", 1);
+        let member = Identifier::from([5; 32]);
+        let cause = IdentityMemberOfGroupNotFoundError::new(record.contract_id, 0, member).into();
+        let source = dash_sdk::Error::Protocol(ProtocolError::ConsensusError(Box::new(cause)));
+        assert!(matches!(
+            context.creator_broadcast_error(&journal, record.clone(), source),
+            Err(TaskError::TokenCreatorJournal { .. })
+        ));
+        assert!(matches!(
+            journal.claim(&record),
+            Err(TaskError::TokenCreatorBusy)
+        ));
+        drop(journal);
+        let mut sdk = mock_sdk();
+        sdk.mock()
+            .expect_fetch::<DataContract, _>(record.contract_id, None)
+            .await
+            .unwrap();
+        let error = context.check_token_creation(&sdk).await.unwrap_err();
+        assert!(error.to_string().contains(&format!("{member}")), "{error}");
+        assert_eq!(
+            context.token_registration_record().unwrap().unwrap().status,
+            RegistrationStatus::Rejected
+        );
     }
 
     #[tokio::test]

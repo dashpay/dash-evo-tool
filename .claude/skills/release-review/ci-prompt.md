@@ -12,7 +12,8 @@ If it is not, report incomplete and stop.
 1. Write an initial report.json with summary.complete=false. Delegate every entry
    of chunks/index.json to `release-change-reviewer` using the Agent tool. Group
    related chunks in batches of up to twelve exact absolute paths to fit the run
-   budget. Have each reviewer read every assigned chunk in full
+   budget. Send up to three independent Agent calls in the same turn.
+   Have each reviewer read every assigned chunk in full
    and identify changed behavior, source evidence and the scenario that would
    exercise it. A chunk can start or end inside a hunk or PR body. A line ending
    in `↩` continues on the next line. Give reviewers
@@ -55,8 +56,12 @@ If it is not, report incomplete and stop.
    `chunks`, `scenarios`, and an `uncovered` reason for any unexercised change).
    For each chunk without a user-facing change, add its filename and a reason
    to `change_scope.internal_chunks`. Account for the full input index.
-   Use actual scenario IDs, including the failed scenarios. Show the same
-   change-to-scenario mapping and list uncovered changes explicitly in report.md.
+   Use actual scenario IDs, including failed and unexercised scenarios. For each
+   exercised scenario linked to a change, set `scenarios[].images` to the names
+   of its gallery captures of the changed state or behavior. Launch smoke is
+   separate evidence. If any linked scenario was NOT_REACHED, describe the gap
+   in that change's `uncovered` field. Show the mapping, source chunk references,
+   uncovered changes and reasons for internal-only chunks in report.md.
    report.json.not_reached uses objects with id, category and reason per the
    release-review CI contract. meta.json.not_reached uses plain-text strings for
    the gallery. PASS requires at least one exercised PASS scenario; launch smoke

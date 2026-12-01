@@ -36,7 +36,9 @@ class ChangeScopeTests(unittest.TestCase):
                     if part.startswith(prefix)
                 ]
                 self.assertGreater(len(chunks), 1)
-                self.assertTrue(all(len(chunk) <= CHUNK_SIZE for chunk in chunks))
+                self.assertTrue(
+                    all(len(chunk.encode("utf-8")) <= CHUNK_SIZE for chunk in chunks)
+                )
                 self.assertTrue(
                     all(len(chunk.splitlines()) <= CHUNK_LINES for chunk in chunks)
                 )
@@ -63,18 +65,34 @@ class ChangeScopeTests(unittest.TestCase):
                 "internal_chunks": {},
                 "changes": [change],
             },
-            "scenarios": [{"id": "GUI-1", "status": "PASS"}],
+            "scenarios": [{"id": "GUI-1", "status": "PASS", "images": ["changed"]}],
         }
-        self.assertIs(checked_coverage(report, chunks), True)
+
+        def checked():
+            return checked_coverage(report, chunks, {"changed"})
+
+        self.assertIs(checked(), True)
         report["scenarios"][0]["status"] = "NOTE"
-        self.assertIs(checked_coverage(report, chunks), True)
+        self.assertIs(checked(), True)
+        change["scenarios"].append("GUI-2")
+        report["scenarios"].append({"id": "GUI-2", "status": "NOT_REACHED"})
+        self.assertIsNone(checked())
+        change["uncovered"] = "The error-path scenario could not run"
+        self.assertIs(checked(), False)
+        del change["uncovered"]
+        report["scenarios"].pop()
+        change["scenarios"].pop()
+        for pictures in ([], ["00-smoke"], ["not-in-gallery"]):
+            report["scenarios"][0]["images"] = pictures
+            self.assertIsNone(checked())
+        report["scenarios"][0]["images"] = ["changed"]
         change["chunks"] = chunks[:1]
-        self.assertIsNone(checked_coverage(report, chunks))
+        self.assertIsNone(checked())
         report["change_scope"]["internal_chunks"] = {chunks[1]: "Internal work"}
-        self.assertIs(checked_coverage(report, chunks), True)
+        self.assertIs(checked(), True)
         report["scenarios"][0]["status"] = "NOT_REACHED"
-        self.assertIsNone(checked_coverage(report, chunks))
+        self.assertIsNone(checked())
         change["uncovered"] = "Network connection unavailable"
-        self.assertIs(checked_coverage(report, chunks), False)
+        self.assertIs(checked(), False)
         report["change_scope"]["reviewed_chunks"] = chunks[:1]
-        self.assertIsNone(checked_coverage(report, chunks))
+        self.assertIsNone(checked())

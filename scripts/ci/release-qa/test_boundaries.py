@@ -150,15 +150,44 @@ class DriverTests(unittest.TestCase):
                 "tool_input": {"file_path": str(chunk)},
             }
             reviewer = {"agent_id": "worker", "agent_type": "release-change-reviewer"}
+            complete = {
+                "type": "text",
+                "file": {
+                    "filePath": str(chunk),
+                    "content": "Changed label",
+                    "numLines": 1,
+                    "startLine": 1,
+                    "totalLines": 1,
+                },
+            }
             for event, expected in (
-                (payload, False),
+                (payload | {"tool_response": complete}, False),
                 (
                     payload
                     | reviewer
                     | {"tool_input": {"file_path": str(chunk), "limit": 1}},
                     False,
                 ),
-                (payload | reviewer, True),
+                (payload | reviewer, False),
+                (
+                    payload
+                    | reviewer
+                    | {
+                        "tool_response": complete
+                        | {"file": complete["file"] | {"truncatedByTokenCap": True}}
+                    },
+                    False,
+                ),
+                (
+                    payload
+                    | reviewer
+                    | {
+                        "tool_response": complete
+                        | {"file": complete["file"] | {"content": "Changed"}}
+                    },
+                    False,
+                ),
+                (payload | reviewer | {"tool_response": complete}, True),
             ):
                 subprocess.run(
                     [sys.executable, str(guard)],
@@ -565,6 +594,9 @@ class ReportTests(unittest.TestCase):
                         }
                     ],
                 }
+                for scenario in report["scenarios"]:
+                    if scenario["id"] == "GUI-1":
+                        scenario["images"] = ["screen"]
                 for directory in ("new", "annotated", "annotated/clean"):
                     (out / directory).mkdir(parents=True, exist_ok=True)
                     Image.new("RGB", (2, 2)).save(out / directory / "screen.png")

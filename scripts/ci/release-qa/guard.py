@@ -61,16 +61,33 @@ def allowed(payload, root, checkout):
     )
 
 
+def record_review(payload, root):
+    path = Path(payload["tool_input"]["file_path"]).resolve()
+    if path.parent != root / "context/chunks":
+        return
+    response = payload.get("tool_response")
+    if not isinstance(response, dict) or response.get("type") != "text":
+        return
+    file = response.get("file")
+    if (
+        isinstance(file, dict)
+        and file.get("filePath") == str(path)
+        and not file.get("truncatedByTokenCap")
+        and file.get("startLine") == 1
+        and file.get("numLines") == file.get("totalLines")
+        and file.get("content") == path.read_text()
+    ):
+        (root / "reviewed-chunks" / path.name).touch()
+
+
 if __name__ == "__main__":
     try:
         payload = json.load(sys.stdin)
         root = Path(os.environ["QA_ROOT"]).resolve()
         ok = allowed(payload, root, Path(os.environ["QA_SOURCE"]).resolve())
         if payload.get("hook_event_name") == "PostToolUse":
-            if ok and payload.get("agent_type") == REVIEWER:
-                path = Path(payload["tool_input"]["file_path"]).resolve()
-                if path.parent == root / "context/chunks":
-                    (root / "reviewed-chunks" / path.name).touch()
+            if ok and payload.get("agent_id") and payload.get("agent_type") == REVIEWER:
+                record_review(payload, root)
             sys.exit(0)
     except Exception:
         ok = False

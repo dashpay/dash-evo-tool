@@ -23,19 +23,17 @@ def read_safe_lines(text):
 def split_text(text):
     lines, size = [], 0
     for line in read_safe_lines(text):
-        if lines and (len(lines) == CHUNK_LINES or size + len(line) > CHUNK_SIZE):
+        length = len(line.encode("utf-8"))
+        if lines and (len(lines) == CHUNK_LINES or size + length > CHUNK_SIZE):
             yield "".join(lines)
             lines, size = [], 0
         lines.append(line)
-        size += len(line)
+        size += length
     if lines:
         yield "".join(lines)
 
 
-def write_chunks(context):
-    chunks = context / "chunks"
-    chunks.mkdir()
-    index = []
+def source_chunks(context):
     prs = json.loads((context / "pull-requests.json").read_text())
     pr_text = "\n\n".join(
         json.dumps({key: value for key, value in pr.items() if key != "body"})
@@ -48,9 +46,16 @@ def write_chunks(context):
         ("pr", pr_text),
     ):
         for number, chunk in enumerate(split_text(text), 1):
-            name = f"{prefix}-{number:04}.txt"
-            (chunks / name).write_text(chunk)
-            index.append(name)
+            yield f"{prefix}-{number:04}.txt", chunk
+
+
+def write_chunks(context):
+    chunks = context / "chunks"
+    chunks.mkdir()
+    index = []
+    for name, chunk in source_chunks(context):
+        (chunks / name).write_text(chunk)
+        index.append(name)
     (chunks / "index.json").write_text(json.dumps(index))
 
 
@@ -70,9 +75,17 @@ def validate_chunks(chunks):
         or sorted(path.name for path in paths) != sorted(["index.json", *index])
     ):
         raise ValueError("Unexpected QA input in source chunk index")
+    expected = []
+    for name, text in source_chunks(chunks.parent):
+        path = chunks / name
+        if not path.is_file() or path.read_text() != text:
+            raise ValueError(f"Unexpected QA input in source chunk {name}")
+        expected.append(name)
+    if expected != index:
+        raise ValueError("Unexpected QA input in source chunk order")
 
 
-def checked_coverage(report, chunks):
+def checked_coverage(report, chunks, captures):
     """Return True if exercised, False for a documented gap, None if invalid."""
     if not isinstance(chunks, list):
         return None
@@ -95,7 +108,7 @@ def checked_coverage(report, chunks):
         return None
     if sorted(reviewed) != sorted(chunks):
         return None
-    scenarios = {row["id"]: row["status"] for row in report["scenarios"]}
+    scenarios = {row["id"]: row for row in report["scenarios"]}
     if len(scenarios) != len(report["scenarios"]):
         return None
     full = True
@@ -129,8 +142,24 @@ def checked_coverage(report, chunks):
             return None
         seen.add(change_id)
         accounted.update(sources)
+        exercised = bool(tests)
+        for test in tests:
+            scenario = scenarios[test]
+            if scenario["status"] == "NOT_REACHED":
+                exercised = False
+                continue
+            images = scenario.get("images")
+            if (
+                not isinstance(images, list)
+                or not images
+                or any(
+                    not isinstance(image, str) or image not in captures
+                    for image in images
+                )
+            ):
+                return None
         if uncovered.strip():
             full = False
-        elif not any(scenarios[test] in ("PASS", "NOTE", "FAIL") for test in tests):
+        elif not exercised:
             return None
     return full if accounted == set(chunks) else None

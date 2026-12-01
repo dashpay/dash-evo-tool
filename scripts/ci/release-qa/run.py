@@ -569,14 +569,16 @@ def _finish():
         wallet = {}
     if value in ("PASS", "NOTE"):
         chunks = read(ROOT / "context/chunks/index.json")
-        scope = checked_coverage(report, chunks)
+        scope = None
+        if rendered and evidence_complete():
+            images = read(OUT / "meta.json")["images"]
+            captures = {image["name"] for image in images} - {"00-smoke"}
+            scope = checked_coverage(report, chunks, captures)
         observed = sorted(
             path.name for path in (ROOT / "reviewed-chunks").glob("*.txt")
         )
         if (
-            not rendered
-            or state.get("gui_stopped") is not True
-            or not evidence_complete()
+            state.get("gui_stopped") is not True
             or scope is None
             or observed != sorted(chunks)
         ):

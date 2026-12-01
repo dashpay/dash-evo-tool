@@ -118,6 +118,19 @@ class ReviewFixTests(unittest.TestCase):
             run.init()
         self.assertTrue((self.root / "app/dash-evo-tool/det-cli").is_file())
 
+    def test_init_rejects_context_with_source_omitted_from_chunks(self):
+        self.out.rmdir()
+        context = self.root / "context"
+        context.mkdir()
+        (context / "inputs.json").write_text('{"new_tag":"v1.0.0"}')
+        (context / "changes.diff").write_text("A change\n")
+        (context / "pull-requests.json").write_text("{}")
+        write_chunks(context)
+        (context / "chunks/diff-0001.txt").unlink()
+        (context / "chunks/index.json").write_text("[]")
+        with self.assertRaisesRegex(ValueError, "Unexpected QA input"):
+            run.init()
+
     def test_notes_only_coverage_requires_a_list_and_all_commits(self):
         self.evidence()
         self.assertTrue(run.evidence_complete())

@@ -166,6 +166,65 @@ def fund():
     save(state)
 
 
+def observed_refund(coin, destination, amount, deadline):
+    # Allow for explorer indexing and InstantSend, within the original POST budget.
+    deadline = min(deadline, time.monotonic() + 120)
+
+    def read(kind, value):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Refund evidence window expired")
+        return insight.query(kind, value, timeout=min(5, remaining))
+
+    while time.monotonic() < deadline:
+        try:
+            history = read("addr", coin["address"])
+            txids = history["transactions"]
+            # The disposable address must have exactly the payout and its spend.
+            if (
+                history["addrStr"] == coin["address"]
+                and isinstance(txids, list)
+                and len(txids) == 2
+                and coin["txid"] in txids
+            ):
+                (txid,) = (
+                    candidate for candidate in txids if candidate != coin["txid"]
+                )
+                tx = read("tx", txid)
+                (vin,) = tx["vin"]
+                (vout,) = tx["vout"]
+                script = vout["scriptPubKey"]
+                confirmed = tx.get("confirmations")
+                if (
+                    re.fullmatch(r"[0-9a-f]{64}", txid)
+                    and tx["txid"] == txid
+                    and vin["txid"] == coin["txid"]
+                    and type(vin["vout"]) is int
+                    and vin["vout"] == coin["vout"]
+                    and vin["addr"] == coin["address"]
+                    and type(vin["valueSat"]) is int
+                    and vin["valueSat"] == coin["satoshis"]
+                    and script["type"] == "pubkeyhash"
+                    and script["addresses"] == [destination]
+                    and vout["value"] == f"{Decimal(amount).scaleb(-8):.8f}"
+                    and type(confirmed) is int
+                    and confirmed >= 0
+                    and (confirmed > 0 or tx.get("txlock") is True)
+                ):
+                    return txid
+        except (
+            KeyError,
+            TypeError,
+            ValueError,
+            OSError,
+            RuntimeError,
+            subprocess.SubprocessError,
+        ):
+            pass
+        time.sleep(max(0, min(5, deadline - time.monotonic())))
+    raise RuntimeError("Could not verify the refund on testnet; do not resend")
+
+
 def refund():
     deadline = time.monotonic() + 25 * 60 - 15  # Reserve final state-write time.
     # Twelve minutes for confirmation leaves 12m45s for SPV sync and the send.
@@ -245,17 +304,22 @@ def refund():
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("Refund deadline expired before send; do not resend")
-    result = det(
-        "core-funds-send",
-        "network=testnet",
-        "wallet_id=" + state["wallet_id"],
-        "address=" + destination,
-        f"amount_duffs={amount}",
-        timeout=remaining,
-    )
-    if not re.fullmatch(r"[0-9a-f]{64}", result.get("txid", "")):
-        raise ValueError("No refund transaction ID; do not resend")
-    state.update(refund="sent", refund_txid=result["txid"], refund_duffs=amount)
+    try:
+        result = det(
+            "core-funds-send",
+            "network=testnet",
+            "wallet_id=" + state["wallet_id"],
+            "address=" + destination,
+            f"amount_duffs={amount}",
+            timeout=remaining,
+        )
+    except RuntimeError:
+        txid = observed_refund(coin, destination, amount, deadline)
+    else:
+        txid = result.get("txid", "")
+        if not re.fullmatch(r"[0-9a-f]{64}", txid):
+            raise ValueError("No refund transaction ID; do not resend")
+    state.update(refund="sent", refund_txid=txid, refund_duffs=amount)
     save(state)
 
 

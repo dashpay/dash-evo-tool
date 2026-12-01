@@ -86,10 +86,10 @@ class Gui:
         command("xdotool", "windowactivate", "--sync", self.window)
 
     def scan(self):
-        """Return visible non-entry nodes and whether a password field may be visible.
+        """Return visible non-entry nodes and whether a credential may be visible.
 
-        A node whose role or name cannot be read, or a password field whose extents
-        cannot be read, counts as a visible password field.
+        Treat unreadable roles or names as sensitive. If bounds are unreadable,
+        treat password fields and credential-labelled nodes as visible.
         """
 
         def walk(node):
@@ -115,20 +115,19 @@ class Gui:
             except (NotImplementedError, RuntimeError):
                 secret_field = True
                 continue
+            credential = role == "password text" or any(
+                word in (name or "").lower() for word in SENSITIVE_WORDS
+            )
             try:
                 bounds = tuple(
                     node.queryComponent().getExtents(self.spi.DESKTOP_COORDS)
                 )
             except (NotImplementedError, RuntimeError):
-                secret_field = (
-                    secret_field
-                    or role == "password text"
-                    or any(word in (name or "").lower() for word in SENSITIVE_WORDS)
-                )
+                secret_field = secret_field or credential
                 continue
             visible = bounds[2] > 0 and bounds[3] > 0
+            secret_field = secret_field or (visible and credential)
             if role in ("text", "password text", "entry"):
-                secret_field = secret_field or (visible and role == "password text")
                 continue
             if visible:
                 has_frame = has_frame or role == "frame"
@@ -148,11 +147,7 @@ class Gui:
             nodes, secret_field = self.scan()
         except Exception as error:
             raise SensitiveScreen("Accessibility inspection failed") from error
-        if secret_field or any(
-            word in (data["name"] or "").lower()
-            for _, data in nodes
-            for word in SENSITIVE_WORDS
-        ):
+        if secret_field:
             raise SensitiveScreen(
                 "Sensitive form detected; screenshots and recorded scenes must stay paused"
             )

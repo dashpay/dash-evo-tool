@@ -223,6 +223,20 @@ def recording(module, tmp_path, monkeypatch):
     return gui, tree, tmp_path / "captures" / "03.mkv"
 
 
+@pytest.mark.parametrize("role", ["text", "entry"])
+@pytest.mark.parametrize("label", ["Recovery phrase", "Private key", "Wallet password"])
+def test_recording_refuses_visible_credential_input(module, recording, role, label):
+    gui, tree, output = recording
+    output.parent.mkdir()
+    tree.children[0].children.append(Element(label, role))
+    spec = {"steps": [{"action": "wait", "target": {"name": "Ready"}}]}
+
+    with pytest.raises(module.SensitiveScreen, match="Sensitive form detected"):
+        gui.scene(spec, output)
+
+    assert Recorder.started == []
+
+
 def test_recorded_scene_cannot_click_into_a_credential_prompt(recording):
     gui, _, output = recording
     output.parent.mkdir()

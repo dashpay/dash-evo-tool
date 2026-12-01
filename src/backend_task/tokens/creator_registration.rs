@@ -1014,6 +1014,134 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn registration_feedback_wait_rejection_retains_safe_cause_across_status_checks() {
+        use crate::model::fee_estimation::format_credits_as_dash;
+        use dash_sdk::dpp::consensus::{
+            ConsensusError,
+            basic::data_contract::{
+                DecimalsOverLimitError, InvalidTokenBaseSupplyError, InvalidTokenLanguageCodeError,
+                InvalidTokenNameCharacterError, InvalidTokenNameLengthError,
+            },
+            state::identity::IdentityInsufficientBalanceError,
+        };
+        use dash_sdk::dpp::consensus::basic::{
+            contract_moderation::DocumentActionFeesWithoutModerationError,
+            data_contract::{NonTransferableTokenTradeableError, PreProgrammedDistributionAmountOverLimitError},
+            token::InvalidTokenOncePerIdentityDistributionAmountError,
+        };
+        use dash_sdk::dpp::consensus::state::document::referenced_document_type_not_deletable_error::ReferencedDocumentTypeNotDeletableError;
+        let cases: [(ConsensusError, Vec<String>); 11] = [
+            (
+                NonTransferableTokenTradeableError::new(0).into(),
+                vec!["transfer".into(), "trading".into()],
+            ),
+            (
+                DocumentActionFeesWithoutModerationError::new("opaque".into()).into(),
+                vec!["moderator".into(), "fee".into()],
+            ),
+            (
+                InvalidTokenOncePerIdentityDistributionAmountError::new(0, 100).into(),
+                vec!["claim".into(), "100".into()],
+            ),
+            (
+                PreProgrammedDistributionAmountOverLimitError::new(0, 1_758_140_722_000).into(),
+                vec!["scheduled".into(), "reduce".into()],
+            ),
+            (
+                ReferencedDocumentTypeNotDeletableError::new(
+                    Identifier::from([5; 32]),
+                    "opaque".into(),
+                    "opaque".into(),
+                )
+                .into(),
+                vec!["permanent".into(), "reference".into()],
+            ),
+            (
+                IdentityInsufficientBalanceError::new(
+                    Identifier::from([5; 32]),
+                    100_000_000_000,
+                    300_000_000_000,
+                )
+                .into(),
+                vec![
+                    format_credits_as_dash(100_000_000_000),
+                    format_credits_as_dash(300_000_000_000),
+                    "top up".into(),
+                ],
+            ),
+            (
+                DecimalsOverLimitError::new(20, 8).into(),
+                vec!["decimal".into(), "8".into()],
+            ),
+            (
+                InvalidTokenBaseSupplyError::new(u64::MAX).into(),
+                vec!["supply".into()],
+            ),
+            (
+                InvalidTokenLanguageCodeError::new("opaque".into()).into(),
+                vec!["language code".into()],
+            ),
+            (
+                InvalidTokenNameCharacterError::new("singular form".into(), "opaque".into()).into(),
+                vec!["name".into(), "character".into()],
+            ),
+            (
+                InvalidTokenNameLengthError::new(30, 3, 24, "singular form").into(),
+                vec!["name".into(), "24".into()],
+            ),
+        ];
+        for (cause, expected) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let context = crate::context::test_support::test_app_context(dir.path());
+            let (mut record, _) = fixture(&context);
+            record.status = RegistrationStatus::Submitted;
+            let journal = context.token_registration_journal().unwrap();
+            journal.claim(&record).unwrap();
+            let error = context
+                .creator_unknown(
+                    &journal,
+                    record.clone(),
+                    dash_sdk::error::StateTransitionBroadcastError {
+                        code: 12345,
+                        message: "opaque".into(),
+                        cause: Some(cause),
+                    }
+                    .into(),
+                )
+                .unwrap_err();
+            assert!(format!("{error:?}").contains("opaque"));
+            let message = error.to_string();
+            for expected in expected {
+                assert!(
+                    message.to_lowercase().contains(&expected.to_lowercase()),
+                    "{message} lacks {expected}"
+                );
+            }
+            assert!(!message.contains("opaque"));
+            assert!(message.contains("status"));
+            drop(journal);
+            let mut sdk = mock_sdk();
+            sdk.mock()
+                .expect_fetch::<DataContract, _>(record.contract_id, None)
+                .await
+                .unwrap();
+            context.check_token_creation(&sdk).await.unwrap();
+            let saved = context.token_registration_record().unwrap().unwrap();
+            assert_eq!(
+                saved
+                    .status
+                    .pending_message(saved.network, saved.contract_id),
+                message
+            );
+            assert!(saved.blocks_registration());
+            assert!(matches!(
+                context.token_registration_journal().unwrap().claim(&record),
+                Err(TaskError::TokenCreatorBusy)
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn creator_feedback_distinguishes_checktx_refusal_from_a_wait_stream_report() {
         use dash_sdk::dpp::consensus::state::group::IdentityMemberOfGroupNotFoundError;
         for checktx in [false, true] {

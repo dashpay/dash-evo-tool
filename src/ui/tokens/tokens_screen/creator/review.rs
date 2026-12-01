@@ -47,6 +47,8 @@ impl TokensScreen {
                     RegistrationStatus::Confirmed => "Token created",
                     RegistrationStatus::Conflict => "Creation conflict",
                     RegistrationStatus::ReportedRejection
+                    | RegistrationStatus::ReportedContractIssue(_)
+                    | RegistrationStatus::ReportedExistingContract
                     | RegistrationStatus::ReportedMissingGroupMember(_) => {
                         "Network reported a rejection"
                     }
@@ -267,7 +269,8 @@ impl TokensScreen {
                     owner: owner.identity.id(),
                     signing_key: Box::new(key.clone()),
                 };
-                self.creator_workspace.pending_draft = Some(self.creator_workspace.draft.clone());
+                self.creator_workspace.pending_draft =
+                    Some((owner.identity.id(), self.creator_workspace.draft.clone()));
                 action = self.begin_workspace_task(task);
             }
         });
@@ -350,7 +353,8 @@ impl TokensScreen {
                     )
                     .clicked()
                 {
-                    self.creator_workspace.pending_draft = Some(draft);
+                    self.creator_workspace.pending_draft =
+                        Some((prepared.contract.owner_id(), draft));
                     action = self.begin_workspace_task(TokenTask::SubmitTokenCreation {
                         prepared: Box::new(prepared),
                     });
@@ -381,13 +385,14 @@ impl TokensScreen {
         }
         match result {
             BackendTaskSuccessResult::TokenCreationPrepared(prepared) => {
-                let snapshot = self.creator_workspace.pending_draft.take();
-                if snapshot.as_ref() == Some(&self.creator_workspace.draft) {
-                    self.creator_workspace.reviewed_draft = snapshot;
+                if let Some((owner, draft)) = self.creator_workspace.pending_draft.take()
+                    && self.is_current_creator_draft(owner, &draft)
+                {
+                    self.creator_workspace.reviewed_draft = Some(draft);
                     self.creator_workspace.prepared = Some(*prepared.clone());
                 } else {
                     self.creator_workspace.prepared = None;
-                    self.creator_workspace.notice=Some("The draft changed during preparation. Prepare it again to review the current settings.".into());
+                    self.creator_workspace.notice = Some("The draft or its owner changed during preparation. Check the settings again.".into());
                 }
                 self.creator_workspace.acknowledged = false;
             }
@@ -624,7 +629,13 @@ mod tests {
         let mut screen =
             TokensScreen::new(&context, super::super::super::TokensSubscreen::TokenCreator);
         screen.creator_workspace.draft = TokenDraft::example(false);
-        screen.creator_workspace.pending_draft = Some(screen.creator_workspace.draft.clone());
+        let owner = prepared(&context).contract.owner_id();
+        screen.selected_identity = Some(crate::context::test_support::bare_user_identity(
+            owner,
+            context.network,
+        ));
+        screen.creator_workspace.pending_draft =
+            Some((owner, screen.creator_workspace.draft.clone()));
         let request = BackendTaskContext::for_dispatch_on(&BackendTask::None, context.network);
         screen.creator_workspace.pending = Some(request.clone());
         screen.creator_workspace.draft.names[0].singular = "Edited while waiting".into();
@@ -785,6 +796,75 @@ mod tests {
         let texts = global_banner_texts(feedback.ctx);
         assert_eq!(texts.len(), 1);
         assert!(texts[0].contains(&format!("{other}")));
+    }
+
+    #[test]
+    fn registration_feedback_owner_change_corrects_duplicate_schedule_without_editing_draft() {
+        use crate::model::token_creator::{
+            DraftIssue, Recipient, ScheduleDraft, amount::TokenAmountInput,
+        };
+        use crate::ui::ScreenLike;
+        use egui_kittest::kittest::Queryable;
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let mut screen = authorized_review(&context);
+        let issuer = screen.selected_identity.clone().unwrap();
+        let owner = issuer.identity.id();
+        screen.identities.insert(owner, issuer);
+        let new_owner = dash_sdk::platform::Identifier::from([94; 32]);
+        let draft = &mut screen.creator_workspace.draft;
+        *draft = TokenDraft::example(false);
+        draft.scheduled_enabled = true;
+        for (i, recipient) in [
+            Recipient::Owner,
+            Recipient::Identity(owner.to_string(Encoding::Base58)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            draft.scheduled.push(ScheduleDraft {
+                id: i as u64,
+                timestamp: Some(4_000_000_000_000),
+                recipient,
+                amount: TokenAmountInput::tokens("1"),
+            });
+        }
+        draft.reconcile_policy();
+        let checked = draft.clone();
+        let source = checked
+            .parse(owner, context.network, context.platform_version(), 0)
+            .unwrap_err();
+        assert!(matches!(source.issue, DraftIssue::DuplicateSchedule));
+        checked
+            .parse(new_owner, context.network, context.platform_version(), 0)
+            .unwrap();
+        let message = format!("{}: {source}", source.field);
+        let (mut harness, _) = render_review(screen);
+        harness.get_by_label("Check settings").click();
+        harness.run_steps(2);
+        let request = harness.state().creator_workspace.pending.clone().unwrap();
+        harness.state_mut().display_backend_task_error(
+            &request,
+            &TaskError::InvalidTokenDraft {
+                source: Box::new(source),
+            },
+        );
+        let mut harness = crate::test_support::harness_builder_with_app_fonts()
+            .with_size(egui::vec2(1250.0, 1700.0))
+            .build_ui_state(
+                |ui, screen: &mut TokensScreen| {
+                    screen.render_token_workspace(&ui.ctx().clone(), ui);
+                },
+                harness.into_state(),
+            );
+        harness.run();
+        harness.get_by_label(&message);
+        harness.state_mut().selected_identity = Some(
+            crate::context::test_support::bare_user_identity(new_owner, context.network),
+        );
+        harness.run_steps(2);
+        assert_eq!(harness.state().creator_workspace.draft, checked);
+        assert!(harness.query_by_label(&message).is_none());
     }
 
     #[test]

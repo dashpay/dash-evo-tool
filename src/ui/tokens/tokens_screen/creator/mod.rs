@@ -23,6 +23,17 @@ const TUTORIAL_URL: &str =
     "https://drive.google.com/drive/folders/1ECWS2d_-OeHXTW-Ur-qFlf_mZzYUIqQ1?usp=sharing";
 
 impl TokensScreen {
+    fn is_current_creator_draft(
+        &self,
+        owner: dash_sdk::platform::Identifier,
+        draft: &crate::model::token_creator::TokenDraft,
+    ) -> bool {
+        self.selected_identity
+            .as_ref()
+            .is_some_and(|identity| identity.identity.id() == owner)
+            && draft == &self.creator_workspace.draft
+    }
+
     pub(super) fn render_token_workspace(&mut self, context: &Context, ui: &mut Ui) -> AppAction {
         let mut action = AppAction::None;
         self.creator_workspace.draft.reconcile_policy();
@@ -102,7 +113,7 @@ impl TokensScreen {
                     .creator_workspace
                     .pending_draft
                     .as_ref()
-                    .is_none_or(|checked| checked == &self.creator_workspace.draft))
+                    .is_none_or(|(owner, checked)| self.is_current_creator_draft(*owner, checked)))
         {
             ui.horizontal_wrapped(|ui| {
                 ui.label(notice);

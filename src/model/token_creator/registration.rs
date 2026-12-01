@@ -1,5 +1,6 @@
 //! Public immutable review and registration outcome data. No signer or secret is persisted.
 
+use crate::model::fee_estimation::format_credits_as_dash;
 use dash_sdk::dpp::data_contract::{
     accessors::{v0::DataContractV0Getters, v1::DataContractV1Getters},
     serialized_version::DataContractInSerializationFormat,
@@ -26,6 +27,53 @@ pub struct PreparedRegistration {
     pub owner_balance: u64,
 }
 
+/// Bounded, actionable facts from an unverified registration report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum ReportedContractIssue {
+    #[error("The network reports that your identity had {balance} available and registration required {cost}. Top up your identity if needed.", balance = format_credits_as_dash(*available), cost = format_credits_as_dash(*required))]
+    InsufficientBalance { available: u64, required: u64 },
+    #[error(
+        "The network reported an invalid character in the token name. Remove spaces and control characters from the name."
+    )]
+    NameCharacters,
+    #[error(
+        "The network reported that the token name has an invalid length. Use a name between {min} and {max} characters long."
+    )]
+    NameLength { min: usize, max: usize },
+    #[error(
+        "The network reported an invalid token language code. Use a standard language code such as en or fr."
+    )]
+    LanguageCode,
+    #[error(
+        "The network reported too many decimal places for the token. Use at most {max} decimal places."
+    )]
+    DecimalPlaces { max: u8 },
+    #[error(
+        "The network reported that the token's starting supply is too large. Choose a smaller supply."
+    )]
+    BaseSupply,
+    #[error(
+        "The network reported that trading requires transfers. Allow transfers or turn off trading."
+    )]
+    TradingWithoutTransfers,
+    #[error(
+        "The network reported a moderator fee in a contract without moderation. Remove the moderator's share of the fee."
+    )]
+    ModeratorFee,
+    #[error(
+        "The network reported an invalid amount for each identity to claim. Choose an amount between 1 and {max} base units."
+    )]
+    ClaimAmount { max: u64 },
+    #[error(
+        "The network reported that the scheduled distributions for one time exceed the limit. Reduce the amounts scheduled together."
+    )]
+    ScheduledTotal,
+    #[error(
+        "The network reported that a document reference points to records that cannot be deleted. Make it a permanent reference."
+    )]
+    DocumentReference,
+}
+
 /// The durable verdict for a signed creation attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RegistrationStatus {
@@ -38,6 +86,7 @@ pub enum RegistrationStatus {
     ReportedRejection,
     ReportedExistingContract,
     ReportedMissingGroupMember(Identifier),
+    ReportedContractIssue(ReportedContractIssue),
 }
 
 impl RegistrationStatus {
@@ -47,7 +96,9 @@ impl RegistrationStatus {
 
     /// A result-stream refusal describes what a node saw, before any proof was verified.
     pub(crate) fn reported(cause: Option<&dash_sdk::dpp::consensus::ConsensusError>) -> Self {
-        use dash_sdk::dpp::consensus::{ConsensusError, state::state_error::StateError};
+        use dash_sdk::dpp::consensus::{
+            ConsensusError, basic::basic_error::BasicError, state::state_error::StateError,
+        };
         match cause {
             Some(ConsensusError::StateError(StateError::DataContractAlreadyPresentError(_))) => {
                 Self::ReportedExistingContract
@@ -55,6 +106,44 @@ impl RegistrationStatus {
             Some(ConsensusError::StateError(StateError::IdentityMemberOfGroupNotFoundError(e))) => {
                 Self::ReportedMissingGroupMember(*e.member_id())
             }
+            Some(ConsensusError::StateError(StateError::IdentityInsufficientBalanceError(e))) => {
+                Self::ReportedContractIssue(ReportedContractIssue::InsufficientBalance {
+                    available: e.balance(),
+                    required: e.required_balance(),
+                })
+            }
+            Some(ConsensusError::StateError(
+                StateError::ReferencedDocumentTypeNotDeletableError(_),
+            )) => Self::ReportedContractIssue(ReportedContractIssue::DocumentReference),
+            Some(ConsensusError::BasicError(error)) => Self::ReportedContractIssue(match error {
+                BasicError::InvalidTokenNameCharacterError(_) => {
+                    ReportedContractIssue::NameCharacters
+                }
+                BasicError::InvalidTokenNameLengthError(e) => ReportedContractIssue::NameLength {
+                    min: e.min(),
+                    max: e.max(),
+                },
+                BasicError::InvalidTokenLanguageCodeError(_) => ReportedContractIssue::LanguageCode,
+                BasicError::DecimalsOverLimitError(e) => ReportedContractIssue::DecimalPlaces {
+                    max: e.max_decimals(),
+                },
+                BasicError::InvalidTokenBaseSupplyError(_) => ReportedContractIssue::BaseSupply,
+                BasicError::NonTransferableTokenTradeableError(_) => {
+                    ReportedContractIssue::TradingWithoutTransfers
+                }
+                BasicError::DocumentActionFeesWithoutModerationError(_) => {
+                    ReportedContractIssue::ModeratorFee
+                }
+                BasicError::InvalidTokenOncePerIdentityDistributionAmountError(e) => {
+                    ReportedContractIssue::ClaimAmount {
+                        max: e.max_amount(),
+                    }
+                }
+                BasicError::PreProgrammedDistributionAmountOverLimitError(_) => {
+                    ReportedContractIssue::ScheduledTotal
+                }
+                _ => return Self::ReportedRejection,
+            }),
             Some(_) => Self::ReportedRejection,
             None => Self::Unknown,
         }
@@ -67,6 +156,9 @@ impl RegistrationStatus {
             ),
             Self::ReportedExistingContract => format!(
                 "The network reports that contract {contract_id} already exists on {network}. Check its status to see whether it matches your token before paying again."
+            ),
+            Self::ReportedContractIssue(issue) => format!(
+                "{issue} Check the status of contract {contract_id} on {network} before paying again."
             ),
             Self::ReportedRejection => format!(
                 "The network reported that it rejected the registration. Check the status of contract {contract_id} on {network} before paying again."
@@ -97,15 +189,7 @@ pub struct RegistrationRecord {
 impl RegistrationRecord {
     /// Whether another paid attempt remains unsafe.
     pub fn blocks_registration(&self) -> bool {
-        matches!(
-            self.status,
-            RegistrationStatus::Submitted
-                | RegistrationStatus::Unknown
-                | RegistrationStatus::Conflict
-                | RegistrationStatus::ReportedRejection
-                | RegistrationStatus::ReportedExistingContract
-                | RegistrationStatus::ReportedMissingGroupMember(_)
-        )
+        !self.status.can_retry() && self.status != RegistrationStatus::Confirmed
     }
     /// Decodes an already validated recovery payload with bounded allocation and its original version.
     pub fn contract(&self) -> Result<DataContract, Box<ProtocolError>> {

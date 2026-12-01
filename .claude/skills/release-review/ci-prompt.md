@@ -15,9 +15,10 @@ If it is not, report incomplete and stop.
    note: "no user-visible change". Save verified-changelog.md.
 2. Write scenarios.md and story-checklist.md in output only. Deep-test changed
    flows; tour reachable screens at basic and advanced levels, light/dark,
-   validation and error states. No secret-entry/export screens, sends,
-   votes, registrations, shielding, DashPay profile/identity data mutations
-   or final confirmations.
+   validation and error states. For a changed flow, use the funded burner to create
+   its Testnet prerequisites and exercise the final action under the release-review
+   CI fixture rules. Record the public identity, name, contract, token, document or
+   transaction ID as evidence. Never open secret-entry or export screens.
    On Welcome, choose "Just Explore". Completing onboarding and changing theme
    or experience level on this disposable profile are allowed.
 3. Use only these Bash commands (no chaining, redirection or substitutions):

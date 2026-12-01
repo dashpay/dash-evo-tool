@@ -157,6 +157,8 @@ class DriverTests(unittest.TestCase):
                 "network": "testnet",
                 "depositAddress": "yPrynRN6ViX2rCcRL5SoSi8ntcWgdHSEaS",
                 "coreFaucetAmount": 1,
+                "status": "ok",
+                "amountLimits": {"turnstileAbove": 10},
                 "capEndpoint": "https://faucet.thepasta.org/cap/v1/",
             }
             with (
@@ -169,7 +171,7 @@ class DriverTests(unittest.TestCase):
                     side_effect=[
                         {},
                         {"seed_hash": "id"},
-                        {"address": status["depositAddress"]},
+                        {"address": "yXH5g3P9cV3mLyZChHJv1F9qUtbu3MrzEu"},
                     ],
                 ) as det,
                 patch.object(
@@ -196,7 +198,7 @@ class DriverTests(unittest.TestCase):
                     self.assertEqual(saved["refund"], "unknown")
                     self.assertEqual(saved["txid"], "a" * 64)
                     self.assertEqual(args[0], "core-funds-send")
-                    self.assertIn("amount_duffs=99999774", args)
+                    self.assertIn("amount_duffs=124999774", args)
                     return {"txid": "b" * 64}
 
                 with patch.object(

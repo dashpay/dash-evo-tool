@@ -30,7 +30,10 @@ def query_path(kind, value, *, utxo=False):
 
 
 def query(kind, value, *, utxo=False, timeout=5):
-    path = query_path(kind, value, utxo=utxo)
+    return read_json(BASE + query_path(kind, value, utxo=utxo), timeout)
+
+
+def read_json(url, timeout):
     if not 0 < timeout <= 5:
         raise ValueError("Insight request budget expired or exceeds five seconds")
     # curl >= 8.4 (Ubuntu 26.04) enforces size even without Content-Length.
@@ -53,7 +56,7 @@ def query(kind, value, *, utxo=False, timeout=5):
             str(MAX_BYTES),
             "--write-out",
             "\n%{http_code}",
-            BASE + path,
+            url,
         ],
         env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
         capture_output=True,

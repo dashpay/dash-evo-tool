@@ -19,11 +19,25 @@ do not resolve a development HEAD, fetch, build, create worktrees or run OLD.
 - The controller runs launch smoke first, pauses the GUI to provision an ephemeral
   testnet wallet with the zip's `det-cli`, resumes the GUI, then attempts funding.
   Wallet/sync failure does not prevent the reachable GUI tour.
-  Read only `wallet-status.json`; never provision, fund, refund, import or
-  export keys yourself. No credential files or shared E2E fixtures are inputs.
-- Testnet only, navigation and form validation only. Stop before broadcasting,
-  registration, voting, shielding, account deletion or final transaction approval.
-  Never open recovery phrases/private-key export screens.
+  Read the public wallet state from `wallet-status.json`. The controller owns
+  wallet import, faucet funding and refunds. Never import or export secret keys.
+  No credential files or shared E2E fixtures are inputs.
+- For a changed flow, use the GUI to create the required Testnet fixtures after the
+  controller records `fixture_ready: true` in wallet-status.json. Start with one
+  burner-derived User identity with a withdrawal/transfer key. Create a second
+  for a contact, transfer or DashPay flow. Use run-unique non-contested DPNS names,
+  disposable contracts, tokens and documents. Reuse fixtures across scenarios.
+  Complete the registration, send, profile or vote when the burner has the rights.
+  Use only this run's wallet, change addresses, identities and contacts as recipients.
+  Verify Testnet, amount and recipient on each confirmation. On an uncertain
+  outcome, inspect public state and record the gap. Never retry a payment or vote.
+- Spend at most the controller's single 1.25 tDASH payout across the run. Use the
+  quoted fees and smallest useful amounts. Keep remaining value in Core or in these
+  two identities for POST. A funded shielded or Platform address, an external
+  recipient, a deleted funded identity, or a locked wallet cannot be swept by
+  this fixture policy. Record the specific dependency when a changed flow needs
+  one of them. Masternode voting that needs an external operator key is a secret
+  limitation. Never open recovery phrases/private-key export or entry screens.
 - No prompts or confirmation gates. Fixed blocker rule: data loss, or a
   diff-attributed regression in a happy flow, secondary/error flow, noticeable UX
   or performance. Reproduce twice. A NEW-only observation without attribution
@@ -66,8 +80,6 @@ one of these categories (also used for gaps outside the scenario list):
 
 | Category | Declared scope / reason | Downgrade |
 |---|---|---|
-| `ci_no_identity` | Burner has no identity, DPNS name, token, contract or DashPay account needed by the flow | None |
-| `ci_no_broadcast` | Completion would send, register, vote, shield, delete an account or approve a transaction | None |
 | `ci_no_secrets` | Requires opening/importing/exporting recovery phrases or private keys | None |
 | `ci_new_only` | OLD screenshots / A/B excluded | None |
 | `ci_fixed_viewport` | Resize / narrow viewport excluded | None |
@@ -87,7 +99,7 @@ the reachable tour with a navigation scenario. Any finding or run-specific gap
 means at least NOTE; a blocking finding, failed scenario or app-attributable crash/smoke failure
 means FAIL. Infrastructure failures, timeout/turn exhaustion, missing/invalid reports,
 unfinished tour, failed/partial export or pending/uncertain refund mean INCOMPLETE.
-Faucet funding unavailable remains NOTE. A missing refund address adds a warning only.
+Faucet funding unavailable remains NOTE. Funding needs a verified refund address.
 Only PASS permits scheduled publication. NOTE/FAIL/INCOMPLETE retain the draft;
 manual runs never publish. QA never deletes a release.
 

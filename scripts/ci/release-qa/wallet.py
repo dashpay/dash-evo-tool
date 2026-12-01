@@ -12,6 +12,7 @@ from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import insight
+import fixture_refunds
 from atomic import atomic_write
 from logic import (
     isolated_env,
@@ -24,6 +25,7 @@ from logic import (
 FAUCET = "https://faucet.thepasta.org"
 ROOT = Path(os.environ["QA_ROOT"])
 STATE = ROOT / "wallet.json"
+FIXTURE_BUDGET_DUFFS = 125_000_000  # Itemized in docs/gui-testing/README.md.
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -132,37 +134,64 @@ def provision():
 
 def fund():
     state = json.loads(STATE.read_text())
-    if state.get("funding") != "not_reached" or not state.get("address"):
+    if (
+        state.get("funding") != "not_reached"
+        or state.get("payout_attempted")
+        or not state.get("address")
+    ):
         return
     status, config = request(FAUCET + "/api/status")
-    if status != 200 or config.get("network") != "testnet":
+    if (
+        status != 200
+        or config.get("status") != "ok"
+        or config.get("network") != "testnet"
+    ):
         return
-    state["refund_address"] = refund_address(config)
-    if state["refund_address"] is None:
-        state["warning"] = REFUND_WARNING
-    state["payout_duffs"] = int(Decimal(str(config["coreFaucetAmount"])) * 100_000_000)
-    if not 0 < state["payout_duffs"] <= 100_000_000:
-        raise ValueError("Faucet payout exceeds the 1 tDASH burner cap")
-    for _ in range(5):
-        cap = token(config["capEndpoint"])
-        # Persist uncertainty BEFORE sending: a lost response must never be retried.
-        state.update(funding="unknown", refund="pending")
+    destination = refund_address(config)
+    if destination is None:
+        return
+    limit = config.get("amountLimits", {}).get("turnstileAbove")
+    if type(limit) not in (int, float) or not Decimal(str(limit)).is_finite():
+        return
+    amount = Decimal(FIXTURE_BUDGET_DUFFS).scaleb(-8)
+    if Decimal(str(limit)) < amount:
+        return
+    source = address(state["address"])
+    if source == destination:
+        raise ValueError("The burner and faucet must have different addresses")
+    cap = token(config["capEndpoint"])
+    # Persist uncertainty before the only payout POST, including on step re-entry.
+    state.update(
+        funding="unknown",
+        refund="pending",
+        payout_attempted=True,
+        refund_address=destination,
+        payout_duffs=FIXTURE_BUDGET_DUFFS,
+    )
+    save(state)
+    status, response = request(
+        FAUCET + "/api/core-faucet",
+        {"address": source, "amount": float(amount), "capToken": cap},
+    )
+    action = payout_action(status, response)
+    if action in ("sent", "replay"):
+        state.update(funding=action, txid=response["txid"])
         save(state)
-        status, response = request(
-            FAUCET + "/api/core-faucet",
-            {"address": state["address"], "capToken": cap},
-        )
-        action = payout_action(status, response)
-        if action in ("sent", "replay"):
-            state.update(funding=action, txid=response["txid"])
-            save(state)
-            return
-        if 400 <= status < 500 or action in ("stale", "refused"):
-            state.update(funding="not_reached", refund="not_needed")
-            save(state)
-        if action != "stale":
-            return
-    state["funding"] = "not_reached"
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                payout = fixture_refunds.payout_seen(
+                    state, lambda: deadline - time.monotonic()
+                )
+                if payout["spentTxId"] is not None:
+                    return
+            except fixture_refunds.ERRORS:
+                time.sleep(min(2, max(0, deadline - time.monotonic())))
+            else:
+                state["fixture_ready"] = True
+                break
+    elif 400 <= status < 500 or action in ("stale", "refused"):
+        state.update(funding="not_reached", refund="not_needed")
     save(state)
 
 
@@ -181,7 +210,11 @@ def refund():
     destination = address(state["refund_address"])
     source = address(state["address"])
 
-    # The burner address is fresh per run; require a single confirmed output.
+    if state.get("fixture_ready") is True:
+        fixture_refunds.sweep(state, ROOT, deadline, det, save)
+        return
+
+    # Legacy runs and unknown payouts only exercised the unfunded tour.
     def observe():
         remaining = observation_deadline - time.monotonic()
         if remaining <= 0:

@@ -10,6 +10,8 @@ from change_scope import (
     CHUNK_SIZE,
     LINE_SIZE,
     checked_coverage,
+    split_text,
+    validate_chunks,
     write_chunks,
 )
 
@@ -50,6 +52,27 @@ class ChangeScopeTests(unittest.TestCase):
                     )
                 )
                 self.assertEqual("".join(chunks).replace("↩\n", ""), expected)
+
+    def test_pr_bodies_can_use_windows_line_endings(self):
+        with tempfile.TemporaryDirectory() as temp:
+            context = Path(temp)
+            (context / "changes.diff").write_text("")
+            (context / "pull-requests.json").write_text(
+                json.dumps({"42": {"number": 42, "body": "One\r\nTwo\rThree"}})
+            )
+            write_chunks(context)
+            validate_chunks(context / "chunks")
+            self.assertEqual(
+                (context / "chunks/pr-0001.txt").read_bytes(),
+                b'{"number": 42}\nOne\nTwo\nThree',
+            )
+
+    def test_unicode_separators_stay_inside_a_read_line(self):
+        source = ("a" * 800 + "\u2028") * 3
+        parts = list(split_text(source))
+        lines = "".join(parts).split("\n")
+        self.assertTrue(all(len(line) <= LINE_SIZE for line in lines))
+        self.assertEqual("".join(parts).replace("↩\n", ""), source)
 
     def test_coverage_requires_real_scenario_and_reviewed_sources(self):
         chunks = ["diff-0001.txt", "pr-0001.txt"]

@@ -1,5 +1,6 @@
 """Bound the source material and check the reported GUI coverage."""
 
+import io
 import json
 import re
 
@@ -11,7 +12,7 @@ CHUNK_NAME = re.compile(r"(?:diff|pr)-[0-9]{4,}\.txt")
 
 
 def read_safe_lines(text):
-    for line in text.splitlines(keepends=True):
+    for line in io.StringIO(text):
         while len(line) > LINE_SIZE:
             # Keep long lines readable without discarding any source text.
             end = LINE_SIZE - 2
@@ -38,7 +39,7 @@ def source_chunks(context):
     pr_text = "\n\n".join(
         json.dumps({key: value for key, value in pr.items() if key != "body"})
         + "\n"
-        + (pr.get("body") or "")
+        + (pr.get("body") or "").replace("\r\n", "\n").replace("\r", "\n")
         for pr in prs.values()
     )
     for prefix, text in (

@@ -153,6 +153,10 @@ documents have no tDASH redemption value.
 POST stops the GUI and keeps one `det-cli serve` stdio session open for fixture
 cleanup. The Testnet balance read initializes the wallet and chain proof verifier
 used by subsequent writes and completed-withdrawal queries in the same process.
+After a lost reply, POST reaps that process before opening at most one replacement.
+It verifies the same Testnet wallet and warms the verifier again. It can then
+check settlement and submit one withdrawal per untouched, verified identity.
+A lost Core send, transfer or withdrawal is never submitted again.
 It checks even change and multiple Core outputs against public testnet transactions
 and the synchronized wallet balance, then makes one fee-adjusted send to the
 saved faucet address. The public columns of `det-testnet.sqlite` supply the
@@ -167,8 +171,8 @@ With multiple eligible burner identities the controller can first consolidate
 credits in the largest balance, making at most one transfer per donor. It
 matches each receipt, including its fee, against both public balances before
 proceeding. An ambiguous transfer stops writes to its source and recipient.
-The controller still attempts withdrawals from other eligible identities. Recoverable
-combined residuals keep the verdict incomplete. The controller checks the Testnet Platform
+The controller still attempts withdrawals from other eligible identities. Combined residuals keep the verdict incomplete
+when they cover the transfer reserve, minimum transfer and withdrawal costs. The controller checks the Testnet Platform
 Explorer's sync state and active protocol (14 or 15) and reads the epoch fee
 multiplier before computing each identity withdrawal. Core dust and credits below the Core
 withdrawal threshold are itemized where applicable. A queued or unverifiable
@@ -176,7 +180,7 @@ withdrawal, foreign identity, outstanding asset lock or unsupported funded pool
 leaves cleanup incomplete. The agent has no controller CLI or platform explorer
 access. No wallet data is uploaded; losing the runner can prevent cleanup.
 
-The tagged standalone CLI starts with an empty shielded balance cache. For the
+A fresh tagged CLI server starts with an empty shielded balance cache. For the
 isolated, single-payout profile, POST checks the public funding paths into Orchard.
 A shielded asset-lock recipient, a used Platform address (including a drained
 address with a recorded block height), or a pending shielded operation or private

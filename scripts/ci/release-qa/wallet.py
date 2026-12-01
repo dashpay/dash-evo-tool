@@ -13,7 +13,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import insight
 import fixture_refunds
-from det_session import session
+from det_session import refund_session
 from atomic import atomic_write
 from logic import (
     isolated_env,
@@ -72,6 +72,9 @@ def det(*args, phrase=None, timeout=650):
 
 address = insight.address
 
+CLI_SHUTDOWN_WARNING = (
+    "Funds were reconciled, but the fixture CLI did not shut down cleanly."
+)
 REFUND_WARNING = "Refund skipped: no valid faucet depositAddress or QA_FAUCET_REFUND_ADDRESS is available. Funds remain in the disposable testnet wallet."
 
 
@@ -212,10 +215,17 @@ def refund():
     source = address(state["address"])
 
     if state.get("fixture_ready") is True:
+        reconciled = False
         try:
-            with session(ROOT, deadline) as call:
+            with refund_session(ROOT, deadline, state["wallet_id"]) as call:
                 fixture_refunds.sweep(state, ROOT, deadline, call, save)
+                reconciled = True
         except fixture_refunds.ERRORS:
+            if reconciled:
+                state["cli_shutdown_warning"] = True
+                save(state)
+                print(CLI_SHUTDOWN_WARNING)
+                return
             state["refund"] = "unknown"
             save(state)
             raise

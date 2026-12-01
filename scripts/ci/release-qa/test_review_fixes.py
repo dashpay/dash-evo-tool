@@ -107,6 +107,21 @@ class ReviewFixTests(unittest.TestCase):
         self.assertTrue((self.root / "export/new/00-smoke.png").exists())
         self.assertFalse(list((self.root / "export").rglob("unlisted.png")))
 
+    def test_finish_reports_cli_shutdown_separately_from_missing_faucet(self):
+        self.evidence()
+        (self.root / "wallet.json").write_text(
+            json.dumps(
+                {"refund": "sent", "funding": "sent", "cli_shutdown_warning": True}
+            )
+        )
+        self.assertTrue(run.finish())
+        report = (self.root / "export/report.md").read_text()
+        self.assertIn("did not shut down cleanly", report)
+        self.assertNotIn("Refund skipped", report)
+        self.assertEqual(
+            run.read(self.root / "export/result.json")["wallet"]["refund"], "sent"
+        )
+
     def test_ui_gallery_rerun_drops_removed_image_defects(self):
         (self.root / "window").write_text("1")
         (self.out / "new").mkdir()

@@ -8,7 +8,7 @@ from pathlib import Path
 
 class DetSessionTests(unittest.TestCase):
     def test_one_process_warms_the_backend_before_querying_proofs(self):
-        from det_session import session
+        from det_session import ReplyLost, session
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -35,6 +35,8 @@ for line in sys.stdin:
         elif name == "platform_withdrawals_get":
             assert warmed and type(args["limit"]) is int
             result = {"structuredContent":{"withdrawals":[],"next_cursor":None}}
+        elif name == "close_stream":
+            sys.exit(0)
         elif name == "core_funds_send":
             with open("writes", "a") as journal:
                 journal.write("attempt\n")
@@ -62,8 +64,15 @@ for line in sys.stdin:
                 with self.assertRaises(RuntimeError) as error:
                     call("identity-list", timeout=2)
                 self.assertNotIn("private detail", str(error.exception))
-                with self.assertRaises(TimeoutError):
+                with self.assertRaises(ReplyLost):
                     call("core-funds-send", timeout=0.05)
+                with self.assertRaises(ValueError):
+                    call("core-funds-send", timeout=1)
+            self.assertEqual((root / "writes").read_text(), "attempt\n")
+
+            with session(root, time.monotonic() + 5) as call:
+                with self.assertRaises(ReplyLost):
+                    call("close-stream", timeout=1)
                 with self.assertRaises(ValueError):
                     call("core-funds-send", timeout=1)
             self.assertEqual((root / "writes").read_text(), "attempt\n")

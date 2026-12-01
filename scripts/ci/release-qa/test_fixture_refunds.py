@@ -562,7 +562,7 @@ class FixtureRefundTests(unittest.TestCase):
                     patch.object(wallet, "ROOT", root),
                     patch.object(wallet, "STATE", path),
                     patch.object(
-                        wallet, "session", return_value=nullcontext(det)
+                        wallet, "refund_session", return_value=nullcontext(det)
                     ) as opened,
                     patch.object(cleanup.insight, "query", side_effect=query),
                 ):

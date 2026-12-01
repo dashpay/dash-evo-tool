@@ -9,6 +9,7 @@ from decimal import Decimal
 from functools import partial
 
 import insight
+from det_session import CallNotSent
 from logic import b58decode
 
 PLATFORM = "https://testnet.platform-explorer.pshenmic.dev/"
@@ -238,6 +239,8 @@ def send_core(state, inputs, call, save, remaining):
             amount_duffs=amount,
         )
         txid = tx_id(result["txid"])
+    except CallNotSent:
+        raise
     except ERRORS:
         pass
     until = time.monotonic() + min(120, remaining())
@@ -307,9 +310,28 @@ def require_burner_identity(state, entry):
     )
 
 
-def combine_balances(state, entries, multiplier, call, save, remaining):
+def consolidation_plan(balances, multiplier):
     # One transfer to an owned identity saves a withdrawal reserve. The pinned
     # DET fee estimator reserves 8,755,720 + 10% at 1,000 permille.
+    if len(balances) < 2:
+        return None
+    *others, (large, target) = sorted(balances)
+    reserve = max(9_631_292, 9_631_292 * multiplier // 1000)
+    withdrawal_fee = max(WITHDRAW_FEE, WITHDRAW_FEE * multiplier // 1000)
+    donors = [
+        (small - reserve, key)
+        for small, key in others
+        if small - reserve >= MIN_TRANSFER_AMOUNT
+    ]
+    if (
+        not donors
+        or large + sum(amount for amount, _ in donors) < withdrawal_fee + MIN_WITHDRAW
+    ):
+        return None
+    return large, target, reserve, donors
+
+
+def combine_balances(state, entries, multiplier, call, save, remaining):
     require("identity_transfers" not in state)
     if len(entries) < 2:
         return
@@ -324,17 +346,10 @@ def combine_balances(state, entries, multiplier, call, save, remaining):
         balances.append((balance, entry["id"]))
     require(len({key for _, key in balances}) == len(entries))
     require(sum(value for value, _ in balances) <= state["payout_duffs"] * 1000)
-    balances.sort()
-    large, target = balances.pop()
-    reserve = max(9_631_292, 9_631_292 * multiplier // 1000)
-    withdrawal_fee = max(WITHDRAW_FEE, WITHDRAW_FEE * multiplier // 1000)
-    donors = [
-        (small - reserve, key)
-        for small, key in balances
-        if small - reserve >= MIN_TRANSFER_AMOUNT
-    ]
-    if large + sum(amount for amount, _ in donors) < withdrawal_fee + MIN_WITHDRAW:
+    plan = consolidation_plan(balances, multiplier)
+    if plan is None:
         return
+    large, target, reserve, donors = plan
     for amount, source in donors:
         transfer_and_verify(
             state, source, target, amount, reserve, large, call, save, remaining
@@ -353,9 +368,16 @@ def transfer_and_verify(
     record = transfer.copy()
     state.setdefault("identity_transfers", []).append(record)
     save(state)
-    receipt = call(
-        "identity-credits-transfer", wallet_id=state["wallet_id"], **transfer
-    )
+    try:
+        receipt = call(
+            "identity-credits-transfer", wallet_id=state["wallet_id"], **transfer
+        )
+    except CallNotSent:
+        state["identity_transfers"].pop()
+        if not state["identity_transfers"]:
+            del state["identity_transfers"]
+        save(state)
+        raise
     require(all(receipt[key] == value for key, value in transfer.items()))
     fee = receipt["actual_fee"]
     require(type(fee) is int and 0 <= fee <= reserve)
@@ -403,6 +425,10 @@ def withdraw_identity(state, entry, call, save, remaining, withdrawal_fee=WITHDR
             to_address=state["refund_address"],
             amount_credits=amount,
         )
+    except CallNotSent:
+        del records[identifier]
+        save(state)
+        raise
     except ERRORS:
         # A nonzero client exit can follow a real submission. Resolve only by
         # reading the completed withdrawal; never issue another command.
@@ -466,7 +492,13 @@ def sweep(state, root, deadline, det, save):
         return seconds
 
     def call(tool, *, budget=remaining, **params):
-        return det(tool, timeout=budget(), **params)
+        try:
+            allowance = budget()
+        except TimeoutError as error:
+            raise CallNotSent(
+                "The fixture call deadline expired before dispatch"
+            ) from error
+        return det(tool, timeout=allowance, **params)
 
     def core_balance(budget):
         balance = call("core-balances-get", wallet_id=state["wallet_id"], budget=budget)
@@ -512,6 +544,7 @@ def sweep(state, root, deadline, det, save):
     if listed != owned or len(entries) != len(listed):
         errors.append("identity_inventory")
     withdrawal_fee = WITHDRAW_FEE
+    multiplier = 1000
     if owned:
         # This read starts chain sync and the proof verifier in this same
         # server. A failing Core payout check need not prevent identity refunds.
@@ -530,7 +563,8 @@ def sweep(state, root, deadline, det, save):
         require(
             isinstance(multiplier, str) and re.fullmatch(r"[1-9][0-9]{0,8}", multiplier)
         )
-        withdrawal_fee = max(WITHDRAW_FEE, WITHDRAW_FEE * int(multiplier) // 1000)
+        multiplier = int(multiplier)
+        withdrawal_fee = max(WITHDRAW_FEE, WITHDRAW_FEE * multiplier // 1000)
         if len(owned) > 1 and listed == owned and len(entries) == len(owned):
             # Keep time for withdrawals from unaffected identities if a
             # consolidation receipt or either indexer balance never arrives.
@@ -539,11 +573,15 @@ def sweep(state, root, deadline, det, save):
                 combine_balances(
                     state,
                     entries,
-                    int(multiplier),
+                    multiplier,
                     partial(call, budget=transfer_remaining),
                     save,
                     transfer_remaining,
                 )
+            except CallNotSent:
+                # The individual withdrawals and final residual inventory cover
+                # every opportunity when a planned transfer never left the CLI.
+                pass
             except ERRORS:
                 errors.append("unverified_identity_consolidation")
             if "identity_transfers" in state:
@@ -580,10 +618,10 @@ def sweep(state, root, deadline, det, save):
             errors.append(type(error).__name__)
     settle_identities(state, call, save, remaining, withdrawal_fee)
     residuals = [
-        row["unwithdrawable_credits"]
-        for row in state.get("identity_refunds", {}).values()
+        (row["unwithdrawable_credits"], key)
+        for key, row in state.get("identity_refunds", {}).items()
     ]
-    if len(residuals) > 1 and sum(residuals) >= withdrawal_fee + MIN_WITHDRAW:
+    if consolidation_plan(residuals, multiplier) is not None:
         errors.append("combined_identity_residual")
     try:
         errors.extend(unsupported_funds(path))

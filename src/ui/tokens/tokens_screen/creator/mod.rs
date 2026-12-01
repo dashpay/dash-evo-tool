@@ -96,7 +96,14 @@ impl TokensScreen {
                 }
             });
         }
-        if let Some(notice) = &self.creator_workspace.notice {
+        if let Some(notice) = &self.creator_workspace.notice
+            && (self.creator_workspace.error_section.is_none()
+                || self
+                    .creator_workspace
+                    .pending_draft
+                    .as_ref()
+                    .is_none_or(|checked| checked == &self.creator_workspace.draft))
+        {
             ui.horizontal_wrapped(|ui| {
                 ui.label(notice);
                 if let Some(section) = self.creator_workspace.error_section

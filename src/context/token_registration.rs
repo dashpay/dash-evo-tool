@@ -68,7 +68,8 @@ impl TokenRegistrationJournal<'_> {
             return Err(TaskError::TokenCreatorChanged);
         }
         if self.read()?.is_some_and(|current| {
-            current.blocks_registration() || (current.attempt_id == record.attempt_id && current.status != crate::model::token_creator::registration::RegistrationStatus::NotSubmitted)
+            current.blocks_registration()
+                || (current.attempt_id == record.attempt_id && !current.status.can_retry())
         }) {
             return Err(TaskError::TokenCreatorBusy);
         }

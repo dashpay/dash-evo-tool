@@ -381,6 +381,28 @@ impl AppContext {
                 source: Box::new(source),
             });
         }
+        // With retries disabled, a bare CheckTx refusal precedes acceptance. A later
+        // result-stream report or uncertain-delivery wrapper cannot release this claim.
+        if let dash_sdk::Error::Protocol(ProtocolError::ConsensusError(cause)) = &source {
+            let report = RegistrationStatus::reported(Some(cause));
+            if report == RegistrationStatus::ReportedExistingContract {
+                return self.creator_unknown(journal, record, source);
+            }
+            record.status = RegistrationStatus::Rejected;
+            journal.update(&record)?;
+            if let RegistrationStatus::ReportedMissingGroupMember(member_id) = report {
+                return Err(TaskError::RegistrationGroupMemberNotFound {
+                    member_id,
+                    source: Box::new(source),
+                });
+            }
+            return Err(match TaskError::from(source) {
+                TaskError::SdkError { source_error } => {
+                    TaskError::PlatformRejected { source_error }
+                }
+                classified => classified,
+            });
+        }
         self.creator_unknown(journal, record, source)
     }
 
@@ -390,7 +412,7 @@ impl AppContext {
         mut record: RegistrationRecord,
         source: dash_sdk::Error,
     ) -> Result<BackendTaskSuccessResult, TaskError> {
-        record.status = RegistrationStatus::Unknown;
+        record.status = RegistrationStatus::reported(source.consensus_error());
         if let Err(error) = journal.update(&record) {
             tracing::warn!(
                 ?error,
@@ -398,6 +420,7 @@ impl AppContext {
             );
         }
         Err(TaskError::TokenCreatorUnconfirmed {
+            network: record.network,
             contract_id: record.contract_id,
             source: Box::new(source),
         })
@@ -534,7 +557,7 @@ impl AppContext {
                 });
             }
         }
-        if record.status == RegistrationStatus::NotSubmitted {
+        if record.status.can_retry() {
             return Err(TaskError::TokenCreatorChanged);
         }
         match await_network_request_with_timeout(
@@ -546,7 +569,12 @@ impl AppContext {
         {
             Some(contract) => self.creator_accept(&journal, record, contract),
             None => {
-                record.status = RegistrationStatus::Unknown;
+                if matches!(
+                    record.status,
+                    RegistrationStatus::Submitted | RegistrationStatus::Conflict
+                ) {
+                    record.status = RegistrationStatus::Unknown;
+                }
                 journal.update(&record)?;
                 Ok(BackendTaskSuccessResult::TokenCreationOutcome(Box::new(
                     RegistrationOutcome {
@@ -916,6 +944,124 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn creator_feedback_distinguishes_checktx_refusal_from_a_wait_stream_report() {
+        use dash_sdk::dpp::consensus::state::group::IdentityMemberOfGroupNotFoundError;
+        for checktx in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let context = crate::context::test_support::test_app_context(dir.path());
+            let (mut record, _) = fixture(&context);
+            record.status = RegistrationStatus::Submitted;
+            let journal = context.token_registration_journal().unwrap();
+            journal.claim(&record).unwrap();
+            let member = Identifier::from([5; 32]);
+            let cause =
+                IdentityMemberOfGroupNotFoundError::new(record.contract_id, 0, member).into();
+            let result = if checktx {
+                context.creator_broadcast_error(
+                    &journal,
+                    record.clone(),
+                    dash_sdk::Error::Protocol(ProtocolError::ConsensusError(Box::new(cause))),
+                )
+            } else {
+                context.creator_unknown(
+                    &journal,
+                    record.clone(),
+                    dash_sdk::error::StateTransitionBroadcastError {
+                        code: 40007,
+                        message: "opaque".into(),
+                        cause: Some(cause),
+                    }
+                    .into(),
+                )
+            };
+            let error = result.unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("{member}")) && message.contains("group"),
+                "{message}"
+            );
+            let saved = journal.read().unwrap().unwrap();
+            assert!(!message.contains("40007"));
+            if checktx {
+                assert_eq!(saved.status, RegistrationStatus::Rejected);
+                journal
+                    .claim(&record)
+                    .expect("a new, explicitly approved attempt is allowed");
+            } else {
+                assert!(format!("{error:?}").contains("40007"));
+                assert!(saved.blocks_registration());
+                drop(journal);
+                let mut sdk = mock_sdk();
+                sdk.mock()
+                    .expect_fetch::<DataContract, _>(record.contract_id, None)
+                    .await
+                    .unwrap();
+                let BackendTaskSuccessResult::TokenCreationOutcome(checked) =
+                    context.check_token_creation(&sdk).await.unwrap()
+                else {
+                    panic!("expected receipt")
+                };
+                assert_eq!(
+                    checked.record.status,
+                    RegistrationStatus::ReportedMissingGroupMember(member)
+                );
+                assert_eq!(
+                    context.token_registration_record().unwrap(),
+                    Some(checked.record.clone())
+                );
+                assert!(checked.record.blocks_registration());
+            }
+        }
+    }
+
+    #[test]
+    fn creator_feedback_an_uncertain_broadcast_cannot_be_overruled_by_a_later_rejection() {
+        use dash_sdk::dpp::consensus::state::group::IdentityMemberOfGroupNotFoundError;
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let (record, _) = fixture(&context);
+        let journal = context.token_registration_journal().unwrap();
+        journal.claim(&record).unwrap();
+        let cause =
+            IdentityMemberOfGroupNotFoundError::new(record.contract_id, 0, record.owner).into();
+        let source = dash_sdk::Error::Protocol(ProtocolError::ConsensusError(Box::new(cause)));
+        let wrapped = dash_sdk::Error::StateTransitionResultUnconfirmed(Box::new(source));
+        assert!(matches!(
+            context.creator_broadcast_error(&journal, record.clone(), wrapped),
+            Err(TaskError::TokenCreatorUnconfirmed { .. })
+        ));
+        assert_eq!(
+            journal.read().unwrap().unwrap().status,
+            RegistrationStatus::Unknown
+        );
+        assert!(matches!(
+            journal.claim(&record),
+            Err(TaskError::TokenCreatorBusy)
+        ));
+    }
+
+    #[test]
+    fn creator_feedback_an_existing_contract_requires_reconciliation_before_another_payment() {
+        use dash_sdk::dpp::consensus::state::data_contract::data_contract_already_present_error::DataContractAlreadyPresentError;
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let (record, _) = fixture(&context);
+        let journal = context.token_registration_journal().unwrap();
+        journal.claim(&record).unwrap();
+        let cause = DataContractAlreadyPresentError::new(record.contract_id).into();
+        let source = dash_sdk::Error::Protocol(ProtocolError::ConsensusError(Box::new(cause)));
+        assert!(
+            context
+                .creator_broadcast_error(&journal, record.clone(), source)
+                .is_err()
+        );
+        assert!(matches!(
+            journal.claim(&record),
+            Err(TaskError::TokenCreatorBusy)
+        ));
     }
 
     #[test]

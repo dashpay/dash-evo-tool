@@ -1,7 +1,15 @@
 //! User notifications for token task outcomes.
+use crate::backend_task::error::TaskError;
 use crate::backend_task::{BackendTaskContext, BackendTaskSuccessResult, CacheUpdate};
 use crate::ui::task_feedback::{DomainFeedback, Feedback};
 use crate::ui::{MessageType, components::MessageBanner};
+
+fn registration_banner_key(
+    network: dash_sdk::dpp::dashcore::Network,
+    contract: dash_sdk::platform::Identifier,
+) -> egui::Id {
+    egui::Id::unique("token_creation_pending_banner").with((network, contract))
+}
 
 /// The token domain's reactions. A token send whose form is gone is
 /// confirmed by a banner, since no form is left to show its success.
@@ -25,17 +33,29 @@ impl DomainFeedback for TokensFeedback {
             && outcome.record.network == feedback.active_network
         {
             use crate::model::token_creator::registration::RegistrationStatus;
-            let (text, kind) = if outcome.record.status == RegistrationStatus::Confirmed {
+            let record = &outcome.record;
+            let key = registration_banner_key(record.network, record.contract_id);
+            let previous = feedback
+                .ctx
+                .data_mut(|data| data.remove_temp::<String>(key));
+            let (text, kind) = if record.status == RegistrationStatus::Confirmed {
                 (
-                    "The token was created. Open Token Creator to view the saved receipt.",
+                    "The token was created. Open Token Creator to view the saved receipt."
+                        .to_owned(),
                     MessageType::Success,
                 )
             } else {
-                (
-                    "Token creation is not yet confirmed. Open Token Creator and check its status before making another attempt.",
-                    MessageType::Info,
-                )
+                let text = record
+                    .status
+                    .pending_message(record.network, record.contract_id);
+                feedback
+                    .ctx
+                    .data_mut(|data| data.insert_temp(key, text.clone()));
+                (text, MessageType::Info)
             };
+            if let Some(previous) = previous.filter(|previous| previous != &text) {
+                MessageBanner::clear_global_message(feedback.ctx, previous);
+            }
             MessageBanner::set_global(feedback.ctx, text, kind).disable_auto_dismiss();
         }
         if feedback.delivery.sender_gone
@@ -48,6 +68,27 @@ impl DomainFeedback for TokensFeedback {
             );
         }
         Vec::new()
+    }
+
+    fn on_error(
+        &self,
+        feedback: &Feedback<'_>,
+        _context: &BackendTaskContext,
+        error: &TaskError,
+    ) -> bool {
+        if let TaskError::TokenCreatorUnconfirmed {
+            network,
+            contract_id,
+            ..
+        } = error
+        {
+            let key = registration_banner_key(*network, *contract_id);
+            feedback
+                .ctx
+                .data_mut(|data| data.insert_temp(key, error.to_string()));
+        }
+        // The editor already displays the field, its correction and a link to the section.
+        matches!(error, TaskError::InvalidTokenDraft { .. })
     }
 }
 

@@ -21,7 +21,7 @@ impl TokensScreen {
             match self.app_context.token_registration_record() {
                 Ok(record) => {
                     self.creator_workspace.recovery = record.filter(|record| {
-                        record.status != RegistrationStatus::NotSubmitted
+                        !record.status.can_retry()
                             && (record.blocks_registration()
                                 || Some(record.attempt_id)
                                     != self.creator_workspace.dismissed_receipt)
@@ -46,6 +46,10 @@ impl TokensScreen {
                 ui.heading(match record.status {
                     RegistrationStatus::Confirmed => "Token created",
                     RegistrationStatus::Conflict => "Creation conflict",
+                    RegistrationStatus::ReportedRejection
+                    | RegistrationStatus::ReportedMissingGroupMember(_) => {
+                        "Network reported a rejection"
+                    }
                     _ => "Creation not yet confirmed",
                 });
                 ui.label(format!("Network: {}", record.network));
@@ -102,7 +106,16 @@ impl TokensScreen {
                         };
                     }
                 } else {
-                    ui.label(if record.status==RegistrationStatus::Conflict {"A contract with this ID contains different settings. This app will not treat it as your reviewed token or make another paid attempt."}else{"The result may still arrive. Check status without paying again. Closing this screen or restarting the app preserves this record and the block on another creation."});
+                    if record.status == RegistrationStatus::Conflict {
+                        ui.label("A contract with this ID contains different settings. This app will not treat it as your reviewed token or make another paid attempt.");
+                    } else {
+                        ui.label(
+                            record
+                                .status
+                                .pending_message(record.network, record.contract_id),
+                        );
+                        ui.label("Closing this screen or restarting the app preserves this record and the block on another creation.");
+                    }
                 }
                 if ui
                     .add_enabled(
@@ -625,6 +638,56 @@ mod tests {
         );
         assert!(screen.creator_workspace.pending.is_none());
     }
+    #[test]
+    fn creator_feedback_corrected_draft_and_confirmed_receipt_retire_stale_banners() {
+        use crate::ui::components::message_banner::global_banner_texts;
+        use crate::ui::task_feedback::{self, Feedback, ResultDelivery};
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let (screen, record) = confirmed_but_unsaved(&context);
+        let ctx = context.egui_ctx();
+        let feedback = Feedback {
+            ctx,
+            active_network: context.network,
+            contexts: &Default::default(),
+            delivery: ResultDelivery {
+                sender_in_view: true,
+                sender_gone: false,
+            },
+        };
+        let request = BackendTaskContext::for_dispatch_on(&BackendTask::None, context.network);
+        MessageBanner::set_global(ctx, "Independent notice", MessageType::Warning);
+        let invalid = TaskError::InvalidTokenDraft {
+            source: Box::new(crate::model::token_creator::DraftError::new(
+                Section::Supply,
+                "Supply",
+                crate::model::token_creator::DraftIssue::Supply,
+            )),
+        };
+        for error in [
+            invalid,
+            TaskError::TokenCreatorUnconfirmed {
+                network: record.network,
+                contract_id: record.contract_id,
+                source: Box::new(dash_sdk::Error::Generic("response lost".into())),
+            },
+        ] {
+            if !task_feedback::on_error(&feedback, &request, &error) {
+                MessageBanner::set_global_with_error(ctx, &error);
+            }
+        }
+        let outcome = screen.creator_workspace.outcome.unwrap();
+        task_feedback::on_success(
+            &feedback,
+            &request,
+            &BackendTaskSuccessResult::TokenCreationOutcome(Box::new(outcome)),
+        );
+        let texts = global_banner_texts(ctx);
+        assert!(texts.iter().any(|text| text == "Independent notice"));
+        assert!(texts.iter().any(|text| text.contains("token was created")));
+        assert_eq!(texts.len(), 2, "{texts:?}");
+    }
+
     #[test]
     fn checkpoint_p4_invalid_draft_keeps_the_field_and_safe_correction() {
         let dir = tempfile::tempdir().unwrap();

@@ -26,7 +26,7 @@ pub struct PreparedRegistration {
     pub owner_balance: u64,
 }
 
-/// Only confirmed acceptance or proven zero dispatches release the paid-registration lock.
+/// The durable verdict for a signed creation attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RegistrationStatus {
     NotSubmitted,
@@ -34,6 +34,48 @@ pub enum RegistrationStatus {
     Unknown,
     Confirmed,
     Conflict,
+    Rejected,
+    ReportedRejection,
+    ReportedExistingContract,
+    ReportedMissingGroupMember(Identifier),
+}
+
+impl RegistrationStatus {
+    pub(crate) fn can_retry(self) -> bool {
+        matches!(self, Self::NotSubmitted | Self::Rejected)
+    }
+
+    /// A result-stream refusal describes what a node saw, before any proof was verified.
+    pub(crate) fn reported(cause: Option<&dash_sdk::dpp::consensus::ConsensusError>) -> Self {
+        use dash_sdk::dpp::consensus::{ConsensusError, state::state_error::StateError};
+        match cause {
+            Some(ConsensusError::StateError(StateError::DataContractAlreadyPresentError(_))) => {
+                Self::ReportedExistingContract
+            }
+            Some(ConsensusError::StateError(StateError::IdentityMemberOfGroupNotFoundError(e))) => {
+                Self::ReportedMissingGroupMember(*e.member_id())
+            }
+            Some(_) => Self::ReportedRejection,
+            None => Self::Unknown,
+        }
+    }
+
+    pub(crate) fn pending_message(self, network: Network, contract_id: Identifier) -> String {
+        match self {
+            Self::ReportedMissingGroupMember(member) => format!(
+                "The network reported that group member {member} could not be found. Check the status of contract {contract_id} on {network} before paying again."
+            ),
+            Self::ReportedExistingContract => format!(
+                "The network reports that contract {contract_id} already exists on {network}. Check its status to see whether it matches your token before paying again."
+            ),
+            Self::ReportedRejection => format!(
+                "The network reported that it rejected the registration. Check the status of contract {contract_id} on {network} before paying again."
+            ),
+            _ => format!(
+                "Token creation is not yet confirmed for contract {contract_id} on {network}. Check its status before making another creation attempt."
+            ),
+        }
+    }
 }
 
 /// Versioned public recovery data, retained even if the originating screen closes.
@@ -60,6 +102,9 @@ impl RegistrationRecord {
             RegistrationStatus::Submitted
                 | RegistrationStatus::Unknown
                 | RegistrationStatus::Conflict
+                | RegistrationStatus::ReportedRejection
+                | RegistrationStatus::ReportedExistingContract
+                | RegistrationStatus::ReportedMissingGroupMember(_)
         )
     }
     /// Decodes an already validated recovery payload with bounded allocation and its original version.

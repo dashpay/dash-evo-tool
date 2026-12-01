@@ -75,6 +75,7 @@ enum WalletIdentitySearchMode {
 pub enum AddIdentityStatus {
     NotStarted,
     WaitingForResult,
+    NoWalletMatches(u32),
     Error,
     Complete,
 }
@@ -900,6 +901,15 @@ impl AddExistingIdentityScreen {
 }
 
 impl ScreenLike for AddExistingIdentityScreen {
+    fn display_task_error(&mut self, error: &TaskError) -> bool {
+        if let TaskError::NoWalletIdentitiesFound { max_index } = error {
+            self.refresh_banner.take_and_clear();
+            self.add_identity_status = AddIdentityStatus::NoWalletMatches(*max_index);
+            return true;
+        }
+        false
+    }
+
     fn display_message(&mut self, message: &str, message_type: MessageType) {
         // Error/success display is handled by the global MessageBanner.
         // Side-effects only: update status and progress tracking.
@@ -1056,6 +1066,13 @@ impl ScreenLike for AddExistingIdentityScreen {
                             inner_action |= self.render_by_identity(ui);
                         }
                         LoadIdentityMode::Wallet => {
+                            if let AddIdentityStatus::NoWalletMatches(max_index) =
+                                self.add_identity_status
+                            {
+                                ui.label(
+                                    TaskError::NoWalletIdentitiesFound { max_index }.to_string(),
+                                );
+                            }
                             let wallets_len = self.app_context.wallet_context().hd_count();
                             inner_action |= self.render_by_wallet(ui, wallets_len);
                         }
@@ -1112,6 +1129,47 @@ mod wallet_search_readiness_tests {
     use crate::utils::egui_mpsc::SenderAsync;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn creator_feedback_wallet_search_with_no_matches_stays_on_its_form() {
+        use crate::ui::task_feedback::{self, Feedback, ResultDelivery};
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app_context(dir.path());
+        let mut screen = AddExistingIdentityScreen::new(&app);
+        screen.mode = LoadIdentityMode::Wallet;
+        screen.begin_search();
+        let error = TaskError::NoWalletIdentitiesFound { max_index: 5 };
+        let feedback = Feedback {
+            ctx: app.egui_ctx(),
+            active_network: app.network,
+            contexts: &Default::default(),
+            delivery: ResultDelivery {
+                sender_in_view: false,
+                sender_gone: false,
+            },
+        };
+        assert!(task_feedback::on_error(
+            &feedback,
+            &crate::backend_task::BackendTaskContext::Other,
+            &error
+        ));
+        assert!(screen.display_task_error(&error));
+        assert!(screen.refresh_banner.is_none());
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1000.0, 800.0))
+            .build_ui_state(
+                |ui, screen: &mut AddExistingIdentityScreen| {
+                    screen.ui(ui);
+                },
+                screen,
+            );
+        harness.run_steps(2);
+        assert!(harness.query_by_label(&error.to_string()).is_some());
+        harness.get_by_label("My username").click();
+        harness.run_steps(2);
+        // Changing the search mode discards previous search results.
+        assert!(harness.query_by_label(&error.to_string()).is_none());
+    }
 
     async fn locked_wallet_waits_for_readiness(status: SpvStatus, guidance: &str) {
         let dir = tempfile::tempdir().expect("temp dir");

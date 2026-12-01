@@ -2,6 +2,7 @@
 
 import os
 import unittest
+from contextlib import closing
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("QA_ROOT", "/tmp/release-qa-tests-unused")
@@ -11,6 +12,185 @@ from test_wallet import ADDRESS, REFUND_ADDRESS
 
 
 class FixtureRefundTests(unittest.TestCase):
+    def test_core_read_failure_still_withdraws_verified_identity(self):
+        from pathlib import Path
+        import fixture_refunds as cleanup
+
+        identity = "1" * 32
+        before = 1_000_000_000
+        entry = {
+            "id": identity,
+            "wallet_index": 0,
+            "identity_type": "User",
+            "wallet_seed_hashes": ["wallet"],
+            "balance_credits": before,
+        }
+        state = {
+            "wallet_id": "wallet",
+            "payout_duffs": 125_000_000,
+            "refund_address": REFUND_ADDRESS,
+        }
+
+        def det(tool, *args, timeout):
+            self.assertGreater(timeout, 0)
+            if tool == "core-wallets-list":
+                return {"wallets": [{"seed_hash": "wallet"}]}
+            if tool == "identity-list":
+                return {"identities": [entry]}
+            if tool == "identity-credits-withdraw":
+                self.assertIn("amount_credits=600000000", args)
+                return {}
+            self.assertEqual(tool, "platform-withdrawals-get")
+            return {
+                "withdrawals": [
+                    {
+                        "owner_id": identity,
+                        "address": REFUND_ADDRESS,
+                        "amount_credits": 600_000_000,
+                        "status": "complete",
+                        "created_at_ms": 2000,
+                        "document_id": "1" * 31 + "2",
+                    }
+                ],
+                "next_cursor": None,
+            }
+
+        network = {
+            "network": "dash-testnet-test",
+            "indexer": {"status": "synced"},
+            "versions": {"protocol": {"drive": {"current": 15}}},
+            "epoch": {"feeMultiplier": "1000"},
+        }
+        with (
+            patch.object(cleanup, "wallet_domains", return_value={bytes(32)}),
+            patch.object(cleanup, "payout_seen", side_effect=ValueError),
+            patch.object(cleanup.insight, "read_json", return_value=network),
+            patch.object(cleanup, "identity_balance", side_effect=[before, 0]),
+            patch.object(cleanup, "unsupported_funds", return_value=[]),
+            patch.object(cleanup.time, "time_ns", return_value=1_000_000_000),
+            self.assertRaises(ValueError),
+        ):
+            cleanup.sweep(
+                state, Path("/unused"), cleanup.time.monotonic() + 500, det, Mock()
+            )
+        self.assertIn("document_id", state["identity_refunds"][identity])
+        self.assertEqual(state["refund"], "unknown")
+
+    def test_combine_two_smaller_balances_once_and_verify_both_identities(self):
+        import fixture_refunds as cleanup
+
+        source, target = "1" * 32, "1" * 31 + "2"
+        entries = [
+            {
+                "id": identifier,
+                "identity_type": "User",
+                "wallet_index": index,
+                "wallet_seed_hashes": ["id"],
+                "balance_credits": 300_000_000,
+            }
+            for index, identifier in enumerate((source, target))
+        ]
+        amount = 300_000_000 - 9_631_292
+        receipt = {
+            "from_identity_id": source,
+            "to_identity_id": target,
+            "amount_credits": amount,
+            "actual_fee": 900_000,
+        }
+        for ambiguous in (False, True):
+            state = {"wallet_id": "id", "payout_duffs": 125_000_000}
+            call = Mock(
+                side_effect=RuntimeError if ambiguous else None, return_value=receipt
+            )
+            now = Mock(
+                side_effect=[
+                    300_000_000,
+                    300_000_000,
+                    9_631_292 - 900_000,
+                    300_000_000 + amount,
+                ]
+            )
+            with patch.object(cleanup, "identity_balance", now):
+                if ambiguous:
+                    with self.assertRaises(RuntimeError):
+                        cleanup.combine_balances(
+                            state, entries, 1000, call, Mock(), lambda: 10
+                        )
+                    self.assertNotIn("actual_fee", state["identity_transfers"][0])
+                else:
+                    cleanup.combine_balances(
+                        state, entries, 1000, call, Mock(), lambda: 10
+                    )
+                    self.assertEqual(
+                        state["identity_transfers"][0]["actual_fee"], 900_000
+                    )
+                self.assertEqual(call.call_count, 1)
+                with self.assertRaises(ValueError):
+                    cleanup.combine_balances(
+                        state, entries, 1000, call, Mock(), lambda: 10
+                    )
+                self.assertEqual(call.call_count, 1)
+
+    def test_three_small_identities_reach_the_withdrawal_floor_together(self):
+        import fixture_refunds as cleanup
+
+        ids = ["1" * 31 + char for char in "123"]
+        balances = dict.fromkeys(ids, 160_000_000)
+        entries = [
+            {
+                "id": key,
+                "wallet_index": i,
+                "identity_type": "User",
+                "wallet_seed_hashes": ["id"],
+                "balance_credits": balances[key],
+            }
+            for i, key in enumerate(ids)
+        ]
+        state = {"wallet_id": "id", "payout_duffs": 125_000_000}
+
+        def det(tool, wallet_id, **params):
+            self.assertEqual(tool, "identity-credits-transfer")
+            self.assertEqual(params["to_identity_id"], ids[-1])
+            balances[params["from_identity_id"]] -= params["amount_credits"] + 1_000_000
+            balances[params["to_identity_id"]] += params["amount_credits"]
+            return dict(params, actual_fee=1_000_000)
+
+        with patch.object(
+            cleanup, "identity_balance", side_effect=lambda key, _: balances[key]
+        ):
+            cleanup.combine_balances(state, entries, 1000, det, Mock(), lambda: 10)
+        self.assertEqual(len(state["identity_transfers"]), 2)
+        self.assertEqual(balances[ids[-1]], 460_737_416)
+
+    def test_exact_dust_refund_waits_for_indexing_without_resending(self):
+        import fixture_refunds as cleanup
+
+        source, result = "1" * 64, "2" * 64
+        tx = {
+            "txid": result,
+            "confirmations": 1,
+            "vin": [{"txid": source, "vout": 0, "valueSat": 772}],
+            "vout": [
+                {
+                    "value": "0.00000546",
+                    "scriptPubKey": {
+                        "type": "pubkeyhash",
+                        "addresses": [REFUND_ADDRESS],
+                    },
+                }
+            ],
+        }
+        state = {"wallet_id": "id", "refund_address": REFUND_ADDRESS}
+        call = Mock(return_value={"txid": result})
+        with (
+            patch.object(cleanup.insight, "query", side_effect=[OSError(), tx]),
+            patch.object(cleanup.time, "sleep"),
+        ):
+            cleanup.send_core(state, {(source, 0): 772}, call, Mock(), lambda: 5)
+        self.assertEqual(state["refund_duffs"], 546)
+        self.assertEqual(state["refund_txid"], result)
+        call.assert_called_once()
+
     def test_change_and_multiple_inputs_after_fixture_creation(self):
         import fixture_refunds as cleanup
 
@@ -111,10 +291,11 @@ class FixtureRefundTests(unittest.TestCase):
             self.assertEqual(tool, "platform-withdrawals-get")
             return {"withdrawals": [withdrawal], "next_cursor": None}
 
-        now = Mock(side_effect=[credit_balance, 0])
+        now = Mock(side_effect=[credit_balance, credit_balance, 0])
         withdrawal["created_at_ms"] = 2000
         with (
             patch.object(cleanup, "identity_balance", now),
+            patch.object(cleanup.time, "sleep"),
             patch.object(cleanup.time, "time_ns", return_value=1_000_000_000),
         ):
             cleanup.withdraw_identity(state, entry, call, Mock(), lambda: 5)
@@ -187,19 +368,25 @@ class FixtureRefundTests(unittest.TestCase):
             "unspent_lock",
             "platform_funds",
             "shielded_funds",
+            "spent_platform",
+            "drained_platform",
+            "cold_shielded",
         ):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
                 (root / "data").mkdir()
                 path = root / "wallet.json"
-                with sqlite3.connect(root / "data/det-testnet.sqlite") as db:
+                with (
+                    closing(sqlite3.connect(root / "data/det-testnet.sqlite")) as db,
+                    db,
+                ):
                     db.executescript("""
                         CREATE TABLE wallets(network);
                         INSERT INTO wallets VALUES ('testnet');
                         CREATE TABLE core_utxos(outpoint,value,script,spent);
                         CREATE TABLE identities(identity_id,wallet_id);
-                        CREATE TABLE asset_locks(status);
-                        CREATE TABLE platform_addresses(balance);
+                        CREATE TABLE asset_locks(status, shielded_recipient);
+                        CREATE TABLE platform_addresses(balance, nonce, as_of_height);
                     """)
                     for tx, n, v, spent_flag in (
                         (first, 0, 125_000_000, 1),
@@ -218,9 +405,28 @@ class FixtureRefundTests(unittest.TestCase):
                             ),
                         )
                     if case == "unspent_lock":
-                        db.execute("INSERT INTO asset_locks VALUES ('broadcast')")
+                        db.execute("INSERT INTO asset_locks VALUES ('broadcast',NULL)")
                     if case == "platform_funds":
-                        db.execute("INSERT INTO platform_addresses VALUES (20000)")
+                        db.execute("INSERT INTO platform_addresses VALUES (20000,0,9)")
+                    if case == "shielded_funds":
+                        db.execute(
+                            "INSERT INTO asset_locks VALUES ('consumed',zeroblob(43))"
+                        )
+                    if case == "spent_platform":
+                        db.execute("INSERT INTO platform_addresses VALUES (0,1,0)")
+                    if case == "drained_platform":
+                        db.execute("INSERT INTO platform_addresses VALUES (0,0,9)")
+                if case != "cold_shielded":
+                    with (
+                        closing(
+                            sqlite3.connect(root / "data/det-testnet-shielded.sqlite")
+                        ) as db,
+                        db,
+                    ):
+                        db.executescript("""
+                            CREATE TABLE shielded_pending_spends(wallet_id);
+                            CREATE TABLE shielded_private_payment_journal(wallet_id);
+                        """)
                 path.write_text(
                     json.dumps(
                         {
@@ -255,9 +461,7 @@ class FixtureRefundTests(unittest.TestCase):
                             "unconfirmed_duffs": 0,
                         },
                         "identity-list": {"identities": []},
-                        "shielded-balance-get": {
-                            "shielded_credits": int(case == "shielded_funds")
-                        },
+                        "shielded-balance-get": {"shielded_credits": 0},
                     }[tool]
 
                 with (

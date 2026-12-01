@@ -12,7 +12,13 @@ CI_LIMITS = {
     "ci_new_only",
     "ci_fixed_viewport",
 }
-GAP_CATEGORIES = CI_LIMITS | {"funding", "network", "app_error", "navigation"}
+GAP_CATEGORIES = CI_LIMITS | {
+    "funding",
+    "network",
+    "app_error",
+    "navigation",
+    "fixture_unavailable",
+}
 
 
 def isolated_env(root, *, display=False):

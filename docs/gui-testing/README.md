@@ -137,7 +137,7 @@ requested payment to the burner. An unfunded run continues its reachable tour.
 
 | Full-run allowance | tDASH |
 |---|---:|
-| Two burner-derived identities, 0.01 each | 0.02 |
+| Typical two-party flow, two burner-derived identities at 0.01 each | 0.02 |
 | Two single-token contracts, 0.20 each | 0.40 |
 | Three optional distribution features and one keyword, 0.10 each | 0.40 |
 | One document contract, one type and one ordinary index | 0.13 |
@@ -159,13 +159,27 @@ leaves cleanup incomplete. The controller matches the settling transaction's
 inputs, destination and amount. For each burner-bound User identity it compares
 the current public Platform balance against the withdrawal minimum, submits at
 most one withdrawal to the same faucet address and checks completed withdrawal
-documents plus the residual balance. The controller checks the Testnet Platform
+documents plus the residual balance. The budget example allows for two participants.
+Create the number of identities a changed flow requires within that total budget.
+With multiple eligible burner identities the controller can first consolidate
+credits in the largest balance, making at most one transfer per donor. It
+matches each receipt, including its fee, against both public balances before
+proceeding. An ambiguous transfer stops writes to its source and recipient.
+The controller still attempts withdrawals from other eligible identities. Recoverable
+combined residuals keep the verdict incomplete. The controller checks the Testnet Platform
 Explorer's sync state and active protocol (14 or 15) and reads the epoch fee
 multiplier before computing each identity withdrawal. Core dust and credits below the Core
 withdrawal threshold are itemized where applicable. A queued or unverifiable
 withdrawal, foreign identity, outstanding asset lock or unsupported funded pool
 leaves cleanup incomplete. The agent has no controller CLI or platform explorer
 access. No wallet data is uploaded; losing the runner can prevent cleanup.
+
+The tagged standalone CLI starts with an empty shielded balance cache. For the
+isolated, single-payout profile, POST checks the public funding paths into Orchard.
+A shielded asset-lock recipient, a used Platform address (including a drained
+address with a recorded block height), or a pending shielded operation or private
+payment journal entry prevents PASS. A missing database or an incompatible schema
+also prevents PASS. External funding of the burner is outside this fixture policy.
 
 
 Claude uses pinned CLI `2.1.331`, `--permission-mode default`, 600 turns and a

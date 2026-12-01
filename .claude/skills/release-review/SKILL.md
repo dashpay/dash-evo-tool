@@ -23,17 +23,18 @@ do not resolve a development HEAD, fetch, build, create worktrees or run OLD.
   wallet import, faucet funding and refunds. Never import or export secret keys.
   No credential files or shared E2E fixtures are inputs.
 - For a changed flow, use the GUI to create the required Testnet fixtures after the
-  controller records `fixture_ready: true` in wallet-status.json. Start with one
-  burner-derived User identity with a withdrawal/transfer key. Create a second
-  for a contact, transfer or DashPay flow. Use run-unique non-contested DPNS names,
-  disposable contracts, tokens and documents. Reuse fixtures across scenarios.
+  controller records `fixture_ready: true` in wallet-status.json. When a flow
+  needs an identity, create a burner-derived User identity with a withdrawal/transfer
+  key. Create additional burner identities for participants and roles as needed.
+  Use run-unique non-contested DPNS names, disposable contracts, tokens and
+  documents. Reuse fixtures across scenarios.
   Complete the registration, send, profile or vote when the burner has the rights.
   Use only this run's wallet, change addresses, identities and contacts as recipients.
   Verify Testnet, amount and recipient on each confirmation. On an uncertain
   outcome, inspect public state and record the gap. Never retry a payment or vote.
 - Spend at most the controller's single 1.25 tDASH payout across the run. Use the
-  quoted fees and smallest useful amounts. Keep remaining value in Core or in these
-  two identities for POST. A funded shielded or Platform address, an external
+  quoted fees and smallest useful amounts. Keep remaining value in Core or in
+  burner-derived identities for POST. A funded shielded or Platform address, an external
   recipient, a deleted funded identity, or a locked wallet cannot be swept by
   this fixture policy. Record the specific dependency when a changed flow needs
   one of them. Masternode voting that needs an external operator key is a secret
@@ -84,6 +85,7 @@ one of these categories (also used for gaps outside the scenario list):
 | `ci_new_only` | OLD screenshots / A/B excluded | None |
 | `ci_fixed_viewport` | Resize / narrow viewport excluded | None |
 | `funding` | Wallet creation, receiving address or faucet funding unavailable | NOTE |
+| `fixture_unavailable` | A changed flow requires an external role or a funded pool or recipient that this controller cannot recover. Name the exact missing prerequisite. Create ordinary burner fixtures when possible. | NOTE |
 | `network` | Sync or network unavailable | NOTE |
 | `app_error` | App error prevented coverage | NOTE |
 | `navigation` | Navigation failed | NOTE |

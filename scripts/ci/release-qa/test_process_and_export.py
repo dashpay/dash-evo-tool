@@ -264,6 +264,7 @@ class ProcessAndExportTests(unittest.TestCase):
     def test_scope_limits_and_actual_failures(self):
         for category, expected in (
             ("ci_no_identity", "INCOMPLETE"),
+            ("fixture_unavailable", "NOTE"),
             ("ci_no_broadcast", "INCOMPLETE"),
             ("ci_no_secrets", "PASS"),
             ("ci_new_only", "PASS"),

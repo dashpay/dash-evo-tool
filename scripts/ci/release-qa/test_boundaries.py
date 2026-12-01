@@ -103,6 +103,36 @@ class DriverTests(unittest.TestCase):
             )
         )
 
+    def test_only_read_only_release_change_reviewers_can_be_spawned(self):
+        root, source = Path("/qa"), Path("/checkout")
+        review = {"subagent_type": "release-change-reviewer"}
+        self.assertTrue(
+            allowed({"tool_name": "Agent", "tool_input": review}, root, source)
+        )
+        for args in (
+            {"subagent_type": "general-purpose"},
+            review | {"isolation": "worktree"},
+        ):
+            self.assertFalse(
+                allowed({"tool_name": "Agent", "tool_input": args}, root, source)
+            )
+        child = {"agent_id": "worker", "agent_type": "release-change-reviewer"}
+        for tool, args, expected in (
+            ("Read", {"file_path": "/qa/context/chunks/diff-0001.txt"}, True),
+            ("Read", {"file_path": "/checkout/src/app.rs"}, False),
+            ("Read", {"file_path": "/qa/data/wallet.db"}, False),
+            ("Write", {"file_path": "/qa/report/report.json"}, False),
+            ("Bash", {"command": "/usr/local/bin/qa-ui tree"}, False),
+            ("Agent", review, False),
+        ):
+            with self.subTest(tool=tool, args=args):
+                self.assertEqual(
+                    allowed(
+                        child | {"tool_name": tool, "tool_input": args}, root, source
+                    ),
+                    expected,
+                )
+
     def test_agent_uses_oauth_and_fail_closed_hook_without_bare_mode(self):
         with (
             tempfile.TemporaryDirectory() as temp,
@@ -482,6 +512,21 @@ class ReportTests(unittest.TestCase):
                 (out / "spec.json").write_text('{"screen": []}')
                 (root / "context").mkdir()
                 (root / "context/commits.txt").write_text("abcdef0123456 test commit")
+                (root / "context/chunks").mkdir()
+                (root / "context/chunks/index.json").write_text('["diff-0001.txt"]')
+                (root / "reviewed-chunks").mkdir()
+                (root / "reviewed-chunks/diff-0001.txt").touch()
+                report["change_scope"] = {
+                    "reviewed_chunks": ["diff-0001.txt"],
+                    "changes": [
+                        {
+                            "id": "C1",
+                            "title": "Changed screen",
+                            "chunks": ["diff-0001.txt"],
+                            "scenarios": ["GUI-1"],
+                        }
+                    ],
+                }
                 for directory in ("new", "annotated", "annotated/clean"):
                     (out / directory).mkdir(parents=True, exist_ok=True)
                     Image.new("RGB", (2, 2)).save(out / directory / "screen.png")

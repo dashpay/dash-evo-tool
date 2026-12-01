@@ -33,7 +33,10 @@ class ReviewFixTests(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def evidence(self):
-        (self.root / "context").mkdir()
+        (self.root / "context/chunks").mkdir(parents=True)
+        (self.root / "context/chunks/index.json").write_text('["diff-0001.txt"]')
+        (self.root / "reviewed-chunks").mkdir()
+        (self.root / "reviewed-chunks/diff-0001.txt").touch()
         (self.root / "context/commits.txt").write_text("abcdef0123456 internal")
         for name in (
             "report.md",
@@ -59,7 +62,17 @@ class ReviewFixTests(unittest.TestCase):
             )
         )
         (self.out / "spec.json").write_text("{}")
-        (self.out / "report.json").write_text(json.dumps(REPORT))
+        (self.out / "report.json").write_text(
+            json.dumps(
+                REPORT
+                | {
+                    "change_scope": {
+                        "reviewed_chunks": ["diff-0001.txt"],
+                        "changes": [],
+                    },
+                }
+            )
+        )
         (self.root / "wallet.json").write_text('{"funding":"sent","refund":"sent"}')
         run.receipt(smoke=True, agent_ok=True, gui_stopped=True)
 
@@ -106,6 +119,31 @@ class ReviewFixTests(unittest.TestCase):
         self.assertFalse((self.out / "annotated/unlisted.png").exists())
         self.assertTrue((self.root / "export/new/00-smoke.png").exists())
         self.assertFalse(list((self.root / "export").rglob("unlisted.png")))
+
+    def test_finish_requires_delegated_reads_and_reports_uncovered_changes(self):
+        self.evidence()
+        path = self.out / "report.json"
+        report = json.loads(path.read_text())
+        marker = self.root / "reviewed-chunks/diff-0001.txt"
+        marker.unlink()
+        self.assertTrue(run.finish())
+        self.assertEqual(
+            run.read(self.root / "export/result.json")["verdict"], "INCOMPLETE"
+        )
+
+        marker.touch()
+        report["change_scope"]["changes"] = [
+            {
+                "id": "C1",
+                "title": "Changed screen",
+                "chunks": ["diff-0001.txt"],
+                "scenarios": [],
+                "uncovered": "Testnet connection unavailable",
+            }
+        ]
+        path.write_text(json.dumps(report))
+        self.assertTrue(run.finish())
+        self.assertEqual(run.read(self.root / "export/result.json")["verdict"], "NOTE")
 
     def test_ui_gallery_rerun_drops_removed_image_defects(self):
         (self.root / "window").write_text("1")

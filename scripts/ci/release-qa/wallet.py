@@ -14,6 +14,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 import insight
 from atomic import atomic_write
 from logic import (
+    b58check_decode,
     isolated_env,
     cap_endpoint,
     cap_solve,
@@ -169,6 +170,7 @@ def fund():
 def observed_refund(coin, destination, amount, deadline):
     # Allow for explorer indexing and InstantSend, within the original POST budget.
     deadline = min(deadline, time.monotonic() + 120)
+    expected_script = f"76a914{b58check_decode(destination)[1:].hex()}88ac"
 
     def read(kind, value):
         remaining = deadline - time.monotonic()
@@ -206,10 +208,12 @@ def observed_refund(coin, destination, amount, deadline):
                     and vin["valueSat"] == coin["satoshis"]
                     and script["type"] == "pubkeyhash"
                     and script["addresses"] == [destination]
+                    and script["hex"] == expected_script
                     and vout["value"] == f"{Decimal(amount).scaleb(-8):.8f}"
                     and type(confirmed) is int
                     and confirmed >= 0
                     and (confirmed > 0 or tx.get("txlock") is True)
+                    and time.monotonic() < deadline
                 ):
                     return txid
         except (

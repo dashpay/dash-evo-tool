@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QA_ROOT", "/tmp/release-qa-tests-unused")
 import wallet
+from logic import b58check_decode
 
 ADDRESS = "yPrynRN6ViX2rCcRL5SoSi8ntcWgdHSEaS"
 REFUND_ADDRESS = "yXH5g3P9cV3mLyZChHJv1F9qUtbu3MrzEu"
@@ -355,12 +356,14 @@ class WalletTests(unittest.TestCase):
             "extra_input",
             "wrong_source",
             "wrong_destination",
+            "wrong_destination_script",
             "wrong_amount",
             "extra_output",
             "unconfirmed",
             "bool_confirmations",
             "insight_unavailable",
             "late_failure",
+            "late_evidence",
         ):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
                 path = Path(temp) / "wallet.json"
@@ -398,6 +401,13 @@ class WalletTests(unittest.TestCase):
                         "addresses": [
                             ADDRESS if case == "wrong_destination" else REFUND_ADDRESS
                         ],
+                        "hex": "76a914"
+                        + b58check_decode(
+                            ADDRESS
+                            if case == "wrong_destination_script"
+                            else REFUND_ADDRESS
+                        )[1:].hex()
+                        + "88ac",
                     },
                 }
                 transaction = {
@@ -444,6 +454,8 @@ class WalletTests(unittest.TestCase):
                         )
                         return {"addrStr": ADDRESS, "transactions": visible}
                     self.assertEqual((kind, value), ("tx", refund))
+                    if case == "late_evidence":
+                        now[0] = 121
                     return transaction
 
                 with (
@@ -471,6 +483,8 @@ class WalletTests(unittest.TestCase):
                         self.assertNotIn("refund_txid", saved)
                     if case == "late_failure":
                         self.assertEqual(now[0], 1485)
+                    elif case == "late_evidence":
+                        self.assertEqual(now[0], 121)
                     else:
                         self.assertLessEqual(now[0], 120)
                     wallet.refund()

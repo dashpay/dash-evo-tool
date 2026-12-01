@@ -6,6 +6,7 @@ import os
 import re
 import random
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -132,6 +133,42 @@ class DriverTests(unittest.TestCase):
                     ),
                     expected,
                 )
+
+    def test_only_successful_reviewer_reads_record_source_coverage(self):
+        guard = Path(__file__).with_name("guard.py")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            chunks = root / "context/chunks"
+            chunks.mkdir(parents=True)
+            chunk = chunks / "diff-0001.txt"
+            chunk.write_text("Changed label")
+            reviewed = root / "reviewed-chunks"
+            reviewed.mkdir()
+            payload = {
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Read",
+                "tool_input": {"file_path": str(chunk)},
+            }
+            reviewer = {"agent_id": "worker", "agent_type": "release-change-reviewer"}
+            for event, expected in (
+                (payload, False),
+                (
+                    payload
+                    | reviewer
+                    | {"tool_input": {"file_path": str(chunk), "limit": 1}},
+                    False,
+                ),
+                (payload | reviewer, True),
+            ):
+                subprocess.run(
+                    [sys.executable, str(guard)],
+                    input=json.dumps(event),
+                    text=True,
+                    check=True,
+                    env=os.environ | {"QA_ROOT": temp, "QA_SOURCE": temp},
+                    capture_output=True,
+                )
+                self.assertEqual((reviewed / chunk.name).exists(), expected)
 
     def test_agent_uses_oauth_and_fail_closed_hook_without_bare_mode(self):
         with (
@@ -518,6 +555,7 @@ class ReportTests(unittest.TestCase):
                 (root / "reviewed-chunks/diff-0001.txt").touch()
                 report["change_scope"] = {
                     "reviewed_chunks": ["diff-0001.txt"],
+                    "internal_chunks": {},
                     "changes": [
                         {
                             "id": "C1",

@@ -10,10 +10,12 @@ succeeded. Read wallet-status.json. Check the visible network is Testnet.
 If it is not, report incomplete and stop.
 
 1. Write an initial report.json with summary.complete=false. Delegate every entry
-   of chunks/index.json to `release-change-reviewer` using the Agent tool. Give each
-   reviewer a small set of exact absolute paths. Have it read each entire chunk
+   of chunks/index.json to `release-change-reviewer` using the Agent tool. Group
+   related chunks in batches of up to twelve exact absolute paths to fit the run
+   budget. Have each reviewer read every assigned chunk in full
    and identify changed behavior, source evidence and the scenario that would
-   exercise it. A chunk can start or end inside a hunk or PR body. Give reviewers
+   exercise it. A chunk can start or end inside a hunk or PR body. A line ending
+   in `↩` continues on the next line. Give reviewers
    adjacent chunks when they need context. Reconcile results against both the diff
    and PR descriptions. Call out claims that the diff does not support. Commit
    subjects identify the candidates and do not establish the affected behavior.
@@ -51,6 +53,8 @@ If it is not, report incomplete and stop.
    Include `change_scope.reviewed_chunks` (the index entries actually reviewed)
    and `change_scope.changes` with one row per user-facing behavior (`id`, `title`,
    `chunks`, `scenarios`, and an `uncovered` reason for any unexercised change).
+   For each chunk without a user-facing change, add its filename and a reason
+   to `change_scope.internal_chunks`. Account for the full input index.
    Use actual scenario IDs, including the failed scenarios. Show the same
    change-to-scenario mapping and list uncovered changes explicitly in report.md.
    report.json.not_reached uses objects with id, category and reason per the

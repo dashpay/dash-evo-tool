@@ -68,9 +68,10 @@ Include `change_scope.reviewed_chunks` as a list of the reviewed entries in
 changed user-facing behavior. Each row has a stable `id`, a `title`, the
 supporting `chunks`, and `scenarios` containing the relevant scenario IDs. For
 any change that could not be exercised, add its concrete `uncovered` reason.
-Show the mapping and the uncovered changes in `report.md`. Missing source
-coverage or an invalid mapping yields `INCOMPLETE`. A documented uncovered
-behavior prevents `PASS`.
+Account for chunks without user-facing changes in `change_scope.internal_chunks`
+as filenames mapped to reasons. Show the mapping and the uncovered changes in
+`report.md`. A passing or advisory run with missing source coverage or an invalid
+mapping yields `INCOMPLETE`. A documented uncovered behavior prevents `PASS`.
 
 Scenario statuses: `PASS`, `NOTE`, `FAIL`, `NOT_REACHED`. Every NOT_REACHED scenario
 links by `id` to exactly one `not_reached` object with nonempty `id`, `reason` and

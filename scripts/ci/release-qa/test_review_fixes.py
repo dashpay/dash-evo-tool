@@ -5,6 +5,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -17,6 +18,7 @@ import run
 import prepare
 import wallet
 import ui
+from change_scope import write_chunks
 from test_process_and_export import REPORT, SOURCE
 
 
@@ -68,6 +70,7 @@ class ReviewFixTests(unittest.TestCase):
                 | {
                     "change_scope": {
                         "reviewed_chunks": ["diff-0001.txt"],
+                        "internal_chunks": {"diff-0001.txt": "Internal maintenance"},
                         "changes": [],
                     },
                 }
@@ -92,6 +95,28 @@ class ReviewFixTests(unittest.TestCase):
         (self.root / "extra.so").touch()
         with self.assertRaisesRegex(ValueError, "Unexpected QA input"):
             run.init()
+
+    def test_init_accepts_prepared_chunks_and_rejects_unindexed_files(self):
+        self.out.rmdir()
+        context = self.root / "context"
+        context.mkdir()
+        (context / "inputs.json").write_text('{"new_tag":"v1.0.0"}')
+        (context / "changes.diff").write_text("A change")
+        (context / "pull-requests.json").write_text("{}")
+        write_chunks(context)
+        with zipfile.ZipFile(
+            self.root / "dash-evo-tool-linux-x86_64.zip", "w"
+        ) as archive:
+            for name in ("dash-evo-tool", "det-cli"):
+                archive.writestr(f"dash-evo-tool/{name}", "test binary")
+        extra = context / "chunks/diff-9999.txt"
+        extra.touch()
+        with self.assertRaisesRegex(ValueError, "Unexpected QA input"):
+            run.init()
+        extra.unlink()
+        with patch.object(run.subprocess, "check_output", return_value="det-cli 1.0.0"):
+            run.init()
+        self.assertTrue((self.root / "app/dash-evo-tool/det-cli").is_file())
 
     def test_notes_only_coverage_requires_a_list_and_all_commits(self):
         self.evidence()
@@ -132,6 +157,7 @@ class ReviewFixTests(unittest.TestCase):
         )
 
         marker.touch()
+        report["change_scope"]["internal_chunks"] = {}
         report["change_scope"]["changes"] = [
             {
                 "id": "C1",

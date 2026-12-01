@@ -3,13 +3,12 @@
 
 import json
 import os
-import re
 import shlex
 import sys
 from pathlib import Path
 
 from insight import query_path
-from change_scope import REVIEWER
+from change_scope import CHUNK_NAME, REVIEWER
 
 
 def allowed(payload, root, checkout):
@@ -20,7 +19,7 @@ def allowed(payload, root, checkout):
         path = Path(args.get("file_path", "")).resolve()
         return path in (root / "context/inputs.json", root / "context/commits.txt") or (
             path.parent == root / "context/chunks"
-            and re.fullmatch(r"(?:diff|pr)-[0-9]+\.txt", path.name) is not None
+            and CHUNK_NAME.fullmatch(path.name) is not None
             and args.get("offset") in (None, 1)
             and args.get("limit") is None
         )

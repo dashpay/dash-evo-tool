@@ -16,7 +16,7 @@ from PIL import Image, ImageStat
 from logic import CAPTURE_NAME, isolated_env, verdict, has_secret
 from passive_html import sanitize_html
 from atomic import atomic_write
-from change_scope import REVIEWER, checked_coverage
+from change_scope import REVIEWER, checked_coverage, validate_chunks
 
 VISUAL = Path(__file__).resolve().parent / "visual"
 if not VISUAL.exists():
@@ -81,8 +81,10 @@ def init():
         or p.name
         not in {"inputs.json", "commits.txt", "changes.diff", "pull-requests.json"}
         for p in context.iterdir()
+        if p.name != "chunks"
     ):
         raise ValueError("Unexpected QA input in context")
+    validate_chunks(context / "chunks")
     for directory in (ROOT, OUT, OUT / "new", ROOT / "data", ROOT / "home"):
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         directory.chmod(0o700)

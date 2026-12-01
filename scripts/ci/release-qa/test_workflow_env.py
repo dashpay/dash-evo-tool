@@ -49,6 +49,15 @@ def required_keys(source, entry):
 
 
 class WorkflowEnvironmentTests(unittest.TestCase):
+    def test_artifact_staging_uses_normalized_path_outside_checkout(self):
+        workspace = "/home/runner/work/dash-evo-tool/dash-evo-tool"
+        root = workflow()["env"]["QA_ROOT"]
+        path = root.replace("${{ github.workspace }}", workspace)
+
+        self.assertTrue(Path(path).is_absolute())
+        self.assertFalse({".", ".."}.intersection(path.split("/")), path)
+        self.assertFalse(Path(path).is_relative_to(workspace))
+
     def test_every_python_step_declares_required_environment(self):
         config = workflow()
         for job_name, job in config["jobs"].items():

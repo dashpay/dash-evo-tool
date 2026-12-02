@@ -102,11 +102,13 @@ fn secret_input_notes(properties: &serde_json::Map<String, serde_json::Value>) -
     notes
 }
 
-/// The `--...-stdin` and `--...-file` flags of a secret parameter det-cli
-/// refuses as `param=...`.
-pub(super) fn source_flags(param: &str) -> Option<(&'static str, &'static str)> {
+/// The preferred source flags for a secret parameter.
+fn source_flags(param: &str) -> Option<(&'static str, &'static str)> {
     if param == super::password::PASSWORD_PARAM {
         return Some((super::password::STDIN_FLAG, super::password::FILE_FLAG));
+    }
+    if param == super::mnemonic::MNEMONIC_PARAM {
+        return Some((super::mnemonic::STDIN_FLAG, super::mnemonic::FILE_FLAG));
     }
     super::private_key::KeyRole::ALL
         .into_iter()
@@ -115,8 +117,7 @@ pub(super) fn source_flags(param: &str) -> Option<(&'static str, &'static str)> 
 }
 
 /// How help lists the parameters in `properties`: the schema name (`None`
-/// for a det-cli flag), the spelling to type, and the description. A secret
-/// refused on the command line is listed as its source flags.
+/// for a det-cli flag), the spelling to type, and the description.
 fn param_entries(
     properties: &serde_json::Map<String, serde_json::Value>,
 ) -> Vec<(Option<&str>, String, &str)> {
@@ -357,10 +358,8 @@ mod tests {
         labels
     }
 
-    /// Help lists a secret refused on the command line by the flags that
-    /// supply it, never as `name=...`; other parameters are listed as before.
     #[test]
-    fn help_lists_refused_secrets_as_their_source_flags() {
+    fn help_lists_secret_sources_as_flags() {
         assert_eq!(
             labels_for("masternode_identity_load"),
             [
@@ -380,7 +379,11 @@ mod tests {
         );
         assert_eq!(
             labels_for("core_wallet_import"),
-            ["alias", "mnemonic", "network"]
+            [
+                "--mnemonic-stdin | --mnemonic-file <path>",
+                "alias",
+                "network"
+            ]
         );
     }
 }

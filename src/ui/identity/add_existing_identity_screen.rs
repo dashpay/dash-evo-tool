@@ -1164,7 +1164,7 @@ mod wallet_search_readiness_tests {
         screen.mode = LoadIdentityMode::Wallet;
         screen.wallet_search_mode = WalletIdentitySearchMode::UpToIndex;
         screen.identity_index_input = "5".into();
-        let mut harness = Harness::builder()
+        let mut harness = harness_builder_with_app_fonts()
             .with_size(egui::vec2(1200.0, 900.0))
             .build_ui_state(
                 |ui, screen: &mut AddExistingIdentityScreen| {
@@ -1260,7 +1260,7 @@ mod wallet_search_readiness_tests {
         };
         screen.selected_wallet = Some(wallet());
         screen.display_backend_task_error(&request, &error);
-        let mut harness = Harness::builder()
+        let mut harness = harness_builder_with_app_fonts()
             .with_size(egui::vec2(1000.0, 800.0))
             .build_ui_state(
                 |ui, screen: &mut AddExistingIdentityScreen| {
@@ -1302,7 +1302,7 @@ mod wallet_search_readiness_tests {
         assert!(task_feedback::on_error(&feedback, &request, &error));
         screen.display_backend_task_error(&request, &error);
         assert!(screen.refresh_banner.is_none());
-        let mut harness = Harness::builder()
+        let mut harness = harness_builder_with_app_fonts()
             .with_size(egui::vec2(1000.0, 800.0))
             .build_ui_state(
                 |ui, screen: &mut AddExistingIdentityScreen| {

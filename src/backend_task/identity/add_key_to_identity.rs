@@ -6,7 +6,9 @@ use crate::model::derived_identity_key::{
     derivation_index_limit, derivation_wallet, is_derivable_key_type, occupied_indices,
 };
 use crate::model::identity_balance::BalanceProvenance;
-use crate::model::identity_key_limits::{key_with_limits, validate_key_limits};
+use crate::model::identity_key_limits::{
+    contract_bounds_allowed, key_with_limits, validate_key_limits,
+};
 use crate::model::identity_key_usability::now_ms;
 use crate::model::qualified_identity::PrivateKeyTarget::{self, PrivateKeyOnMainIdentity};
 use crate::model::qualified_identity::QualifiedIdentity;
@@ -45,6 +47,55 @@ impl AppContext {
             validate_key_limits(&public_key_to_add.identity_public_key, now_ms())?;
         }
 
+        {
+            let key = &public_key_to_add.identity_public_key;
+            if key.contract_bounds().is_some() {
+                // A key that may never be bound is refused as such; only a
+                // key the network has yet to admit gets the upgrade advice.
+                if !contract_bounds_allowed(key.purpose(), key.security_level(), true) {
+                    return Err(TaskError::KeyCannotBeBound);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn validate_added_key_contract(
+        &self,
+        sdk: &Sdk,
+        key: &QualifiedIdentityPublicKey,
+    ) -> Result<(), TaskError> {
+        use crate::model::identity_key_limits::validate_bound_document_type;
+        use dash_sdk::dpp::data_contract::accessors::v0::DataContractV0Getters;
+        use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
+        use dash_sdk::platform::DataContract;
+
+        let (contract_id, document) = match key.identity_public_key.contract_bounds() {
+            // Group bounds name a group, not a data contract.
+            None | Some(ContractBounds::ContractGroup { .. }) => return Ok(()),
+            Some(ContractBounds::SingleContract { id }) => (*id, None),
+            Some(ContractBounds::SingleContractDocumentType {
+                id,
+                document_type_name,
+            }) => {
+                validate_bound_document_type(document_type_name)?;
+                (*id, Some(document_type_name))
+            }
+        };
+        // Fetch current state: a cached contract may predate an added document type.
+        let contract = DataContract::fetch(sdk, contract_id)
+            .await
+            .map_err(|source| TaskError::BoundContractFetchFailed {
+                contract_id,
+                source: Box::new(source),
+            })?
+            .ok_or(TaskError::BoundContractNotFound { contract_id })?;
+        if let Some(name) = document
+            && !contract.document_types().contains_key(name)
+        {
+            return Err(TaskError::BoundDocumentTypeNotFound { contract_id });
+        }
         Ok(())
     }
 
@@ -87,6 +138,7 @@ impl AppContext {
         expected_key_id: KeyID,
     ) -> Result<BackendTaskSuccessResult, TaskError> {
         self.validate_added_key_configuration(&key)?;
+        self.validate_added_key_contract(sdk, &key).await?;
         let (identity, key) = self
             .prepare_derived_identity_key(&identity.identity.id(), key, index)
             .await?;
@@ -100,7 +152,7 @@ impl AppContext {
     }
 
     /// Everything [`Self::add_derived_key_to_identity`] checks before it
-    /// touches the network: returns the reloaded identity and the key with its
+    /// prepares the derived key: returns the reloaded identity and the key with its
     /// seed-verified public data and wallet path filled in.
     async fn prepare_derived_identity_key(
         &self,
@@ -208,6 +260,11 @@ impl AppContext {
         // A wallet-derived key has no private bytes to seal (it stays
         // protected by its wallet), so it needs no identity password (SEC-105).
         self.validate_added_key_configuration(&public_key_to_add)?;
+
+        if matches!(material, NewKeyMaterial::Private(_)) {
+            self.validate_added_key_contract(sdk, &public_key_to_add)
+                .await?;
+        }
 
         let verify_scope = match material {
             NewKeyMaterial::Private(_) => {
@@ -2003,6 +2060,181 @@ mod tests {
                 })
             ),
             "got {result:?}"
+        );
+    }
+    /// A key of `purpose` at `security_level`, bound to one contract.
+    fn bound_key(
+        purpose: dash_sdk::dpp::identity::Purpose,
+        security_level: dash_sdk::dpp::identity::SecurityLevel,
+    ) -> QualifiedIdentityPublicKey {
+        use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
+        use dash_sdk::dpp::identity::identity_public_key::v0::IdentityPublicKeyV0;
+        use dash_sdk::dpp::identity::{IdentityPublicKey, KeyType};
+        QualifiedIdentityPublicKey {
+            identity_public_key: IdentityPublicKey::from(IdentityPublicKeyV0 {
+                id: 5,
+                purpose,
+                security_level,
+                contract_bounds: Some(ContractBounds::SingleContract {
+                    id: dash_sdk::platform::Identifier::random(),
+                }),
+                key_type: KeyType::ECDSA_SECP256K1,
+                read_only: false,
+                data: vec![2; 33].into(),
+                disabled_at: None,
+            }),
+            in_wallet_at_derivation_path: None,
+        }
+    }
+
+    /// Adds `key` on a network at `protocol_version`.
+    async fn add_at_protocol(
+        protocol_version: u32,
+        key: QualifiedIdentityPublicKey,
+    ) -> Result<BackendTaskSuccessResult, TaskError> {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let ctx = crate::context::test_support::test_app_context(temp_dir.path());
+        crate::context::test_support::prove_protocol_version(&ctx, protocol_version);
+        let sdk = dash_sdk::Sdk::new_mock();
+        ctx.add_key_to_identity(
+            &sdk,
+            crate::context::test_support::bare_user_identity(
+                Identifier::random(),
+                dash_sdk::dpp::dashcore::Network::Testnet,
+            ),
+            key,
+            crate::test_support::keys::secret_bytes(),
+        )
+        .await
+    }
+
+    /// A key that may never be bound (a MASTER key, a transfer key) is refused
+    /// as such, not with advice to wait for a network upgrade: on a network
+    /// that admits bound authentication keys the advice would be wrong.
+    #[tokio::test]
+    async fn a_key_that_may_never_be_bound_is_refused_as_such() {
+        use dash_sdk::dpp::identity::{Purpose, SecurityLevel};
+        for (purpose, level) in [
+            (Purpose::AUTHENTICATION, SecurityLevel::MASTER),
+            (Purpose::TRANSFER, SecurityLevel::CRITICAL),
+        ] {
+            for protocol_version in [13, 14] {
+                let result = add_at_protocol(protocol_version, bound_key(purpose, level)).await;
+                assert!(
+                    matches!(result, Err(TaskError::KeyCannotBeBound)),
+                    "{purpose:?} {level:?} on protocol {protocol_version}: got {result:?}"
+                );
+            }
+        }
+    }
+    async fn add_with_test_bound(
+        document: Option<&str>,
+        contract_present: Option<bool>,
+        nonce_mocked: bool,
+        register_wallet: bool,
+    ) -> Result<BackendTaskSuccessResult, TaskError> {
+        use dash_sdk::dpp::data_contract::accessors::v0::{
+            DataContractV0Getters, DataContractV0Setters,
+        };
+        use dash_sdk::dpp::identity::IdentityPublicKey;
+        use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
+        use dash_sdk::platform::DataContract;
+        let stage = stage_derivation(register_wallet).await;
+        let id = Identifier::random();
+        let mut contract = (*stage.staged.ctx.dpns_contract()).clone();
+        contract.set_id(id);
+        assert!(contract.document_types().contains_key("domain"));
+        let mut sdk = if nonce_mocked {
+            mock_network(stage.identity.identity.clone()).await
+        } else {
+            Sdk::new_mock()
+        };
+        if let Some(present) = contract_present {
+            sdk.mock()
+                .expect_fetch::<DataContract, _>(id, present.then_some(contract))
+                .await
+                .unwrap();
+        }
+        let mut key = derived_request(KeyType::ECDSA_SECP256K1);
+        let IdentityPublicKey::V0(ref mut inner) = key.identity_public_key else {
+            panic!("v0 fixture")
+        };
+        inner.contract_bounds = Some(match document {
+            None => ContractBounds::SingleContract { id },
+            Some(name) => ContractBounds::SingleContractDocumentType {
+                id,
+                document_type_name: name.to_owned(),
+            },
+        });
+        stage
+            .staged
+            .ctx
+            .add_derived_key_to_identity(&sdk, stage.identity.clone(), key, 3, 1)
+            .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn derived_add_missing_contract_refused_before_preparation() {
+        let result = add_with_test_bound(None, Some(false), false, false).await;
+        assert!(
+            matches!(result, Err(TaskError::BoundContractNotFound { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bound_add_missing_contract_refused_before_nonce() {
+        let result = add_with_test_bound(None, Some(false), false, true).await;
+        assert!(
+            matches!(result, Err(TaskError::BoundContractNotFound { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bound_add_unknown_document_refused_before_nonce() {
+        let result = add_with_test_bound(Some("unknownDocument"), Some(true), false, true).await;
+        assert!(
+            matches!(result, Err(TaskError::BoundDocumentTypeNotFound { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bound_add_malformed_document_refused_before_nonce() {
+        let result = add_with_test_bound(Some("bad name!"), None, false, true).await;
+        assert!(
+            matches!(result, Err(TaskError::InvalidBoundDocumentType(_))),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bound_add_fetch_failure_refused_before_nonce() {
+        let result = add_with_test_bound(None, None, false, true).await;
+        let Err(TaskError::BoundContractFetchFailed { source, .. }) = result else {
+            panic!("{result:?}")
+        };
+        assert!(
+            matches!(*source, SdkError::DapiClientError(_)),
+            "{source:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bound_add_valid_document_reaches_broadcast() {
+        let result = add_with_test_bound(Some("domain"), Some(true), true, true).await;
+        let Err(TaskError::SdkError { source_error }) = result else {
+            panic!("expected unmocked broadcast: {result:?}")
+        };
+        assert!(
+            matches!(
+                *source_error,
+                SdkError::DapiClientError(dash_sdk::dapi_client::DapiClientError::Mock(
+                    dash_sdk::dapi_client::mock::MockError::MockExpectationNotFound(_)
+                ))
+            ),
+            "{source_error:?}"
         );
     }
 }

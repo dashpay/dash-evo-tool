@@ -206,6 +206,11 @@ impl AppContext {
                 amount,
                 to_core_address,
             } => {
+                crate::model::validation::validate_shielded_withdrawal_amount(
+                    amount,
+                    backend.sdk().version(),
+                )
+                .map_err(|source| TaskError::ShieldedWithdrawalBelowMinimum { source })?;
                 let to_core = to_core_address.to_string();
                 // `core_fee_per_byte = 1`: the historical DET default for
                 // shielded withdrawals; upstream prices the withdrawal document.
@@ -567,6 +572,37 @@ mod tests {
             backend.platform_shield_quote_revision(&seed_hash),
             during_shield,
             "the guard closes when the shield fails"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn permanent_shielded_withdrawal_refused_before_wallet_access() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (ctx, backend) = ctx_with_mock_backend(tmp.path()).await;
+        let address = dash_sdk::dpp::dashcore::Address::p2pkh(
+            &dash_sdk::dpp::dashcore::PublicKey::from_slice(&[
+                2, 121, 190, 102, 126, 249, 220, 187, 172, 85, 160, 98, 149, 206, 135, 11, 7, 2,
+                155, 252, 219, 45, 206, 40, 217, 89, 242, 129, 91, 22, 248, 23, 152,
+            ])
+            .expect("public generator point"),
+            ctx.network,
+        );
+        let result = ctx
+            .run_shielded_task_inner(
+                ShieldedTask::ShieldedWithdrawal {
+                    seed_hash: WalletSeedHash::default(),
+                    amount: 1,
+                    to_core_address: address,
+                },
+                &backend,
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(TaskError::ShieldedWithdrawalBelowMinimum { .. })
+            ),
+            "{result:?}"
         );
     }
 

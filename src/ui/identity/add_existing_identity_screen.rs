@@ -1,9 +1,11 @@
 use crate::app::AppAction;
+use crate::backend_task::error::TaskError;
 use crate::backend_task::identity::{IdentityInputToLoad, IdentityTask};
 use crate::backend_task::{BackendTask, BackendTaskSuccessResult};
 use crate::context::AppContext;
+use crate::context::feature_gate::FeatureGate;
 use crate::model::address::AddressKind;
-use crate::model::identity_discovery::validate_search_index;
+use crate::model::identity_discovery::{DiscoveryReadiness, validate_search_index};
 use crate::model::qualified_identity::IdentityType;
 use crate::model::wallet::balance_summary::WalletChoice;
 use crate::model::wallet::{Wallet, WalletSeedHash};
@@ -360,11 +362,11 @@ impl AddExistingIdentityScreen {
                     if self.show_advanced_options {
                         let response = crate::ui::helpers::info_icon_button(
                             ui,
-                            "Enter the Identity ID in Hex or Base58 format. For masternodes/evonodes, use the ProTxHash.",
+                            "Enter the Identity ID in Hex or Base58 format. Load masternodes and evonodes in Masternodes → Nodes instead.",
                         );
                         if response.clicked() {
                             self.show_pop_up_info = Some(
-                                "Enter the Identity ID in Hex or Base58 format. For masternodes/evonodes, use the ProTxHash."
+                                "Enter the Identity ID in Hex or Base58 format. Load masternodes and evonodes in Masternodes → Nodes instead."
                                     .to_string(),
                             );
                         }
@@ -544,6 +546,17 @@ impl AddExistingIdentityScreen {
             ui.label("Select a wallet to search for linked identities.");
             return action;
         };
+
+        let readiness_error = match self.app_context.wallet_identity_discovery_readiness() {
+            DiscoveryReadiness::Ready => None,
+            DiscoveryReadiness::Syncing => Some(TaskError::WalletIdentityDiscoveryNotReady),
+            DiscoveryReadiness::SyncStopped => Some(TaskError::WalletIdentityDiscoverySyncStopped),
+        };
+        if let Some(error) = readiness_error {
+            self.wallet_unlock_popup.close();
+            ui.colored_label(DashColors::WARNING, error.to_string());
+            return action;
+        }
 
         let wallet = self
             .selected_wallet
@@ -1011,6 +1024,11 @@ impl ScreenLike for AddExistingIdentityScreen {
                     });
                     ui.add_space(5.0);
                     ui.label("Load an identity that already exists on Dash Platform.");
+                    ui.add_space(crate::ui::theme::Spacing::SM);
+                    ui.label("To withdraw credits from a masternode or evonode, load it in Masternodes → Nodes with its payout or owner key.");
+                    if !FeatureGate::Masternodes.is_available(&self.app_context) {
+                        ui.label("To show Masternodes, select Expert view in Settings.");
+                    }
                     ui.add_space(15.0);
 
                     let mut mode_changed = false;
@@ -1091,6 +1109,119 @@ impl ScreenLike for AddExistingIdentityScreen {
 }
 
 #[cfg(test)]
+mod wallet_search_readiness_tests {
+    use super::*;
+    use crate::backend_task::TaskResult;
+    use crate::context::test_support::test_app_context;
+    use crate::model::secret::Secret;
+    use crate::model::spv_status::SpvStatus;
+    use crate::test_support::harness_builder_with_app_fonts;
+    use crate::utils::egui_mpsc::SenderAsync;
+    use egui_kittest::kittest::Queryable;
+
+    async fn locked_wallet_waits_for_readiness(status: SpvStatus, guidance: &str) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ctx = test_app_context(dir.path());
+        let (tx, _rx) = tokio::sync::mpsc::channel::<TaskResult>(256);
+        ctx.ensure_wallet_backend(SenderAsync::new(tx, ctx.egui_ctx().clone()))
+            .await
+            .expect("offline backend");
+        ctx.connection_status().set_spv_status(status);
+        let seed = crate::test_support::keys::seed();
+        let password = Secret::new(hex::encode(crate::test_support::keys::seed()));
+        let mut wallet = Wallet::new_from_seed(
+            seed,
+            Network::Testnet,
+            Some("Main".to_string()),
+            Some(&password),
+        )
+        .expect("protected wallet");
+        wallet.wallet_seed.close();
+        let wallet = Arc::new(RwLock::new(wallet));
+        ctx.wallet_context()
+            .insert_test_wallet(wallet.read_recover().seed_hash(), wallet.clone());
+        let screen = AddExistingIdentityScreen::new(&ctx);
+        let mut harness = harness_builder_with_app_fonts()
+            .with_size(egui::vec2(1200.0, 900.0))
+            .build_ui_state(
+                |ui, screen: &mut AddExistingIdentityScreen| {
+                    assert!(matches!(screen.ui(ui), AppAction::None));
+                },
+                screen,
+            );
+        harness.run_steps(2);
+        harness.get_by_label("From my wallet").click();
+        harness.run_steps(3);
+
+        assert!(
+            harness.query_by_label_contains(guidance).is_some(),
+            "the wallet form must explain readiness before asking for a password"
+        );
+        assert!(harness.query_by_label("Unlock Wallet").is_none());
+        assert!(
+            harness
+                .query_by_label("Search Wallet for Identities")
+                .is_none()
+        );
+        assert!(wallet_needs_unlock(&wallet));
+
+        ctx.wallet_backend()
+            .expect("backend wired")
+            .mark_quorum_keys_ready_for_test();
+        harness.run_steps(3);
+        assert!(harness.query_by_label_contains(guidance).is_none());
+        harness.get_by_label("Unlock Wallet").click();
+        harness.run_steps(3);
+        assert!(harness.state().wallet_unlock_popup.is_open());
+        harness.get_by_label("Unlock");
+        assert!(wallet_needs_unlock(&wallet));
+
+        // Disconnect re-arms the backend's quorum-key gate, not just SPV status.
+        ctx.wallet_backend()
+            .expect("backend wired")
+            .stop_in_place()
+            .await;
+        ctx.connection_status().set_spv_status(status);
+        assert_ne!(
+            ctx.wallet_identity_discovery_readiness(),
+            DiscoveryReadiness::Ready
+        );
+        harness.run_steps(3);
+        assert!(
+            !harness.state().wallet_unlock_popup.is_open(),
+            "losing search readiness must close the open password prompt"
+        );
+        assert!(harness.query_by_label_contains(guidance).is_some());
+        assert!(harness.query_by_label("Unlock").is_none());
+        assert!(harness.query_by_label("Unlock Wallet").is_none());
+        drop(harness);
+        assert!(wallet_needs_unlock(&wallet));
+        ctx.wallet_backend()
+            .expect("backend wired")
+            .shutdown()
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disconnected_wallet_form_gates_unlock_and_closes_popup_on_readiness_loss() {
+        locked_wallet_waits_for_readiness(
+            SpvStatus::Stopped,
+            "Make sure you are connected to the wallet's network",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn syncing_wallet_form_gates_unlock_and_closes_popup_on_readiness_loss() {
+        locked_wallet_waits_for_readiness(
+            SpvStatus::Syncing,
+            "Connect to the wallet's network if needed",
+        )
+        .await;
+    }
+}
+
+#[cfg(test)]
 mod load_identity_mode_tests {
     use super::LoadIdentityMode;
 
@@ -1126,11 +1257,11 @@ mod load_identity_mode_tests {
 mod wallet_picker_tests {
     use super::*;
     use crate::context::test_support::{bare_user_identity, test_app_context};
+    use crate::test_support::harness_builder_with_app_fonts;
     use crate::ui::components::message_banner::global_banner_texts;
     use crate::wallet_backend::DetKv;
     use crate::wallet_backend::kv_test_support::{FailingKv, InMemoryKv};
     use dash_sdk::dpp::identity::accessors::IdentitySettersV0;
-    use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
 
     const BALANCES_UNREADABLE: &str = "Could not read the balances of your identities, so the wallet totals here do not include them. Reopen this screen to try again.";
@@ -1150,7 +1281,7 @@ mod wallet_picker_tests {
 
     /// Render the screen and return what hovering the wallet picker shows.
     fn picker_breakdown(screen: &mut AddExistingIdentityScreen, closed_text: &str) -> Vec<String> {
-        let mut harness = Harness::builder()
+        let mut harness = harness_builder_with_app_fonts()
             .with_size(egui::vec2(1200.0, 900.0))
             .build_ui(|ui| {
                 screen.ui(ui);

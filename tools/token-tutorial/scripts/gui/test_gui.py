@@ -223,6 +223,20 @@ def recording(module, tmp_path, monkeypatch):
     return gui, tree, tmp_path / "captures" / "03.mkv"
 
 
+@pytest.mark.parametrize("role", ["text", "entry"])
+@pytest.mark.parametrize("label", ["Recovery phrase", "Private key", "Wallet password"])
+def test_recording_refuses_visible_credential_input(module, recording, role, label):
+    gui, tree, output = recording
+    output.parent.mkdir()
+    tree.children[0].children.append(Element(label, role))
+    spec = {"steps": [{"action": "wait", "target": {"name": "Ready"}}]}
+
+    with pytest.raises(module.SensitiveScreen, match="Sensitive form detected"):
+        gui.scene(spec, output)
+
+    assert Recorder.started == []
+
+
 def test_recorded_scene_cannot_click_into_a_credential_prompt(recording):
     gui, _, output = recording
     output.parent.mkdir()
@@ -397,3 +411,49 @@ def test_ambiguous_scene_error_preserves_incomplete_clip(recording):
         gui.scene({"steps": [{"action": "wait", "target": {"name": "Ready"}}]}, output)
     assert not output.exists()
     assert Recorder.started[0].read_bytes() == b"synthetic frames"
+
+
+@pytest.mark.parametrize("label", ["Wallet password", "Recovery phrase", "Private key"])
+def test_unreadable_credential_label_is_refused(module, tmp_path, label):
+    element = Uninspectable("label")
+    element.name = label
+    gui = fake_gui(module, tmp_path, [screen(element)])
+    with pytest.raises(module.SensitiveScreen):
+        gui.guard()
+
+
+@pytest.mark.parametrize("state", ["prompt", "lost", "safe"])
+def test_scene_error_checks_after_stop_preserving_original(
+    module, recording, monkeypatch, state
+):
+    gui, tree, output = recording
+    output.parent.mkdir()
+    error = TimeoutError("scene timed out")
+    checked = []
+    original_scan = gui.scan
+
+    class FinalState(Recorder):
+        def send_signal(self, signal):
+            super().send_signal(signal)
+            if state == "prompt":
+                tree.children[0].children.append(Element("", "password text"))
+
+    def scan():
+        if Recorder.started:
+            checked.append(True)
+            if state == "lost":
+                raise RuntimeError("accessibility lost")
+        return original_scan()
+
+    def fail(*args):
+        raise error
+
+    monkeypatch.setattr(module.subprocess, "Popen", FinalState)
+    monkeypatch.setattr(gui, "scan", scan)
+    monkeypatch.setattr(gui, "wait", fail)
+    with pytest.raises(TimeoutError) as caught:
+        gui.scene({"steps": [{"action": "wait", "target": {"name": "Ready"}}]}, output)
+    assert caught.value is error
+    assert checked
+    assert not output.exists()
+    assert Recorder.started[0].exists() == (state == "safe")

@@ -106,6 +106,8 @@ pub(super) enum PrivateKeyArgError {
         .role.file_flag()
     )]
     InlineKey { role: KeyRole },
+    #[error("Use {flag} with its leading dashes to supply a private key.")]
+    MissingFlagPrefix { flag: &'static str },
     #[error(
         "The command {tool} does not take a {role} private key, so {} and {} do not apply to it.",
         .role.stdin_flag(),
@@ -131,9 +133,8 @@ pub(super) enum PrivateKeyArgError {
 #[derive(Debug, thiserror::Error)]
 pub(super) enum PrivateKeyReadError {
     #[error(
-        "{} reads the {role} private key from a pipe or a redirected file. On a terminal the key would be shown as you type it, so pipe it in or use {}.",
-        .role.stdin_flag(),
-        .role.file_flag()
+        "{} reads the {role} private key from a pipe or a redirected file. On a terminal the key would be shown as you type it, so pipe it in.",
+        .role.stdin_flag()
     )]
     StdinIsTerminal { role: KeyRole },
     #[error("Could not read the {role} private key from standard input")]
@@ -157,7 +158,7 @@ pub(super) enum PrivateKeyReadError {
     InsecurePermissions { role: KeyRole, mode: u32 },
     #[cfg(not(unix))]
     #[error(
-        "{} is not available on this platform, because the file's permissions cannot be checked. Use {} instead.",
+        "{} is not available on this platform, because the file's permissions cannot be checked. Use {} for one key or --private-keys-stdin for several keys.",
         .role.file_flag(),
         .role.stdin_flag()
     )]
@@ -238,27 +239,40 @@ pub(super) fn take_keys_stdin(params: &mut Vec<String>) -> Result<bool, PrivateK
     }
 }
 
+fn same_cli_name(left: &str, right: &str) -> bool {
+    let normalize = |byte: u8| {
+        if byte == b'-' {
+            b'_'
+        } else {
+            byte.to_ascii_lowercase()
+        }
+    };
+    left.bytes().map(normalize).eq(right.bytes().map(normalize))
+}
+
 /// Refuses a private key passed as a command-line argument, in any spelling:
 /// `owner-private-key=...`, `--owner_private_key=...`, `-voting-private-key`
 /// followed by the key, and so on. Runs on the raw arguments, before a
 /// `--...-file` flag could take a key argument as its path; the value after
 /// `=` of a dashed argument is checked too. A file whose name only looks like
-/// a key argument stays reachable with a `./` prefix.
+/// a key argument stays reachable with a `./` prefix. Refuses source flags
+/// missing their leading dashes so the tool never silently ignores a key.
 ///
 /// # Errors
 ///
-/// [`PrivateKeyArgError::InlineKey`] naming the role of the first key found.
-pub(super) fn reject_inline_keys(args: &[String]) -> Result<(), PrivateKeyArgError> {
+/// [`PrivateKeyArgError::InlineKey`] names the role of the first key found.
+/// [`PrivateKeyArgError::MissingFlagPrefix`] names the intended source flag.
+pub(super) fn reject_inline_keys(tool: &str, args: &[String]) -> Result<(), PrivateKeyArgError> {
     // Compares in place: an argument may be the key itself, so it is not copied.
     let names_key = |arg: &str| -> Option<KeyRole> {
-        let name = arg.split_once('=').map_or(arg, |(name, _)| name);
-        let name = name.trim_start_matches('-').as_bytes();
+        let pair = arg.split_once('=');
+        let name = pair.map_or(arg, |(name, _)| name);
+        let name = name.trim_start_matches('-');
         KeyRole::ALL.into_iter().find(|role| {
-            let param = role.param().as_bytes();
-            name.len() == param.len()
-                && name.iter().zip(param).all(|(byte, expected)| {
-                    byte.to_ascii_lowercase() == *expected || (*byte == b'-' && *expected == b'_')
-                })
+            same_cli_name(name, role.param())
+                || (tool == "masternode_identity_load"
+                    && pair.is_some()
+                    && same_cli_name(name, role.label()))
         })
     };
     for arg in args {
@@ -268,6 +282,20 @@ pub(super) fn reject_inline_keys(args: &[String]) -> Result<(), PrivateKeyArgErr
             .map(|(_, value)| value);
         if let Some(role) = names_key(arg).or_else(|| value.and_then(names_key)) {
             return Err(PrivateKeyArgError::InlineKey { role });
+        }
+        let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        if let Some(flag) = std::iter::once(KEYS_STDIN_FLAG)
+            .chain(
+                KeyRole::ALL
+                    .into_iter()
+                    .flat_map(|role| [role.stdin_flag(), role.file_flag()]),
+            )
+            .find(|flag| {
+                flag.strip_prefix("--")
+                    .is_some_and(|unprefixed| same_cli_name(name, unprefixed))
+            })
+        {
+            return Err(PrivateKeyArgError::MissingFlagPrefix { flag });
         }
     }
     Ok(())
@@ -557,7 +585,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    reject_inline_keys(&args(&["network=testnet", arg])),
+                    reject_inline_keys("masternode_identity_load", &args(&["network=testnet", arg])),
                     Err(PrivateKeyArgError::InlineKey { role: found }) if found == role
                 ),
                 "{arg}"
@@ -571,7 +599,10 @@ mod tests {
             "alias=owner-private-key=x",
             "owner-private-key-hint=x",
         ] {
-            assert!(reject_inline_keys(&args(&[arg])).is_ok(), "{arg}");
+            assert!(
+                reject_inline_keys("masternode_identity_load", &args(&[arg])).is_ok(),
+                "{arg}"
+            );
         }
     }
 

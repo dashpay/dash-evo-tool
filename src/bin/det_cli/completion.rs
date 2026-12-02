@@ -2,19 +2,30 @@ use clap::CommandFactory;
 
 /// Bash completion wrapper that adds dynamic tool/parameter completion from cache.
 ///
-/// A secret det-cli refuses as `name=...` is offered as its source flags; a
-/// `--...-file` flag's argument falls back to file name completion.
+/// Secret parameters use their source flags. A `--...-file` flag's argument
+/// falls back to file name completion.
 ///
 /// Used by both `generate_completion` (stdout) and `install_bash_completion` (file).
 fn bash_wrapper_script(cache_path: &std::path::Path) -> String {
-    use super::{password, private_key};
+    use super::{mnemonic, password, private_key};
 
-    let mut secret_arms = format!(
-        "            {}) flags+=\" {} {}\" ;;\n",
-        password::PASSWORD_PARAM,
-        password::STDIN_FLAG,
-        password::FILE_FLAG
-    );
+    let mut secret_arms = String::new();
+    for (param, stdin, file) in [
+        (
+            password::PASSWORD_PARAM,
+            password::STDIN_FLAG,
+            password::FILE_FLAG,
+        ),
+        (
+            mnemonic::MNEMONIC_PARAM,
+            mnemonic::STDIN_FLAG,
+            mnemonic::FILE_FLAG,
+        ),
+    ] {
+        secret_arms.push_str(&format!(
+            "            {param}) flags+=\" {stdin} {file}\" ;;\n"
+        ));
+    }
     for role in private_key::KeyRole::ALL {
         secret_arms.push_str(&format!(
             "            {}) flags+=\" {} {}\"; keys=\" {}\" ;;\n",
@@ -192,6 +203,13 @@ mod tests {
         );
         assert!(!offered.iter().any(|o| o == "password="), "{offered:?}");
 
+        let offered =
+            complete(&cache, &["det-cli", "core-wallet-import", ""]).expect("bash and jq");
+        for expected in ["--mnemonic-stdin", "--mnemonic-file"] {
+            assert!(offered.iter().any(|o| o == expected), "{offered:?}");
+        }
+        assert!(!offered.iter().any(|o| o == "mnemonic="), "{offered:?}");
+
         // A file flag's argument is a path: the shell completes file names.
         let offered = complete(
             &cache,
@@ -205,9 +223,8 @@ mod tests {
         .expect("bash and jq");
         assert!(offered.is_empty(), "{offered:?}");
 
-        // Other tools are completed as before.
         let offered =
-            complete(&cache, &["det-cli", "core-wallet-import", "mn"]).expect("bash and jq");
-        assert_eq!(offered, ["mnemonic="]);
+            complete(&cache, &["det-cli", "core-wallet-import", "--mn"]).expect("bash and jq");
+        assert_eq!(offered, ["--mnemonic-stdin", "--mnemonic-file"]);
     }
 }

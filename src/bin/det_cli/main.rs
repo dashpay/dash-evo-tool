@@ -214,7 +214,7 @@ fn prepare_tool_call(
     }
 
     // First, so no flag takes a key argument as its file path.
-    private_key::reject_inline_keys(&args[1..]).map_err(|e| describe(&e))?;
+    private_key::reject_inline_keys(&mcp_name, &args[1..]).map_err(|e| describe(&e))?;
     let file_flags = std::iter::once(mnemonic::FILE_FLAG)
         .chain(private_key::KeyRole::ALL.map(private_key::KeyRole::file_flag));
     secret_source::check_file_operands(&args[1..], file_flags).map_err(|e| describe(&e))?;
@@ -489,6 +489,38 @@ mod tests {
             let error =
                 prepare_tool_call(&args, Some("http://192.168.1.5:9527/mcp"), &mut UnreadStdin)
                     .expect_err("invalid option operand");
+            assert!(!error.contains("argument-canary"));
+        }
+    }
+
+    #[test]
+    fn bundled_key_labels_are_refused_as_masternode_arguments() {
+        for label in ["owner", "voting", "payout"] {
+            let args = key_call(&[format!("{label}=argument-canary")]);
+            let error =
+                prepare_tool_call(&args, Some("http://192.168.1.5:9527/mcp"), &mut UnreadStdin)
+                    .expect_err("key label in argv");
+            assert!(error.contains("command line") && !error.contains("argument-canary"));
+        }
+    }
+
+    #[test]
+    fn a_key_source_without_its_prefix_cannot_be_ignored_by_the_tool() {
+        for (argument, flag) in [
+            (
+                "payout-private-key-file=argument-canary",
+                "--payout-private-key-file",
+            ),
+            (
+                "voting_private_key_stdin=argument-canary",
+                "--voting-private-key-stdin",
+            ),
+            ("private-keys-stdin=argument-canary", "--private-keys-stdin"),
+        ] {
+            let args = key_call(&args_of(&["--owner-private-key-stdin", argument]));
+            let error = prepare_tool_call(&args, None, &mut UnreadStdin)
+                .expect_err("missing source flag prefix");
+            assert!(error.contains(flag), "{error}");
             assert!(!error.contains("argument-canary"));
         }
     }

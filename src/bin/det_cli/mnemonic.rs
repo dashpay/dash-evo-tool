@@ -20,7 +20,7 @@ use super::secret_source::{
 /// Tool parameter the recovery phrase is delivered as.
 pub(super) const MNEMONIC_PARAM: &str = "mnemonic";
 
-const STDIN_FLAG: &str = "--mnemonic-stdin";
+pub(super) const STDIN_FLAG: &str = "--mnemonic-stdin";
 pub(super) const FILE_FLAG: &str = "--mnemonic-file";
 
 /// Longest accepted input: far above any BIP-39 phrase, low enough to bound

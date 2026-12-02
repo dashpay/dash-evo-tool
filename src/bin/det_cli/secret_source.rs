@@ -63,7 +63,7 @@ pub(super) fn check_file_operands(
 /// More than one secret asked to read standard input.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "Only one secret can be read from standard input. Keep one --...-stdin flag and read the other secrets from files with their --...-file flags."
+    "Only one input can read standard input. Specify one stdin option. For several masternode keys, use --private-keys-stdin."
 )]
 pub(super) struct StdinSharedError;
 

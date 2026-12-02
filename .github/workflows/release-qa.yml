@@ -54,7 +54,10 @@ env:
 
 jobs:
   resolve_builds:
-    if: github.event_name == 'workflow_dispatch'
+    # A reusable workflow inherits the caller's event and workflow ref.
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      startsWith(github.workflow_ref, format('{0}/.github/workflows/release-qa.yml@', github.repository))
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -343,10 +346,14 @@ jobs:
           except (OSError, ValueError, KeyError, TypeError, AttributeError):
               pass
           url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+          label = 'Workflow logs'
+          if os.environ.get('REPORT_ARTIFACT_ID'):
+              url += '#artifacts'
+              label = 'Report, gallery and logs'
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              output.write(f'verdict={verdict}\nartifact_url={url}#artifacts\n')
+              output.write(f'verdict={verdict}\nartifact_url={url}\n')
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
-              output.write(f'### Release GUI QA: {verdict}\n\n[Report, gallery and logs]({url}#artifacts)\n')
+              output.write(f'### Release GUI QA: {verdict}\n\n[{label}]({url})\n')
               if warning:
                   output.write('\nWARNING: Refund skipped because no valid faucet depositAddress or QA_FAUCET_REFUND_ADDRESS was available. Funds remain in the disposable testnet wallet.\n')
           PY

@@ -232,23 +232,31 @@ class ReviewFixTests(unittest.TestCase):
 
     def test_controller_checkout_for_each_review_entry(self):
         steps = workflow()["jobs"]["review"]["steps"]
+        repository = "dashpay/dash-evo-tool"
         dev = "refs/heads/v1.0-dev"
-        for trigger, ref, tag, preparer in (
-            ("pull_request", "refs/pull/1/merge", "", "prepare_pr"),
-            ("workflow_dispatch", dev, "v1.0.0", "prepare"),
-            ("workflow_dispatch", "refs/heads/topic", "", "prepare_source"),
-            ("workflow_call", dev, "v1.0.0", "prepare"),
-            ("schedule", dev, "v1.0.0", "prepare"),  # weekly workflow_call
+        dispatch = "workflow_dispatch"
+        for caller, trigger, ref, tag, preparation in (
+            ("release-qa", "pull_request", "refs/pull/1/merge", "", ["prepare_pr"]),
+            ("release-qa", dispatch, dev, "v1.0.0", ["resolve_builds", "prepare"]),
+            (
+                "release-qa",
+                dispatch,
+                "refs/heads/topic",
+                "",
+                ["resolve_builds", "build_new", "prepare_source"],
+            ),
+            ("weekly-build", "schedule", dev, "v1.0.0", ["prepare"]),
+            ("weekly-build", dispatch, dev, "v1.0.0", ["prepare"]),
         ):
-            with self.subTest(trigger=trigger, ref=ref, tag=tag):
+            with self.subTest(caller=caller, trigger=trigger, ref=ref, tag=tag):
                 event = {
                     "github.event_name": trigger,
+                    "github.repository": repository,
                     "github.ref": ref,
+                    "github.workflow_ref": f"{repository}/.github/workflows/{caller}.yml@{ref}",
                     "inputs.tag": tag,
                 }
-                jobs = reachable(**event)
-                self.assertIn(preparer, jobs)
-                self.assertIn("review", jobs)
+                self.assertEqual(reachable(**event), [*preparation, "review", "report"])
                 checkouts = [
                     step["with"]
                     for step in steps
@@ -258,16 +266,24 @@ class ReviewFixTests(unittest.TestCase):
                 self.assertEqual(len(checkouts), 1)
                 checkout = checkouts[0]
                 self.assertEqual(checkout["ref"], dev)
-                self.assertEqual(checkout.get("repository"), "dashpay/dash-evo-tool")
+                self.assertEqual(checkout.get("repository"), repository)
                 self.assertEqual(checkout.get("path", "."), ".")
                 self.assertEqual(checkout["persist-credentials"], "false")
+                setup_commands = [
+                    step["run"]
+                    for step in steps
+                    if "setup.sh" in step.get("run", "")
+                    and evaluate(step.get("if", "True"), **event)
+                ]
+                self.assertEqual(
+                    setup_commands, ["bash scripts/ci/release-qa/setup.sh"]
+                )
 
     def test_review_uses_checkout_for_setup_and_prompt(self):
         config = workflow()
         review = config["jobs"]["review"]
         steps = review["steps"]
         setup = next(step for step in steps if "setup.sh" in step.get("run", ""))
-        self.assertEqual(setup["run"], "bash scripts/ci/release-qa/setup.sh")
         for scope in (config, review):
             self.assertNotIn(
                 "working-directory", scope.get("defaults", {}).get("run", {})

@@ -285,10 +285,10 @@ class DispatchRegressionTests(unittest.TestCase):
         self.assertEqual(inputs["new_version"], "1.0.0-dev")
         self.assertEqual(inputs["new_ref"], self.environment["GITHUB_REF"])
 
-    def test_source_bundle_passes_tag_only_controller_version_check(self):
+    def test_source_bundle_passes_current_parser_new_tag_fallback(self):
         self.environment.update(NEW_TAG="", NEW_REF=NEW_SHA)
         inputs = self.prepare()
-        # Exercise the version contract of controllers that only read new_tag.
+        # Without new_version, the current parser uses the same field as older controllers.
         del inputs["new_version"]
         (self.root / "context/inputs.json").write_text(json.dumps(inputs))
         self.initialize("1.0.0-dev+build")

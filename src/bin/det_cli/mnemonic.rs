@@ -1,21 +1,27 @@
-//! Non-interactive recovery phrase input: `--mnemonic-stdin`.
+//! Non-interactive recovery phrase input: `--mnemonic-stdin` and
+//! `--mnemonic-file`.
 //!
 //! A recovery phrase given as `mnemonic=...` is visible to every local user
-//! through `ps` and is saved in shell history. This flag reads it from a pipe
-//! instead and delivers it as the tool's `mnemonic` parameter; the tool itself
-//! (`src/mcp/tools/`) never learns where it came from.
+//! through `ps` and is saved in shell history. These flags read it from a pipe
+//! or from an owner-only file instead and deliver it as the tool's `mnemonic`
+//! parameter; the tool itself (`src/mcp/tools/`) never learns where it came
+//! from.
 
-use std::io::IsTerminal as _;
+use std::path::{Path, PathBuf};
 
 use platform_wallet_storage::secrets::SecretString;
 use serde_json::{Map, Value};
 
 use super::password;
+use super::secret_source::{
+    self, FileError, SecretSource, SecretStdin, SourceFlagError, StdinError,
+};
 
 /// Tool parameter the recovery phrase is delivered as.
 pub(super) const MNEMONIC_PARAM: &str = "mnemonic";
 
 const STDIN_FLAG: &str = "--mnemonic-stdin";
+const FILE_FLAG: &str = "--mnemonic-file";
 
 /// Longest accepted input: far above any BIP-39 phrase, low enough to bound
 /// the read.
@@ -27,21 +33,21 @@ const MAX_PHRASE_LEN: usize = 1024;
 const READ_LIMIT: usize = MAX_PHRASE_LEN + 3;
 
 /// Shown when the phrase is passed inline; the command still runs.
-pub(super) const INLINE_MNEMONIC_WARNING: &str = "Warning: a recovery phrase given as mnemonic=... is visible to other users of this computer and is saved in shell history. Pass it with --mnemonic-stdin instead.";
+pub(super) const INLINE_MNEMONIC_WARNING: &str = "Warning: a recovery phrase given as mnemonic=... is visible to other users of this computer and is saved in shell history. Pass it with --mnemonic-stdin or --mnemonic-file instead.";
 
-/// `--mnemonic-stdin` used wrongly on the command line.
+/// A recovery phrase flag used wrongly on the command line.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum MnemonicArgError {
-    #[error("Give --mnemonic-stdin once.")]
-    RepeatedFlag,
-    #[error("Choose one recovery phrase source: mnemonic=... or --mnemonic-stdin.")]
-    InlineAndStdin,
+    #[error("Choose one recovery phrase source: --mnemonic-stdin or --mnemonic-file, given once.")]
+    ConflictingSources,
+    #[error("--mnemonic-file needs the path of the file that holds the recovery phrase.")]
+    MissingFilePath,
     #[error(
-        "Only one input can be read from standard input: give --mnemonic-stdin or --password-stdin, not both."
+        "Choose one recovery phrase source: mnemonic=..., --mnemonic-stdin or --mnemonic-file."
     )]
-    BothFromStdin,
+    InlineAndFlag,
     #[error(
-        "The command {tool} does not take a recovery phrase, so --mnemonic-stdin does not apply to it."
+        "The command {tool} does not take a recovery phrase, so --mnemonic-stdin and --mnemonic-file do not apply to it."
     )]
     ToolTakesNoMnemonic { tool: String },
     #[error(
@@ -55,7 +61,7 @@ pub(super) enum MnemonicArgError {
 #[derive(Debug, thiserror::Error)]
 pub(super) enum MnemonicReadError {
     #[error(
-        "--mnemonic-stdin reads the recovery phrase from a pipe or a redirected file. On a terminal the phrase would be shown as you type it, so pipe it in."
+        "--mnemonic-stdin reads the recovery phrase from a pipe or a redirected file. On a terminal the phrase would be shown as you type it, so pipe it in or use --mnemonic-file."
     )]
     StdinIsTerminal,
     #[error("Could not read the recovery phrase from standard input")]
@@ -63,6 +69,26 @@ pub(super) enum MnemonicReadError {
         #[source]
         source: std::io::Error,
     },
+    #[error("Could not read the recovery phrase file {}", .path.display())]
+    ReadFile {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("The recovery phrase file {} is a directory, not a file.", .path.display())]
+    NotAFile { path: PathBuf },
+    #[cfg(unix)]
+    #[error(
+        "The recovery phrase file {} can be read or changed by other users (permissions {mode:04o}). Restrict it to your user, for example with: chmod 600 {}",
+        .path.display(),
+        .path.display()
+    )]
+    InsecurePermissions { path: PathBuf, mode: u32 },
+    #[cfg(not(unix))]
+    #[error(
+        "--mnemonic-file is not available on this platform, because the file's permissions cannot be checked. Use --mnemonic-stdin instead."
+    )]
+    FileUnsupportedOnPlatform,
     #[error("The recovery phrase is empty.")]
     Empty,
     #[error("The recovery phrase must be a single line.")]
@@ -73,43 +99,39 @@ pub(super) enum MnemonicReadError {
     NotUtf8,
 }
 
-/// Removes `--mnemonic-stdin` from `params` — a tool's arguments after its
-/// name — and returns whether it was given.
+/// Removes the recovery phrase flags from `params` — a tool's arguments after
+/// its name — and returns the source they name, if any.
 ///
 /// # Errors
 ///
-/// [`MnemonicArgError::RepeatedFlag`] when it is given more than once.
-pub(super) fn take_stdin_flag(params: &mut Vec<String>) -> Result<bool, MnemonicArgError> {
-    let before = params.len();
-    params.retain(|arg| arg != STDIN_FLAG);
-    match before - params.len() {
-        0 => Ok(false),
-        1 => Ok(true),
-        _ => Err(MnemonicArgError::RepeatedFlag),
-    }
+/// [`MnemonicArgError::ConflictingSources`] when more than one flag is given,
+/// [`MnemonicArgError::MissingFilePath`] when `--mnemonic-file` has no path.
+pub(super) fn take_mnemonic_source(
+    params: &mut Vec<String>,
+) -> Result<Option<SecretSource>, MnemonicArgError> {
+    secret_source::take_source(params, STDIN_FLAG, FILE_FLAG).map_err(|error| match error {
+        SourceFlagError::Repeated => MnemonicArgError::ConflictingSources,
+        SourceFlagError::MissingPath => MnemonicArgError::MissingFilePath,
+    })
 }
 
-/// Checks a `--mnemonic-stdin` call before standard input is read, so a
-/// mistyped command never consumes it.
+/// Checks a `--mnemonic-stdin` / `--mnemonic-file` call before the phrase is
+/// read, so a mistyped command never consumes it.
 ///
 /// `takes_mnemonic` is whether the tool declares the parameter, `None` when
 /// unknown over HTTP: the server is then the authority.
 ///
 /// # Errors
 ///
-/// [`MnemonicArgError`] when the phrase is also inline, the password reads
-/// standard input too, or the tool takes no phrase.
-pub(super) fn check_stdin_request(
+/// [`MnemonicArgError`] when the phrase is also inline or the tool takes no
+/// phrase.
+pub(super) fn check_request(
     tool: &str,
     arguments: &Map<String, Value>,
-    password_from_stdin: bool,
     takes_mnemonic: Option<bool>,
 ) -> Result<(), MnemonicArgError> {
     if arguments.contains_key(MNEMONIC_PARAM) {
-        return Err(MnemonicArgError::InlineAndStdin);
-    }
-    if password_from_stdin {
-        return Err(MnemonicArgError::BothFromStdin);
+        return Err(MnemonicArgError::InlineAndFlag);
     }
     if takes_mnemonic == Some(false) {
         return Err(MnemonicArgError::ToolTakesNoMnemonic {
@@ -119,7 +141,7 @@ pub(super) fn check_stdin_request(
     Ok(())
 }
 
-/// Refuses to send a recovery phrase, inline or piped, over plain HTTP
+/// Refuses to send a recovery phrase, inline or read, over plain HTTP
 /// anywhere but this computer.
 ///
 /// # Errors
@@ -143,30 +165,43 @@ pub(super) fn inline_mnemonic_warning(arguments: &Map<String, Value>) -> Option<
         .then_some(INLINE_MNEMONIC_WARNING)
 }
 
-/// Reads the recovery phrase from standard input, which must not be a
-/// terminal.
+/// Reads the recovery phrase from `source`: exactly one non-empty line.
 ///
 /// # Errors
 ///
-/// [`MnemonicReadError`] when standard input is a terminal or cannot be read,
-/// or holds anything but exactly one non-empty line.
-pub(super) fn read_mnemonic_stdin() -> Result<SecretString, MnemonicReadError> {
-    if std::io::stdin().is_terminal() {
-        return Err(MnemonicReadError::StdinIsTerminal);
-    }
-    let stdin = password::raw_stdin().map_err(|source| MnemonicReadError::ReadStdin { source })?;
-    read_mnemonic(stdin)
+/// [`MnemonicReadError`] when the source cannot be read safely, or holds
+/// anything else.
+pub(super) fn read_mnemonic(
+    source: &SecretSource,
+    stdin: &mut dyn SecretStdin,
+) -> Result<SecretString, MnemonicReadError> {
+    let raw = match source {
+        SecretSource::Stdin => stdin.read(READ_LIMIT).map_err(|error| match error {
+            StdinError::Terminal => MnemonicReadError::StdinIsTerminal,
+            StdinError::Read(source) => MnemonicReadError::ReadStdin { source },
+        })?,
+        SecretSource::File(path) => read_phrase_file(path)?,
+    };
+    parse_phrase(&raw)
 }
 
-/// Reads the recovery phrase from a pipe: exactly one non-empty line.
-///
-/// # Errors
-///
-/// [`MnemonicReadError`] when `reader` fails or holds anything else.
-pub(super) fn read_mnemonic(reader: impl std::io::Read) -> Result<SecretString, MnemonicReadError> {
-    let raw = password::read_bounded(reader, READ_LIMIT)
-        .map_err(|source| MnemonicReadError::ReadStdin { source })?;
-    parse_phrase(&raw)
+fn read_phrase_file(path: &Path) -> Result<zeroize::Zeroizing<Vec<u8>>, MnemonicReadError> {
+    secret_source::read_owner_only_file(path, READ_LIMIT).map_err(|error| match error {
+        FileError::Read(source) => MnemonicReadError::ReadFile {
+            path: path.to_path_buf(),
+            source,
+        },
+        FileError::NotAFile => MnemonicReadError::NotAFile {
+            path: path.to_path_buf(),
+        },
+        #[cfg(unix)]
+        FileError::InsecurePermissions { mode } => MnemonicReadError::InsecurePermissions {
+            path: path.to_path_buf(),
+            mode,
+        },
+        #[cfg(not(unix))]
+        FileError::UnsupportedOnPlatform => MnemonicReadError::FileUnsupportedOnPlatform,
+    })
 }
 
 /// Accepts exactly one line and strips a single trailing `\n` or `\r\n`. The
@@ -189,18 +224,6 @@ fn parse_phrase(raw: &[u8]) -> Result<SecretString, MnemonicReadError> {
         return Err(MnemonicReadError::Empty);
     }
     Ok(SecretString::from(text))
-}
-
-/// Adds the recovery phrase to a tool call's arguments.
-///
-/// The JSON value is an ordinary `String`: the MCP transport serializes it,
-/// so that copy lives outside `SecretString`'s guarded memory — the residual
-/// every secret tool parameter shares.
-pub(super) fn insert_mnemonic(arguments: &mut Map<String, Value>, phrase: &SecretString) {
-    arguments.insert(
-        MNEMONIC_PARAM.to_owned(),
-        Value::String(phrase.expose_secret().to_owned()),
-    );
 }
 
 #[cfg(test)]
@@ -233,42 +256,59 @@ mod tests {
     }
 
     #[test]
-    fn the_stdin_flag_is_taken_out_of_the_tool_arguments() {
+    fn the_phrase_flags_are_taken_out_of_the_tool_arguments() {
         let mut params = args(&["network=testnet", "--mnemonic-stdin", "alias=x"]);
-        assert!(take_stdin_flag(&mut params).expect("valid flag"));
+        let source = take_mnemonic_source(&mut params).expect("valid flag");
+        assert_eq!(source, Some(SecretSource::Stdin));
         assert_eq!(params, args(&["network=testnet", "alias=x"]));
 
+        let mut params = args(&["--mnemonic-file=/run/phrase", "network=testnet"]);
+        let source = take_mnemonic_source(&mut params).expect("valid flag");
+        assert_eq!(source, Some(SecretSource::File("/run/phrase".into())));
+        assert_eq!(params, args(&["network=testnet"]));
+
         let mut params = args(&["network=testnet"]);
-        assert!(!take_stdin_flag(&mut params).expect("no flag"));
+        assert_eq!(take_mnemonic_source(&mut params).expect("no flag"), None);
         assert_eq!(params, args(&["network=testnet"]));
     }
 
     #[test]
-    fn the_stdin_flag_given_twice_is_refused() {
-        let mut params = args(&["--mnemonic-stdin", "--mnemonic-stdin"]);
-        assert!(matches!(
-            take_stdin_flag(&mut params),
-            Err(MnemonicArgError::RepeatedFlag)
-        ));
+    fn more_than_one_phrase_source_or_a_missing_path_is_refused() {
+        for list in [
+            &["--mnemonic-stdin", "--mnemonic-stdin"][..],
+            &["--mnemonic-stdin", "--mnemonic-file", "/run/phrase"][..],
+        ] {
+            assert!(
+                matches!(
+                    take_mnemonic_source(&mut args(list)),
+                    Err(MnemonicArgError::ConflictingSources)
+                ),
+                "{list:?}"
+            );
+        }
+        for list in [&["--mnemonic-file"][..], &["--mnemonic-file="][..]] {
+            assert!(
+                matches!(
+                    take_mnemonic_source(&mut args(list)),
+                    Err(MnemonicArgError::MissingFilePath)
+                ),
+                "{list:?}"
+            );
+        }
     }
 
     #[test]
-    fn a_stdin_request_is_checked_before_stdin_is_read() {
+    fn a_phrase_request_is_checked_before_the_phrase_is_read() {
         let tool = "core-wallet-import";
-        assert!(check_stdin_request(tool, &inline(false), false, Some(true)).is_ok());
-        assert!(check_stdin_request(tool, &inline(false), false, None).is_ok());
+        assert!(check_request(tool, &inline(false), Some(true)).is_ok());
+        assert!(check_request(tool, &inline(false), None).is_ok());
 
-        let error = check_stdin_request(tool, &inline(true), false, Some(true))
-            .expect_err("inline and stdin");
-        assert!(matches!(error, MnemonicArgError::InlineAndStdin));
+        let error = check_request(tool, &inline(true), Some(true)).expect_err("inline and a flag");
+        assert!(matches!(error, MnemonicArgError::InlineAndFlag));
         assert_no_phrase(&error);
 
         assert!(matches!(
-            check_stdin_request(tool, &inline(false), true, Some(true)),
-            Err(MnemonicArgError::BothFromStdin)
-        ));
-        assert!(matches!(
-            check_stdin_request("core-wallets-list", &inline(false), false, Some(false)),
+            check_request("core-wallets-list", &inline(false), Some(false)),
             Err(MnemonicArgError::ToolTakesNoMnemonic { tool }) if tool == "core-wallets-list"
         ));
     }
@@ -338,15 +378,41 @@ mod tests {
     }
 
     #[test]
-    fn the_phrase_reaches_the_tool_but_never_debug_output() {
+    fn the_phrase_is_never_in_debug_output() {
         let phrase = parse_phrase(PHRASE.as_bytes()).expect("one line");
         assert!(!format!("{phrase:?}").contains("canary"));
+    }
 
-        let mut arguments = inline(false);
-        insert_mnemonic(&mut arguments, &phrase);
-        assert_eq!(
-            arguments.get(MNEMONIC_PARAM).and_then(Value::as_str),
-            Some(PHRASE)
-        );
+    #[cfg(unix)]
+    #[test]
+    fn a_phrase_file_is_read_only_when_its_owner_alone_can_reach_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("phrase");
+        std::fs::write(&path, format!("{PHRASE}\n")).expect("write phrase file");
+        for (mode, readable) in [(0o600, true), (0o400, true), (0o640, false), (0o604, false)] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+                .expect("set permissions");
+            let result = read_phrase_file(&path).and_then(|raw| parse_phrase(&raw));
+            match result {
+                Ok(phrase) => {
+                    assert!(readable, "mode {mode:o} must be refused");
+                    assert_eq!(phrase.expose_secret(), PHRASE);
+                }
+                Err(error) => {
+                    assert!(!readable, "mode {mode:o}: {error}");
+                    assert!(
+                        matches!(error, MnemonicReadError::InsecurePermissions { .. }),
+                        "{error:?}"
+                    );
+                    assert_no_phrase(&error);
+                }
+            }
+        }
+        assert!(matches!(
+            read_phrase_file(dir.path()),
+            Err(MnemonicReadError::NotAFile { .. })
+        ));
     }
 }

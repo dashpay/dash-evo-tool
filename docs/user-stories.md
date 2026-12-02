@@ -1794,6 +1794,7 @@ As a masternode operator, I want to load my masternode or evonode identity headl
 
 - Identity is fetched by ProTxHash over the network and persisted locally.
 - Private keys are accepted as WIF or hex, never echoed back, and redacted in logs.
+- det-cli reads each key from standard input or an owner-only file (`--<role>-private-key-stdin` / `--<role>-private-key-file`), several keys per call; a key given as a command-line argument is refused.
 - Output reports which keys loaded, the available withdrawal modes, and the registered payout address.
 - The 'network' parameter is required and must match the active network.
 

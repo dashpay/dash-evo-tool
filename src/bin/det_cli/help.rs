@@ -51,19 +51,9 @@ pub(super) fn print_tool_help(mcp_name: &str) -> bool {
                     };
                     println!("  {:<28} {}{}", cli_param, pdesc, req);
                 }
-                if obj.contains_key(super::mnemonic::MNEMONIC_PARAM) {
+                for note in secret_input_notes(obj) {
                     println!();
-                    println!(
-                        "Pipe the recovery phrase in with --mnemonic-stdin. A phrase given as \
-                         mnemonic=... is visible to other users and saved in shell history."
-                    );
-                }
-                if obj.contains_key(super::password::PASSWORD_PARAM) {
-                    println!();
-                    println!(
-                        "Supply the password with --password-stdin or --password-file <path>. \
-                         A password given as password=... is refused."
-                    );
+                    println!("{note}");
                 }
             } else {
                 println!();
@@ -76,6 +66,44 @@ pub(super) fn print_tool_help(mcp_name: &str) -> bool {
             false
         }
     }
+}
+
+/// How to supply each secret parameter a tool declares in `properties`.
+fn secret_input_notes(properties: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
+    let mut notes = Vec::new();
+    if properties.contains_key(super::mnemonic::MNEMONIC_PARAM) {
+        notes.push(
+            "Supply the recovery phrase with --mnemonic-stdin or --mnemonic-file <path>. A phrase \
+             given as mnemonic=... is visible to other users and saved in shell history."
+                .to_owned(),
+        );
+    }
+    if properties.contains_key(super::password::PASSWORD_PARAM) {
+        notes.push(
+            "Supply the password with --password-stdin or --password-file <path>. A password \
+             given as password=... is refused."
+                .to_owned(),
+        );
+    }
+    let roles: Vec<_> = super::private_key::KeyRole::ALL
+        .into_iter()
+        .filter(|role| properties.contains_key(role.param()))
+        .collect();
+    for role in &roles {
+        notes.push(format!(
+            "Supply the {role} private key with {} or {} <path>.",
+            role.stdin_flag(),
+            role.file_flag()
+        ));
+    }
+    if !roles.is_empty() {
+        notes.push(
+            "A private key given on the command line is refused. Only one secret can be read \
+             from standard input; read the others from files."
+                .to_owned(),
+        );
+    }
+    notes
 }
 
 /// The message for a tool name the server does not list.
@@ -229,4 +257,44 @@ pub(super) fn parse_params(
         map.insert(key.replace('-', "_"), json_value);
     }
     Ok(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The notes come from the tool's schema, as served live or read from
+    /// the offline cache.
+    fn notes_for(mcp_name: &str) -> Vec<String> {
+        let router = dash_evo_tool::mcp::server::DashMcpService::tool_router();
+        let tool = router.get(mcp_name).expect("registered tool");
+        let properties = tool
+            .input_schema
+            .get("properties")
+            .and_then(|props| props.as_object())
+            .expect("schema properties");
+        secret_input_notes(properties)
+    }
+
+    #[test]
+    fn help_names_the_input_flags_of_every_secret_a_tool_takes() {
+        let notes = notes_for("masternode_identity_load").join("\n");
+        for flag in [
+            "--owner-private-key-stdin",
+            "--owner-private-key-file",
+            "--voting-private-key-stdin",
+            "--voting-private-key-file",
+            "--payout-private-key-stdin",
+            "--payout-private-key-file",
+        ] {
+            assert!(notes.contains(flag), "{flag} missing from: {notes}");
+        }
+        assert!(!notes.contains("--password"), "{notes}");
+
+        let notes = notes_for("core_wallet_import").join("\n");
+        assert!(notes.contains("--mnemonic-stdin") && notes.contains("--mnemonic-file"));
+        assert!(!notes.contains("private key"), "{notes}");
+
+        assert!(notes_for("core_wallets_list").is_empty());
+    }
 }

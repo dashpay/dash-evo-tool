@@ -915,6 +915,7 @@ mod tests {
         crate::ui::task_feedback::on_success(
             &Feedback {
                 ctx: ctx.egui_ctx(),
+                active_network: ctx.network,
                 contexts: &contexts,
                 delivery: ResultDelivery {
                     sender_in_view: false,

@@ -108,7 +108,7 @@ impl TokenClaimState {
             result => {
                 let error = result.err().unwrap_or(TaskError::DataContractNotFound);
                 let message = if row.issuer_id.is_none() {
-                    "The token could not be opened. Open its details, select Reload details, and try again."
+                    "The token could not be opened. Open its details, select Reload token details, and try again."
                 } else {
                     "The token could not be opened. Refresh the token list and try again."
                 };

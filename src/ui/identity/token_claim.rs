@@ -138,7 +138,7 @@ impl Component for TokenClaimDialog {
             &ctx,
             ModalChromeConfig {
                 title: "Claim token rewards".into(),
-                overlay_id: egui::Id::new("identity_token_claim"),
+                overlay_id: egui::Id::unique("identity_token_claim"),
                 overlay_order: egui::Order::Middle,
                 window_order: egui::Order::Foreground,
                 resizable: true,

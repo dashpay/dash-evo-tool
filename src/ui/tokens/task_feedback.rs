@@ -41,7 +41,7 @@ struct Claims {
 }
 
 fn with_claims<R>(ctx: &egui::Context, f: impl FnOnce(&mut Claims) -> R) -> R {
-    ctx.data_mut(|data| f(data.get_temp_mut_or_default(egui::Id::new(CLAIMS_ID))))
+    ctx.data_mut(|data| f(data.get_temp_mut_or_default(egui::Id::unique(CLAIMS_ID))))
 }
 
 #[cfg(test)]

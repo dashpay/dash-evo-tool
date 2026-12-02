@@ -392,7 +392,7 @@ pub fn is_recurring_distribution_recipient(
 /// recurring availability is ultimately checked by the existing backend task.
 pub fn claimable_distributions(
     config: &TokenConfiguration,
-    owner: Identifier,
+    owner: Option<Identifier>,
     identity: &QualifiedIdentity,
     once_claimed: bool,
     scheduled_through: Option<u64>,

@@ -107,12 +107,13 @@ impl TokenClaimState {
             Ok(Some(contract)) => contract.contract,
             result => {
                 let error = result.err().unwrap_or(TaskError::DataContractNotFound);
-                MessageBanner::set_global(
-                    app_context.egui_ctx(),
-                    "The token could not be opened. Refresh the token list and try again.",
-                    MessageType::Error,
-                )
-                .with_details(error);
+                let message = if row.issuer_id.is_none() {
+                    "The token could not be opened. Open its details, select Reload details, and try again."
+                } else {
+                    "The token could not be opened. Refresh the token list and try again."
+                };
+                MessageBanner::set_global(app_context.egui_ctx(), message, MessageType::Error)
+                    .with_details(error);
                 return AppAction::None;
             }
         };

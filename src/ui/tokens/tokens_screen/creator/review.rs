@@ -77,6 +77,7 @@ impl TokensScreen {
                             super::super::TokensSubscreen::SearchTokens,
                         );
                         details.selected_contract_id = Some(record.contract_id);
+                        details.contract_details_from_receipt = true;
                         details.contract_details_loading = true;
                         details.pending_backend_task = Some(BackendTask::ContractTask(Box::new(
                             crate::backend_task::contract::ContractTask::FetchContractsWithDescriptions(
@@ -817,6 +818,31 @@ mod tests {
         let (mut harness, actions) = render_review(screen);
         harness.get_by_label("Open contract").click();
         harness.run_steps(2);
+        let Some(AppAction::AddScreen(crate::ui::Screen::TokensScreen(mut details))) =
+            actions.borrow_mut().pop()
+        else {
+            panic!("Opening the contract should push its details screen.");
+        };
+        assert_eq!(details.selected_contract_id, Some(record.contract_id));
+        assert!(details.contract_details_loading);
+        details.contract_details_loading = false;
+        let contract_id = record.contract_id;
+        let mut details_harness = crate::test_support::harness_builder_with_app_fonts()
+            .build_ui_state(
+                move |ui, (screen, action): &mut (Box<TokensScreen>, AppAction)| {
+                    let result = screen.render_contract_details(ui, &contract_id);
+                    if !matches!(result, AppAction::None) {
+                        *action = result;
+                    }
+                },
+                (details, AppAction::None),
+            );
+        details_harness.run();
+        details_harness
+            .get_by_label("Back to Token Creator")
+            .click();
+        details_harness.run_steps(2);
+        assert!(matches!(details_harness.state().1, AppAction::PopScreen));
         harness.state_mut().reset_to_root_view();
         harness.state_mut().refresh_on_arrival();
         assert!(matches!(
@@ -835,12 +861,6 @@ mod tests {
             harness.state().creator_workspace.recovery.as_ref(),
             Some(&record)
         );
-        let actions = actions.borrow();
-        assert!(actions.iter().any(|action| matches!(action,
-            AppAction::AddScreen(crate::ui::Screen::TokensScreen(details))
-                if details.selected_contract_id == Some(record.contract_id)
-                    && details.contract_details_loading
-        )));
     }
 
     #[test]

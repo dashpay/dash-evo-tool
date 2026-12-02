@@ -68,6 +68,13 @@ skills, so hosted runs exercise changes to them after they reach `v1.0-dev`.
 The running workflow and the preparation code still need to be trusted. The
 tested binary and the agent run under the same user on the review runner.
 
+For stronger protection, an administrator may move
+`CLAUDE_CODE_OAUTH_TOKEN_LKLIMEK` into a protected GitHub Environment, remove the
+repository/organization secret accessible to this repository, require a
+maintainer's approval, and attach that Environment to the `review` job. This is
+optional, not required by the workflow. Unlike a guard in PR-controlled workflow
+code, Environment approval protects the secret even if a PR changes that guard.
+
 The review job has `contents: read`, the `CLAUDE_CODE_OAUTH_TOKEN_LKLIMEK`
 secret only on the Claude step, and no Slack/write secret. A separate report job
 publishes a fixed verdict and artifact link. The existing weekly Slack job

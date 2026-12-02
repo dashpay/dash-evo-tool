@@ -50,7 +50,6 @@ concurrency:
 env:
   # Stage beside the checkout without dot segments, which upload-artifact rejects.
   QA_ROOT: ${{ github.workspace }}-release-qa
-  QA_SOURCE: ${{ github.workspace }}
 
 jobs:
   resolve_builds:
@@ -213,14 +212,19 @@ jobs:
     timeout-minutes: 220
     permissions:
       contents: read
+    env:
+      QA_SOURCE: ${{ github.workspace }}
     outputs:
       finish_result: ${{ steps.finish.outcome }}
       report_artifact_id: ${{ steps.upload.outcome == 'success' && steps.upload.outputs.artifact-id || '' }}
     steps:
+      # One trusted checkout supplies setup, installed modules, prompts and skills.
+      # Workflow writers and the shared runner for the tested binary remain trusted.
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          repository: dashpay/dash-evo-tool
+          ref: refs/heads/v1.0-dev
           persist-credentials: false
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release-qa-input

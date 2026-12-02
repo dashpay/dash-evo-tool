@@ -7,10 +7,11 @@ use crate::app::AppAction;
 use crate::backend_task::BackendTask;
 use crate::context::AppContext;
 use crate::model::fee_estimation::{format_credits_as_dash, format_duffs_as_dash};
+use crate::model::identity_name::shorten_id;
 use crate::model::qualified_identity::QualifiedIdentity;
 use crate::model::token::TokenListSort;
-use crate::ui::ScreenType;
 use crate::ui::components::avatar::Avatar;
+use crate::ui::components::message_banner::MessageBanner;
 use crate::ui::components::qr_code_image::QrCodeImage;
 use crate::ui::identity::tabs::IdentityHubTab;
 use crate::ui::identity::token_copy::{
@@ -25,6 +26,7 @@ use crate::ui::state::identity_tokens::{
 use crate::ui::state::{AvatarCache, contacts_view::ContactsState};
 use crate::ui::theme::{ComponentStyles, DashColors, ResponseExt, Shape, Spacing};
 use crate::ui::wallets::send_screen::IdentitySendMode;
+use crate::ui::{MessageType, ScreenType};
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
 use dash_sdk::dpp::platform_value::string_encoding::Encoding;
 use dash_sdk::platform::Identifier;
@@ -148,14 +150,46 @@ pub fn render_header(
                                 )
                                 .clickable_tooltip("Get another username.");
                             add.widget_info(|| {
-                                egui::WidgetInfo::labeled(
-                                    egui::WidgetType::Button,
-                                    true,
-                                    "Add username",
-                                )
+                                egui::WidgetInfo::labeled(egui::Role::Button, true, "Add username")
                             });
                             if add.clicked() {
                                 action = register_action_for(app_context, identity.identity.id());
+                            }
+                        },
+                    );
+                    let full_id = identity.identity.id().to_string(Encoding::Base58);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), username_action_size.y),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().button_padding = egui::vec2(Spacing::XS, Spacing::XXS);
+                            ui.label(
+                                RichText::new(shorten_id(&full_id))
+                                    .monospace()
+                                    .color(DashColors::text_secondary(dark)),
+                            )
+                            .info_tooltip(&full_id);
+                            let copy = ui
+                                .add(
+                                    ComponentStyles::secondary_button("📋", dark)
+                                        .min_size(username_action_size),
+                                )
+                                .clickable_tooltip("Copy the full identity ID.");
+                            copy.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::Button,
+                                    true,
+                                    "Copy full identity ID",
+                                )
+                            });
+                            if copy.clicked() {
+                                ui.ctx().copy_text(full_id);
+                                MessageBanner::replace_global(
+                                    ui.ctx(),
+                                    "The identity ID was copied to the clipboard.",
+                                    "The identity ID was copied to the clipboard.",
+                                    MessageType::Success,
+                                );
                             }
                         },
                     );
@@ -394,20 +428,7 @@ fn render_main_column(
     (action, outcome)
 }
 
-/// The Tokens card: a glance at what the identity holds and can claim. Shown
-/// only when there is something to say. A single pending claim can be taken
-/// right here; more than one is listed on the Tokens tab. A failed balance
-/// refresh shows above it, as it may be why there is no card, unless the
-/// identity has no token the failure could be hiding.
-/// What Home says about the one token with something to claim: the
-/// once-per-identity amount only while that claim is still open.
-fn single_claim_text(row: &TokenRow) -> String {
-    match &row.once_claim {
-        Some(once) if once.claimed_at_ms.is_none() => can_claim_once_text(&row.amount(once.amount)),
-        _ => pending_claims_text(1),
-    }
-}
-
+/// The Tokens card: balances and outstanding once-per-identity claims.
 fn render_tokens_card(
     ui: &mut Ui,
     app_context: &Arc<AppContext>,
@@ -429,7 +450,10 @@ fn render_tokens_card(
     let dark = ui.visuals().dark_mode;
     let mut held: Vec<&TokenRow> = rows.iter().filter(|row| row.holds_some()).collect();
     sort_rows(&mut held, TokenListSort::BalanceHighToLow);
-    let claimable: Vec<&TokenRow> = rows.iter().filter(|row| row.claim_available()).collect();
+    let claimable: Vec<_> = rows
+        .iter()
+        .filter_map(|row| row.open_once_claim().map(|claim| (row, claim)))
+        .collect();
     let pending_claims = claimable.len();
     card(ui, |ui| {
         ui.horizontal(|ui| {
@@ -450,9 +474,9 @@ fn render_tokens_card(
                 });
             });
         }
-        if let [only] = claimable.as_slice() {
+        if let [(row, claim)] = claimable.as_slice() {
             ui.horizontal_wrapped(|ui| {
-                let text = single_claim_text(only);
+                let text = can_claim_once_text(&row.amount(claim.amount));
                 ui.label(RichText::new(text).color(DashColors::success_color(dark)));
             });
         } else if pending_claims > 1 {
@@ -557,7 +581,7 @@ pub(super) fn render_receive(
 ) -> AppAction {
     let mut action = AppAction::None;
     let tokens_hint = state.receive_tokens_hint;
-    let response = egui::Modal::new(egui::Id::new("identity_receive")).show(ui.ctx(), |ui| {
+    let response = egui::Modal::new(egui::Id::unique("identity_receive")).show(ui.ctx(), |ui| {
         ui.set_max_width(400.0);
         ui.heading(if tokens_hint {
             "Receive"
@@ -655,64 +679,8 @@ pub fn apply_outcome(state: &mut HomeState, outcome: HomeOutcome) -> Option<Iden
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::token::{
-        IdentityTokenAvailableActions, IdentityTokenMaybeBalanceWithActions,
-    };
-    use crate::ui::state::identity_tokens::OnceClaim;
     use dash_sdk::dpp::dashcore::Network;
-    use dash_sdk::dpp::data_contract::TokenConfiguration;
-    use dash_sdk::dpp::data_contract::associated_token::token_configuration::v0::TokenConfigurationV0;
-    use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
-
-    fn row(once_claim: Option<OnceClaim>, recurring_claim: bool) -> TokenRow {
-        TokenRow {
-            token: IdentityTokenMaybeBalanceWithActions {
-                token_id: Identifier::from([2; 32]),
-                token_alias: "AIR".into(),
-                token_config: TokenConfiguration::V0(
-                    TokenConfigurationV0::default_most_restrictive(),
-                ),
-                identity_id: Identifier::from([1; 32]),
-                identity_name: None,
-                balance: Some(5),
-                estimated_unclaimed_rewards: None,
-                data_contract_id: Identifier::from([3; 32]),
-                token_position: 0,
-                available_actions: IdentityTokenAvailableActions::default(),
-            },
-            issuer_id: Identifier::from([4; 32]),
-            issued_by_me: false,
-            once_claim,
-            recurring_claim,
-            has_admin_permission: false,
-            check_failed: false,
-        }
-    }
-
-    /// A taken airdrop beside ongoing rewards is not offered again.
-    #[test]
-    fn a_taken_once_claim_is_not_advertised_on_home() {
-        let open = row(
-            Some(OnceClaim {
-                amount: 100,
-                claimed_at_ms: None,
-            }),
-            true,
-        );
-        assert_eq!(
-            single_claim_text(&open),
-            can_claim_once_text(&open.amount(100))
-        );
-        let taken = row(
-            Some(OnceClaim {
-                amount: 100,
-                claimed_at_ms: Some(1),
-            }),
-            true,
-        );
-        assert_eq!(single_claim_text(&taken), pending_claims_text(1));
-    }
 
     /// Unreadable saved tokens are explained on Home, though no card shows.
     #[test]
@@ -725,7 +693,7 @@ mod tests {
             Network::Testnet,
         );
         let mut tokens = IdentityTokensState::default();
-        let mut harness = Harness::new_ui(|ui| {
+        let mut harness = crate::test_support::harness_builder_with_app_fonts().build_ui(|ui| {
             let _ = render_tokens_card(ui, &context, &identity, &mut tokens);
         });
         harness.run();

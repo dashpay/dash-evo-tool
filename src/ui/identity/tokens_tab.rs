@@ -12,6 +12,7 @@ use crate::app::AppAction;
 use crate::context::AppContext;
 use crate::model::identity_name::shorten_id;
 use crate::model::qualified_identity::QualifiedIdentity;
+use crate::model::spv_status::SpvStatus;
 use crate::model::token::IdentityTokensViewPrefs;
 use crate::ui::components::component_trait::Component;
 use crate::ui::components::confirmation_dialog::{ConfirmationDialog, ConfirmationStatus};
@@ -214,8 +215,7 @@ fn render_add_menu(ui: &mut Ui, app_context: &Arc<AppContext>) -> AppAction {
             }
         });
     // The glyph is decoration; the accessible name is the label alone.
-    button
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, ADD_TOKEN_LABEL));
+    button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, ADD_TOKEN_LABEL));
     action
 }
 
@@ -248,10 +248,13 @@ pub(super) fn render_failure(
     let Some(failure) = state.refresh_failure() else {
         return AppAction::None;
     };
-    let synced = app_context.connection_status().masternodes_ready();
+    // A disconnect clears masternode readiness only after its teardown ends.
+    let status = app_context.connection_status();
+    let synced = status.masternodes_ready() && status.spv_status() != SpvStatus::Stopping;
     let refreshing = state.refreshing(app_context);
     let text = match failure {
         RefreshFailure::TooSlow => ERROR_REFRESH_SLOW,
+        RefreshFailure::Disconnected => ERROR_REFRESH_DISCONNECTED,
         RefreshFailure::Failed => ERROR_REFRESH_FAILED,
     };
     ui.add_space(Spacing::SM);
@@ -323,9 +326,7 @@ fn render_controls(
                     }
                 })
                 .response
-                .widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, SORT_LABEL)
-                });
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, SORT_LABEL));
         }
         ui.checkbox(&mut prefs.hide_zero_balances, HIDE_ZERO_LABEL)
             .clickable_tooltip(HIDE_ZERO_TOOLTIP);
@@ -622,11 +623,7 @@ fn render_row_menu(
         }
     });
     response.response.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::WidgetType::Button,
-            true,
-            more_actions_label(row.name()),
-        )
+        egui::WidgetInfo::labeled(egui::Role::Button, true, more_actions_label(row.name()))
     });
     action
 }

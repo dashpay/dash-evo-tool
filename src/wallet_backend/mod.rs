@@ -113,8 +113,8 @@ use snapshot::SnapshotStore;
 pub use snapshot::{
     AssetLockInputState, DetUtxo, DetWalletBalance, TransactionHistoryStatus, WalletSnapshot,
 };
-use token_balance::TokenBalanceStore;
 pub use token_balance::UpstreamTokenBalances;
+use token_balance::{PendingTokenBalanceRead, PeriodicTokenBalanceSync, TokenBalanceStore};
 pub use wallet_meta::WalletMetaView;
 pub use wallet_seed_store::WalletSeedView;
 
@@ -174,6 +174,43 @@ pub(crate) enum TokenBalanceSyncError {
     TimedOut(tokio::time::error::Elapsed),
     /// The app is shutting down.
     Cancelled,
+    /// Chain sync stopped, so upstream may have skipped the pass.
+    SyncStopped,
+}
+
+/// Whether DET's stops left upstream identity sync admitting passes: even
+/// means open, odd means a stop closed it. Every stop raises the value, so a
+/// refresh sees a stop that began and ended during its call. Callers hold the
+/// start/stop lifecycle lock.
+#[derive(Debug, Default)]
+pub(crate) struct TokenSyncAdmission {
+    state: AtomicU64,
+    /// Shutdown seals upstream identity sync for good.
+    sealed: AtomicBool,
+}
+
+impl TokenSyncAdmission {
+    fn close(&self) {
+        self.state.fetch_or(1, Ordering::SeqCst);
+        self.state.fetch_add(2, Ordering::SeqCst);
+    }
+
+    fn seal(&self) {
+        self.sealed.store(true, Ordering::SeqCst);
+        self.close();
+    }
+
+    /// Call only after identity sync drained, which reopens upstream's gate
+    /// unless shutdown sealed it.
+    fn reopen(&self) {
+        if !self.sealed.load(Ordering::SeqCst) {
+            self.state.fetch_and(!1, Ordering::SeqCst);
+        }
+    }
+
+    fn current(&self) -> u64 {
+        self.state.load(Ordering::SeqCst)
+    }
 }
 
 /// Run one upstream token-balance pass that starts after this call.
@@ -184,10 +221,12 @@ pub(crate) enum TokenBalanceSyncError {
 /// fresh pass, and wait again whenever another pass takes the slot first.
 /// Waiting, retries and our own pass share ONE deadline `budget` from now, so
 /// the request never outlives the caller's refresh guard; `cancel` ends it at
-/// once on shutdown.
+/// once on shutdown. A chain-sync stop during the call fails it, since
+/// upstream may have skipped the pass.
 pub(crate) async fn run_fresh_token_balance_sync<IsSyncing, SyncNow, SyncFuture>(
     is_syncing: IsSyncing,
     mut sync_now: SyncNow,
+    admission: &TokenSyncAdmission,
     poll: std::time::Duration,
     budget: std::time::Duration,
     cancel: &CancellationToken,
@@ -198,7 +237,11 @@ where
     SyncFuture: std::future::Future<Output = ()>,
 {
     let deadline = tokio::time::Instant::now() + budget;
+    let admitted = admission.current();
     let attempt = async {
+        if admitted & 1 == 1 {
+            return Err(TokenBalanceSyncError::SyncStopped);
+        }
         loop {
             // A skipped `sync_now` returns without awaiting, so check the
             // deadline explicitly: `timeout_at` never fires on a ready future.
@@ -219,8 +262,11 @@ where
             // took the slot first started after the watch lists were
             // registered, so it is fresh too. Busy again: wait and retry.
             // TODO(upstream): `IdentitySyncManager::sync_now()` should report
-            // whether it ran; a call skipped by a shutdown quiesce looks like
-            // a finished pass here (the `cancel` token covers that case).
+            // whether it ran; a call skipped by a quiesce looks like a finished
+            // pass here, so `admission` and `cancel` cover DET's stops.
+            if admission.current() != admitted {
+                return Err(TokenBalanceSyncError::SyncStopped);
+            }
             if !is_syncing() {
                 return Ok(());
             }
@@ -235,7 +281,7 @@ where
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio_util::sync::CancellationToken;
 
 use dash_sdk::Sdk;
@@ -433,6 +479,8 @@ struct Inner {
     /// UI thread from the upstream `IdentitySyncManager` and read on the
     /// frame thread via [`Self::token_balances`]. See [`token_balance`].
     token_balances: Arc<TokenBalanceStore>,
+    periodic_token_sync: std::sync::Mutex<Option<PeriodicTokenBalanceSync>>,
+    token_sync_admission: TokenSyncAdmission,
     /// `WalletSeedHash` → upstream `WalletId`. See [`WalletId`].
     id_map: std::sync::RwLock<std::collections::BTreeMap<WalletSeedHash, WalletId>>,
     #[cfg(test)]
@@ -740,6 +788,8 @@ impl WalletBackend {
                 wallet_persister: persister,
                 snapshots,
                 token_balances: Arc::new(TokenBalanceStore::new()),
+                periodic_token_sync: std::sync::Mutex::new(None),
+                token_sync_admission: TokenSyncAdmission::default(),
                 id_map: std::sync::RwLock::new(std::collections::BTreeMap::new()),
                 #[cfg(test)]
                 registration_attempts: std::sync::atomic::AtomicUsize::new(0),
@@ -1927,12 +1977,12 @@ impl WalletBackend {
             .collect()
     }
 
-    /// Start chain sync and the periodic upstream coordinators.
+    /// Start chain sync and the periodic Platform sync workers.
     ///
     /// Upstream has no single `PlatformWalletManager::start()`; this
     /// orchestrates the parts: `SpvRuntime::start(ClientConfig)` followed by
-    /// `spawn_run_loop()`, plus the platform-address / identity / shielded sync
-    /// coordinators.
+    /// `spawn_run_loop()`, plus the platform-address, token-balance, and
+    /// shielded sync workers.
     ///
     /// `SpvRuntime::start()` initializes the network manager, disk storage,
     /// and SPV client. The sync loop runs separately on the tokio runtime;
@@ -2026,7 +2076,7 @@ impl WalletBackend {
         // and blocking the next reconnect's persister open. At fire time the
         // backend is live, so the upgrade always succeeds.
         let platform_address_sync = Arc::downgrade(&self.inner.pwm.platform_address_sync_arc());
-        let identity_sync = Arc::downgrade(&self.inner.pwm.identity_sync_arc());
+        let token_backend = Arc::downgrade(&self.inner);
         // Shielded sync coordinator (Orchard note scanning). Runs the
         // background `ShieldedSyncManager` loop once masternodes are ready.
         // `configure_shielded` (called in `new()`) opens the coordinator's
@@ -2049,8 +2099,17 @@ impl WalletBackend {
                     "Coordinator start skipped: backend torn down before the quorum gate fired"
                 ),
             }
-            match identity_sync.upgrade() {
-                Some(coordinator) => coordinator.start(),
+            match token_backend.upgrade() {
+                Some(inner) => {
+                    use poison::MutexRecover;
+                    *inner.periodic_token_sync.lock_recover() =
+                        Some(PeriodicTokenBalanceSync::start(
+                            inner.pwm.identity_sync_arc(),
+                            Arc::clone(&inner.token_balances),
+                            network,
+                            task_result_sender.clone(),
+                        ));
+                }
                 None => tracing::warn!(
                     coordinator = "identity-sync",
                     "Coordinator start skipped: backend torn down before the quorum gate fired"
@@ -2112,6 +2171,9 @@ impl WalletBackend {
     /// *consumers* is safe — no new events can arrive, and any in-flight
     /// `sync_now` pass will complete before the subsequent `quiesce()` returns.
     pub async fn shutdown(&self) {
+        let _lifecycle = self.inner.start_latch.lifecycle.lock().await;
+        self.inner.coordinator_gate.disarm();
+        self.inner.token_sync_admission.seal();
         // Stop the SPV run-loop first: joins/aborts the background task so the
         // transitive Arc<SqlitePersister> it holds is released before the
         // manager tears down its coordinators.  Errors here are non-fatal —
@@ -2122,6 +2184,7 @@ impl WalletBackend {
                 "SPV run loop did not stop cleanly during shutdown; continuing teardown"
             );
         }
+        self.stop_periodic_token_sync().await;
         // `pwm.shutdown()` quiesces the periodic coordinators — draining any
         // in-flight pass and its persister / host-callback fan-out — then drains
         // the wallet-event adapter task. Best-effort: a non-clean report flags a
@@ -2151,9 +2214,8 @@ impl WalletBackend {
     /// 1. `pwm.spv().stop()` — stops/joins the SPV run loop (releasing the SPV
     ///    storage advisory lock) while leaving the `SpvRuntime` and its
     ///    `PlatformEventManager` in place for the next `spawn_in_background`.
-    /// 2. `quiesce()` the three sync coordinators (cancel + drain the in-flight
-    ///    pass) via their `Arc` accessors — NOT `pwm.shutdown()` — so the event
-    ///    adapter keeps running.
+    /// 2. Stop and join the token-balance timer, then quiesce the sync
+    ///    coordinators via their `Arc` accessors so the event adapter keeps running.
     /// 3. Re-arm the DET start gates ([`StartLatch::reset`] +
     ///    [`CoordinatorGate::reset`]) so the reconnect's `start()` spawns the
     ///    run loop again and re-fires the coordinators once masternodes re-sync.
@@ -2167,13 +2229,15 @@ impl WalletBackend {
     /// SAFETY (restart-in-place vs the upstream coordinators): restarting the
     /// SAME coordinator instance is race-free because every coordinator clears
     /// its cancel slot under a `background_generation` guard in the pinned
-    /// platform rev — `identity_sync`, `shielded_sync`, and (since b4506492)
+    /// platform rev — `shielded_sync`, and (since b4506492)
     /// `platform_address_sync`. Without that guard a lagging old thread could
     /// clobber a freshly-installed cancel token, leaking an uncancellable /
     /// duplicate loop; the guard makes the stale thread observe the bumped
     /// generation and stand down.
     pub async fn stop_in_place(&self) {
         let _lifecycle = self.inner.start_latch.lifecycle.lock().await;
+        self.inner.coordinator_gate.disarm();
+        self.inner.token_sync_admission.close();
         // 1. Stop the SPV run loop first (producer), keeping the SpvRuntime.
         if let Err(e) = self.inner.pwm.spv().stop().await {
             tracing::warn!(
@@ -2181,6 +2245,7 @@ impl WalletBackend {
                 "SPV run loop did not stop cleanly during stop_in_place; continuing"
             );
         }
+        self.stop_periodic_token_sync().await;
         // 2. Quiesce the coordinators (consumers) directly — do NOT call
         //    `pwm.shutdown()`, which would also tear down the non-restartable
         //    wallet-event adapter.
@@ -2192,7 +2257,9 @@ impl WalletBackend {
                 "Platform address sync did not drain during disconnect; it stays inactive until a later stop drains it"
             );
         }
-        if !self.inner.pwm.identity_sync_arc().quiesce().await {
+        if self.inner.pwm.identity_sync_arc().quiesce().await {
+            self.inner.token_sync_admission.reopen();
+        } else {
             tracing::warn!(
                 "Identity sync did not drain during disconnect; it stays inactive until a later stop drains it"
             );
@@ -2205,6 +2272,14 @@ impl WalletBackend {
         // 3. Re-arm the DET start gates for the next start() on this backend.
         self.inner.start_latch.reset();
         self.inner.coordinator_gate.reset();
+    }
+
+    async fn stop_periodic_token_sync(&self) {
+        use poison::MutexRecover;
+        let session = self.inner.periodic_token_sync.lock_recover().take();
+        if let Some(session) = session {
+            session.stop().await;
+        }
     }
 
     /// Hold starts and stops pending, so tests can join multiple callers to
@@ -2281,7 +2356,7 @@ impl WalletBackend {
     }
 
     /// Per-`(identity, token)` balance view (T6 seam). Reads the lock-free
-    /// snapshot last published by [`Self::refresh_token_balances`] off the
+    /// snapshot published after a sync pass off the
     /// upstream `IdentitySyncManager`. Infallible, frame-safe. See
     /// [`token_balance`] for the syncing-vs-zero contract.
     pub fn token_balances(&self) -> UpstreamTokenBalances {
@@ -3169,7 +3244,7 @@ impl WalletBackend {
     /// `last_sync_unix` and per-token balances rather than resetting them to
     /// "syncing". Pass the full set of tokens DET tracks for the identity;
     /// passing an empty set clears the watch list.
-    pub async fn register_identity_tokens(
+    async fn register_identity_tokens(
         &self,
         identity_id: dash_sdk::platform::Identifier,
         token_ids: Vec<dash_sdk::platform::Identifier>,
@@ -3197,80 +3272,103 @@ impl WalletBackend {
     /// Reads the identity's current watched-token set, removes `token_id`, and
     /// replaces the set via `update_watched_tokens` — which preserves the
     /// remaining tokens' cached balances. A no-op if the identity isn't
-    /// registered or wasn't watching the token. Upstream `Identifier` types
-    /// stay inside this seam; callers pass and receive DET-side identifiers.
+    /// registered or wasn't watching the token. Remove the local pair even
+    /// when a transaction supplied a balance before watch registration.
     pub async fn unwatch_identity_token(
         &self,
         identity_id: dash_sdk::platform::Identifier,
         token_id: dash_sdk::platform::Identifier,
     ) {
         let identity_sync = self.inner.pwm.identity_sync();
-        let Some(state) = identity_sync.state_for_identity(&identity_id).await else {
-            return;
-        };
-        let remaining: Vec<dash_sdk::platform::Identifier> = state
-            .tokens
-            .iter()
-            .map(|info| info.token_id)
-            .filter(|t| *t != token_id)
-            .collect();
-        if remaining.len() == state.tokens.len() {
-            return;
+        if let Some(state) = identity_sync.state_for_identity(&identity_id).await {
+            let remaining: Vec<dash_sdk::platform::Identifier> = state
+                .tokens
+                .iter()
+                .map(|info| info.token_id)
+                .filter(|t| *t != token_id)
+                .collect();
+            if remaining.len() != state.tokens.len() {
+                identity_sync
+                    .update_watched_tokens(identity_id, remaining)
+                    .await;
+            }
         }
-        identity_sync
-            .update_watched_tokens(identity_id, remaining)
-            .await;
-        self.refresh_token_balances().await;
+        self.inner.token_balances.remove(identity_id, token_id);
     }
 
-    /// Run one upstream token-balance sync pass that sees the watch lists
-    /// registered so far, then republish DET's snapshot. A pass already
-    /// running is waited out first. Everything, our own pass included, ends
+    /// Set the watch lists, run an upstream pass, and republish DET's
+    /// snapshot. A periodic pass already running is waited out first.
+    /// Everything, our own pass included, ends
     /// within `budget`; `cancel` ends it on shutdown.
     pub(crate) async fn sync_token_balances_now(
         &self,
+        watch_sets: Vec<(
+            dash_sdk::platform::Identifier,
+            Vec<dash_sdk::platform::Identifier>,
+        )>,
         budget: std::time::Duration,
         cancel: &CancellationToken,
     ) -> Result<(), TokenBalanceSyncError> {
+        let deadline = tokio::time::Instant::now() + budget;
+        let store = &self.inner.token_balances;
         let identity_sync = self.inner.pwm.identity_sync();
+        let mut pending = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(TokenBalanceSyncError::Cancelled),
+            guard = tokio::time::timeout_at(deadline, store.sync_lock.lock()) => {
+                guard.map_err(|_| TokenBalanceSyncError::OtherPassStillRunning)?
+            }
+        };
+        let prepare = async {
+            if pending.is_some()
+                && store.reconcile_pending(
+                    &mut pending,
+                    &TokenBalanceStore::read_upstream(identity_sync).await,
+                )
+            {
+                let _ = self
+                    .inner
+                    .task_result_sender
+                    .try_send(TaskResult::CacheUpdated(crate::backend_task::CacheUpdate {
+                        network: self.inner.network,
+                        domain: crate::backend_task::CacheDomain::Tokens,
+                    }));
+            }
+            for (identity_id, token_ids) in watch_sets {
+                self.register_identity_tokens(identity_id, token_ids).await;
+            }
+            TokenBalanceStore::read_upstream(identity_sync).await
+        };
+        let (before, upstream_before) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(TokenBalanceSyncError::Cancelled),
+            result = tokio::time::timeout_at(deadline, store.load_with(prepare)) => {
+                result.map_err(TokenBalanceSyncError::TimedOut)?
+            }
+        };
+        *pending = Some(PendingTokenBalanceRead {
+            published: Arc::clone(&before),
+            upstream: upstream_before,
+        });
         run_fresh_token_balance_sync(
             || identity_sync.is_syncing(),
             || identity_sync.sync_now(),
+            &self.inner.token_sync_admission,
             TOKEN_BALANCE_SYNC_POLL,
-            budget,
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
             cancel,
         )
         .await?;
-        self.refresh_token_balances().await;
-        Ok(())
-    }
-
-    /// Republish the lock-free token-balance snapshot from the upstream
-    /// `IdentitySyncManager`'s current state. Async — call from a backend
-    /// task, never the egui frame; the frame reads the published snapshot via
-    /// [`Self::token_balances`].
-    ///
-    /// Only identities that have completed at least one sync pass
-    /// (`last_sync_unix != 0`) contribute rows; an unsynced identity is
-    /// omitted so the UI renders it as "syncing", not a zero balance. Upstream
-    /// `IdentityTokenSyncState` / `IdentityTokenSyncInfo` / `TokenAmount` are
-    /// converted to DET types here so they never cross the seam.
-    pub async fn refresh_token_balances(&self) {
-        let all_state = self.inner.pwm.identity_sync().all_state().await;
-        let synced = all_state.into_values().filter_map(|state| {
-            if state.last_sync_unix == 0 {
-                return None;
+        let incoming = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(TokenBalanceSyncError::Cancelled),
+            rows = tokio::time::timeout_at(deadline, TokenBalanceStore::read_upstream(identity_sync)) => {
+                rows.map_err(TokenBalanceSyncError::TimedOut)?
             }
-            let balances = state
-                .tokens
-                .into_iter()
-                .map(|info| (info.token_id, info.balance))
-                .collect::<std::collections::BTreeMap<_, _>>();
-            Some((state.identity_id, balances))
-        });
-        self.inner
-            .token_balances
-            .publish(TokenBalanceStore::snapshot_from(synced));
+        };
+        store.replace(incoming, &before);
+        *pending = None;
+        Ok(())
     }
 
     /// The [`SecretScope`] that addresses the HD seed for `seed_hash`.
@@ -4201,6 +4299,9 @@ mod tests {
         /// Background passes still to take the slot just before our call.
         background_takeovers_left: std::cell::Cell<u32>,
         own_passes: std::cell::Cell<u32>,
+        admission: TokenSyncAdmission,
+        /// Our call meets a disconnect that closes and reopens admission.
+        stopped_during_call: std::cell::Cell<bool>,
     }
 
     impl FakeIdentitySync {
@@ -4229,6 +4330,15 @@ mod tests {
         }
 
         fn sync_now(&self) -> std::future::Ready<()> {
+            if self.stopped_during_call.take() {
+                // Upstream's quiesce gate makes the call return without a pass.
+                self.admission.close();
+                self.admission.reopen();
+                return std::future::ready(());
+            }
+            if self.admission.current() & 1 == 1 {
+                return std::future::ready(());
+            }
             let takeovers = self.background_takeovers_left.get();
             if takeovers > 0 {
                 self.background_takeovers_left.set(takeovers - 1);
@@ -4252,6 +4362,7 @@ mod tests {
                 run_fresh_token_balance_sync(
                     || self.is_syncing(),
                     || self.sync_now(),
+                    &self.admission,
                     std::time::Duration::from_millis(1),
                     budget,
                     cancel,
@@ -4320,6 +4431,65 @@ mod tests {
             Err(TokenBalanceSyncError::OtherPassStillRunning)
         ));
         assert_eq!(upstream.own_passes.get(), 0);
+    }
+
+    /// A disconnect that closes upstream's gate during our call skips the
+    /// pass; the refresh must fail rather than publish old balances.
+    #[tokio::test]
+    async fn token_balance_sync_fails_when_a_disconnect_skips_the_pass() {
+        let upstream = FakeIdentitySync::default();
+        upstream.stopped_during_call.set(true);
+        let result = upstream
+            .run(std::time::Duration::from_secs(5), &CancellationToken::new())
+            .await;
+        assert!(matches!(result, Err(TokenBalanceSyncError::SyncStopped)));
+        assert_eq!(upstream.own_passes.get(), 0);
+    }
+
+    /// A stop that left identity sync closed fails every later refresh.
+    #[tokio::test]
+    async fn token_balance_sync_fails_while_sync_is_stopped() {
+        let upstream = FakeIdentitySync::default();
+        upstream.admission.close();
+        let result = upstream
+            .run(std::time::Duration::from_secs(5), &CancellationToken::new())
+            .await;
+        assert!(matches!(result, Err(TokenBalanceSyncError::SyncStopped)));
+        assert_eq!(upstream.own_passes.get(), 0);
+    }
+
+    /// A drained disconnect reopens refreshes; after shutdown sealed upstream
+    /// identity sync, a later disconnect must not reopen them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stops_close_token_balance_refreshes_and_shutdown_keeps_them_closed() {
+        let directory = tempfile::tempdir().expect("app data directory");
+        let ctx = crate::context::test_support::test_app_context_for_network(
+            directory.path(),
+            Network::Regtest,
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        ctx.ensure_wallet_backend(SenderAsync::new(tx, ctx.egui_ctx().clone()))
+            .await
+            .expect("wallet backend");
+        let backend = ctx.wallet_backend().expect("wired wallet backend");
+        let cancel = CancellationToken::new();
+        let refresh = || {
+            backend.sync_token_balances_now(Vec::new(), std::time::Duration::from_secs(5), &cancel)
+        };
+        let admission = &backend.inner.token_sync_admission;
+
+        let opened = admission.current();
+        backend.stop_in_place().await;
+        assert_eq!(admission.current(), opened + 2, "a drained stop reopens");
+        assert!(refresh().await.is_ok());
+
+        backend.shutdown().await;
+        assert_eq!(admission.current() & 1, 1, "shutdown closes");
+        backend.stop_in_place().await;
+        assert!(matches!(
+            refresh().await,
+            Err(TokenBalanceSyncError::SyncStopped)
+        ));
     }
 
     /// Shutdown ends the wait at once.

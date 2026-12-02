@@ -285,13 +285,12 @@ impl AppContext {
         watch_sets: Vec<(Identifier, Vec<Identifier>)>,
     ) -> Result<(), TaskError> {
         let backend = self.wallet_backend()?;
-        for (identity_id, token_ids) in watch_sets {
-            backend
-                .register_identity_tokens(identity_id, token_ids)
-                .await;
-        }
         backend
-            .sync_token_balances_now(TOKEN_BALANCE_SYNC_BUDGET, &self.subtasks.cancellation_token)
+            .sync_token_balances_now(
+                watch_sets,
+                TOKEN_BALANCE_SYNC_BUDGET,
+                &self.subtasks.cancellation_token,
+            )
             .await
             .map_err(token_balance_sync_task_error)
     }
@@ -302,6 +301,7 @@ fn token_balance_sync_task_error(error: TokenBalanceSyncError) -> TaskError {
         TokenBalanceSyncError::OtherPassStillRunning => TaskError::TokenBalanceSyncStillRunning,
         TokenBalanceSyncError::TimedOut(source) => TaskError::TokenBalanceRefreshTimeout { source },
         TokenBalanceSyncError::Cancelled => TaskError::TaskManagerShuttingDown,
+        TokenBalanceSyncError::SyncStopped => TaskError::TokenBalanceRefreshDisconnected,
     }
 }
 
@@ -438,6 +438,7 @@ mod tests {
                 crate::wallet_backend::run_fresh_token_balance_sync(
                     || true,
                     || std::future::ready(()),
+                    &crate::wallet_backend::TokenSyncAdmission::default(),
                     std::time::Duration::from_millis(1),
                     budget,
                     &cancel,

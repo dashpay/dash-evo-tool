@@ -3,6 +3,7 @@ use crate::backend_task::error::TaskError;
 use crate::backend_task::identity::{IdentityInputToLoad, IdentityTask};
 use crate::backend_task::{BackendTask, BackendTaskContext, BackendTaskSuccessResult};
 use crate::context::AppContext;
+use crate::context::feature_gate::FeatureGate;
 use crate::model::address::AddressKind;
 use crate::model::identity_discovery::{DiscoveryReadiness, validate_search_index};
 use crate::model::qualified_identity::IdentityType;
@@ -389,11 +390,11 @@ impl AddExistingIdentityScreen {
                     if self.show_advanced_options {
                         let response = crate::ui::helpers::info_icon_button(
                             ui,
-                            "Enter the Identity ID in Hex or Base58 format. For masternodes/evonodes, use the ProTxHash.",
+                            "Enter the Identity ID in Hex or Base58 format. Load masternodes and evonodes in Masternodes → Nodes instead.",
                         );
                         if response.clicked() {
                             self.show_pop_up_info = Some(
-                                "Enter the Identity ID in Hex or Base58 format. For masternodes/evonodes, use the ProTxHash."
+                                "Enter the Identity ID in Hex or Base58 format. Load masternodes and evonodes in Masternodes → Nodes instead."
                                     .to_string(),
                             );
                         }
@@ -1034,6 +1035,11 @@ impl ScreenLike for AddExistingIdentityScreen {
                     });
                     ui.add_space(5.0);
                     ui.label("Load an identity that already exists on Dash Platform.");
+                    ui.add_space(crate::ui::theme::Spacing::SM);
+                    ui.label("To withdraw credits from a masternode or evonode, load it in Masternodes → Nodes with its payout or owner key.");
+                    if !FeatureGate::Masternodes.is_available(&self.app_context) {
+                        ui.label("To show Masternodes, select Expert view in Settings.");
+                    }
                     ui.add_space(15.0);
 
                     let mut mode_changed = false;
@@ -1133,8 +1139,8 @@ mod wallet_search_readiness_tests {
     use crate::context::test_support::test_app_context;
     use crate::model::secret::Secret;
     use crate::model::spv_status::SpvStatus;
+    use crate::test_support::harness_builder_with_app_fonts;
     use crate::utils::egui_mpsc::SenderAsync;
-    use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1334,7 +1340,7 @@ mod wallet_search_readiness_tests {
         ctx.wallet_context()
             .insert_test_wallet(wallet.read_recover().seed_hash(), wallet.clone());
         let screen = AddExistingIdentityScreen::new(&ctx);
-        let mut harness = Harness::builder()
+        let mut harness = harness_builder_with_app_fonts()
             .with_size(egui::vec2(1200.0, 900.0))
             .build_ui_state(
                 |ui, screen: &mut AddExistingIdentityScreen| {
@@ -1450,11 +1456,11 @@ mod load_identity_mode_tests {
 mod wallet_picker_tests {
     use super::*;
     use crate::context::test_support::{bare_user_identity, test_app_context};
+    use crate::test_support::harness_builder_with_app_fonts;
     use crate::ui::components::message_banner::global_banner_texts;
     use crate::wallet_backend::DetKv;
     use crate::wallet_backend::kv_test_support::{FailingKv, InMemoryKv};
     use dash_sdk::dpp::identity::accessors::IdentitySettersV0;
-    use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
 
     const BALANCES_UNREADABLE: &str = "Could not read the balances of your identities, so the wallet totals here do not include them. Reopen this screen to try again.";
@@ -1474,7 +1480,7 @@ mod wallet_picker_tests {
 
     /// Render the screen and return what hovering the wallet picker shows.
     fn picker_breakdown(screen: &mut AddExistingIdentityScreen, closed_text: &str) -> Vec<String> {
-        let mut harness = Harness::builder()
+        let mut harness = harness_builder_with_app_fonts()
             .with_size(egui::vec2(1200.0, 900.0))
             .build_ui(|ui| {
                 screen.ui(ui);

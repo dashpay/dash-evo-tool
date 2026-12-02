@@ -292,8 +292,11 @@ jobs:
           retention-days: 90
 
   report:
-    needs: [prepare_pr, prepare, prepare_source, review]
-    if: always() && (needs.prepare_pr.result != 'skipped' || needs.prepare.result != 'skipped' || needs.prepare_source.result != 'skipped')
+    needs: [resolve_builds, build_new, build_baseline, prepare_pr, prepare, prepare_source, review]
+    if: >-
+      always() && (needs.prepare_pr.result != 'skipped' || needs.prepare.result != 'skipped' ||
+      needs.prepare_source.result != 'skipped' || (!cancelled() &&
+      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))))
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:

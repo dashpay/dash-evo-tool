@@ -25,7 +25,7 @@ def workflow():
     )
 
 
-def evaluate(expression, **overrides):
+def evaluate(expression, *, cancelled=False, **overrides):
     values = {
         "github.event_name": "pull_request",
         "github.ref": "refs/pull/1/merge",
@@ -62,7 +62,7 @@ def evaluate(expression, **overrides):
             ),
             "format": lambda template, *args: template.format(*args),
             "always": lambda: True,
-            "cancelled": lambda: False,
+            "cancelled": lambda: cancelled,
         },
     )
 
@@ -84,6 +84,33 @@ def reachable(**event):
         if active:
             reached.append(name)
     return reached
+
+
+class DispatchReportTests(unittest.TestCase):
+    def test_report_after_early_dispatch_failure(self):
+        report = workflow()["jobs"]["report"]
+        for job in ("resolve_builds", "build_new", "build_baseline"):
+            for result, cancelled, expected in (
+                ("failure", False, True),
+                ("cancelled", False, True),
+                ("failure", True, False),
+                ("cancelled", True, False),
+            ):
+                with self.subTest(job=job, result=result, cancelled=cancelled):
+                    outcomes = {"resolve_builds": "success", job: result}
+                    needs = {
+                        f"needs.{dep}.result": outcomes.get(dep, "skipped")
+                        for dep in report["needs"]
+                    }
+                    self.assertEqual(
+                        evaluate(
+                            report["if"],
+                            cancelled=cancelled,
+                            **{"github.event_name": "workflow_dispatch"},
+                            **needs,
+                        ),
+                        expected,
+                    )
 
 
 class LabelAuthorizationTests(unittest.TestCase):

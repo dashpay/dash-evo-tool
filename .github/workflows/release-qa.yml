@@ -82,6 +82,7 @@ jobs:
   build_new:
     needs: resolve_builds
     if: github.event_name == 'workflow_dispatch' && inputs.tag == ''
+    cache-mode: read
     # The callee declares a guarded publisher; executable build jobs reduce this to read.
     permissions:
       contents: write
@@ -95,6 +96,7 @@ jobs:
   build_baseline:
     needs: resolve_builds
     if: needs.resolve_builds.outputs.baseline_sha != ''
+    cache-mode: read
     # The callee declares a guarded publisher; executable build jobs reduce this to read.
     permissions:
       contents: write

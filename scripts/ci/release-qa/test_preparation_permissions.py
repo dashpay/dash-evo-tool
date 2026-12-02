@@ -7,6 +7,12 @@ from test_security_followup import evaluate, reachable
 
 
 class PreparationPermissionsTests(unittest.TestCase):
+    def test_dispatched_builds_can_only_restore_caches(self):
+        jobs = workflow()["jobs"]
+        for name in ("build_new", "build_baseline"):
+            with self.subTest(job=name):
+                self.assertEqual(jobs[name].get("cache-mode"), "read")
+
     def test_source_and_tag_preparation_have_separate_permissions(self):
         jobs = workflow()["jobs"]
         source = jobs["prepare_source"]

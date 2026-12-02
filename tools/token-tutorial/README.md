@@ -181,7 +181,8 @@ python3 scripts/batch_narration.py local/scenario.json --output local/narration 
 The exact source hash plus `--execute` are required. There are no automatic paid
 retries. An uncertain network result remains failed; inspect its saved response
 and account usage first. For a complete saved response, `openai_voice.py SOURCE
-NEW_TAKE --recover-from FAILED_TAKE --voice cedar` validates it offline. Recovery
+NEW_TAKE --recover-from FAILED_TAKE --voice JOB_VOICE` validates it offline. Replace `JOB_VOICE` with the voice
+assigned to that narration job (including Nova for Nova turns). Recovery
 never changes the old attempt; explicitly map the newly validated take into the
 private media manifest after human listening. Do not run `import-audio` again
 against the failed journal: it still marks that attempt failed. Run
@@ -275,6 +276,30 @@ Scene dry-run reads JSON without touching a GUI. Supported steps are exact-label
 Full HD X11 frames. Missing/ambiguous accessibility state stops the action;
 absence cannot succeed after losing the app. The helper intentionally does not
 automate secret entry. Prepare fields manually with recording stopped as needed.
+
+For manual preparation, keep the launcher running and open a viewer on the same
+machine, under the same user. Install `x11vnc` and `tigervnc-viewer` with the
+system package manager if needed. In a second terminal, from this toolkit directory:
+
+```bash
+# Prompt interactively for a new, dedicated VNC password; never reuse a wallet password.
+mkdir -p local/viewer
+chmod 700 local/viewer
+x11vnc -storepasswd local/viewer/passwd
+SESSION_DISPLAY=$(python3 -c 'import json; print(json.load(open("local/evidence/session.json"))["display"])')
+SESSION_AUTH=$(python3 -c 'import json; print(json.load(open("local/evidence/session.json"))["xauthority"])')
+x11vnc -display "$SESSION_DISPLAY" -auth "$SESSION_AUTH" \
+  -localhost -rfbport 5905 -rfbauth local/viewer/passwd -forever
+```
+
+In a third terminal on that machine's ordinary desktop, run
+`vncviewer 127.0.0.1::5905` and enter the dedicated VNC password. The launcher
+writes both `display` and `xauthority` to `local/evidence/session.json`; these
+authenticate the bridge to its private X display. Keep the viewer on loopback;
+do not expose or forward its port or disable either authentication mechanism.
+Enter any required fields manually with recording stopped, close credential
+views, then resume the scene helper. Stop the viewer and x11vnc after preparation.
+
 
 For a future separately authorized recording, use scenes 03–49 and 51–52 from
 the current JSON's screen/control plan. The default scene 50 mapping in

@@ -280,14 +280,27 @@ pub(super) fn print_result(result: &rmcp::model::CallToolResult) {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Invalid parameter at position {position}. Use key=value or run the command with --help for its options."
+)]
+pub(super) struct ParameterSyntaxError {
+    position: usize,
+}
+
 pub(super) fn parse_params(
     params: &[String],
-) -> Result<serde_json::Map<String, serde_json::Value>, Box<dyn std::error::Error>> {
+) -> Result<serde_json::Map<String, serde_json::Value>, ParameterSyntaxError> {
     let mut map = serde_json::Map::new();
-    for param in params {
-        let (key, value) = param
+    for (index, param) in params.iter().enumerate() {
+        let Some((key, value)) = param
             .split_once('=')
-            .ok_or_else(|| format!("Invalid parameter '{param}': expected key=value format"))?;
+            .filter(|(key, _)| !key.starts_with('-'))
+        else {
+            return Err(ParameterSyntaxError {
+                position: index + 1,
+            });
+        };
         let json_value = serde_json::from_str(value)
             .unwrap_or_else(|_| serde_json::Value::String(value.to_string()));
         map.insert(key.replace('-', "_"), json_value);

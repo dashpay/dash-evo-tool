@@ -291,8 +291,9 @@ key files are refused.
 - Key files follow the rules of `--password-file`: a file with any group or
   other permission, a directory, and every file on platforms other than Linux
   and macOS are refused. Use a `-stdin` flag there.
-- Every source is checked before any key is read, and files are read before
-  standard input, so a refused call leaves the pipe unread.
+- The CLI checks options and the destination before reading secrets. It reads
+  files before standard input, so option, destination, and file errors leave
+  the pipe unread.
 - In HTTP mode keys are sent only to this computer (`127.0.0.1`, `::1` or
   `localhost`) or to an `https` address, like a password.
 

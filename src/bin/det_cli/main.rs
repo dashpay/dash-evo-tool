@@ -191,8 +191,8 @@ enum SecretParam {
 /// `http_addr` is the server address in HTTP mode and `None` in-process; a
 /// secret is only sent over HTTP to a destination that keeps it private.
 ///
-/// Every check runs before the first secret is read, and files are read
-/// before `stdin`, so a refused call leaves standard input unread.
+/// Flag and destination checks run before reading secrets. Files are read
+/// before standard input, so these checks and file errors leave the pipe unread.
 ///
 /// Returns `None` when the invocation only asked for the tool's help, which is
 /// printed here.
@@ -215,6 +215,9 @@ fn prepare_tool_call(
 
     // First, so no flag takes a key argument as its file path.
     private_key::reject_inline_keys(&args[1..]).map_err(|e| describe(&e))?;
+    let file_flags = std::iter::once(mnemonic::FILE_FLAG)
+        .chain(private_key::KeyRole::ALL.map(private_key::KeyRole::file_flag));
+    secret_source::check_file_operands(&args[1..], file_flags).map_err(|e| describe(&e))?;
     let mut params = args[1..].to_vec();
     let password_source = password::take_password_source(&mut params).map_err(|e| describe(&e))?;
     let mnemonic_source = mnemonic::take_mnemonic_source(&mut params).map_err(|e| describe(&e))?;
@@ -450,6 +453,59 @@ mod tests {
         let result = prepare_tool_call(&args_of(list), None, &mut pipe);
         assert!(pipe.0.is_none(), "the pipe is read");
         result
+    }
+
+    #[test]
+    fn a_missing_secret_file_path_is_checked_before_removing_other_flags() {
+        for (file_flag, following_flag) in [
+            ("--payout-private-key-file", "--owner-private-key-stdin"),
+            ("--owner-private-key-file", "--payout-private-key-stdin"),
+            ("--mnemonic-file", "--password-stdin"),
+        ] {
+            let error = call(
+                &[
+                    "masternode-identity-load",
+                    file_flag,
+                    following_flag,
+                    "/nonexistent/det-cli-test-file",
+                ],
+                None,
+            )
+            .expect_err("missing immediate file path");
+            assert!(
+                error.contains(file_flag) && error.contains("path"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_secret_option_operands_are_refused_without_echoing_them() {
+        for arguments in [
+            &["--owner-private-key-stdin=argument-canary"][..],
+            &["--private-keys-stdin", "argument-canary"][..],
+        ] {
+            let args = key_call(&args_of(arguments));
+            let error =
+                prepare_tool_call(&args, Some("http://192.168.1.5:9527/mcp"), &mut UnreadStdin)
+                    .expect_err("invalid option operand");
+            assert!(!error.contains("argument-canary"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_secret_file_errors_do_not_echo_the_operand() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let missing = directory.path().join("argument-canary");
+        let missing = missing.to_str().expect("UTF-8 test path");
+        for (command, flag) in [
+            ("masternode-identity-load", "--owner-private-key-file"),
+            ("core-wallet-import", "--mnemonic-file"),
+        ] {
+            let error = call(&[command, flag, missing], None).expect_err("missing secret file");
+            assert!(!error.contains("argument-canary"));
+        }
     }
 
     /// Hermetic: in-process the compiled tool router answers, never the disk

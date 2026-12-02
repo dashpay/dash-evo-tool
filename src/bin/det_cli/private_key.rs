@@ -8,7 +8,7 @@
 //! deliver it as the tool's `<role>_private_key` parameter; the tool itself
 //! (`src/mcp/tools/`) never learns where it came from.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use platform_wallet_storage::secrets::SecretString;
 use zeroize::Zeroizing;
@@ -142,26 +142,19 @@ pub(super) enum PrivateKeyReadError {
         #[source]
         source: std::io::Error,
     },
-    #[error("Could not read the {role} private key file {}", .path.display())]
+    #[error("Could not read the file supplied by {}", .role.file_flag())]
     ReadFile {
         role: KeyRole,
-        path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    #[error("The {role} private key file {} is a directory, not a file.", .path.display())]
-    NotAFile { role: KeyRole, path: PathBuf },
+    #[error("Give {} a file path. The current path points to a directory.", .role.file_flag())]
+    NotAFile { role: KeyRole },
     #[cfg(unix)]
     #[error(
-        "The {role} private key file {} can be read or changed by other users (permissions {mode:04o}). Restrict it to your user, for example with: chmod 600 {}",
-        .path.display(),
-        .path.display()
+        "The {role} private key file can be read or changed by other users (permissions {mode:04o}). Restrict it to your user with chmod 600."
     )]
-    InsecurePermissions {
-        role: KeyRole,
-        path: PathBuf,
-        mode: u32,
-    },
+    InsecurePermissions { role: KeyRole, mode: u32 },
     #[cfg(not(unix))]
     #[error(
         "{} is not available on this platform, because the file's permissions cannot be checked. Use {} instead.",
@@ -320,21 +313,12 @@ pub(super) fn read_key(
 
 fn read_key_file(role: KeyRole, path: &Path) -> Result<Zeroizing<Vec<u8>>, PrivateKeyReadError> {
     secret_source::read_owner_only_file(path, READ_LIMIT).map_err(|error| match error {
-        FileError::Read(source) => PrivateKeyReadError::ReadFile {
-            role,
-            path: path.to_path_buf(),
-            source,
-        },
-        FileError::NotAFile => PrivateKeyReadError::NotAFile {
-            role,
-            path: path.to_path_buf(),
-        },
+        FileError::Read(source) => PrivateKeyReadError::ReadFile { role, source },
+        FileError::NotAFile => PrivateKeyReadError::NotAFile { role },
         #[cfg(unix)]
-        FileError::InsecurePermissions { mode } => PrivateKeyReadError::InsecurePermissions {
-            role,
-            path: path.to_path_buf(),
-            mode,
-        },
+        FileError::InsecurePermissions { mode } => {
+            PrivateKeyReadError::InsecurePermissions { role, mode }
+        }
         #[cfg(not(unix))]
         FileError::UnsupportedOnPlatform => PrivateKeyReadError::FileUnsupportedOnPlatform { role },
     })

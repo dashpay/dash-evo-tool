@@ -31,6 +31,35 @@ pub(super) enum SourceFlagError {
     MissingPath,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Give a file path immediately after {flag}.")]
+pub(super) struct MissingFileOperand {
+    flag: &'static str,
+}
+
+fn is_file_operand(value: &str) -> bool {
+    !value.is_empty() && !value.starts_with("--")
+}
+
+/// Check the original adjacency before extracting other source flags.
+pub(super) fn check_file_operands(
+    params: &[String],
+    file_flags: impl IntoIterator<Item = &'static str>,
+) -> Result<(), MissingFileOperand> {
+    for flag in file_flags {
+        for (index, param) in params.iter().enumerate() {
+            if param == flag
+                && !params
+                    .get(index + 1)
+                    .is_some_and(|path| is_file_operand(path))
+            {
+                return Err(MissingFileOperand { flag });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// More than one secret asked to read standard input.
 #[derive(Debug, thiserror::Error)]
 #[error(
@@ -99,9 +128,7 @@ pub(super) fn take_source(
             SecretSource::Stdin
         } else if arg == file_flag {
             match args.next() {
-                Some(path) if !path.is_empty() && !path.starts_with("--") => {
-                    SecretSource::File(PathBuf::from(path))
-                }
+                Some(path) if is_file_operand(&path) => SecretSource::File(PathBuf::from(path)),
                 _ => return Err(SourceFlagError::MissingPath),
             }
         } else if let Some(path) = arg

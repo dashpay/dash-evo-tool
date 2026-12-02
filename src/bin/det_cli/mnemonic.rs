@@ -7,7 +7,7 @@
 //! parameter; the tool itself (`src/mcp/tools/`) never learns where it came
 //! from.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use platform_wallet_storage::secrets::SecretString;
 use serde_json::{Map, Value};
@@ -21,7 +21,7 @@ use super::secret_source::{
 pub(super) const MNEMONIC_PARAM: &str = "mnemonic";
 
 const STDIN_FLAG: &str = "--mnemonic-stdin";
-const FILE_FLAG: &str = "--mnemonic-file";
+pub(super) const FILE_FLAG: &str = "--mnemonic-file";
 
 /// Longest accepted input: far above any BIP-39 phrase, low enough to bound
 /// the read.
@@ -69,21 +69,18 @@ pub(super) enum MnemonicReadError {
         #[source]
         source: std::io::Error,
     },
-    #[error("Could not read the recovery phrase file {}", .path.display())]
+    #[error("Could not read the file supplied by --mnemonic-file")]
     ReadFile {
-        path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    #[error("The recovery phrase file {} is a directory, not a file.", .path.display())]
-    NotAFile { path: PathBuf },
+    #[error("Give --mnemonic-file a file path. The current path points to a directory.")]
+    NotAFile,
     #[cfg(unix)]
     #[error(
-        "The recovery phrase file {} can be read or changed by other users (permissions {mode:04o}). Restrict it to your user, for example with: chmod 600 {}",
-        .path.display(),
-        .path.display()
+        "The recovery phrase file can be read or changed by other users (permissions {mode:04o}). Restrict it to your user with chmod 600."
     )]
-    InsecurePermissions { path: PathBuf, mode: u32 },
+    InsecurePermissions { mode: u32 },
     #[cfg(not(unix))]
     #[error(
         "--mnemonic-file is not available on this platform, because the file's permissions cannot be checked. Use --mnemonic-stdin instead."
@@ -187,18 +184,10 @@ pub(super) fn read_mnemonic(
 
 fn read_phrase_file(path: &Path) -> Result<zeroize::Zeroizing<Vec<u8>>, MnemonicReadError> {
     secret_source::read_owner_only_file(path, READ_LIMIT).map_err(|error| match error {
-        FileError::Read(source) => MnemonicReadError::ReadFile {
-            path: path.to_path_buf(),
-            source,
-        },
-        FileError::NotAFile => MnemonicReadError::NotAFile {
-            path: path.to_path_buf(),
-        },
+        FileError::Read(source) => MnemonicReadError::ReadFile { source },
+        FileError::NotAFile => MnemonicReadError::NotAFile,
         #[cfg(unix)]
-        FileError::InsecurePermissions { mode } => MnemonicReadError::InsecurePermissions {
-            path: path.to_path_buf(),
-            mode,
-        },
+        FileError::InsecurePermissions { mode } => MnemonicReadError::InsecurePermissions { mode },
         #[cfg(not(unix))]
         FileError::UnsupportedOnPlatform => MnemonicReadError::FileUnsupportedOnPlatform,
     })
@@ -412,7 +401,7 @@ mod tests {
         }
         assert!(matches!(
             read_phrase_file(dir.path()),
-            Err(MnemonicReadError::NotAFile { .. })
+            Err(MnemonicReadError::NotAFile)
         ));
     }
 }

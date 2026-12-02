@@ -1183,17 +1183,6 @@ impl ScreenLike for IdentityHubScreen {
         }
     }
 
-    fn should_suppress_backend_task_error(
-        &self,
-        context: &BackendTaskContext,
-        _error: &TaskError,
-    ) -> bool {
-        matches!(
-            context.operation(),
-            BackendTaskContext::TokenRewardEstimate(_)
-        ) && !self.tokens_state.claim.owns_estimate(context)
-    }
-
     fn display_backend_task_error(&mut self, context: &BackendTaskContext, error: &TaskError) {
         crate::ui::tokens::task_feedback::record_error(self.app_context.egui_ctx(), context, error);
         self.tokens_state.record_error(context, error);
@@ -1250,6 +1239,12 @@ impl ScreenLike for IdentityHubScreen {
         context: &BackendTaskContext,
         error: &TaskError,
     ) -> bool {
+        if matches!(
+            context.operation(),
+            BackendTaskContext::TokenRewardEstimate(_)
+        ) {
+            return !self.tokens_state.claim.owns_estimate(context);
+        }
         self.tokens_state.should_suppress_error(context, error)
     }
 

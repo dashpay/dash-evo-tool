@@ -1,5 +1,6 @@
 //! Non-interactive private key input: `--<role>-private-key-stdin` and
-//! `--<role>-private-key-file` for the owner, voting and payout keys.
+//! `--<role>-private-key-file` for the owner, voting and payout keys, and
+//! `--private-keys-stdin` for several keys from one labeled pipe.
 //!
 //! A key given as `<role>-private-key=...` is visible to every local user
 //! through `ps` and is saved in shell history, so det-cli refuses it. These
@@ -10,7 +11,6 @@
 use std::path::{Path, PathBuf};
 
 use platform_wallet_storage::secrets::SecretString;
-use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
 use super::password;
@@ -27,6 +27,13 @@ const MAX_KEY_LEN: usize = 256;
 /// truncated.
 const READ_LIMIT: usize = MAX_KEY_LEN + 3;
 
+/// Reads several keys from one pipe, one `<role>=<key>` line each.
+pub(super) const KEYS_STDIN_FLAG: &str = "--private-keys-stdin";
+
+/// Longest accepted `--private-keys-stdin` input: one line per role, each with
+/// the longest label, the longest accepted key and a CRLF line ending.
+const MAX_KEYS_INPUT: usize = KeyRole::ALL.len() * ("payout=".len() + MAX_KEY_LEN + 2);
+
 /// Which of a masternode's private keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum KeyRole {
@@ -37,16 +44,21 @@ pub(super) enum KeyRole {
 
 impl std::fmt::Display for KeyRole {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            KeyRole::Owner => "owner",
-            KeyRole::Voting => "voting",
-            KeyRole::Payout => "payout",
-        })
+        f.write_str(self.label())
     }
 }
 
 impl KeyRole {
     pub(super) const ALL: [KeyRole; 3] = [KeyRole::Owner, KeyRole::Voting, KeyRole::Payout];
+
+    /// The role's name, also its label in `--private-keys-stdin` input.
+    fn label(self) -> &'static str {
+        match self {
+            KeyRole::Owner => "owner",
+            KeyRole::Voting => "voting",
+            KeyRole::Payout => "payout",
+        }
+    }
 
     /// The tool parameter the key is delivered as.
     pub(super) fn param(self) -> &'static str {
@@ -100,6 +112,14 @@ pub(super) enum PrivateKeyArgError {
         .role.file_flag()
     )]
     ToolTakesNoKey { tool: String, role: KeyRole },
+    #[error(
+        "Give --private-keys-stdin once, and without the --<role>-private-key-stdin or --<role>-private-key-file flags."
+    )]
+    KeysStdinConflict,
+    #[error(
+        "The command {tool} does not take the owner, voting and payout private keys, so --private-keys-stdin does not apply to it."
+    )]
+    ToolTakesNoKeys { tool: String },
     #[error(
         "A private key would travel unencrypted to {addr}. Send it only to this computer (127.0.0.1, ::1 or localhost) or to an https address."
     )]
@@ -157,6 +177,31 @@ pub(super) enum PrivateKeyReadError {
     TooLong { role: KeyRole, max: usize },
     #[error("The {role} private key is not valid UTF-8 text.")]
     NotUtf8 { role: KeyRole },
+    #[error(
+        "--private-keys-stdin reads the private keys from a pipe or a redirected file. On a terminal the keys would be shown as you type them, so pipe them in."
+    )]
+    KeysStdinIsTerminal,
+    #[error("Could not read the private keys from standard input")]
+    ReadKeysStdin {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("The private keys input is longer than {max} bytes.")]
+    KeysTooLong { max: usize },
+    #[error(
+        "The private keys input holds no key. Give one key per line as owner=<key>, voting=<key> or payout=<key>."
+    )]
+    NoKeys,
+    #[error(
+        "Line {line} of the private keys input is not in the form <role>=<key>. Start it with owner=, voting= or payout=."
+    )]
+    UnlabeledLine { line: usize },
+    #[error(
+        "Line {line} of the private keys input names an unknown key. Use owner, voting or payout."
+    )]
+    UnknownRole { line: usize },
+    #[error("The {role} private key is given more than once.")]
+    DuplicateKey { role: KeyRole },
 }
 
 /// Removes every private key flag from `params` — a tool's arguments after
@@ -184,20 +229,55 @@ pub(super) fn take_key_sources(
     Ok(sources)
 }
 
-/// Refuses a private key passed as an ordinary argument, in either spelling
-/// (`owner-private-key=...` or `owner_private_key=...`).
+/// Removes every `--private-keys-stdin` from `params` and returns whether it
+/// was given.
 ///
 /// # Errors
 ///
-/// [`PrivateKeyArgError::InlineKey`] naming the first role `arguments` holds.
-pub(super) fn reject_inline_keys(arguments: &Map<String, Value>) -> Result<(), PrivateKeyArgError> {
-    match KeyRole::ALL
-        .into_iter()
-        .find(|role| arguments.contains_key(role.param()))
-    {
-        Some(role) => Err(PrivateKeyArgError::InlineKey { role }),
-        None => Ok(()),
+/// [`PrivateKeyArgError::KeysStdinConflict`] when it is given more than once.
+pub(super) fn take_keys_stdin(params: &mut Vec<String>) -> Result<bool, PrivateKeyArgError> {
+    let before = params.len();
+    params.retain(|arg| arg != KEYS_STDIN_FLAG);
+    match before - params.len() {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(PrivateKeyArgError::KeysStdinConflict),
     }
+}
+
+/// Refuses a private key passed as a command-line argument, in any spelling:
+/// `owner-private-key=...`, `--owner_private_key=...`, `-voting-private-key`
+/// followed by the key, and so on. Runs on the raw arguments, before a
+/// `--...-file` flag could take a key argument as its path; the value after
+/// `=` of a dashed argument is checked too. A file whose name only looks like
+/// a key argument stays reachable with a `./` prefix.
+///
+/// # Errors
+///
+/// [`PrivateKeyArgError::InlineKey`] naming the role of the first key found.
+pub(super) fn reject_inline_keys(args: &[String]) -> Result<(), PrivateKeyArgError> {
+    // Compares in place: an argument may be the key itself, so it is not copied.
+    let names_key = |arg: &str| -> Option<KeyRole> {
+        let name = arg.split_once('=').map_or(arg, |(name, _)| name);
+        let name = name.trim_start_matches('-').as_bytes();
+        KeyRole::ALL.into_iter().find(|role| {
+            let param = role.param().as_bytes();
+            name.len() == param.len()
+                && name.iter().zip(param).all(|(byte, expected)| {
+                    byte.to_ascii_lowercase() == *expected || (*byte == b'-' && *expected == b'_')
+                })
+        })
+    };
+    for arg in args {
+        let value = arg
+            .strip_prefix('-')
+            .and_then(|flag| flag.split_once('='))
+            .map(|(_, value)| value);
+        if let Some(role) = names_key(arg).or_else(|| value.and_then(names_key)) {
+            return Err(PrivateKeyArgError::InlineKey { role });
+        }
+    }
+    Ok(())
 }
 
 /// Refuses to send a private key over plain HTTP anywhere but this computer.
@@ -258,6 +338,61 @@ fn read_key_file(role: KeyRole, path: &Path) -> Result<Zeroizing<Vec<u8>>, Priva
         #[cfg(not(unix))]
         FileError::UnsupportedOnPlatform => PrivateKeyReadError::FileUnsupportedOnPlatform { role },
     })
+}
+
+/// Reads every key `--private-keys-stdin` supplies: one `<role>=<key>` line
+/// per key, each role at most once, blank lines ignored. The tool validates
+/// each key's format.
+///
+/// # Errors
+///
+/// [`PrivateKeyReadError`] when standard input cannot be read safely or holds
+/// anything else. No error carries any part of the input but a line number.
+pub(super) fn read_keys(
+    stdin: &mut dyn SecretStdin,
+) -> Result<Vec<(KeyRole, SecretString)>, PrivateKeyReadError> {
+    let raw = stdin
+        .read(MAX_KEYS_INPUT + 1)
+        .map_err(|error| match error {
+            StdinError::Terminal => PrivateKeyReadError::KeysStdinIsTerminal,
+            StdinError::Read(source) => PrivateKeyReadError::ReadKeysStdin { source },
+        })?;
+    parse_keys(&raw)
+}
+
+fn parse_keys(raw: &[u8]) -> Result<Vec<(KeyRole, SecretString)>, PrivateKeyReadError> {
+    if raw.len() > MAX_KEYS_INPUT {
+        return Err(PrivateKeyReadError::KeysTooLong {
+            max: MAX_KEYS_INPUT,
+        });
+    }
+    let mut keys: Vec<(KeyRole, SecretString)> = Vec::new();
+    for (index, line) in raw.split(|byte| *byte == b'\n').enumerate() {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.trim_ascii().is_empty() {
+            continue;
+        }
+        let number = index + 1;
+        let Some((label, value)) = line
+            .iter()
+            .position(|byte| *byte == b'=')
+            .map(|at| (&line[..at], &line[at + 1..]))
+        else {
+            return Err(PrivateKeyReadError::UnlabeledLine { line: number });
+        };
+        let role = KeyRole::ALL
+            .into_iter()
+            .find(|role| label.trim_ascii() == role.label().as_bytes())
+            .ok_or(PrivateKeyReadError::UnknownRole { line: number })?;
+        if keys.iter().any(|(seen, _)| *seen == role) {
+            return Err(PrivateKeyReadError::DuplicateKey { role });
+        }
+        keys.push((role, parse_key(role, value.trim_ascii())?));
+    }
+    if keys.is_empty() {
+        return Err(PrivateKeyReadError::NoKeys);
+    }
+    Ok(keys)
 }
 
 /// Accepts exactly one line and strips a single trailing `\n` or `\r\n`.
@@ -425,6 +560,156 @@ mod tests {
             parse_key(KeyRole::Payout, &raw),
             Err(PrivateKeyReadError::TooLong { .. })
         ));
+    }
+
+    #[test]
+    fn a_key_argument_is_recognized_in_any_spelling_but_a_prefixed_path_is_not() {
+        for (arg, role) in [
+            ("owner-private-key=x", KeyRole::Owner),
+            ("--owner_private_key=x", KeyRole::Owner),
+            ("-Voting-Private-Key", KeyRole::Voting),
+            ("payout_private_key", KeyRole::Payout),
+            ("--password-file=payout-private-key=x", KeyRole::Payout),
+        ] {
+            assert!(
+                matches!(
+                    reject_inline_keys(&args(&["network=testnet", arg])),
+                    Err(PrivateKeyArgError::InlineKey { role: found }) if found == role
+                ),
+                "{arg}"
+            );
+        }
+        for arg in [
+            "./owner-private-key=x",
+            "--owner-private-key-file=./owner-private-key=x",
+            "--owner-private-key-stdin",
+            "--private-keys-stdin",
+            "alias=owner-private-key=x",
+            "owner-private-key-hint=x",
+        ] {
+            assert!(reject_inline_keys(&args(&[arg])).is_ok(), "{arg}");
+        }
+    }
+
+    #[test]
+    fn the_keys_flag_is_taken_once() {
+        let mut params = args(&["network=testnet", KEYS_STDIN_FLAG, "alias=x"]);
+        assert!(take_keys_stdin(&mut params).expect("one flag"));
+        assert_eq!(params, args(&["network=testnet", "alias=x"]));
+        assert!(!take_keys_stdin(&mut params).expect("no flag"));
+        assert!(matches!(
+            take_keys_stdin(&mut args(&[KEYS_STDIN_FLAG, KEYS_STDIN_FLAG])),
+            Err(PrivateKeyArgError::KeysStdinConflict)
+        ));
+    }
+
+    const OWNER: &str = "owner-key-canary-1";
+
+    fn parsed(raw: &str) -> Vec<(KeyRole, String)> {
+        parse_keys(raw.as_bytes())
+            .expect("valid input")
+            .into_iter()
+            .map(|(role, key)| (role, key.expose_secret().to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn labeled_keys_are_read_one_per_line() {
+        assert_eq!(
+            parsed(&format!(
+                "\n payout = {KEY}\r\nowner={OWNER}\n\n  \nvoting=v=w\n"
+            )),
+            [
+                (KeyRole::Payout, KEY.to_owned()),
+                (KeyRole::Owner, OWNER.to_owned()),
+                (KeyRole::Voting, "v=w".to_owned()),
+            ]
+        );
+        assert_eq!(
+            parsed(&format!("owner={OWNER}")),
+            [(KeyRole::Owner, OWNER.to_owned())]
+        );
+    }
+
+    #[test]
+    fn malformed_labeled_keys_are_refused_without_echoing_them() {
+        use PrivateKeyReadError as E;
+        for (raw, expected) in [
+            (String::new(), E::NoKeys),
+            ("\n \r\n".to_owned(), E::NoKeys),
+            (
+                format!("owner={OWNER}\n{KEY}\n"),
+                E::UnlabeledLine { line: 2 },
+            ),
+            (format!("canary={KEY}\n"), E::UnknownRole { line: 1 }),
+            (
+                format!("owner_private_key={KEY}\n"),
+                E::UnknownRole { line: 1 },
+            ),
+            (
+                format!("payout={KEY}\npayout={KEY}\n"),
+                E::DuplicateKey {
+                    role: KeyRole::Payout,
+                },
+            ),
+            (
+                "voting= \n".to_owned(),
+                E::Empty {
+                    role: KeyRole::Voting,
+                },
+            ),
+            (
+                format!("owner={KEY}\rcanary\n"),
+                E::MultipleLines {
+                    role: KeyRole::Owner,
+                },
+            ),
+            (
+                format!("payout={}\n", "a".repeat(MAX_KEY_LEN + 1)),
+                E::TooLong {
+                    role: KeyRole::Payout,
+                    max: MAX_KEY_LEN,
+                },
+            ),
+        ] {
+            let error = parse_keys(raw.as_bytes()).expect_err("refused");
+            assert_eq!(error.to_string(), expected.to_string(), "{raw:?}");
+            assert_no_key(&error);
+        }
+        assert!(matches!(
+            parse_keys(&[b'o', b'w', b'n', b'e', b'r', b'=', 0xff]),
+            Err(PrivateKeyReadError::NotUtf8 {
+                role: KeyRole::Owner
+            })
+        ));
+    }
+
+    #[test]
+    fn an_over_long_keys_input_is_refused_not_truncated() {
+        let longest = KeyRole::ALL
+            .map(|role| format!("{role}={}\r\n", "a".repeat(MAX_KEY_LEN)))
+            .concat();
+        assert!(longest.len() <= MAX_KEYS_INPUT);
+        assert_eq!(parse_keys(longest.as_bytes()).expect("longest").len(), 3);
+
+        let endless = std::io::Read::take(std::io::repeat(b'\n'), 10 * MAX_KEYS_INPUT as u64);
+        let mut pipe = Endless(Some(endless));
+        assert!(matches!(
+            read_keys(&mut pipe),
+            Err(PrivateKeyReadError::KeysTooLong {
+                max: MAX_KEYS_INPUT
+            })
+        ));
+    }
+
+    /// A pipe longer than any accepted input.
+    struct Endless<R>(Option<R>);
+
+    impl<R: std::io::Read> SecretStdin for Endless<R> {
+        fn read(&mut self, limit: usize) -> Result<Zeroizing<Vec<u8>>, StdinError> {
+            let reader = self.0.take().expect("read once");
+            password::read_bounded(reader, limit).map_err(StdinError::Read)
+        }
     }
 
     #[test]

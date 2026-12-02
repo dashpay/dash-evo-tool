@@ -23,8 +23,8 @@ use super::secret_source::{
 /// Tool parameter the password is delivered as.
 pub(super) const PASSWORD_PARAM: &str = "password";
 
-const STDIN_FLAG: &str = "--password-stdin";
-const FILE_FLAG: &str = "--password-file";
+pub(super) const STDIN_FLAG: &str = "--password-stdin";
+pub(super) const FILE_FLAG: &str = "--password-file";
 
 /// Bytes read before giving up: the longest accepted password, a CRLF line
 /// ending, and one more byte so an over-long input is refused rather than

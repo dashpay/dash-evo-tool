@@ -38,18 +38,13 @@ pub(super) fn print_tool_help(mcp_name: &str) -> bool {
 
                 println!();
                 println!("Parameters:");
-                for (name, schema) in obj {
-                    let pdesc = schema
-                        .get("description")
-                        .and_then(|d| d.as_str())
-                        .unwrap_or("");
-                    let cli_param = name.replace('_', "-");
-                    let req = if required.contains(&name.as_str()) {
+                for (name, label, pdesc) in param_entries(obj) {
+                    let req = if name.is_some_and(|name| required.contains(&name)) {
                         " (required)"
                     } else {
                         ""
                     };
-                    println!("  {:<28} {}{}", cli_param, pdesc, req);
+                    println!("  {:<28} {}{}", label, pdesc, req);
                 }
                 for note in secret_input_notes(obj) {
                     println!();
@@ -97,13 +92,59 @@ fn secret_input_notes(properties: &serde_json::Map<String, serde_json::Value>) -
         ));
     }
     if !roles.is_empty() {
-        notes.push(
+        notes.push(format!(
             "A private key given on the command line is refused. Only one secret can be read \
-             from standard input; read the others from files."
-                .to_owned(),
-        );
+             from standard input; read the others from files, or pipe several keys with {}, \
+             one line each as owner=<key>, voting=<key> or payout=<key>.",
+            super::private_key::KEYS_STDIN_FLAG
+        ));
     }
     notes
+}
+
+/// The `--...-stdin` and `--...-file` flags of a secret parameter det-cli
+/// refuses as `param=...`.
+pub(super) fn source_flags(param: &str) -> Option<(&'static str, &'static str)> {
+    if param == super::password::PASSWORD_PARAM {
+        return Some((super::password::STDIN_FLAG, super::password::FILE_FLAG));
+    }
+    super::private_key::KeyRole::ALL
+        .into_iter()
+        .find(|role| role.param() == param)
+        .map(|role| (role.stdin_flag(), role.file_flag()))
+}
+
+/// How help lists the parameters in `properties`: the schema name (`None`
+/// for a det-cli flag), the spelling to type, and the description. A secret
+/// refused on the command line is listed as its source flags.
+fn param_entries(
+    properties: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<(Option<&str>, String, &str)> {
+    let mut entries: Vec<_> = properties
+        .iter()
+        .map(|(name, schema)| {
+            let label = match source_flags(name) {
+                Some((stdin, file)) => format!("{stdin} | {file} <path>"),
+                None => name.replace('_', "-"),
+            };
+            let desc = schema
+                .get("description")
+                .and_then(|d| d.as_str())
+                .unwrap_or("");
+            (Some(name.as_str()), label, desc)
+        })
+        .collect();
+    if super::private_key::KeyRole::ALL
+        .into_iter()
+        .any(|role| properties.contains_key(role.param()))
+    {
+        entries.push((
+            None,
+            super::private_key::KEYS_STDIN_FLAG.to_owned(),
+            "Private keys from standard input, one <role>=<key> line each.",
+        ));
+    }
+    entries
 }
 
 /// The message for a tool name the server does not list.
@@ -176,13 +217,8 @@ pub(super) fn print_help(tools: Option<&[Tool]>) {
                 if let Some(props) = tool.input_schema.get("properties")
                     && let Some(obj) = props.as_object()
                 {
-                    for (name, schema) in obj {
-                        let pdesc = schema
-                            .get("description")
-                            .and_then(|d| d.as_str())
-                            .unwrap_or("");
-                        let cli_param = name.replace('_', "-");
-                        println!("    {:<28} {}", cli_param, pdesc);
+                    for (_, label, pdesc) in param_entries(obj) {
+                        println!("    {:<28} {}", label, pdesc);
                     }
                 }
             }
@@ -296,5 +332,48 @@ mod tests {
         assert!(!notes.contains("private key"), "{notes}");
 
         assert!(notes_for("core_wallets_list").is_empty());
+    }
+
+    fn labels_for(mcp_name: &str) -> Vec<String> {
+        let router = dash_evo_tool::mcp::server::DashMcpService::tool_router();
+        let tool = router.get(mcp_name).expect("registered tool");
+        let properties = tool
+            .input_schema
+            .get("properties")
+            .and_then(|props| props.as_object())
+            .expect("schema properties");
+        let mut labels: Vec<_> = param_entries(properties)
+            .into_iter()
+            .map(|(_, label, _)| label)
+            .collect();
+        labels.sort();
+        labels
+    }
+
+    /// Help lists a secret refused on the command line by the flags that
+    /// supply it, never as `name=...`; other parameters are listed as before.
+    #[test]
+    fn help_lists_refused_secrets_as_their_source_flags() {
+        assert_eq!(
+            labels_for("masternode_identity_load"),
+            [
+                "--owner-private-key-stdin | --owner-private-key-file <path>",
+                "--payout-private-key-stdin | --payout-private-key-file <path>",
+                "--private-keys-stdin",
+                "--voting-private-key-stdin | --voting-private-key-file <path>",
+                "alias",
+                "network",
+                "node-type",
+                "pro-tx-hash",
+            ]
+        );
+        assert!(
+            labels_for("app_storage_update")
+                .contains(&"--password-stdin | --password-file <path>".to_owned())
+        );
+        assert_eq!(
+            labels_for("core_wallet_import"),
+            ["alias", "mnemonic", "network"]
+        );
     }
 }

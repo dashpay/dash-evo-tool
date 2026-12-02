@@ -271,15 +271,26 @@ from a file or a pipe, never from the command line:
 | Voting | `--voting-private-key-file <path>` | `--voting-private-key-stdin` |
 | Payout | `--payout-private-key-file <path>` | `--payout-private-key-stdin` |
 
-- A key given as `owner-private-key=...` (or any other key parameter, in
-  either spelling) is refused: command-line arguments are visible to other
-  users and saved in shell history.
+`--private-keys-stdin` reads several keys from one pipe instead, one
+`<role>=<key>` line each (`owner`, `voting`, `payout`); leave out the keys you
+do not load. It is the way to load several keys in one call on Windows, where
+key files are refused.
+
+- A key given on the command line is refused in any spelling
+  (`owner-private-key=...`, `--owner_private_key=...`, the key as a separate
+  argument after `--payout-private-key`, ...): command-line arguments are
+  visible to other users and saved in shell history. A file whose name looks
+  like such an argument is still read when its path has a prefix, as in
+  `./owner-private-key=x`.
 - One call can supply several keys. Only one secret per call can read standard
-  input; read the other keys from files.
-- Each input must be exactly one line; one trailing line ending is removed.
+  input; read the other keys from files, or all of them with
+  `--private-keys-stdin`, which does not combine with the per-key flags.
+- Each per-key input must be exactly one line; one trailing line ending is
+  removed. In `--private-keys-stdin` input, blank lines and spaces around the
+  role and the key are ignored, and each role may appear once.
 - Key files follow the rules of `--password-file`: a file with any group or
   other permission, a directory, and every file on platforms other than Linux
-  and macOS are refused. Use the `-stdin` flag there.
+  and macOS are refused. Use a `-stdin` flag there.
 - Every source is checked before any key is read, and files are read before
   standard input, so a refused call leaves the pipe unread.
 - In HTTP mode keys are sent only to this computer (`127.0.0.1`, `::1` or
@@ -303,6 +314,12 @@ pass show dash/mn-voting | det-cli masternode-identity-load \
   pro-tx-hash=<64-hex protx> node-type=evonode \
   --voting-private-key-stdin --owner-private-key-file ~/mn/owner.key \
   network=testnet
+
+# Or pipe every key in at once (for example on Windows):
+pass show dash/mn-keys | det-cli masternode-identity-load \
+  pro-tx-hash=<64-hex protx> node-type=evonode --private-keys-stdin \
+  network=testnet
+# where dash/mn-keys holds lines such as: owner=<WIF>, payout=<WIF>
 
 # 2a. Owner key — destination is forced to the registered payout address.
 #     Supplying to-address is rejected.

@@ -174,22 +174,14 @@ enum Action {
     CallTool(Box<CallToolRequestParams>),
 }
 
-/// A tool parameter det-cli reads from a `--...-stdin` or `--...-file` flag.
+/// What a `--...-stdin` or `--...-file` flag reads.
 #[derive(Clone, Copy)]
 enum SecretParam {
     Password,
     Mnemonic,
     Key(private_key::KeyRole),
-}
-
-impl SecretParam {
-    fn name(self) -> &'static str {
-        match self {
-            SecretParam::Password => password::PASSWORD_PARAM,
-            SecretParam::Mnemonic => mnemonic::MNEMONIC_PARAM,
-            SecretParam::Key(role) => role.param(),
-        }
-    }
+    /// The private keys `--private-keys-stdin` reads, as many as it holds.
+    Keys,
 }
 
 /// Resolves a tool call's name and arguments before any connection is made —
@@ -221,22 +213,30 @@ fn prepare_tool_call(
         return Ok(None);
     }
 
+    // First, so no flag takes a key argument as its file path.
+    private_key::reject_inline_keys(&args[1..]).map_err(|e| describe(&e))?;
     let mut params = args[1..].to_vec();
     let password_source = password::take_password_source(&mut params).map_err(|e| describe(&e))?;
     let mnemonic_source = mnemonic::take_mnemonic_source(&mut params).map_err(|e| describe(&e))?;
     let key_sources = private_key::take_key_sources(&mut params).map_err(|e| describe(&e))?;
+    let keys_stdin = private_key::take_keys_stdin(&mut params).map_err(|e| describe(&e))?;
+    if keys_stdin && !key_sources.is_empty() {
+        return Err(describe(
+            &private_key::PrivateKeyArgError::KeysStdinConflict,
+        ));
+    }
     let mut arguments = help::parse_params(&params).map_err(|e| e.to_string())?;
     password::reject_inline_password(&arguments).map_err(|e| describe(&e))?;
-    private_key::reject_inline_keys(&arguments).map_err(|e| describe(&e))?;
     secret_source::ensure_one_stdin_reader(
         password_source
             .iter()
             .chain(&mnemonic_source)
-            .chain(key_sources.iter().map(|(_, source)| source)),
+            .chain(key_sources.iter().map(|(_, source)| source))
+            .chain(keys_stdin.then_some(&secret_source::SecretSource::Stdin)),
     )
     .map_err(|e| describe(&e))?;
-    let reads_secret =
-        password_source.is_some() || mnemonic_source.is_some() || !key_sources.is_empty();
+    let reads_keys = keys_stdin || !key_sources.is_empty();
+    let reads_secret = password_source.is_some() || mnemonic_source.is_some() || reads_keys;
     // In-process the router is the server: a name it does not list is a typo,
     // reported as one before any secret is read.
     if http_addr.is_none() && reads_secret && !help::in_process_tool_exists(&mcp_name) {
@@ -248,7 +248,7 @@ fn prepare_tool_call(
         if mnemonic_source.is_some() || arguments.contains_key(mnemonic::MNEMONIC_PARAM) {
             mnemonic::ensure_safe_destination(addr).map_err(|e| describe(&e))?;
         }
-        if !key_sources.is_empty() {
+        if reads_keys {
             private_key::ensure_safe_destination(addr).map_err(|e| describe(&e))?;
         }
     }
@@ -269,6 +269,17 @@ fn prepare_tool_call(
             };
             return Err(describe(&error));
         }
+    }
+    // The pipe may hold any role, so the tool must take them all.
+    if keys_stdin
+        && private_key::KeyRole::ALL
+            .into_iter()
+            .any(|role| takes(role.param()) == Some(false))
+    {
+        let error = private_key::PrivateKeyArgError::ToolTakesNoKeys {
+            tool: tool_name.clone(),
+        };
+        return Err(describe(&error));
     }
     if password_source.is_some() {
         if takes(password::PASSWORD_PARAM) == Some(false) {
@@ -292,24 +303,35 @@ fn prepare_tool_call(
             .iter()
             .map(|(role, s)| (SecretParam::Key(*role), s)),
     );
+    if keys_stdin {
+        requested.push((SecretParam::Keys, &secret_source::SecretSource::Stdin));
+    }
     requested.sort_by_key(|(_, source)| **source == secret_source::SecretSource::Stdin);
     let mut secrets = Vec::with_capacity(requested.len());
     for (param, source) in requested {
-        let secret = match param {
-            SecretParam::Password => {
-                password::read_password(source, stdin).map_err(|e| describe(&e))
-            }
-            SecretParam::Mnemonic => {
-                mnemonic::read_mnemonic(source, stdin).map_err(|e| describe(&e))
-            }
-            SecretParam::Key(role) => {
-                private_key::read_key(role, source, stdin).map_err(|e| describe(&e))
-            }
-        }?;
-        secrets.push((param, secret));
+        match param {
+            SecretParam::Password => secrets.push((
+                password::PASSWORD_PARAM,
+                password::read_password(source, stdin).map_err(|e| describe(&e))?,
+            )),
+            SecretParam::Mnemonic => secrets.push((
+                mnemonic::MNEMONIC_PARAM,
+                mnemonic::read_mnemonic(source, stdin).map_err(|e| describe(&e))?,
+            )),
+            SecretParam::Key(role) => secrets.push((
+                role.param(),
+                private_key::read_key(role, source, stdin).map_err(|e| describe(&e))?,
+            )),
+            SecretParam::Keys => secrets.extend(
+                private_key::read_keys(stdin)
+                    .map_err(|e| describe(&e))?
+                    .into_iter()
+                    .map(|(role, key)| (role.param(), key)),
+            ),
+        }
     }
     for (param, secret) in &secrets {
-        secret_source::insert_secret(&mut arguments, param.name(), secret);
+        secret_source::insert_secret(&mut arguments, param, secret);
     }
 
     let mut request = CallToolRequestParams::new(mcp_name);
@@ -669,6 +691,275 @@ mod tests {
                 error,
                 private_key::PrivateKeyArgError::InlineKey { role }.to_string()
             );
+        }
+    }
+
+    /// `masternode-identity-load` with `extra` between its other arguments.
+    fn key_call(extra: &[String]) -> Vec<String> {
+        let mut list = args_of(&["masternode-identity-load", "pro-tx-hash=abc"]);
+        list.extend_from_slice(extra);
+        list.push("network=testnet".to_owned());
+        list
+    }
+
+    /// Any spelling of a key argument is refused before a flag takes it as a
+    /// path, before parameters are parsed and before any file or pipe is
+    /// read, and the refusal never repeats the key.
+    #[test]
+    fn an_inline_private_key_in_any_spelling_is_refused_before_anything_is_read() {
+        use private_key::KeyRole::{Owner, Payout, Voting};
+        let cases = [
+            (
+                args_of(&[&format!("--owner-private-key={OWNER_KEY}")]),
+                Owner,
+            ),
+            (
+                args_of(&[&format!("--owner_private_key={OWNER_KEY}")]),
+                Owner,
+            ),
+            (
+                args_of(&[&format!("-voting-private-key={VOTING_KEY}")]),
+                Voting,
+            ),
+            (
+                args_of(&[&format!("PAYOUT-PRIVATE-KEY={PAYOUT_KEY}")]),
+                Payout,
+            ),
+            // The key as a separate argument, with and without dashes.
+            (args_of(&["--payout-private-key", PAYOUT_KEY]), Payout),
+            (args_of(&["owner-private-key", OWNER_KEY]), Owner),
+            (args_of(&["voting_private_key", VOTING_KEY]), Voting),
+            // A source flag would take the key argument as its file path.
+            (
+                args_of(&[
+                    "--owner-private-key-file",
+                    &format!("voting-private-key={VOTING_KEY}"),
+                ]),
+                Voting,
+            ),
+            (
+                args_of(&[&format!(
+                    "--payout-private-key-file=owner_private_key={OWNER_KEY}"
+                )]),
+                Owner,
+            ),
+            (
+                args_of(&[
+                    "--password-file",
+                    &format!("payout-private-key={PAYOUT_KEY}"),
+                ]),
+                Payout,
+            ),
+            (
+                args_of(&[
+                    "--mnemonic-file",
+                    &format!("--voting-private-key={VOTING_KEY}"),
+                ]),
+                Voting,
+            ),
+        ];
+        for (extra, role) in cases {
+            let list = key_call(&extra);
+            for http_addr in [None, Some("http://192.168.1.5:9527/mcp")] {
+                let error = prepare_tool_call(&list, http_addr, &mut UnreadStdin)
+                    .expect_err("inline private key");
+                assert_eq!(
+                    error,
+                    private_key::PrivateKeyArgError::InlineKey { role }.to_string(),
+                    "{list:?} {http_addr:?}"
+                );
+                assert!(
+                    !error.contains("canary"),
+                    "the key is never echoed: {error}"
+                );
+            }
+        }
+    }
+
+    /// Prefixing a path, as with `./`, reaches a file whose name merely looks
+    /// like a key argument.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_named_like_a_key_argument_is_read_by_its_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = secret_file(&dir, "owner-private-key=x", OWNER_KEY, 0o600);
+        for extra in [
+            vec!["--owner-private-key-file".to_owned(), path.clone()],
+            vec![format!("--owner-private-key-file={path}")],
+        ] {
+            let request = call(
+                &key_call(&extra)
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                None,
+            )
+            .expect("a key file")
+            .expect("a tool call");
+            let arguments = request.arguments.expect("arguments");
+            assert_eq!(
+                arguments
+                    .get("owner_private_key")
+                    .and_then(serde_json::Value::as_str),
+                Some(OWNER_KEY),
+                "{extra:?}"
+            );
+        }
+    }
+
+    /// One labeled pipe carries every key, so a platform without key files
+    /// can still load all of them in one call.
+    #[test]
+    fn every_private_key_from_one_labeled_pipe_reaches_the_tool_call() {
+        let request = call_piped(
+            &key_call(&args_of(&["--private-keys-stdin"]))
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            &format!("owner={OWNER_KEY}\r\nvoting={VOTING_KEY}\n\npayout={PAYOUT_KEY}\n"),
+        )
+        .expect("labeled keys")
+        .expect("a tool call");
+        let arguments = request.arguments.expect("arguments");
+        let text = |key: &str| arguments.get(key).and_then(serde_json::Value::as_str);
+        assert_eq!(text("owner_private_key"), Some(OWNER_KEY));
+        assert_eq!(text("voting_private_key"), Some(VOTING_KEY));
+        assert_eq!(text("payout_private_key"), Some(PAYOUT_KEY));
+        assert_eq!(text("pro_tx_hash"), Some("abc"));
+        assert_eq!(text("network"), Some("testnet"));
+        assert_eq!(arguments.len(), 5);
+
+        // An optional key may be left out, as with the per-key flags.
+        let request = call_piped(
+            &["masternode-identity-load", "--private-keys-stdin"],
+            &format!("payout = {PAYOUT_KEY} "),
+        )
+        .expect("one labeled key")
+        .expect("a tool call");
+        let arguments = request.arguments.expect("arguments");
+        assert_eq!(
+            arguments
+                .get("payout_private_key")
+                .and_then(serde_json::Value::as_str),
+            Some(PAYOUT_KEY),
+            "spaces around the label and the key are dropped"
+        );
+        assert_eq!(arguments.len(), 1);
+    }
+
+    /// `--private-keys-stdin` follows the per-key flags' rules, all checked
+    /// before standard input is read.
+    #[test]
+    fn the_labeled_keys_pipe_is_refused_before_reading_when_misused() {
+        let conflict = private_key::PrivateKeyArgError::KeysStdinConflict.to_string();
+        for (list, expected) in [
+            (
+                &["--private-keys-stdin", "--password-stdin"][..],
+                secret_source::StdinSharedError.to_string(),
+            ),
+            (
+                &["--private-keys-stdin", "--mnemonic-stdin"][..],
+                secret_source::StdinSharedError.to_string(),
+            ),
+            (
+                &["--private-keys-stdin", "--private-keys-stdin"][..],
+                conflict.clone(),
+            ),
+            (
+                &["--private-keys-stdin", "--owner-private-key-stdin"][..],
+                conflict.clone(),
+            ),
+            (
+                &[
+                    "--voting-private-key-file",
+                    "/nonexistent/det-cli-test-key",
+                    "--private-keys-stdin",
+                ][..],
+                conflict,
+            ),
+        ] {
+            let error = call(
+                &key_call(&args_of(list))
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                None,
+            )
+            .expect_err("refused");
+            assert_eq!(error, expected, "{list:?}");
+        }
+
+        assert_eq!(
+            call(&["core-wallets-list", "--private-keys-stdin"], None).expect_err("no keys"),
+            private_key::PrivateKeyArgError::ToolTakesNoKeys {
+                tool: "core-wallets-list".to_owned()
+            }
+            .to_string()
+        );
+        assert_eq!(
+            call(&["masternode-identity-lod", "--private-keys-stdin"], None)
+                .expect_err("misspelled tool"),
+            help::unknown_tool_message("masternode-identity-lod")
+        );
+        let remote = "http://192.168.1.5:9527/mcp";
+        assert_eq!(
+            call(
+                &["masternode-identity-load", "--private-keys-stdin"],
+                Some(remote)
+            )
+            .expect_err("unencrypted remote"),
+            private_key::PrivateKeyArgError::InsecureDestination {
+                addr: remote.to_owned()
+            }
+            .to_string()
+        );
+    }
+
+    /// Over https the labeled keys reach the call under their parameters.
+    #[test]
+    fn labeled_keys_go_over_https() {
+        let mut pipe = Pipe(Some(format!("voting={VOTING_KEY}\nowner={OWNER_KEY}\n")));
+        let request = prepare_tool_call(
+            &args_of(&["masternode-identity-load", "--private-keys-stdin"]),
+            Some("https://det.example.com/mcp"),
+            &mut pipe,
+        )
+        .expect("keys over https")
+        .expect("a tool call");
+        let arguments = request.arguments.expect("arguments");
+        let text = |key: &str| arguments.get(key).and_then(serde_json::Value::as_str);
+        assert_eq!(text("owner_private_key"), Some(OWNER_KEY));
+        assert_eq!(text("voting_private_key"), Some(VOTING_KEY));
+        assert_eq!(arguments.len(), 2);
+    }
+
+    /// A refused labeled input names a line or a role, never its content.
+    #[test]
+    fn bad_labeled_keys_are_refused_without_echoing_them() {
+        for (input, expected) in [
+            (
+                format!("owner={OWNER_KEY}\nowner={OWNER_KEY}\n"),
+                private_key::PrivateKeyReadError::DuplicateKey {
+                    role: private_key::KeyRole::Owner,
+                },
+            ),
+            (
+                format!("{VOTING_KEY}\n"),
+                private_key::PrivateKeyReadError::UnlabeledLine { line: 1 },
+            ),
+            (
+                format!("owner={OWNER_KEY}\npayout-canary={PAYOUT_KEY}\n"),
+                private_key::PrivateKeyReadError::UnknownRole { line: 2 },
+            ),
+            ("\n".to_owned(), private_key::PrivateKeyReadError::NoKeys),
+        ] {
+            let error = call_piped(
+                &["masternode-identity-load", "--private-keys-stdin"],
+                &input,
+            )
+            .expect_err("refused");
+            assert_eq!(error, expected.to_string(), "{input:?}");
+            assert!(!error.contains("canary"), "{error}");
         }
     }
 

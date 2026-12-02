@@ -2,7 +2,7 @@
 //! managed identities, warming auth-key caches, and queuing identity discovery.
 
 use super::*;
-use crate::model::identity_discovery::DiscoveryIntent;
+use crate::model::identity_discovery::{DiscoveryIntent, DiscoveryReadiness};
 
 /// How often a queued wallet identity discovery re-checks whether the
 /// masternode list has synced.
@@ -96,6 +96,18 @@ impl AppContext {
         // entering with nothing to do is harmless. The upstream 60 s
         // ShieldedSyncManager loop picks up any newly bound wallets automatically.
         let wallet = Arc::clone(wallet);
+        // The whole bootstrap is one operation Clear Database cannot run
+        // under, admitted before the seed is read. Admission waits out a
+        // running clear, which forgets the wallet; the bootstrap then stops
+        // instead of registering and binding it again.
+        let admission = backend.shielded_operation_admission().await;
+        if !self.wallet_context().contains_hd(&seed_hash) {
+            tracing::debug!(
+                wallet = %hex::encode(seed_hash),
+                "Wallet bootstrap dropped; the wallet was cleared while it waited"
+            );
+            return;
+        }
         let result = backend
             .secret_access()
             .with_secret_session(
@@ -135,8 +147,9 @@ impl AppContext {
                     // Best-effort — a failure only defers the first shielded op prompt.
                     // The upstream ShieldedSyncManager 60s loop picks up any newly
                     // bound wallets automatically; no manual sync trigger needed.
-                    if let Err(error) =
-                        backend.ensure_shielded_bound(&seed_hash, seed).await
+                    if let Err(error) = backend
+                        .ensure_shielded_bound_admitted(&admission, &seed_hash, seed)
+                        .await
                     {
                         tracing::debug!(
                             wallet = %hex::encode(seed_hash),
@@ -642,10 +655,16 @@ impl AppContext {
                         )
                         .await
                     {
-                        tracing::warn!(
-                            %error,
-                            "Automatic identity discovery failed for a wallet"
-                        );
+                        if matches!(error, TaskError::AuthKeyUnlockRequired) {
+                            tracing::info!(
+                                "Automatic identity discovery skipped a wallet that must be unlocked first"
+                            );
+                        } else {
+                            tracing::warn!(
+                                %error,
+                                "Automatic identity discovery failed for a wallet"
+                            );
+                        }
                     }
                 });
         }
@@ -681,8 +700,10 @@ impl AppContext {
         self: &Arc<Self>,
         wallet: &Arc<RwLock<Wallet>>,
     ) {
-        if !self.connection_status.masternodes_ready() {
+        let readiness = self.wallet_identity_discovery_readiness();
+        if readiness != DiscoveryReadiness::Ready {
             tracing::debug!(
+                ?readiness,
                 "Platform not ready yet; deferring unlocked-wallet identity discovery to the all-wallets sweep"
             );
             return;
@@ -699,15 +720,15 @@ impl AppContext {
         }
     }
 
-    /// Wait until the masternode list is synced, so identity lookups can be
-    /// proof-verified. Returns `false` if the app shuts down first.
+    /// Wait for this network's proof gate, not the readiness flag shared by
+    /// GUI networks. Returns `false` if the app shuts down first.
     pub(super) async fn wait_for_masternodes_ready(&self) -> bool {
-        if !self.connection_status.masternodes_ready() {
+        if self.wallet_identity_discovery_readiness() != DiscoveryReadiness::Ready {
             tracing::debug!(
                 "Masternode list not synced yet; holding wallet identity discovery until it is"
             );
         }
-        while !self.connection_status.masternodes_ready() {
+        while self.wallet_identity_discovery_readiness() != DiscoveryReadiness::Ready {
             tokio::select! {
                 _ = self.subtasks.cancellation_token.cancelled() => return false,
                 _ = tokio::time::sleep(MASTERNODES_READY_POLL_INTERVAL) => {}

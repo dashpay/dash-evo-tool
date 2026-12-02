@@ -9,6 +9,7 @@ mod dpns_vote_preferences;
 mod dpns_vote_state;
 mod legacy_scheduled_votes;
 mod network_context_error;
+pub(crate) mod token_registration;
 pub(crate) use dpns_vote_operations::DpnsVoterLifecycles;
 pub(crate) use dpns_vote_state::DpnsVoteRefreshResults;
 pub use network_context_error::NetworkContextError;
@@ -201,6 +202,11 @@ pub struct AppContext {
     /// so the sweep runs once; cleared in
     /// [`stop_spv`](Self::stop_spv) so a reconnect re-arms it.
     identity_autodiscovery_fired: AtomicBool,
+    /// Per wallet, the shown "identities cannot be searched yet" notice of an
+    /// unlock; removed once that wallet is searched, removed, or left behind by
+    /// a network switch.
+    wallet_search_notices:
+        Mutex<HashMap<WalletSeedHash, crate::ui::components::message_banner::BannerHandle>>,
     /// How far this session's most recent load of each identity got, stamped with
     /// the token of the load it belongs to. The single source of truth for whether
     /// a dispatched load is still outstanding and whether it actually succeeded —
@@ -265,6 +271,7 @@ pub struct AppContext {
     // subtasks started by the app context, used for graceful shutdown
     pub(crate) subtasks: Arc<TaskManager>,
     pub(crate) token_balance_refresh_in_flight: AtomicBool,
+    pub(crate) token_creation_acceptance: crate::backend_task::tokens::TokenCreationAcceptance,
     /// Tracks the connection status to currently active network
     pub(crate) connection_status: Arc<ConnectionStatus>,
     /// Tracks the legacy-data migration progress. Cheap to read each
@@ -608,6 +615,7 @@ impl AppContext {
             core_client: core_client.into(),
             has_wallet: false.into(),
             identity_autodiscovery_fired: AtomicBool::new(false),
+            wallet_search_notices: Mutex::default(),
             identity_loads: Default::default(),
             wallet_context: Arc::new(WalletContext::default()),
             identity_record_locks: Mutex::new(HashMap::new()),
@@ -629,6 +637,7 @@ impl AppContext {
             secret_store,
             subtasks,
             token_balance_refresh_in_flight: AtomicBool::new(false),
+            token_creation_acceptance: Default::default(),
             connection_status,
             migration_status: Arc::new(MigrationStatus::new_idle()),
             prepare_gate: tokio::sync::Mutex::new(()),
@@ -1195,6 +1204,15 @@ impl AppContext {
         info
     }
 
+    /// Contract signing rules from this network's verified SDK response.
+    pub fn contract_signing_scope(
+        &self,
+    ) -> crate::model::identity_key_usability::SigningScope<'static> {
+        crate::model::identity_key_usability::SigningScope::DataContract {
+            protocol_version: self.protocol_version_info().verified_version,
+        }
+    }
+
     pub fn state_transition_options(&self) -> Option<StateTransitionCreationOptions> {
         // Signing override: only the Developer role may relax the security-level
         // and purpose checks when signing a state transition.
@@ -1208,7 +1226,9 @@ impl AppContext {
                 batch_feature_version: None,
                 method_feature_version: None,
                 base_feature_version: None,
-                // Signing overrides only; DET agrees to no document action fee.
+                // Signing overrides only. A document action fee agreement is
+                // per transition: `backend_task::document` adds it after these
+                // options, from the contract the user was shown.
                 action_fee_agreement: None,
             })
         } else {
@@ -1653,8 +1673,9 @@ impl AppContext {
         self.selected_single_key_hash.lock().ok().and_then(|g| *g)
     }
 
-    /// Stored owner, falling back to the DPNS signing key's wallet for legacy
-    /// records.
+    /// Stored owner, falling back for legacy records to the wallet of the
+    /// identity's username signing key, then to the loaded wallet that derives
+    /// any of its keys, whatever the key is bound to.
     fn owning_wallet_hash(&self, id: Identifier) -> Option<WalletSeedHash> {
         if let Ok(Some((hash, _))) = self.stored_identity_wallet_link(&id) {
             return Some(hash);
@@ -1665,8 +1686,9 @@ impl AppContext {
     }
 
     /// The wallet that owns a loaded identity: its stored owner, else (legacy
-    /// records) the loaded wallet behind its DPNS signing key. Not
-    /// `associated_wallets`, which lists every loaded wallet.
+    /// records) the wallet of its username signing key, then the loaded wallet
+    /// that derives any of its keys. Not `associated_wallets`, which lists
+    /// every loaded wallet.
     pub(crate) fn identity_owner_wallet(&self, qi: &QualifiedIdentity) -> Option<WalletSeedHash> {
         if let Ok(Some((hash, _))) = self.stored_identity_wallet_link(&qi.identity.id()) {
             return Some(hash);
@@ -1675,11 +1697,16 @@ impl AppContext {
     }
 
     /// Owner of a legacy record without a stored wallet link.
-    // TODO(signing-key-wallet): switch to `wallet_for_signing_key` once #1117
-    // lands, so the owner is the wallet deriving a key the identity actually
-    // signs with, not the one behind its DPNS key.
     fn legacy_owner_wallet_hash(&self, qi: &QualifiedIdentity) -> Option<WalletSeedHash> {
-        let wallet = crate::ui::identity::get_selected_wallet(qi, Some(self), None).ok()??;
+        let wallet = crate::ui::identity::get_selected_wallet(qi, Some(self), None)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                qi.identity
+                    .public_keys()
+                    .values()
+                    .find_map(|key| crate::ui::identity::wallet_for_signing_key(qi, Some(key)))
+            })?;
         let hash = wallet.read().ok()?.seed_hash();
         Some(hash)
     }
@@ -2011,6 +2038,317 @@ impl AppContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wallet_backend::{
+        app_database_path, platform_compatibility::seed_pinned_pr_history, wallet_database_path,
+    };
+    use platform_wallet_storage::{SqlitePersister, SqlitePersisterConfig};
+    use std::path::Path;
+
+    /// A file's bytes and modification time, `None` when it does not exist.
+    type FileState = Option<(Vec<u8>, std::time::SystemTime)>;
+
+    /// The app database's file and its sidecars, as they are on disk.
+    fn app_database_state(data_dir: &Path) -> [FileState; 4] {
+        let app_database = app_database_path(data_dir);
+        ["", "-wal", "-shm", "-journal"].map(|suffix| {
+            let mut path = app_database.as_os_str().to_owned();
+            path.push(suffix);
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let modified = std::fs::metadata(&path)
+                        .and_then(|metadata| metadata.modified())
+                        .expect("modification time");
+                    Some((bytes, modified))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => panic!("could not snapshot {path:?}: {error}"),
+            }
+        })
+    }
+
+    fn seed_app_database_with_pending_migration(data_dir: &Path) {
+        drop(AppContext::open_app_kv(data_dir).expect("create the app database"));
+        // Rewind the additive Platform V023 migration to leave a valid V022 schema.
+        rusqlite::Connection::open(app_database_path(data_dir))
+            .expect("open the app database")
+            .execute_batch(
+                "DROP TABLE core_locked_outpoints;
+                 DELETE FROM refinery_schema_history WHERE version = 23;",
+            )
+            .expect("rewind migration V023");
+    }
+
+    fn seed_current_network_store(store: &Path) {
+        drop(
+            SqlitePersister::open(SqlitePersisterConfig::new(store))
+                .expect("create a current network store"),
+        );
+    }
+
+    /// Startup refuses when the pinned-lineage check cannot read a network
+    /// store, naming that store, and leaves the app database untouched:
+    /// opening it migrates it past what the upgrade release can read, which
+    /// would strand that store if it is on the pinned lineage.
+    #[cfg(unix)]
+    fn assert_unreadable_store_stops_startup(data_dir: &Path, store: &Path) -> TaskError {
+        let before = app_database_state(data_dir);
+
+        let Err(error) = AppContext::open_app_kv(data_dir) else {
+            panic!("an unreadable store must stop startup");
+        };
+
+        assert!(
+            matches!(&error, TaskError::WalletDataCheckFailed { database, .. } if database == store),
+            "{error:?}"
+        );
+        assert_eq!(app_database_state(data_dir), before);
+        error
+    }
+
+    #[test]
+    fn an_unblocked_startup_migrates_the_app_database() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        seed_app_database_with_pending_migration(dir.path());
+        seed_current_network_store(&wallet_database_path(dir.path(), Network::Testnet));
+        let before = app_database_state(dir.path());
+
+        drop(AppContext::open_app_kv(dir.path()).expect("migrate the app database"));
+
+        assert_ne!(app_database_state(dir.path()), before);
+        let version: i64 = rusqlite::Connection::open(app_database_path(dir.path()))
+            .expect("open the migrated database")
+            .query_row(
+                "SELECT version FROM refinery_schema_history WHERE version = 23",
+                [],
+                |row| row.get(0),
+            )
+            .expect("migration V023 was applied");
+        assert_eq!(version, 23);
+    }
+
+    #[test]
+    fn pinned_lineage_corrupt_store_stops_startup_with_recovery_advice() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        seed_app_database_with_pending_migration(dir.path());
+        let store = wallet_database_path(dir.path(), Network::Testnet);
+        std::fs::write(&store, b"not a database").expect("write the store");
+        let before = app_database_state(dir.path());
+        let error = AppContext::open_app_kv(dir.path()).expect_err("corrupt store stops startup");
+        assert!(
+            matches!(&error, TaskError::WalletDataCheckCorrupt { database, source }
+                if database == &store && source.sqlite_error_code() == Some(rusqlite::ErrorCode::NotADatabase)),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains(store.to_str().unwrap()), "{message}");
+        assert!(message.contains("damaged"), "{message}");
+        assert!(message.contains("back up"), "{message}");
+        assert!(
+            message.contains("original file name and location, with its own matching files"),
+            "{message}"
+        );
+        assert!(message.contains("confirmed"), "{message}");
+        assert!(
+            message.contains("delete the damaged file manually"),
+            "{message}"
+        );
+        assert!(message.contains("only on this device"), "{message}");
+        assert!(
+            message.contains("every identity private key you entered or generated yourself"),
+            "{message}"
+        );
+        assert!(
+            message
+                .contains("including keys you added later to identities created from your wallets"),
+            "{message}"
+        );
+        assert!(
+            message.contains(
+                "Such a copy may be out of date or unusable. If you have no working backup"
+            ),
+            "{message}"
+        );
+        assert!(
+            message.contains("in the backups/auto folder of the data folder or next to the file"),
+            "{message}"
+        );
+        assert!(crate::backend_task::is_terminal_storage_open_error(&error));
+        assert_eq!(std::fs::read(&store).unwrap(), b"not a database");
+        assert_eq!(app_database_state(dir.path()), before);
+    }
+
+    #[test]
+    fn pinned_lineage_corrupt_app_database_names_local_data_at_risk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = app_database_path(dir.path());
+        std::fs::write(&store, b"not a database").expect("write the app database");
+
+        let error =
+            AppContext::open_app_kv(dir.path()).expect_err("corrupt app database stops startup");
+        assert!(
+            matches!(&error, TaskError::AppDataCheckCorrupt { database, .. } if database == &store),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains(store.to_str().unwrap()), "{message}");
+        assert!(message.contains("wallet names"), "{message}");
+        assert!(
+            message.contains("recovery phrases for your wallets"),
+            "{message}"
+        );
+        assert!(
+            message.contains("copies of any private keys you imported"),
+            "{message}"
+        );
+        assert!(message.contains("the network cannot restore"), "{message}");
+        assert!(
+            message.contains(
+                "Such a copy may be out of date or unusable. If you have no working backup"
+            ),
+            "{message}"
+        );
+        assert!(
+            message.contains("in the backups/auto folder of the data folder or next to the file"),
+            "{message}"
+        );
+        assert_eq!(std::fs::read(&store).unwrap(), b"not a database");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_store_the_app_may_not_read_stops_startup() {
+        use std::io::ErrorKind;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        seed_app_database_with_pending_migration(dir.path());
+        let store = wallet_database_path(dir.path(), Network::Testnet);
+        seed_pinned_pr_history(&store).expect("create a pinned network store");
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o000))
+            .expect("deny reading the store");
+        let Err(error) = std::fs::File::open(&store) else {
+            eprintln!("skipped: file modes do not deny reads for this process");
+            return;
+        };
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        let message = assert_unreadable_store_stops_startup(dir.path(), &store).to_string();
+        assert!(
+            message.contains("permission to open this file"),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("then start Dash Evo Tool again."),
+            "{message}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn assert_inaccessible_store_metadata_stops_startup(sidecar: Option<&str>) {
+        use crate::backend_task::error::WalletDataCheckError;
+        use std::io::ErrorKind;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().expect("tempdir");
+        seed_app_database_with_pending_migration(dir.path());
+        let store = wallet_database_path(dir.path(), Network::Testnet);
+        let hidden = dir.path().join("hidden");
+        std::fs::create_dir(&hidden).expect("create the store's parent");
+        let target = hidden.join("inaccessible");
+        let inaccessible_path = if let Some(extension) = sidecar {
+            seed_current_network_store(&store);
+            std::fs::write(&target, []).expect("create the sidecar");
+            store.with_extension(extension)
+        } else {
+            seed_pinned_pr_history(&target).expect("create a pinned network store");
+            store.clone()
+        };
+        symlink(target, &inaccessible_path).expect("link through an inaccessible directory");
+        let before = app_database_state(dir.path());
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o600))
+            .expect("deny traversal to the store");
+        let metadata = std::fs::metadata(&inaccessible_path);
+        let result = metadata
+            .is_err()
+            .then(|| AppContext::open_app_kv(dir.path()));
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o700))
+            .expect("restore traversal");
+        let Err(error) = metadata else {
+            eprintln!("skipped: directory modes do not deny traversal for this process");
+            return;
+        };
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        let error = result
+            .expect("startup was attempted")
+            .expect_err("a store with inaccessible metadata must stop startup");
+        assert!(
+            matches!(&error, TaskError::WalletDataCheckFailed {
+                database,
+                source: WalletDataCheckError::Metadata { path, source },
+            } if *database == store && *path == inaccessible_path && source.kind() == ErrorKind::PermissionDenied),
+            "{error:?}"
+        );
+        assert_eq!(app_database_state(dir.path()), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inaccessible_pinned_store_metadata_stops_startup() {
+        assert_inaccessible_store_metadata_stops_startup(None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inaccessible_wal_metadata_stops_startup() {
+        assert_inaccessible_store_metadata_stops_startup(Some("sqlite-wal"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inaccessible_rollback_journal_metadata_stops_startup() {
+        assert_inaccessible_store_metadata_stops_startup(Some("sqlite-journal"));
+    }
+
+    #[test]
+    fn pinned_lineage_hot_journal_restores_committed_history_before_startup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        seed_app_database_with_pending_migration(dir.path());
+        let source = dir.path().join("source.sqlite");
+        seed_pinned_pr_history(&source).expect("create a pinned network store");
+        let committed = std::fs::read(&source).expect("read the committed store");
+        let writer = rusqlite::Connection::open(&source).expect("open the pinned store");
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 PRAGMA synchronous = FULL;
+                 BEGIN EXCLUSIVE;
+                 DELETE FROM refinery_schema_history WHERE version = 14;",
+            )
+            .expect("change the pinned history in an uncommitted transaction");
+        writer.cache_flush().expect("spill the change to disk");
+
+        // Copy the transaction's files to simulate an interrupted writer with no locks.
+        let store = wallet_database_path(dir.path(), Network::Testnet);
+        let journal = store.with_extension("sqlite-journal");
+        std::fs::copy(&source, &store).expect("copy the store with spilled pages");
+        std::fs::copy(source.with_extension("sqlite-journal"), &journal)
+            .expect("copy the rollback journal");
+        writer
+            .execute_batch("ROLLBACK")
+            .expect("clean up the source transaction");
+
+        let before = app_database_state(dir.path());
+        let error = AppContext::open_app_kv(dir.path())
+            .expect_err("the recovered pinned lineage must stop startup");
+        assert!(
+            matches!(&error, TaskError::WalletDataNeedsUpgradeRelease { networks }
+                if networks.0 == [Network::Testnet]),
+            "{error:?}"
+        );
+        assert_eq!(app_database_state(dir.path()), before);
+        assert_eq!(
+            std::fs::read(&store).expect("read the recovered store"),
+            committed
+        );
+        assert!(!journal.exists(), "SQLite completed recovery");
+    }
 
     #[cfg(unix)]
     #[test]
@@ -2994,5 +3332,66 @@ mod tests {
         }
 
         assert_eq!(maximum.load(Ordering::SeqCst), MAX_CONCURRENT_DPNS_VOTERS);
+    }
+
+    /// Regression: the owner of an identity stored without a wallet link was
+    /// read from its DPNS signing key, so an identity whose keys are all bound
+    /// to another contract had no owner.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unlinked_identity_is_owned_by_the_wallet_deriving_its_keys() {
+        use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = crate::context::test_support::wired_test_app_context(dir.path()).await;
+        let (identity, wallet) = crate::context::test_support::identity_with_bound_wallet_key(
+            ContractBounds::SingleContract {
+                id: ctx.dashpay_contract().id(),
+            },
+        );
+        let seed_hash = wallet.read().expect("wallet").seed_hash();
+        ctx.wallet_context().insert_test_wallet(seed_hash, wallet);
+        ctx.insert_local_qualified_identity(&identity, &None)
+            .expect("store identity");
+
+        assert_eq!(
+            ctx.owning_wallet_hash(identity.identity.id()),
+            Some(seed_hash)
+        );
+    }
+
+    /// Regression: an unlinked identity whose keys come from two wallets was
+    /// owned by the wallet of its lowest key id, no longer by the wallet of
+    /// its DPNS signing key as before, so Add Identity could preselect the
+    /// other wallet. The signing-key wallet comes first again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unlinked_identity_is_owned_by_its_signing_key_wallet_first() {
+        use crate::context::test_support::{auth_key, hold_as_wallet_reference};
+        use dash_sdk::dpp::identity::SecurityLevel;
+        use dash_sdk::dpp::identity::accessors::IdentitySettersV0;
+        use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = crate::context::test_support::wired_test_app_context(dir.path()).await;
+        // Key 1, bound to DashPay, from wallet A; key 2, the DPNS signing
+        // key, from wallet B.
+        let (mut identity, wallet_a) = crate::context::test_support::identity_with_bound_wallet_key(
+            ContractBounds::SingleContract {
+                id: ctx.dashpay_contract().id(),
+            },
+        );
+        let wallet_b =
+            crate::model::wallet::test_support::open_wallet_on(crate::test_support::keys::seed());
+        let hash_a = wallet_a.read().expect("wallet").seed_hash();
+        let hash_b = wallet_b.seed_hash();
+        assert_ne!(hash_a, hash_b);
+        let mut keys = identity.identity.public_keys().clone();
+        keys.insert(2, auth_key(2, SecurityLevel::HIGH));
+        identity.identity.set_public_keys(keys);
+        hold_as_wallet_reference(&mut identity, 2, hash_b);
+        ctx.wallet_context().insert_test_wallet(hash_a, wallet_a);
+        ctx.wallet_context()
+            .insert_test_wallet(hash_b, Arc::new(std::sync::RwLock::new(wallet_b)));
+        ctx.insert_local_qualified_identity(&identity, &None)
+            .expect("store identity");
+
+        assert_eq!(ctx.owning_wallet_hash(identity.identity.id()), Some(hash_b));
     }
 }

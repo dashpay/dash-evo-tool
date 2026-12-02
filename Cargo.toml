@@ -13,6 +13,8 @@ bip39 = { version = "2.2.2", features = ["all-languages", "rand", "zeroize"] }
 egui = { version = "0.37.0", features = ["monochrome_emoji_fonts"] }
 egui_extras = "0.37.0"
 egui_commonmark = "0.26.0"
+# Native save dialog for the token creator's contract JSON export.
+rfd = "0.18.0"
 qrcode = "0.14.1"
 nix = { version = "0.32.0", features = ["signal"] }
 eframe = { version = "0.37.0", features = ["persistence", "wgpu"] }
@@ -126,12 +128,13 @@ axum = { version = "0.8.9", default-features = false, features = [
 subtle = "2.6.1"
 clap = { version = "4.6.7", features = ["derive", "env"], optional = true }
 clap_complete = { version = "4.6.11", optional = true }
+# System dialogs for failures without an app window, on every platform.
+native-dialog = "0.9.7"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
 
 [target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))'.dependencies]
-native-dialog = "0.9.7"
 raw-cpuid = "11.6.0"
 
 [features]

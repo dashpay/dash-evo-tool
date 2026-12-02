@@ -1208,6 +1208,35 @@ impl AppContext {
             })
     }
 
+    /// Wallets owning at least one listed User identity — the wallets whose
+    /// identities the Identities hub lists.
+    ///
+    /// Reads only the stored wrappers: no identity decode and no prompt-index
+    /// seeding, so a screen may call it once per frame.
+    pub(crate) fn wallet_seed_hashes_with_user_identities(
+        &self,
+    ) -> std::result::Result<std::collections::BTreeSet<WalletSeedHash>, TaskError> {
+        let kv = self.det_kv()?;
+        let mut owners = std::collections::BTreeSet::new();
+        for id in load_identity_index(&kv)? {
+            let Some(stored) = kv
+                .get::<StoredQualifiedIdentity>(DetScope::Identity(&id), IDENTITY_KEY)
+                .map_err(identity_err)?
+            else {
+                continue;
+            };
+            if let (Some(seed_hash), Some(_)) = (stored.wallet_hash, stored.wallet_index)
+                && matches!(
+                    IdentityType::from_tag(&stored.identity_type),
+                    Some(IdentityType::User)
+                )
+            {
+                owners.insert(seed_hash);
+            }
+        }
+        Ok(owners)
+    }
+
     /// The masternode/evonode identities for the active network — the
     /// Masternodes-page card list and the page-scoped masternode pill source.
     /// The complement of [`Self::load_local_user_identities`] over the FR-6 type
@@ -1281,6 +1310,23 @@ impl AppContext {
             .get::<StoredQualifiedIdentity>(DetScope::Identity(&id.to_buffer()), IDENTITY_KEY)
             .map_err(identity_err)?
             .map(|stored| stored.qi_bytes))
+    }
+
+    /// The wallet whose seed derives `identity`'s contact QR code key: the
+    /// owner its stored record names, if loaded with the identity.
+    ///
+    /// # Errors
+    ///
+    /// [`TaskError::ContactQrWalletMissing`] when no owner is recorded or it
+    /// is not on this device; the store's error when the record cannot be read.
+    pub(crate) fn contact_qr_wallet_seed_hash(
+        &self,
+        identity: &QualifiedIdentity,
+    ) -> std::result::Result<WalletSeedHash, TaskError> {
+        self.stored_identity_wallet_link(&identity.identity.id())?
+            .map(|(seed_hash, _)| seed_hash)
+            .filter(|seed_hash| identity.associated_wallets.contains_key(seed_hash))
+            .ok_or(TaskError::ContactQrWalletMissing)
     }
 
     /// The wallet link recorded for `id`, or `None` when the identity is not
@@ -2850,6 +2896,59 @@ mod tests {
     }
 
     #[test]
+    fn wallets_with_user_identities_lists_only_owners_of_a_user_identity() {
+        let kv = empty_kv();
+        let (user_owner, node_owner, unindexed) = ([0xA1; 32], [0xB2; 32], [0xC3; 32]);
+        let put = |byte: u8, stored: StoredQualifiedIdentity| {
+            kv.put(DetScope::Identity(&id(byte)), IDENTITY_KEY, &stored)
+                .unwrap();
+            index_add_identity(&kv, &id(byte)).unwrap();
+        };
+        put(
+            1,
+            StoredQualifiedIdentity {
+                wallet_hash: Some(user_owner),
+                wallet_index: Some(0),
+                ..stored("User")
+            },
+        );
+        put(
+            2,
+            StoredQualifiedIdentity {
+                wallet_hash: Some(node_owner),
+                wallet_index: Some(0),
+                ..stored("Masternode")
+            },
+        );
+        put(3, stored("User"));
+        put(
+            4,
+            StoredQualifiedIdentity {
+                wallet_hash: Some(unindexed),
+                ..stored("User")
+            },
+        );
+        // A record still on disk but dropped from the roster is not listed.
+        kv.put(
+            DetScope::Identity(&id(5)),
+            IDENTITY_KEY,
+            &StoredQualifiedIdentity {
+                wallet_hash: Some([0xD4; 32]),
+                wallet_index: Some(0),
+                ..stored("User")
+            },
+        )
+        .unwrap();
+        let (ctx, _dir) = app_context_over(kv);
+
+        assert_eq!(
+            ctx.wallet_seed_hashes_with_user_identities()
+                .expect("readable store"),
+            std::collections::BTreeSet::from([user_owner])
+        );
+    }
+
+    #[test]
     fn identity_credits_by_wallet_reports_a_storage_failure() {
         let store = Arc::new(FailingKv::default());
         store.fail_all_reads(true);
@@ -3801,6 +3900,10 @@ mod tests {
     fn qa_005_vault_write_fault_leaves_keystore_intact_and_skips_persist() {
         use std::os::unix::fs::PermissionsExt;
 
+        if !crate::test_support::file_modes_deny_access() {
+            eprintln!("skipped: file modes do not deny this process access");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let store = fresh_vault(dir.path());
         let id = id(0x22);

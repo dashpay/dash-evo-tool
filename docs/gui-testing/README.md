@@ -150,8 +150,8 @@ flow needs its prerequisites. Core payments and identity transfers stay within
 this run. Registrations and network fees are consumed. Tokens and public
 documents have no tDASH redemption value.
 
-POST stops the GUI and opens one Testnet `det-cli serve` session. It reads the
-burner wallet's Core balance and makes at most one send to the saved faucet
+After the workflow stops the GUI, POST opens one Testnet `det-cli serve`
+session. It reads the burner wallet's Core balance and makes at most one send to the saved faucet
 address. The balance must fit within the planned payout. POST reserves 75,000
 duffs (0.00075 tDASH) for fees, enough for the builder's 500 P2PKH inputs at
 the default 1 duff per byte, including the faucet output and change. POST skips

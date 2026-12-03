@@ -640,6 +640,7 @@ As a user, I want to register a new identity on Dash Platform so that I can use 
 As a power user, I want to load an existing identity by its ID and owner private key so that I can manage an identity created elsewhere.
 
 - Enter identity ID and private key.
+- A node confirmed by the synced active-network masternode list cannot be imported as a personal identity. Power users can open Masternodes with its ID and detected type prefilled; other users receive instructions to enable Expert view in Settings. Unavailable or uncertain membership does not prevent personal imports.
 - Identity details are fetched and displayed.
 - Reachable from the Identities page at any time, including when identities are already loaded: the top-bar "Add" menu and the "Add a new identity" card both offer "Load an existing identity".
 

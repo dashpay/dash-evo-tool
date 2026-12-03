@@ -346,6 +346,13 @@ impl MasternodesScreen {
         self.reload();
     }
 
+    /// Open the node loader with the identifier and type confirmed during import.
+    pub fn open_prefilled_load(&mut self, id: Identifier, node_type: IdentityType) {
+        self.select_segment(MasternodesSegment::Nodes);
+        self.view =
+            MasternodesView::Load(Box::new(MasternodeLoadForm::new().with_node(id, node_type)));
+    }
+
     /// Build a fresh load form, attaching the Testnet Fill-Random fixture only
     /// on Testnet (loaded once here, not per frame).
     fn new_load_form(&self) -> Box<MasternodeLoadForm> {

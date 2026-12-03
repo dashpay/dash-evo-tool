@@ -397,6 +397,7 @@ class WorkflowTests(unittest.TestCase):
             s["run"] for s in jobs["report"]["steps"] if s.get("id") == "result"
         )
         for content, result, expected, warning in (
+            (None, "skipped", "INCOMPLETE", False),
             (None, "success", "INCOMPLETE", False),
             ("{bad", "success", "INCOMPLETE", False),
             ("[]", "success", "INCOMPLETE", False),
@@ -440,7 +441,7 @@ class WorkflowTests(unittest.TestCase):
                 )
                 env = dict(
                     os.environ,
-                    REPORT_ARTIFACT_ID="12345",
+                    REPORT_ARTIFACT_ID="" if result == "skipped" else "12345",
                     FINISH_RESULT="success",
                     REVIEW_RESULT=result,
                     GITHUB_REPOSITORY="test/repo",
@@ -449,10 +450,17 @@ class WorkflowTests(unittest.TestCase):
                     GITHUB_STEP_SUMMARY=str(root / "summary"),
                 )
                 subprocess.run(["bash", "-euc", script], cwd=root, env=env, check=True)
-                self.assertIn(f"verdict={expected}\n", (root / "output").read_text())
-                self.assertEqual(
-                    "WARNING: Refund skipped" in (root / "summary").read_text(), warning
-                )
+                output = (root / "output").read_text()
+                summary = (root / "summary").read_text()
+                url = "https://github.com/test/repo/actions/runs/1"
+                if result == "skipped":
+                    self.assertIn(f"[Workflow logs]({url})", summary)
+                else:
+                    url += "#artifacts"
+                    self.assertIn(f"[Report, gallery and logs]({url})", summary)
+                self.assertIn(f"verdict={expected}\n", output)
+                self.assertIn(f"artifact_url={url}\n", output)
+                self.assertEqual("WARNING: Refund skipped" in summary, warning)
 
     def test_agent_permissions_and_post_survive_failure(self):
         import yaml

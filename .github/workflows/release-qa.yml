@@ -1,5 +1,6 @@
 name: Release GUI QA
 # TODO: validate hosted label and dispatch runs, typed-input assertion, turn usage, OAuth, sync and refund.
+# TODO: validate source-build attestations and nested permissions on hosted Actions.
 
 on:
   pull_request:
@@ -29,11 +30,11 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "NEW release tag (draft or published); this workflow never publishes"
+        description: "NEW release tag; empty builds the dispatched ref"
         type: string
-        required: true
+        required: false
       baseline:
-        description: "Older published pre-release; empty selects the previous one"
+        description: "Release tag or repository branch; PR refs are rejected; empty selects the previous release"
         type: string
         default: ""
       run_id:
@@ -43,7 +44,7 @@ on:
 
 permissions: {}
 concurrency:
-  group: release-qa-${{ github.event_name == 'pull_request' && (github.event.label.name == 'release-qa' && format('pr-{0}', github.event.pull_request.number) || format('ignored-{0}', github.run_id)) || inputs.tag }}
+  group: release-qa-${{ github.event_name == 'pull_request' && (github.event.label.name == 'release-qa' && format('pr-{0}', github.event.pull_request.number) || format('ignored-{0}', github.run_id)) || inputs.tag || github.ref || github.sha }}
   cancel-in-progress: false
 
 env:
@@ -52,6 +53,60 @@ env:
   QA_SOURCE: ${{ github.workspace }}
 
 jobs:
+  resolve_builds:
+    # A reusable workflow inherits the caller's event and workflow ref.
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      startsWith(github.workflow_ref, format('{0}/.github/workflows/release-qa.yml@', github.repository))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      baseline_sha: ${{ steps.resolve.outputs.baseline_sha }}
+    steps:
+      - name: Reject tagged QA outside the development branch
+        if: inputs.tag != '' && github.ref != 'refs/heads/v1.0-dev'
+        run: |
+          echo "::error::Tagged release QA must run from v1.0-dev. Select that branch or leave tag empty for source QA."
+          exit 1
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: resolve
+        env:
+          BASELINE: ${{ inputs.baseline }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/release-qa/prepare.py resolve
+
+  build_new:
+    needs: resolve_builds
+    if: github.event_name == 'workflow_dispatch' && inputs.tag == ''
+    cache-mode: read
+    # The callee declares a guarded publisher; executable build jobs reduce this to read.
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/release.yml
+    with:
+      qa_ref: ${{ github.sha }}
+      qa_artifact: release-qa-new
+
+  build_baseline:
+    needs: resolve_builds
+    if: needs.resolve_builds.outputs.baseline_sha != ''
+    cache-mode: read
+    # The callee declares a guarded publisher; executable build jobs reduce this to read.
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/release.yml
+    with:
+      qa_ref: ${{ needs.resolve_builds.outputs.baseline_sha }}
+      qa_artifact: release-qa-baseline
+
   prepare_pr:
     if: >-
       github.event_name == 'pull_request' && github.event.action == 'labeled' &&
@@ -89,33 +144,45 @@ jobs:
           retention-days: 7
 
   prepare:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/v1.0-dev'
+    needs: [resolve_builds, build_new, build_baseline]
+    if: >-
+      !cancelled() && inputs.tag != '' && github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/v1.0-dev' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: write # Draft-asset visibility only; no app or agent runs here.
       actions: read
       attestations: read
-    steps:
+    steps: &prepare_steps
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Download same-run or selected-run release zip
-        if: inputs.binary_artifact != '' || inputs.run_id != ''
+        if: inputs.binary_artifact != '' || inputs.run_id != '' || inputs.tag == ''
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: ${{ inputs.binary_artifact || 'dash-evo-tool-linux-x86_64.zip' }}
-          run-id: ${{ inputs.run_id || github.run_id }}
+          name: ${{ inputs.tag == '' && 'release-qa-new' || inputs.binary_artifact || 'dash-evo-tool-linux-x86_64.zip' }}
+          run-id: ${{ inputs.tag == '' && github.run_id || inputs.run_id || github.run_id }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/qa-download
+      - name: Download baseline build
+        if: needs.resolve_builds.outputs.baseline_sha != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-qa-baseline
+          path: ${{ runner.temp }}/qa-download/baseline
       - name: Verify zip and prepare changelog evidence
         env:
           GH_TOKEN: ${{ github.token }}
           NEW_TAG: ${{ inputs.tag }}
           QA_DOWNLOAD: ${{ runner.temp }}/qa-download
           BASELINE: ${{ inputs.baseline }}
+          NEW_REF: ${{ inputs.tag == '' && github.sha || '' }}
+          BASELINE_SHA: ${{ needs.resolve_builds.outputs.baseline_sha }}
         run: python3 scripts/ci/release-qa/prepare.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -124,10 +191,24 @@ jobs:
           path: ${{ env.QA_ROOT }}
           retention-days: 7
 
-  review:
-    needs: [prepare_pr, prepare]
+  prepare_source:
+    needs: [resolve_builds, build_new, build_baseline]
     if: >-
-      !cancelled() && (needs.prepare_pr.result == 'success' || needs.prepare.result == 'success')
+      !cancelled() && inputs.tag == '' && github.event_name != 'pull_request' &&
+      (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/v1.0-dev') &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    steps: *prepare_steps
+
+  review:
+    needs: [prepare_pr, prepare, prepare_source]
+    if: >-
+      !cancelled() && (needs.prepare_pr.result == 'success' || needs.prepare.result == 'success' || needs.prepare_source.result == 'success')
     runs-on: ubuntu-26.04
     timeout-minutes: 220
     permissions:
@@ -206,7 +287,7 @@ jobs:
         run: python3 /opt/release-qa/run.py finish
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         id: upload
-        if: always() && (needs.prepare_pr.result != 'skipped' || needs.prepare.result != 'skipped')
+        if: always() && (needs.prepare_pr.result != 'skipped' || needs.prepare.result != 'skipped' || needs.prepare_source.result != 'skipped')
         continue-on-error: true
         with:
           name: release-qa-report
@@ -216,8 +297,11 @@ jobs:
           retention-days: 90
 
   report:
-    needs: [prepare_pr, prepare, review]
-    if: always() && (needs.prepare_pr.result != 'skipped' || needs.prepare.result != 'skipped')
+    needs: [resolve_builds, build_new, build_baseline, prepare_pr, prepare, prepare_source, review]
+    if: >-
+      always() && (needs.prepare_pr.result != 'skipped' || needs.prepare.result != 'skipped' ||
+      needs.prepare_source.result != 'skipped' || (!cancelled() &&
+      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))))
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
@@ -264,10 +348,14 @@ jobs:
           except (OSError, ValueError, KeyError, TypeError, AttributeError):
               pass
           url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+          label = 'Workflow logs'
+          if os.environ.get('REPORT_ARTIFACT_ID'):
+              url += '#artifacts'
+              label = 'Report, gallery and logs'
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              output.write(f'verdict={verdict}\nartifact_url={url}#artifacts\n')
+              output.write(f'verdict={verdict}\nartifact_url={url}\n')
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
-              output.write(f'### Release GUI QA: {verdict}\n\n[Report, gallery and logs]({url}#artifacts)\n')
+              output.write(f'### Release GUI QA: {verdict}\n\n[{label}]({url})\n')
               if warning:
                   output.write('\nWARNING: Refund skipped because no valid faucet depositAddress or QA_FAUCET_REFUND_ADDRESS was available. Funds remain in the disposable testnet wallet.\n')
           PY

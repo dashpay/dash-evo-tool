@@ -219,6 +219,14 @@ pub struct DocumentActionScreen {
 /// chosen document or contract action with.
 pub(super) const NO_SIGNING_KEY_NOTICE: &str = "This identity has no key on this device that can sign this action. Add or load a suitable key from the identity's keys, or select another identity.";
 
+/// An open contract fee confirmation and the action it was opened for: the
+/// action is built, fee agreement included, when the dialog opens, and that
+/// exact action is sent on confirm.
+struct PendingActionFeeConfirmation {
+    dialog: ConfirmationDialog,
+    task: BackendTask,
+}
+
 /// The token payment a document action carries for `cost`: none without a
 /// cost, and none for an optional cost the user chose not to pay
 /// (`pay_optional`).
@@ -253,14 +261,6 @@ const INDEX_ONLY_VALUES_HINT: &str = "These are the values the network returned 
 /// The confirmation of an indexOnly delete: Platform matches the entry by
 /// its values and refuses a mismatch only after the fee is paid.
 const INDEX_ONLY_DELETE_WARNING: &str = "This entry is deleted by its values, not by its ID. If any value differs from what the entry was created with, the network refuses the delete and the fee is still charged. Check the values before you continue.";
-
-/// An open contract fee confirmation and the action it was opened for: the
-/// action is built, fee agreement included, when the dialog opens, and that
-/// exact action is sent on confirm.
-struct PendingActionFeeConfirmation {
-    dialog: ConfirmationDialog,
-    task: BackendTask,
-}
 
 impl DocumentActionScreen {
     pub fn new(

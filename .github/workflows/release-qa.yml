@@ -47,7 +47,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  QA_ROOT: ${{ github.workspace }}/../release-qa
+  # Stage beside the checkout without dot segments, which upload-artifact rejects.
+  QA_ROOT: ${{ github.workspace }}-release-qa
   QA_SOURCE: ${{ github.workspace }}
 
 jobs:

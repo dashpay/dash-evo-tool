@@ -68,8 +68,8 @@ Include `change_scope.reviewed_chunks` as a list of the reviewed entries in
 changed user-facing behavior. Each row has a stable `id`, a `title`, the
 supporting `chunks`, and `scenarios` containing the relevant scenario IDs. For
 any linked scenario that could not be exercised, add its concrete `uncovered`
-reason to the change. Exercised scenarios linked to changes cite their gallery
-capture names in `scenarios[].images`. Use captures of the scenario itself.
+reason to the change. Every exercised scenario cites its gallery capture
+names in `scenarios[].images`. Use captures of the scenario itself.
 Before the tour, submit `change-plan.json` with `qa-ui approve-plan`. Approval
 freezes the behavior inventory, scenario IDs, titles and their evidence names.
 The controller exports the approved snapshot as `approved-plan.json`. Every

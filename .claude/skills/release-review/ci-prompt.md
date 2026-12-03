@@ -53,7 +53,8 @@ If it is not, report incomplete and stop.
    or experience level on this disposable profile are allowed.
 3. Use only these Bash commands (no chaining, redirection or substitutions):
    `/usr/local/bin/qa-ui click X Y`, `key Tab`, `key ctrl+a`, `type 'public text'`,
-   `scroll up`, `scroll down`, `wait 10`, `tree`, `capture 10-screen`, `gallery`.
+   `scroll up`, `scroll down`, `wait 10`, `tree`, `approve-plan`,
+   `capture 10-screen`, `gallery`.
    `/usr/local/bin/qa-ui insight addr ADDRESS` and `insight tx TXID` may
    cross-check balances/transactions shown in the UI. These are read-only GETs
    to fixed testnet Insight endpoints, without redirects (5 seconds, 1 MB).
@@ -75,8 +76,9 @@ If it is not, report incomplete and stop.
 6. Update report.json to the release-review CI machine contract. Complete means
    the changelog, reachable planned tour, coverage table and gallery are finished.
    Copy the approved `change_scope` as written, adding an `uncovered` reason
-   to each change with any unexercised path. Include one result in `scenarios[]`
-   for every approved scenario ID and title. For an exercised scenario, cite
+   to each change with any unexercised path. In `scenarios[]`, include exactly
+   the approved scenario IDs and titles once each. Record defects found outside
+   the plan in `findings[]`. For an exercised scenario, cite
    its pinned names in `scenarios[].images` in the same order and include the
    captures in the gallery. If a planned state was not reached, record
    NOT_REACHED without images and include the scenario's reason in not_reached.

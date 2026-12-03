@@ -4,7 +4,6 @@ import json
 import hashlib
 import os
 import re
-import random
 import subprocess
 import sys
 import tempfile
@@ -78,7 +77,7 @@ class DriverTests(unittest.TestCase):
             "app-launch.log",
             "new/00-smoke.png",
             "index.html",
-            "visual-changelog.html",
+            "approved-plan.json",
         ):
             self.assertFalse(
                 allowed(
@@ -429,7 +428,7 @@ class WorkflowTests(unittest.TestCase):
                         "meta.json",
                         "spec.json",
                         "index.html",
-                        "visual-changelog.html",
+                        "approved-plan.json",
                     ):
                         (root / "report" / name).write_text("test evidence")
                     files = {
@@ -602,9 +601,16 @@ class ReportTests(unittest.TestCase):
                         }
                     ],
                 }
-                for scenario in report["scenarios"]:
-                    if scenario["id"] == "GUI-1":
-                        scenario["images"] = ["screen"]
+                scenario = {"title": "Open the changed screen", "images": ["screen"]}
+                report["scenarios"][0].update(scenario)
+                (root / "approved-plan.json").write_text(
+                    json.dumps(
+                        {
+                            "change_scope": report["change_scope"],
+                            "scenarios": {"GUI-1": scenario},
+                        }
+                    )
+                )
                 for directory in ("new", "annotated", "annotated/clean"):
                     (out / directory).mkdir(parents=True, exist_ok=True)
                     Image.new("RGB", (2, 2)).save(out / directory / "screen.png")
@@ -635,10 +641,6 @@ class ReportTests(unittest.TestCase):
                         }
                     )
                 )
-                # A real multi-MB PNG exercises the embedded-gallery export path.
-                Image.frombytes(
-                    "RGB", (1600, 1200), random.Random(1).randbytes(1600 * 1200 * 3)
-                ).save(out / "new/screen.png")
                 (out / "report.json").write_text(json.dumps(report))
                 run.finish()
                 self.assertEqual(
@@ -648,15 +650,13 @@ class ReportTests(unittest.TestCase):
                     json.loads((root / "export/result.json").read_text())["verdict"],
                     "PASS",
                 )
-                self.assertGreater(
-                    (root / "export/visual-changelog.html").stat().st_size, 7_000_000
-                )
-
-                html = (root / "export/visual-changelog.html").read_text()
+                html = (root / "export/index.html").read_text()
                 self.assertIn("<style>", html)
                 self.assertIn('charset="utf-8"', html)
                 self.assertIn("max-width:100%", html)
-                self.assertIn("data:image/png;base64,", html)
+                for picture in ("annotated/screen.png", "annotated/clean/screen.png"):
+                    self.assertIn(f'src="{picture}"', html)
+                    self.assertTrue((root / "export" / picture).is_file())
                 self.assertIs(
                     json.loads((root / "export/export-manifest.json").read_text())[
                         "complete"
@@ -678,16 +678,6 @@ class ReportTests(unittest.TestCase):
                     "INCOMPLETE",
                 )
                 self.assertFalse((root / "export.tmp").exists())
-                with patch.object(run, "embed_images", return_value="x" * 30_000_001):
-                    (out / "report.json").write_text(json.dumps(report))
-                    self.assertTrue(run.finish())
-                self.assertEqual(
-                    json.loads((root / "export/result.json").read_text())["verdict"],
-                    "INCOMPLETE",
-                )
-                self.assertFalse((root / "export/visual-changelog.html").exists())
-                self.assertTrue((root / "export/annotated/screen.png").exists())
-                self.assertTrue((root / "export/report.md").exists())
                 (root / "context/commits.txt").write_text(
                     "abcdef0123456 visible\n123456789abc internal"
                 )

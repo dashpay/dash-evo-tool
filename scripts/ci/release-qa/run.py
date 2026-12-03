@@ -16,13 +16,19 @@ from PIL import Image, ImageStat
 from logic import CAPTURE_NAME, isolated_env, verdict, has_secret
 from passive_html import sanitize_html
 from atomic import atomic_write
-from change_scope import REVIEWER, checked_coverage, validate_chunks
+from change_scope import (
+    APPROVED_PLAN,
+    PLAN_DRAFT,
+    REVIEWER,
+    checked_coverage,
+    validate_chunks,
+)
 
 VISUAL = Path(__file__).resolve().parent / "visual"
 if not VISUAL.exists():
     VISUAL = Path(__file__).resolve().parents[3] / ".claude/skills/visual-diff/scripts"
 sys.path.insert(0, str(VISUAL))
-from gallery import CSS, embed_images  # noqa: E402 - installed and checkout paths differ
+from gallery import CSS  # noqa: E402 - installed and checkout paths differ
 
 ROOT = Path(
     sys.argv[2]
@@ -510,8 +516,7 @@ def render_gallery():
     annotated = OUT / "annotated"
     if annotated.exists():
         shutil.rmtree(annotated)
-    for name in ("index.html", "visual-changelog.html"):
-        (OUT / name).unlink(missing_ok=True)
+    (OUT / "index.html").unlink(missing_ok=True)
     spec, meta = read(OUT / "spec.json"), read(OUT / "meta.json")
     if not isinstance(spec, dict) or not isinstance(meta, dict):
         return False
@@ -556,6 +561,9 @@ def _finish():
         (OUT / "index.html").unlink(missing_ok=True)
     state = read(ROOT / "receipt.json", {})
     report = read(OUT / "report.json")
+    plan = read(ROOT / APPROVED_PLAN)
+    if plan is not None:
+        atomic_write(OUT / APPROVED_PLAN, json.dumps(plan, indent=2))
     try:
         value = verdict(
             report, smoke=state.get("smoke"), agent_ok=state.get("agent_ok")
@@ -571,7 +579,7 @@ def _finish():
         if rendered and evidence_complete():
             images = read(OUT / "meta.json")["images"]
             captures = {image["name"] for image in images} - {"00-smoke"}
-            scope = checked_coverage(report, chunks, captures)
+            scope = checked_coverage(report, plan, chunks, captures)
         observed = sorted(
             path.name for path in (ROOT / "reviewed-chunks").glob("*.txt")
         )
@@ -589,30 +597,24 @@ def _finish():
         from wallet import REFUND_WARNING
 
         wallet["warning"] = REFUND_WARNING
-    if (OUT / "index.html").is_file():
-        page = embed_images((OUT / "index.html").read_text(), OUT)
-        (OUT / "visual-changelog.html").write_text(page)
     for path in list(ROOT.glob("*.log")) + list((ROOT / "data").glob("*.log")):
         if path.name != "agent.log":
             shutil.copyfile(path, OUT / ("app-" + path.name))
-    for path in [*OUT.rglob("*.log"), OUT / "visual-changelog.html"]:
-        if not path.exists() or path.stat().st_size <= MAX_EXPORT_BYTES:
+    for path in OUT.rglob("*.log"):
+        if path.stat().st_size <= MAX_EXPORT_BYTES:
             continue
         value = "INCOMPLETE"
-        if path.suffix == ".html":
-            path.unlink()
-        else:
-            marker = b"\n[TRUNCATED]\n"
-            size = (MAX_EXPORT_BYTES - len(marker)) // 2
-            with path.open("rb") as log:
-                head = log.read(size)
-                log.seek(-size, os.SEEK_END)
-                tail = log.read(size)
-            path.write_text(
-                head.decode("utf-8", errors="ignore")
-                + marker.decode()
-                + tail.decode("utf-8", errors="ignore")
-            )
+        marker = b"\n[TRUNCATED]\n"
+        size = (MAX_EXPORT_BYTES - len(marker)) // 2
+        with path.open("rb") as log:
+            head = log.read(size)
+            log.seek(-size, os.SEEK_END)
+            tail = log.read(size)
+        path.write_text(
+            head.decode("utf-8", errors="ignore")
+            + marker.decode()
+            + tail.decode("utf-8", errors="ignore")
+        )
     (OUT / "result.json").write_text(
         json.dumps({"verdict": value, "receipt": state, "wallet": wallet})
     )
@@ -665,6 +667,8 @@ def export_report(value):
             path.is_symlink()
             or not path.is_file()
             or path.suffix not in (".json", ".md", ".html", ".png", ".log")
+            or (path.suffix == ".html" and path != OUT / "index.html")
+            or path == OUT / PLAN_DRAFT
             or (path.suffix == ".png" and str(path.relative_to(OUT)) not in pngs)
         ):
             continue
@@ -691,7 +695,7 @@ def export_report(value):
             "meta.json",
             "spec.json",
             "index.html",
-            "visual-changelog.html",
+            APPROVED_PLAN,
         }
         for item in read(OUT / "meta.json")["images"]:
             required |= {

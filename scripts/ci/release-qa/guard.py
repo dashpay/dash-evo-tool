@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from insight import query_path
-from change_scope import CHUNK_NAME, REVIEWER
+from change_scope import APPROVED_PLAN, CHUNK_NAME, REVIEWER
 
 
 def allowed(payload, root, checkout):
@@ -55,7 +55,8 @@ def allowed(payload, root, checkout):
         )
     return (
         path.is_relative_to(root / "report")
-        and path.name not in ("result.json", "wallet-status.json", "00-smoke.png")
+        and path.name
+        not in ("result.json", "wallet-status.json", "00-smoke.png", APPROVED_PLAN)
         and not path.name.startswith("app-")
         and path.suffix in (".md", ".json")
     )

@@ -1,5 +1,6 @@
 """Release coverage uses all source chunks and actual GUI scenarios."""
 
+import copy
 import json
 import tempfile
 import unittest
@@ -74,48 +75,55 @@ class ChangeScopeTests(unittest.TestCase):
         self.assertTrue(all(len(line) <= LINE_SIZE for line in lines))
         self.assertEqual("".join(parts).replace("↩\n", ""), source)
 
-    def test_coverage_requires_real_scenario_and_reviewed_sources(self):
+    def test_coverage_requires_each_planned_result_and_its_pinned_state(self):
         chunks = ["diff-0001.txt", "pr-0001.txt"]
         change = {
             "id": "C1",
             "title": "Changed screen",
             "chunks": chunks,
-            "scenarios": ["GUI-1"],
+            "scenarios": ["GUI-1", "GUI-2"],
         }
-        report = {
+        plan = {
             "change_scope": {
                 "reviewed_chunks": chunks,
                 "internal_chunks": {},
                 "changes": [change],
             },
-            "scenarios": [{"id": "GUI-1", "status": "PASS", "images": ["changed"]}],
+            "scenarios": {
+                "GUI-1": {"title": "First check", "images": ["changed"]},
+                "GUI-2": {
+                    "title": "Second check of the same state",
+                    "images": ["changed"],
+                },
+            },
+        }
+        report = {
+            "change_scope": copy.deepcopy(plan["change_scope"]),
+            "scenarios": [
+                {"id": key, "status": "PASS", **copy.deepcopy(expected)}
+                for key, expected in plan["scenarios"].items()
+            ],
         }
 
         def checked():
-            return checked_coverage(report, chunks, {"changed"})
+            return checked_coverage(
+                report, plan, chunks, {"changed", "different-state"}
+            )
 
         self.assertIs(checked(), True)
-        report["scenarios"][0]["status"] = "NOTE"
-        self.assertIs(checked(), True)
-        change["scenarios"].append("GUI-2")
-        report["scenarios"].append({"id": "GUI-2", "status": "NOT_REACHED"})
-        self.assertIsNone(checked())
-        change["uncovered"] = "The error-path scenario could not run"
-        self.assertIs(checked(), False)
-        del change["uncovered"]
-        report["scenarios"].pop()
-        change["scenarios"].pop()
-        for pictures in ([], ["00-smoke"], ["not-in-gallery"]):
-            report["scenarios"][0]["images"] = pictures
+        second = report["scenarios"][1]
+        for pictures in ([], ["00-smoke"], ["not-in-gallery"], ["different-state"]):
+            second["images"] = pictures
             self.assertIsNone(checked())
-        report["scenarios"][0]["images"] = ["changed"]
-        change["chunks"] = chunks[:1]
+        second["images"] = ["changed"]
+        second["title"] = "Replaced check"
         self.assertIsNone(checked())
-        report["change_scope"]["internal_chunks"] = {chunks[1]: "Internal work"}
-        self.assertIs(checked(), True)
-        report["scenarios"][0]["status"] = "NOT_REACHED"
+        second["title"] = plan["scenarios"]["GUI-2"]["title"]
+        second["status"] = "NOT_REACHED"
+        del second["images"]
         self.assertIsNone(checked())
-        change["uncovered"] = "Network connection unavailable"
+        report["change_scope"]["changes"][0]["uncovered"] = "The test could not run"
         self.assertIs(checked(), False)
-        report["change_scope"]["reviewed_chunks"] = chunks[:1]
+        report["change_scope"]["changes"][0]["scenarios"].pop()
+        report["scenarios"].pop()
         self.assertIsNone(checked())

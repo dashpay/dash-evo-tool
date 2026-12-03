@@ -47,8 +47,8 @@ do not resolve a development HEAD, fetch, build, create worktrees or run OLD.
   coverage row. Internal-only commits use `images: []` and `note: "no user-visible change"`.
 - Finish with `report.json`, `report.md`, `verified-changelog.md`, `scenarios.md`,
   `story-checklist.md`, `spec.json`, `meta.json`, NEW captures, annotated images and
-  `index.html` (generated only by `qa-ui gallery`; never write HTML). The controller
-  makes `visual-changelog.html` with embedded images.
+  `index.html` (generated only by `qa-ui gallery`; never write HTML). The exported
+  gallery includes all the PNG files it references. Open it from the extracted artifact.
   Read every kept screenshot before completing the report; omit secret-bearing
   captures and document any exposure. No profiles, env files or keys in output.
 
@@ -70,6 +70,11 @@ supporting `chunks`, and `scenarios` containing the relevant scenario IDs. For
 any linked scenario that could not be exercised, add its concrete `uncovered`
 reason to the change. Exercised scenarios linked to changes cite their gallery
 capture names in `scenarios[].images`. Use captures of the scenario itself.
+Before the tour, submit `change-plan.json` with `qa-ui approve-plan`. Approval
+freezes the behavior inventory, scenario IDs, titles and their evidence names.
+The controller exports the approved snapshot as `approved-plan.json`. Every
+planned scenario needs a result or an explicit gap. Use separate, write-once
+capture names for different states.
 Account for chunks without user-facing changes in `change_scope.internal_chunks`
 as filenames mapped to reasons. Show the mapping, source chunk references,
 uncovered changes and internal-only reasons in `report.md`. A passing or advisory

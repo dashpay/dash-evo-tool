@@ -45,6 +45,7 @@ class HardeningTests(unittest.TestCase):
             driver = root / "qa-ui"
             driver.symlink_to(Path(ui.__file__))
             (root / "window").write_text("42")
+            (root / "approved-plan.json").write_text("{}")
             result = subprocess.run(
                 ["/usr/bin/python3", str(driver), "unsupported"],
                 cwd=root,
@@ -64,6 +65,7 @@ class HardeningTests(unittest.TestCase):
             patch.object(ui, "ROOT", Path(temp)),
         ):
             (Path(temp) / "window").write_text("42")
+            (Path(temp) / "approved-plan.json").write_text("{}")
             for command, value in (("key", "Tab"), ("type", "public text")):
                 with (
                     patch("sys.argv", ["qa-ui", command, value]),
@@ -162,12 +164,14 @@ class HardeningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root, out = Path(temp), Path(temp) / "report"
             out.mkdir()
-            (out / "hostile.html").write_text(
+            (out / "index.html").write_text(
                 '<script>alert(1)</script><img src="https://evil.invalid/x" onerror="alert(2)"><a href="javascript:alert(3)">click</a><iframe src="https://evil.invalid"></iframe><img src="annotated/screen.png"><a href="https://evil.invalid">external</a>'
             )
+            for name in ("result.json", "report.json", "report.md"):
+                (out / name).write_text("{}")
             with patch.object(run, "ROOT", root), patch.object(run, "OUT", out):
-                run.finish()
-            text = (root / "export/hostile.html").read_text()
+                run.export_report("INCOMPLETE")
+            text = (root / "export/index.html").read_text()
             for forbidden in (
                 "<script",
                 "onerror",

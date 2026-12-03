@@ -18,8 +18,13 @@ import run
 import prepare
 import wallet
 import ui
-from change_scope import write_chunks
+from change_scope import APPROVED_PLAN, PLAN_DRAFT, write_chunks
 from test_process_and_export import REPORT, SOURCE
+
+
+NAVIGATION = {
+    "GUI-1": {"title": "Navigate the changed build", "images": ["navigation"]}
+}
 
 
 class ReviewFixTests(unittest.TestCase):
@@ -64,20 +69,37 @@ class ReviewFixTests(unittest.TestCase):
             )
         )
         (self.out / "spec.json").write_text("{}")
+        scope = {
+            "reviewed_chunks": ["diff-0001.txt"],
+            "internal_chunks": {"diff-0001.txt": "Internal maintenance"},
+            "changes": [],
+        }
+        self.write_approved_plan(scope, NAVIGATION)
         (self.out / "report.json").write_text(
             json.dumps(
                 REPORT
                 | {
-                    "change_scope": {
-                        "reviewed_chunks": ["diff-0001.txt"],
-                        "internal_chunks": {"diff-0001.txt": "Internal maintenance"},
-                        "changes": [],
-                    },
+                    "change_scope": scope,
+                    "scenarios": [
+                        {"id": "GUI-1", "status": "PASS", **NAVIGATION["GUI-1"]}
+                    ],
                 }
             )
         )
+        (self.out / "new").mkdir()
+        Image.new("RGB", (20, 20)).save(self.out / "new/navigation.png")
+        meta = run.read(self.out / "meta.json")
+        meta["images"] = [{"name": "navigation", "title": "Navigation"}]
+        (self.out / "meta.json").write_text(json.dumps(meta))
+        (self.out / "spec.json").write_text('{"navigation":[]}')
+        run.render_gallery()
         (self.root / "wallet.json").write_text('{"funding":"sent","refund":"sent"}')
         run.receipt(smoke=True, agent_ok=True, gui_stopped=True)
+
+    def write_approved_plan(self, scope, scenarios):
+        (self.root / APPROVED_PLAN).write_text(
+            json.dumps({"change_scope": scope, "scenarios": scenarios})
+        )
 
     def test_display_allowlist_and_init_reject_planted_files(self):
         (self.root / "display.json").write_text(
@@ -152,6 +174,7 @@ class ReviewFixTests(unittest.TestCase):
         self.assertTrue(run.finish())
         self.assertEqual(run.read(self.root / "export/result.json")["verdict"], "PASS")
         page = (self.root / "export/index.html").read_text()
+        self.assertFalse((self.root / "export/visual-changelog.html").exists())
         self.assertIn("no user-visible change", page)
         self.assertNotIn("Stale gallery", page)
         self.assertFalse((self.out / "annotated/unlisted.png").exists())
@@ -180,11 +203,86 @@ class ReviewFixTests(unittest.TestCase):
                 "uncovered": "Testnet connection unavailable",
             }
         ]
+        scope = json.loads(json.dumps(report["change_scope"]))
+        del scope["changes"][0]["uncovered"]
+        self.write_approved_plan(scope, NAVIGATION)
         path.write_text(json.dumps(report))
         self.assertTrue(run.finish())
         self.assertEqual(run.read(self.root / "export/result.json")["verdict"], "NOTE")
 
+    def test_finish_rejects_a_change_and_scenario_removed_after_approval(self):
+        self.evidence()
+        path = self.out / "report.json"
+        report = json.loads(path.read_text())
+        change = {
+            "id": "C1",
+            "title": "Changed screen",
+            "chunks": ["diff-0001.txt"],
+            "scenarios": ["GUI-2"],
+        }
+        self.write_approved_plan(
+            report["change_scope"] | {"changes": [change], "internal_chunks": {}},
+            NAVIGATION | {"GUI-2": {"title": "Changed screen", "images": ["changed"]}},
+        )
+        # The final report silently relabels the chunk and omits the second scenario.
+        self.assertTrue(run.finish())
+        self.assertEqual(
+            run.read(self.root / "export/result.json")["verdict"], "INCOMPLETE"
+        )
+
+    def test_approval_is_required_before_gui_actions_and_cannot_be_replaced(self):
+        self.evidence()
+        snapshot = self.root / APPROVED_PLAN
+        snapshot.rename(self.out / PLAN_DRAFT)
+        marker = self.root / "reviewed-chunks/diff-0001.txt"
+        marker.unlink()
+        (self.root / "window").write_text("1")
+        with (
+            patch.object(ui, "ROOT", self.root),
+            patch.object(ui, "OUT", self.out),
+            patch.object(ui, "run") as command,
+        ):
+            with patch.object(ui.sys, "argv", ["qa-ui", "click", "0", "0"]):
+                with self.assertRaisesRegex(ValueError, "Approve the change plan"):
+                    ui.main()
+            command.assert_not_called()
+            with patch.object(ui.sys, "argv", ["qa-ui", "approve-plan"]):
+                with self.assertRaisesRegex(ValueError, "delegated full read"):
+                    ui.main()
+                self.assertFalse(snapshot.exists())
+                marker.touch()
+                ui.main()
+                approved = snapshot.read_bytes()
+                draft = self.out / PLAN_DRAFT
+                plan = json.loads(draft.read_text())
+                plan["scenarios"]["GUI-1"]["title"] = "Replacement"
+                draft.write_text(json.dumps(plan))
+                with self.assertRaises(FileExistsError):
+                    ui.main()
+                self.assertEqual(snapshot.read_bytes(), approved)
+
+    def test_capture_does_not_replace_an_existing_state(self):
+        (self.root / "window").write_text("1")
+        (self.out / "new").mkdir()
+        (self.root / "approved-plan.json").write_text("{}")
+        path = self.out / "new/changed.png"
+        path.write_bytes(b"first state")
+
+        def scrot(*args):
+            Path(args[-1]).write_bytes(b"later state")
+
+        with (
+            patch.object(ui, "ROOT", self.root),
+            patch.object(ui, "OUT", self.out),
+            patch.object(ui, "run", side_effect=scrot),
+            patch.object(ui.sys, "argv", ["qa-ui", "capture", "changed"]),
+        ):
+            with self.assertRaises(FileExistsError):
+                ui.main()
+        self.assertEqual(path.read_bytes(), b"first state")
+
     def test_ui_gallery_rerun_drops_removed_image_defects(self):
+        (self.root / APPROVED_PLAN).write_text("{}")
         (self.root / "window").write_text("1")
         (self.out / "new").mkdir()
         spec = {

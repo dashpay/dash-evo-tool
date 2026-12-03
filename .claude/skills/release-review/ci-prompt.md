@@ -23,8 +23,29 @@ If it is not, report incomplete and stop.
    Every line of context/commits.txt (non-merge candidates) needs a meta.json coverage row. For internal-only
    changes, use images: [] and explain why no behavior changed. Save verified-changelog.md.
 2. Derive scenarios.md and story-checklist.md from the reconciled changes before
-   the GUI tour. Exercise every changed user-facing behavior in the states that
-   matter, including the changed success, error or validation paths. Prioritize
+   the GUI tour. Write change-plan.json before any GUI action other than tree.
+   Use this JSON shape:
+   {
+     "change_scope": {
+       "reviewed_chunks": ["diff-0001.txt", "pr-0001.txt"],
+       "internal_chunks": {},
+       "changes": [
+         {"id": "C1", "title": "Changed behavior",
+          "chunks": ["diff-0001.txt", "pr-0001.txt"], "scenarios": ["GUI-1"]}
+       ]
+     },
+     "scenarios": {
+       "GUI-1": {"title": "Expected behavior in the tested state", "images": ["gui-1-changed-state"]}
+     }
+   }
+   List every reconciled behavior, every scenario and every reviewed chunk.
+   Fill internal_chunks with a reason for each internal-only chunk. Pin the
+   screenshot names for each scenario's expected state. Use distinct names for
+   different states. Several checks of the same state can cite one capture.
+   Run `/usr/local/bin/qa-ui approve-plan` once before the GUI tour. If it
+   rejects the plan, fix the draft and retry. Approval freezes the inventory.
+   Exercise every changed user-facing behavior in the states that matter,
+   including the changed success, error or validation paths. Prioritize
    these scenarios ahead of general navigation. No secret-entry/export screens, sends,
    votes, registrations, shielding, DashPay profile/identity data mutations
    or final confirmations.
@@ -40,6 +61,8 @@ If it is not, report incomplete and stop.
    No other hosts, paths, arguments or network commands are allowed.
    Coordinates use the 1280×800 display. `tree` prints labels and rectangles;
    verify them against a fresh capture before clicking. Read captures with Read.
+   Capture names cannot be reused. Use new names for navigation or reproduction
+   captures and the pinned names for evidence of the planned states.
    Do not capture a populated secret field. Wait for Synced before balance shots;
    if sync remains unavailable, record NOT_REACHED and continue navigation.
 4. Reproduce blockers twice, cite screenshot/log evidence and static-diff
@@ -51,16 +74,13 @@ If it is not, report incomplete and stop.
    Include baseline/NEW SHAs, NEW-only disclaimer and coverage reasons in meta.
 6. Update report.json to the release-review CI machine contract. Complete means
    the changelog, reachable planned tour, coverage table and gallery are finished.
-   Include `change_scope.reviewed_chunks` (the index entries actually reviewed)
-   and `change_scope.changes` with one row per user-facing behavior (`id`, `title`,
-   `chunks`, `scenarios`, and an `uncovered` reason for any unexercised change).
-   For each chunk without a user-facing change, add its filename and a reason
-   to `change_scope.internal_chunks`. Account for the full input index.
-   Use actual scenario IDs, including failed and unexercised scenarios. For each
-   exercised scenario linked to a change, set `scenarios[].images` to the names
-   of its gallery captures of the changed state or behavior. Launch smoke is
-   separate evidence. If any linked scenario was NOT_REACHED, describe the gap
-   in that change's `uncovered` field. Show the mapping, source chunk references,
+   Copy the approved `change_scope` as written, adding an `uncovered` reason
+   to each change with any unexercised path. Include one result in `scenarios[]`
+   for every approved scenario ID and title. For an exercised scenario, cite
+   its pinned names in `scenarios[].images` in the same order and include the
+   captures in the gallery. If a planned state was not reached, record
+   NOT_REACHED without images and include the scenario's reason in not_reached.
+   Launch smoke is separate evidence. Show the mapping, source chunk references,
    uncovered changes and reasons for internal-only chunks in report.md.
    report.json.not_reached uses objects with id, category and reason per the
    release-review CI contract. meta.json.not_reached uses plain-text strings for

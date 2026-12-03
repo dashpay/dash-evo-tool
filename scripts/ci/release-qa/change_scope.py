@@ -4,6 +4,10 @@ import io
 import json
 import re
 
+from logic import CAPTURE_NAME
+
+PLAN_DRAFT = "change-plan.json"
+APPROVED_PLAN = "approved-plan.json"
 REVIEWER = "release-change-reviewer"
 CHUNK_SIZE = 24_000
 CHUNK_LINES = 600
@@ -86,48 +90,65 @@ def validate_chunks(chunks):
         raise ValueError("Unexpected QA input in source chunk order")
 
 
-def checked_coverage(report, chunks, captures):
-    """Return True if exercised, False for a documented gap, None if invalid."""
-    if not isinstance(chunks, list):
-        return None
-    scope = report.get("change_scope", {})
-    if not isinstance(scope, dict):
-        return None
+def label(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def valid_plan(plan, chunks):
+    if not isinstance(plan, dict) or not isinstance(chunks, list):
+        return False
+    scope = plan.get("change_scope")
+    scenarios = plan.get("scenarios")
+    if not isinstance(scope, dict) or not isinstance(scenarios, dict) or not scenarios:
+        return False
+    for scenario_id, scenario in scenarios.items():
+        if not label(scenario_id) or not isinstance(scenario, dict):
+            return False
+        images = scenario.get("images")
+        if (
+            not label(scenario.get("title"))
+            or not isinstance(images, list)
+            or not images
+            or any(
+                not isinstance(image, str)
+                or not re.fullmatch(CAPTURE_NAME, image)
+                or image == "00-smoke"
+                for image in images
+            )
+            or len(images) != len(set(images))
+        ):
+            return False
     reviewed = scope.get("reviewed_chunks")
-    coverage = scope.get("changes")
+    changes = scope.get("changes")
     internal = scope.get("internal_chunks")
     if (
         not isinstance(reviewed, list)
         or not all(isinstance(chunk, str) for chunk in reviewed)
-        or not isinstance(coverage, list)
+        or sorted(reviewed) != sorted(chunks)
+        or not isinstance(changes, list)
         or not isinstance(internal, dict)
         or any(
-            chunk not in chunks or not isinstance(reason, str) or not reason.strip()
+            chunk not in chunks or not label(reason)
             for chunk, reason in internal.items()
         )
     ):
-        return None
-    if sorted(reviewed) != sorted(chunks):
-        return None
-    scenarios = {row["id"]: row for row in report["scenarios"]}
-    if len(scenarios) != len(report["scenarios"]):
-        return None
-    full = True
+        return False
     seen = set()
     accounted = set(internal)
-    for change in coverage:
-        if not isinstance(change, dict):
-            return None
-        change_id, title = change.get("id"), change.get("title")
-        sources = change.get("chunks")
-        tests = change.get("scenarios")
-        uncovered = change.get("uncovered", "")
+    for change in changes:
+        if not isinstance(change, dict) or set(change) != {
+            "id",
+            "title",
+            "chunks",
+            "scenarios",
+        }:
+            return False
+        change_id, title = change["id"], change["title"]
+        sources, tests = change["chunks"], change["scenarios"]
         if (
-            not isinstance(change_id, str)
-            or not change_id.strip()
+            not label(change_id)
             or change_id in seen
-            or not isinstance(title, str)
-            or not title.strip()
+            or not label(title)
             or not isinstance(sources, list)
             or not sources
             or any(
@@ -138,29 +159,57 @@ def checked_coverage(report, chunks, captures):
             )
             or not isinstance(tests, list)
             or any(not isinstance(test, str) or test not in scenarios for test in tests)
-            or not isinstance(uncovered, str)
         ):
-            return None
+            return False
         seen.add(change_id)
         accounted.update(sources)
-        exercised = bool(tests)
-        for test in tests:
-            scenario = scenarios[test]
-            if scenario["status"] == "NOT_REACHED":
-                exercised = False
-                continue
-            images = scenario.get("images")
-            if (
-                not isinstance(images, list)
-                or not images
-                or any(
-                    not isinstance(image, str) or image not in captures
-                    for image in images
-                )
-            ):
+    return accounted == set(chunks)
+
+
+def checked_coverage(report, plan, chunks, captures):
+    """Return True if exercised, False for a documented gap, None if invalid."""
+    if not valid_plan(plan, chunks):
+        return None
+    scope = report.get("change_scope")
+    if not isinstance(scope, dict) or not isinstance(scope.get("changes"), list):
+        return None
+    changes = scope["changes"]
+    if any(
+        not isinstance(change, dict) or not isinstance(change.get("uncovered", ""), str)
+        for change in changes
+    ):
+        return None
+    inventory = [
+        {key: value for key, value in change.items() if key != "uncovered"}
+        for change in changes
+    ]
+    if (scope | {"changes": inventory}) != plan["change_scope"]:
+        return None
+    scenarios = {row["id"]: row for row in report["scenarios"]}
+    if (
+        len(scenarios) != len(report["scenarios"])
+        or scenarios.keys() != plan["scenarios"].keys()
+    ):
+        return None
+    for scenario_id, scenario in scenarios.items():
+        expected = plan["scenarios"][scenario_id]
+        if scenario.get("title") != expected["title"]:
+            return None
+        if scenario["status"] == "NOT_REACHED":
+            if scenario.get("images", []) != []:
                 return None
-        if uncovered.strip():
+            continue
+        if scenario.get("images") != expected["images"] or not captures.issuperset(
+            expected["images"]
+        ):
+            return None
+    full = all(row["status"] != "NOT_REACHED" for row in scenarios.values())
+    for change in changes:
+        exercised = bool(change["scenarios"]) and all(
+            scenarios[test]["status"] != "NOT_REACHED" for test in change["scenarios"]
+        )
+        if change.get("uncovered", "").strip():
             full = False
         elif not exercised:
             return None
-    return full if accounted == set(chunks) else None
+    return full

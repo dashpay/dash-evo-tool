@@ -3493,6 +3493,7 @@ mod tests {
         for (sender_in_view, sender_gone) in [(true, false), (false, false), (false, true)] {
             let feedback = Feedback {
                 ctx: app_context.egui_ctx(),
+                active_network: app_context.network,
                 contexts: &BTreeMap::new(),
                 delivery: ResultDelivery {
                     sender_in_view,
@@ -3543,6 +3544,7 @@ mod tests {
         let contexts = BTreeMap::new();
         let feedback = Feedback {
             ctx: &ctx,
+            active_network: app_context.network,
             contexts: &contexts,
             delivery: ResultDelivery {
                 sender_in_view: true,
@@ -3894,6 +3896,7 @@ mod tests {
             let contexts = BTreeMap::new();
             let feedback = Feedback {
                 ctx: ctx.egui_ctx(),
+                active_network: ctx.network,
                 contexts: &contexts,
                 delivery: ResultDelivery {
                     sender_in_view: false,

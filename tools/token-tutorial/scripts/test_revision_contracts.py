@@ -107,10 +107,11 @@ def test_private_bus_ignores_foreign_addresses(tmp_path):
     "expected",
     [
         "Do not run `import-audio` again",
-        "periodic sampling",
+        "Known limitation: sampled credential checks",
         "Rebase relative paths",
         "scene 50",
-        "does not protect every frame",
+        "Sampling cannot guarantee that a clip contains no credential views.",
+        "clip in full or frame by frame before adding it to media inputs or publishing",
     ],
 )
 def test_documented_operator_contract(expected):

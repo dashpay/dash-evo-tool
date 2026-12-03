@@ -212,16 +212,31 @@ class ReviewFixTests(unittest.TestCase):
         )
         self.assertEqual(workflow["on"]["pull_request"]["types"], ["labeled"])
         jobs = workflow["jobs"]
-        self.assertEqual(set(jobs), {"prepare_pr", "prepare", "review", "report"})
+        self.assertEqual(
+            set(jobs),
+            {
+                "resolve_builds",
+                "build_new",
+                "build_baseline",
+                "prepare_pr",
+                "prepare",
+                "prepare_source",
+                "review",
+                "report",
+            },
+        )
         self.assertIn("needs.prepare_pr.result != 'skipped'", jobs["report"]["if"])
         for name, job in jobs.items():
-            if name != "prepare":
+            if name not in {"prepare", "build_new", "build_baseline"}:
                 self.assertNotEqual(job.get("permissions", {}).get("contents"), "write")
-            for step in job["steps"]:
+            for step in job.get("steps", []):
                 self.assertNotRegex(
                     step.get("run", ""), r"gh release (edit|create|delete|upload)"
                 )
-                if "actions/checkout@" in step.get("uses", ""):
+                if (
+                    "actions/checkout@" in step.get("uses", "")
+                    and name != "resolve_builds"
+                ):
                     self.assertIn(
                         "github.event.pull_request.head.sha", step["with"]["ref"]
                     )

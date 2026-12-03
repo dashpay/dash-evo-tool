@@ -106,10 +106,8 @@ def init():
         timeout=30,
     ).strip()
     inputs = read(ROOT / "context/inputs.json")
-    if (
-        actual.split("+", 1)[0]
-        != "det-cli " + inputs["new_tag"].removeprefix("v").split("+", 1)[0]
-    ):
+    expected = inputs.get("new_version", inputs["new_tag"].removeprefix("v"))
+    if actual.split("+", 1)[0] != "det-cli " + expected.split("+", 1)[0]:
         raise ValueError("Release binary version mismatch")
 
 

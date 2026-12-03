@@ -798,9 +798,11 @@ As an everyday user, I can fund a new identity or a top-up by receiving a Dash d
 As a user, I want my wallet's identities to be found and loaded automatically once the app finishes connecting, so that I do not have to open the "Load Identity → By Wallet" screen and search manually.
 
 - After the network is ready, every unlocked wallet is searched automatically once per session.
+- A wallet import waits for its own network to finish connecting and keeps the chosen identity search depth, even if another network becomes ready first.
 - The search uses a rolling five-index lookahead, going deeper each time an identity is found, so identities at non-contiguous indices are discovered.
 - Already-loaded identities are refreshed with new keys and DPNS names.
 - Locked, password-protected wallets are skipped without prompting; they are searched after the user unlocks them.
+- While a wallet with no listed identity is locked, the Identities hub says so in a short hint and offers to unlock it; the hint disappears once no such wallet is locked.
 
 ### IDN-016: Identities and their keys preserved across an app upgrade [Implemented]
 **Persona:** Alex, Priya
@@ -861,6 +863,7 @@ As a user handing a key to an app or a helper, I want to budget the credits that
 
 - The budget covers credits charged to the identity, not the value of tokens the key can act on. The final processing fee can exceed the remaining budget.
 - The Add Key screen offers "Spending Limit" and "Expires After (days)" for authentication keys below the master level.
+- Authentication keys below MASTER can be limited to one contract or document type, together with a spending limit and expiry.
 - Spending limits and expiry are available before the network version is verified, like other features supported by the app's minimum Platform version.
 - A zero limit, zero days, or an expiry too far in the future is refused before anything is sent.
 - The Key Info screen shows the limit with how much is left of it, and the expiry date; an expired or used-up key is marked.
@@ -890,6 +893,15 @@ As a user, I want the app to sign with a key that can actually sign the action, 
 - Creating or updating a contract (including registering a token contract) accepts a key with a spending limit or future expiry on verified protocol 14. On protocol 15, or before the network version is verified, both automatic and manual selection require a key without either restriction. Open forms follow newly verified network rules; the backend confirms them again before signing and sending.
 - Signing eligibility never hides imported identities, keys, contracts, documents, token prices or configuration. Disabled voting keys remain importable for history and key management but cannot cast votes.
 - For other actions where the user picks the key, limited and expired keys stay selectable, the key list marks them, and the key chooser shows a warning explaining the limit. Keys bound to another contract or document type are not offered.
+
+### IDN-025: Check wallet identity search readiness before unlocking [Implemented]
+**Persona:** Alex, Priya
+
+As a user, I want to know whether my wallet's identities can be searched before entering its password, so that I do not unlock it only to be told to wait.
+
+- In Load Existing Identity → From my wallet, a disconnected or still-syncing network shows guidance to connect and wait before offering wallet unlock or search.
+- When the network becomes ready, the guidance disappears and the locked wallet can be unlocked without reopening the form.
+- Both the default search and the advanced specific-index search still check readiness when submitted.
 
 ## DPNS (DPN)
 
@@ -1254,8 +1266,15 @@ As a user, I want to send tokens to another identity so that someone else can ho
 
 As a developer, I want to create a new token contract with full configuration so that I can issue a custom token on Dash Platform.
 
-- Configure naming, supply, decimals, action rules, distribution, and groups.
-- Contract is registered via state transition.
+- Draft without an identity in seven sequential sections, with contextual help and the tutorial link.
+- Configure names and languages, exact token amounts and precision, all action performers and administrators, all recurring functions, absolute scheduled allocations, groups, history, search, and document types.
+- Compare all changes before applying a supply example or protocol template, cancel without changes, and undo an applied proposal, including unfinished date/time input.
+- Reject duplicate members, unreachable group power, duplicate recipient/time allocations, external document references, and duplicate JSON names without silently replacing input.
+- Prepare an immutable review bound to the current network, owner, signing key and exact contract ID, then acknowledge the irreversible choices separately before paying.
+- Inspect, copy or save the complete reviewed contract; show the protocol registration charge separately from additional processing and storage charges.
+- Sign the reviewed payload unchanged. A changed creation sequence or expired allocation returns to review before any broadcast.
+- Retain a public recovery record before sending. An unconfirmed or conflicting result blocks another paid attempt across navigation and restart; Check status only reads the network. A proven unsent request can be prepared and explicitly confirmed again.
+- Show final token and contract IDs from the accepted contract. A local cache or receipt-save failure does not turn confirmed creation into a failed payment.
 
 ### TOK-006: Mint tokens [Implemented]
 **Persona:** Jordan
@@ -1373,7 +1392,7 @@ As a user, I want to stop tracking a token balance for one of my identities so t
 As a token creator, I want every identity to be able to claim a fixed amount of my token exactly once, so that I can run a fair airdrop without a list of recipients.
 
 - The token creator offers a once-per-identity distribution with the amount each identity can claim.
-- The fee estimate includes the network's extra fee for this distribution.
+- The prepared registration charge includes the network's extra fee for this distribution.
 - The Claim screen and My Tokens show the distribution.
 - After a successful claim, the Claim screen notes that the identity may have already claimed and when; the note never blocks claiming and can be dismissed.
 - A second claim refused by the network is explained.
@@ -1383,7 +1402,7 @@ As a token creator, I want every identity to be able to claim a fixed amount of 
 
 As a token creator, I want to create a token that holders cannot send to other identities, so that it can work as a membership badge or a non-transferable credit.
 
-- The token creator offers "Holders can send this token to other identities" in the Advanced section of Advanced Options, on by default.
+- Supply & permissions offers "Allow ordinary transfers between holders", on by default.
 - The confirmation always states that holders cannot send the token when transfers are turned off.
 - For a token that cannot be transferred, My Tokens disables Send and says why; a balance still being checked is never called zero.
 - A transfer refused by the network is explained.
@@ -1471,6 +1490,18 @@ As a developer, I want to set a price on a document and allow others to purchase
 
 - Set price on a document.
 - Another identity can purchase at the set price.
+
+---
+
+### DOC-010: Agree to a contract's fee for a document action [Implemented]
+**Persona:** Alex, Priya
+
+As a user acting on a document whose contract charges a fee, I want to see that fee and agree to it before anything is sent, so that I am never charged more than I accepted.
+
+- The estimated-fee panel shows the contract fee next to the network fee, split between the contract owner and its moderators. The owner portion is waived when the selected payer owns the contract; the agreement still carries the full declaration. Sponsorship makes the final charge conditional on the actual payer.
+- Sending asks for confirmation naming the fee and, for a fee that follows network fees, the most that can be charged ("up to N DASH") and the tolerated increase.
+- If network fees rise past that tolerance, the network refuses the action. Before another confirmation, the app requires a successful proved fee read. An unchanged multiplier is reported as unchanged; a failed read remains retryable without resubmitting the action.
+- A local agreement mismatch is refused before signing. A network mismatch is reported after submission: the contract fee is not collected, but rejection processed in a block can still incur gas. The user is asked to verify the selected contract and fee; a mismatch does not prove that the immutable fee declaration changed.
 
 ---
 
@@ -1857,11 +1888,13 @@ As a user with more than one wallet, I want every wallet picker to show each wal
 As a user whose app fails to start, I want a window that explains what happened so that I can fix it myself or ask for help with the right information.
 
 - When startup fails after the app window can open, the app shows a window instead of closing silently; the app itself does not open behind it.
-- An unexpected internal error while the app is being set up shows the same window with the general message.
+- An unexpected internal error while the app is being set up shows the same window with the general message. This includes building and first refreshing the opening screens after saved data is ready; the incomplete app is discarded and its background work is shut down within a time limit. If the shutdown takes longer, the window opens anyway and some background work may still be running.
 - When the app window itself cannot be opened, a system dialog says so with advice that fits the cause (updating the graphics drivers, or reconnecting to the desktop), names the log file when there is one, and links the issue page with a warning that it is public.
 - The window says in plain language what happened and what to try. A known cause (for example, a data folder other accounts can change) gets its own message; any other cause gets a general one.
 - It suggests reporting the problem on the project's issue page if the user cannot solve it, shows that address so it can be copied, and can open it in the browser.
 - It shows the technical details, selectable and with a Copy details button, and where the log file is.
+- It can ask an AI assistant for help: Ask AI previews a prepared question about the problem, and Copy question copies the same question for any assistant. The question includes the message and technical details with the home folder, user name and anything that looks like a key removed (also recovery phrases and keys written as hex or byte lists; base64 detection requires at least 44 characters with both uppercase and lowercase letters), and is sent only when the user chooses to. Send reveals an inline privacy warning; Confirm opens the assistant, while Cancel returns to the prompt without sending. The question tells the assistant never to ask for the recovery phrase, keys or passwords and never to suggest deleting the app data folder.
+- Copy details copies the technical details with the home folder shown as `~`. Standalone user and home-folder names are removed only when at least three bytes long; shorter names are kept.
 - Quit closes the app.
 
 ## Identities Hub (IDH)

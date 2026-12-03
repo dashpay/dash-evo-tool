@@ -39,35 +39,27 @@ on:
         required: false
         type: string
         default: ""
+      qa_ref:
+        type: string
+        default: ""
+      qa_artifact:
+        type: string
+        default: ""
 
-permissions:
-  id-token: write
-  attestations: write
-  contents: write
+
+permissions: {}
 
 jobs:
   build-and-release:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     name: Build and Release Dash Evo Tool
     strategy:
-      matrix:
-        include:
-          - name: "linux-x86_64"
-            runs-on: "ubuntu-22.04"
-            target: "x86_64-unknown-linux-gnu"
-            platform: "linux-x86_64"
-          - name: "linux-arm64"
-            runs-on: "ubuntu-22.04-arm"
-            target: "aarch64-unknown-linux-gnu"
-            platform: "linux-arm64"
-          - name: "Windows"
-            # Bundled SQLite 3.54+ needs Windows Vista APIs (GetTickCount64);
-            # ubuntu-22.04's MinGW defaults to an older _WIN32_WINNT, while
-            # 26.04's targets Windows 10. Linux legs stay on 22.04 for glibc.
-            runs-on: "ubuntu-26.04"
-            target: "x86_64-pc-windows-gnu"
-            platform: "windows"
-            ext: ".exe"
-
+      matrix: ${{ fromJSON(inputs.qa_ref != '' && '{"include":[{"name":"linux-x86_64","runs-on":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","platform":"linux-x86_64"}]}' || '{"include":[{"name":"linux-x86_64","runs-on":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","platform":"linux-x86_64"},{"name":"linux-arm64","runs-on":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu","platform":"linux-arm64"},{"name":"Windows","runs-on":"ubuntu-26.04","target":"x86_64-pc-windows-gnu","platform":"windows","ext":".exe"}]}') }}
+      # Windows uses 26.04 for the SQLite MinGW API requirements.
+      # Original release matrix is retained when qa_ref is empty.
     runs-on: ${{ matrix.runs-on }}
 
     steps:
@@ -76,7 +68,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_INPUT: ${{ inputs.tag }}
-          DEFAULT_REF: ${{ github.ref }}
+          DEFAULT_REF: ${{ inputs.qa_ref || github.ref }}
         run: |
           set -euo pipefail
           tag="$TAG_INPUT"
@@ -106,8 +98,10 @@ jobs:
           # workflow_dispatch with no tag) correctly falls back to
           # github.ref via the resolve step above.
           ref: ${{ steps.resolve_ref.outputs.ref }}
+          persist-credentials: false
 
       - name: Apply version override
+        if: inputs.version_override != ''
         uses: ./.github/actions/apply-version-override
         with:
           version: ${{ inputs.version_override }}
@@ -214,18 +208,51 @@ jobs:
           zip -r dash-evo-tool-${{ matrix.platform }}.zip dash-evo-tool/
 
       - name: Attest
+        if: inputs.qa_ref == ''
         uses: actions/attest-build-provenance@v1
         with:
           subject-path: "dash-evo-tool-${{ matrix.platform }}.zip"
 
+      # Standard provenance identifies the triggering SHA, not qa_ref's checkout.
+      - name: Bind QA archive to checkout
+        if: inputs.qa_ref != ''
+        env:
+          QA_REF: ${{ inputs.qa_ref }}
+        run: |
+          python3 - <<'PYTHON'
+          import hashlib, json, os, pathlib, subprocess
+          sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          if sha != os.environ['QA_REF']:
+              raise ValueError('QA checkout does not match the requested commit')
+          binary = pathlib.Path('dash-evo-tool-linux-x86_64.zip')
+          pathlib.Path('qa-source.json').write_text(json.dumps({
+              'source_sha': sha,
+              'sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
+              'run_id': os.environ['GITHUB_RUN_ID'],
+          }))
+          PYTHON
+
+      - name: Attest QA source manifest
+        if: inputs.qa_ref != ''
+        uses: actions/attest-build-provenance@v1
+        with:
+          subject-path: qa-source.json
+
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dash-evo-tool-${{ matrix.platform }}.zip
-          path: dash-evo-tool-${{ matrix.platform }}.zip
+          name: ${{ inputs.qa_artifact || format('dash-evo-tool-{0}.zip', matrix.platform) }}
+          path: |
+            dash-evo-tool-${{ matrix.platform }}.zip
+            ${{ inputs.qa_ref != '' && 'qa-source.json' || '' }}
           retention-days: 14
 
   build-macos-arm64:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    if: inputs.qa_ref == ''
     name: Build macOS ARM64 (Signed & Notarized)
     runs-on: macos-latest
     steps:
@@ -266,6 +293,7 @@ jobs:
           ref: ${{ steps.resolve_ref.outputs.ref }}
 
       - name: Apply version override
+        if: inputs.version_override != ''
         uses: ./.github/actions/apply-version-override
         with:
           version: ${{ inputs.version_override }}
@@ -580,6 +608,11 @@ jobs:
           retention-days: 14
 
   build-macos-x86:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    if: inputs.qa_ref == ''
     name: Build macOS x86_64 (Signed & Notarized)
     runs-on: macos-latest
     steps:
@@ -620,6 +653,7 @@ jobs:
           ref: ${{ steps.resolve_ref.outputs.ref }}
 
       - name: Apply version override
+        if: inputs.version_override != ''
         uses: ./.github/actions/apply-version-override
         with:
           version: ${{ inputs.version_override }}
@@ -925,6 +959,9 @@ jobs:
           retention-days: 14
 
   release:
+    permissions:
+      contents: write
+    if: inputs.qa_ref == ''
     name: Create GitHub Release
     needs: [build-and-release, build-macos-arm64, build-macos-x86]
     runs-on: ubuntu-latest

@@ -347,7 +347,7 @@ mod tests {
             &backend.inner.token_balances.write_during_baseline_read,
         ) = Some((identity_id, token_id, 20));
         backend
-            .sync_token_balances_now(vec![(identity_id, vec![token_id])])
+            .sync_token_balances_now(vec![(identity_id, vec![token_id])], None)
             .await
             .expect("refresh");
         let refreshed = backend.token_balances().get(&identity_id, &token_id);
@@ -394,7 +394,7 @@ mod tests {
         backend.unwatch_identity_token(identity_id, token_id).await;
         assert_eq!(backend.token_balances().get(&identity_id, &token_id), None);
         backend
-            .sync_token_balances_now(vec![(identity_id, vec![token_id])])
+            .sync_token_balances_now(vec![(identity_id, vec![token_id])], None)
             .await
             .expect("refresh");
         let refreshed = backend.token_balances().get(&identity_id, &token_id);
@@ -430,7 +430,7 @@ mod tests {
 
         backend.apply_known_token_balance(identity_id, token_id, 20);
         let outcome = backend
-            .sync_token_balances_now(vec![(identity_id, vec![token_id])])
+            .sync_token_balances_now(vec![(identity_id, vec![token_id])], None)
             .await;
         let refreshed = backend.token_balances().get(&identity_id, &token_id);
         backend.shutdown().await;

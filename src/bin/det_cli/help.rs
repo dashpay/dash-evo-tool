@@ -158,12 +158,8 @@ pub(super) fn in_process_tool_exists(mcp_name: &str) -> bool {
     dash_evo_tool::mcp::server::DashMcpService::tool_router().has_route(mcp_name)
 }
 
-/// Whether the tool `mcp_name` declares the parameter `param`.
-///
-/// In-process the compiled tool router is the server, so it answers for
-/// certain: a tool it does not list takes nothing. Over HTTP only the
-/// version-matched cache can answer, and `None` when it cannot: the caller
-/// must not guess.
+/// Look up a parameter in the in-process router or the local help cache.
+/// The cache is shared across HTTP endpoints, so its entries are hints.
 pub(super) fn tool_takes_param(mcp_name: &str, param: &str, in_process: bool) -> Option<bool> {
     if in_process {
         let router = dash_evo_tool::mcp::server::DashMcpService::tool_router();
@@ -178,11 +174,16 @@ pub(super) fn tool_takes_param(mcp_name: &str, param: &str, in_process: bool) ->
     Some(declares(tool, param))
 }
 
-fn declares(tool: &Tool, param: &str) -> bool {
-    tool.input_schema
+pub(super) fn declares(tool: &Tool, param: &str) -> bool {
+    let Some(schema) = tool
+        .input_schema
         .get("properties")
-        .and_then(|props| props.as_object())
-        .is_some_and(|props| props.contains_key(param))
+        .and_then(|props| props.get(param))
+    else {
+        return false;
+    };
+    // JSON schemas are objects or booleans. A false schema forbids every value.
+    param != super::password::PASSWORD_PARAM || schema.is_object() || schema.as_bool() == Some(true)
 }
 
 /// Print help output with integrated tool list.

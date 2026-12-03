@@ -3,6 +3,35 @@ use rmcp::ServiceExt;
 
 use super::McpClient;
 
+/// Open at most one client for discovery and the subsequent call. Help and
+/// local argument errors never need a connection.
+pub(super) struct Endpoint<'a> {
+    pub(super) http_addr: Option<&'a str>,
+    bearer: Option<&'a str>,
+    client: tokio::sync::OnceCell<McpClient>,
+}
+
+impl<'a> Endpoint<'a> {
+    pub(super) fn new(http_addr: Option<&'a str>, bearer: Option<&'a str>) -> Self {
+        Self {
+            http_addr,
+            bearer,
+            client: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    pub(super) async fn client(&self) -> Result<&McpClient, Box<dyn std::error::Error>> {
+        self.client
+            .get_or_try_init(|| async {
+                match self.http_addr {
+                    Some(addr) => connect_http(addr, self.bearer).await,
+                    None => connect_in_process().await,
+                }
+            })
+            .await
+    }
+}
+
 /// Format an rmcp ServiceError into a user-friendly string.
 /// Extracts the message from McpError; passes other variants through as-is.
 pub(super) fn format_service_error(e: rmcp::service::ServiceError) -> String {
@@ -57,7 +86,7 @@ pub(super) fn run_stdio_server() -> ! {
     std::process::exit(exit_code);
 }
 
-pub(super) async fn connect_in_process() -> Result<McpClient, Box<dyn std::error::Error>> {
+async fn connect_in_process() -> Result<McpClient, Box<dyn std::error::Error>> {
     use dash_evo_tool::mcp::server::DashMcpService;
 
     // Create two duplex byte channels, cross-connected:
@@ -81,7 +110,7 @@ pub(super) async fn connect_in_process() -> Result<McpClient, Box<dyn std::error
     Ok(client)
 }
 
-pub(super) async fn connect_http(
+async fn connect_http(
     addr: &str,
     bearer: Option<&str>,
 ) -> Result<McpClient, Box<dyn std::error::Error>> {

@@ -184,24 +184,22 @@ enum SecretParam {
     Keys,
 }
 
-/// Resolves a tool call's name and arguments before any connection is made —
-/// including reading every secret a `--...-stdin` or `--...-file` flag names —
-/// so bad input or an unsafe secret file fails without booting the app.
-///
-/// `http_addr` is the server address in HTTP mode and `None` in-process; a
-/// secret is only sent over HTTP to a destination that keeps it private.
+/// Validate the arguments and resolve secret sources. An HTTP call carrying
+/// a password needs the active server's tool schema before any secret is read.
 ///
 /// Flag and destination checks run before reading secrets. Files are read
 /// before standard input, so these checks and file errors leave the pipe unread.
 ///
 /// Returns `None` when the invocation only asked for the tool's help, which is
 /// printed here.
-fn prepare_tool_call(
+async fn prepare_tool_call(
     args: &[String],
-    http_addr: Option<&str>,
+    endpoint: &connect::Endpoint<'_>,
     stdin: &mut dyn secret_source::SecretStdin,
 ) -> Result<Option<CallToolRequestParams>, String> {
     use password::describe;
+
+    let http_addr = endpoint.http_addr;
 
     let tool_name = args.first().ok_or("tool name required".to_string())?;
     let mcp_name = tool_name.replace('-', "_");
@@ -255,8 +253,7 @@ fn prepare_tool_call(
             private_key::ensure_safe_destination(addr).map_err(|e| describe(&e))?;
         }
     }
-    // Over HTTP an uncached tool is let through: the server is the authority
-    // on its parameters.
+    // Mnemonic and key flags use the help cache over HTTP.
     let takes = |param: &str| help::tool_takes_param(&mcp_name, param, http_addr.is_none());
     if mnemonic_source.is_some() {
         mnemonic::check_request(tool_name, &arguments, takes(mnemonic::MNEMONIC_PARAM))
@@ -285,14 +282,26 @@ fn prepare_tool_call(
         return Err(describe(&error));
     }
     if password_source.is_some() {
-        if takes(password::PASSWORD_PARAM) == Some(false) {
+        let takes_password = if let Some(addr) = http_addr {
+            password::ensure_safe_destination(addr).map_err(|e| describe(&e))?;
+            let client = endpoint.client().await.map_err(|e| e.to_string())?;
+            let tools = client
+                .peer()
+                .list_all_tools()
+                .await
+                .map_err(connect::format_service_error)?;
+            tools
+                .iter()
+                .find(|tool| tool.name == mcp_name)
+                .is_some_and(|tool| help::declares(tool, password::PASSWORD_PARAM))
+        } else {
+            takes(password::PASSWORD_PARAM) == Some(true)
+        };
+        if !takes_password {
             let error = password::PasswordArgError::ToolTakesNoPassword {
                 tool: tool_name.clone(),
             };
             return Err(describe(&error));
-        }
-        if let Some(addr) = http_addr {
-            password::ensure_safe_destination(addr).map_err(|e| describe(&e))?;
         }
     }
 
@@ -362,14 +371,11 @@ async fn run(cli: Cli) -> Result<(), String> {
     let use_stdio = standalone || bearer.is_none();
     let http_addr = (!use_stdio).then(|| resolve_addr(addr));
 
+    let endpoint = connect::Endpoint::new(http_addr.as_deref(), bearer);
     let action = match command.unwrap_or(Commands::Tools) {
         Commands::Tools => Action::ListTools,
         Commands::Tool(args) => {
-            match prepare_tool_call(
-                &args,
-                http_addr.as_deref(),
-                &mut secret_source::ProcessStdin,
-            )? {
+            match prepare_tool_call(&args, &endpoint, &mut secret_source::ProcessStdin).await? {
                 Some(request) => Action::CallTool(Box::new(request)),
                 None => return Ok(()),
             }
@@ -379,14 +385,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         Commands::Headless => unreachable!(),
     };
 
-    let client: McpClient = match http_addr.as_deref() {
-        None => connect::connect_in_process()
-            .await
-            .map_err(|e| e.to_string())?,
-        Some(addr) => connect::connect_http(addr, bearer)
-            .await
-            .map_err(|e| e.to_string())?,
-    };
+    let client = endpoint.client().await.map_err(|e| e.to_string())?;
 
     match action {
         Action::ListTools => {
@@ -395,7 +394,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .list_all_tools()
                 .await
                 .map_err(connect::format_service_error)?;
-            cache::save_cache(&client, &tools);
+            cache::save_cache(client, &tools);
             help::print_help(Some(&tools));
         }
         Action::CallTool(request) => {
@@ -439,6 +438,18 @@ mod tests {
 
     fn args_of(list: &[&str]) -> Vec<String> {
         list.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    fn prepare_tool_call(
+        args: &[String],
+        http_addr: Option<&str>,
+        stdin: &mut dyn SecretStdin,
+    ) -> Result<Option<CallToolRequestParams>, String> {
+        futures::executor::block_on(super::prepare_tool_call(
+            args,
+            &connect::Endpoint::new(http_addr, None),
+            stdin,
+        ))
     }
 
     fn call(

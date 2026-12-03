@@ -85,7 +85,8 @@ Scenario statuses: `PASS`, `NOTE`, `FAIL`, `NOT_REACHED`. Every NOT_REACHED scen
 links by `id` to exactly one `not_reached` object with nonempty `id`, `reason` and
 one of these categories (also used for gaps outside the scenario list). The
 downgrade column applies to gaps outside the approved plan. Within the approved
-plan, every `NOT_REACHED` scenario prevents `PASS`.
+plan, every `NOT_REACHED` scenario prevents `PASS`. A gap may use a scenario ID
+only when that scenario is marked `NOT_REACHED`.
 
 | Category | Declared scope / reason | Downgrade |
 |---|---|---|

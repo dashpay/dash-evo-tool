@@ -234,6 +234,27 @@ class ReviewFixTests(unittest.TestCase):
                     run.read(self.root / "export/result.json")["verdict"], "INCOMPLETE"
                 )
 
+    def test_finish_rejects_a_gap_for_a_passing_scenario(self):
+        self.evidence()
+        path = self.out / "report.json"
+        report = json.loads(path.read_text())
+        gap = {
+            "id": "GUI-1",
+            "category": "ci_fixed_viewport",
+            "reason": "The scenario requires a different window size.",
+        }
+        report["not_reached"] = [gap]
+        path.write_text(json.dumps(report))
+        self.assertTrue(run.finish())
+        self.assertEqual(
+            run.read(self.root / "export/result.json")["verdict"], "INCOMPLETE"
+        )
+
+        gap["id"] = "SEPARATE-LIMIT"
+        path.write_text(json.dumps(report))
+        self.assertTrue(run.finish())
+        self.assertEqual(run.read(self.root / "export/result.json")["verdict"], "PASS")
+
     def test_approval_is_required_before_gui_actions_and_cannot_be_replaced(self):
         self.evidence()
         snapshot = self.root / APPROVED_PLAN

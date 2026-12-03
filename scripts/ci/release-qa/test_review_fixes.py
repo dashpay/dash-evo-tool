@@ -225,10 +225,14 @@ class ReviewFixTests(unittest.TestCase):
             NAVIGATION | {"GUI-2": {"title": "Changed screen", "images": ["changed"]}},
         )
         # The final report silently relabels the chunk and omits the second scenario.
-        self.assertTrue(run.finish())
-        self.assertEqual(
-            run.read(self.root / "export/result.json")["verdict"], "INCOMPLETE"
-        )
+        for claimed in ("PASS", "FAIL"):
+            with self.subTest(claimed=claimed):
+                report["summary"] = {"complete": True, "verdict": claimed}
+                path.write_text(json.dumps(report))
+                self.assertTrue(run.finish())
+                self.assertEqual(
+                    run.read(self.root / "export/result.json")["verdict"], "INCOMPLETE"
+                )
 
     def test_approval_is_required_before_gui_actions_and_cannot_be_replaced(self):
         self.evidence()

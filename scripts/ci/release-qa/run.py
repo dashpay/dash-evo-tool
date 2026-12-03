@@ -573,7 +573,7 @@ def _finish():
     wallet = read(ROOT / "wallet.json", {})
     if not isinstance(wallet, dict):
         wallet = {}
-    if value in ("PASS", "NOTE"):
+    if state.get("smoke") is True and value in ("PASS", "NOTE", "FAIL"):
         chunks = read(ROOT / "context/chunks/index.json")
         scope = None
         if rendered and evidence_complete():
@@ -589,10 +589,11 @@ def _finish():
             or observed != sorted(chunks)
         ):
             value = "INCOMPLETE"
-        elif wallet.get("refund") not in ("sent", "not_needed", "skipped_no_address"):
-            value = "INCOMPLETE"
-        elif not scope or wallet.get("funding") not in ("sent", "replay"):
-            value = "NOTE"
+        elif value != "FAIL":
+            if wallet.get("refund") not in ("sent", "not_needed", "skipped_no_address"):
+                value = "INCOMPLETE"
+            elif not scope or wallet.get("funding") not in ("sent", "replay"):
+                value = "NOTE"
     if wallet.get("warning"):
         from wallet import REFUND_WARNING
 

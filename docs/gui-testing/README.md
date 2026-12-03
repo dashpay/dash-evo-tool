@@ -206,11 +206,12 @@ uploads replace the previous artifact for this run. A weekly rerun still obeys i
 use a new forced manual dispatch when rebuilding an existing draft. Standalone reruns never publish; a maintainer can
 publish the retained draft after inspecting the new report.
 
-Download `release-qa-report` for `report.json`, Markdown, verified
-changelog, scenarios/checklist, spotlight gallery, embedded visual changelog,
-screenshots and GUI logs. `result.json` is the controller's effective verdict;
-`report.json.summary` also records it. The controller validates report fields, gallery images and coverage of every
-supplied non-merge commit. The report job also requires a successful finish step
+Download and extract `release-qa-report` for `report.json`, Markdown, the verified
+changelog, the approved scenario plan, checklists, screenshots and GUI logs.
+Open `index.html` in the extracted directory to view the spotlight gallery.
+`result.json` is the controller's effective verdict, also recorded in
+`report.json.summary`. The controller validates the planned scenario results,
+gallery images and coverage of every supplied non-merge commit. The report job also requires a successful finish step
 and a complete export manifest whose file hashes match the downloaded artifacts.
 Credential-like text (BIP39, extended private keys, Dash/Bitcoin mainnet/testnet
 WIFs and Anthropic tokens) suppresses export; screenshots are checked by the agent.

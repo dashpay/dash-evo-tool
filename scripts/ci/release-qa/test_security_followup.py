@@ -25,9 +25,11 @@ def workflow():
     )
 
 
-def evaluate(expression, **overrides):
+def evaluate(expression, *, cancelled=False, **overrides):
     values = {
         "github.event_name": "pull_request",
+        "github.repository": "owner/repo",
+        "github.workflow_ref": "owner/repo/.github/workflows/release-qa.yml@refs/heads/topic",
         "github.ref": "refs/pull/1/merge",
         "github.event.action": "labeled",
         "github.event.label.name": "release-qa",
@@ -37,9 +39,15 @@ def evaluate(expression, **overrides):
         "github.event.sender.login": "lklimek",
         "github.event.sender.type": "User",
         "github.run_id": 123,
+        "github.sha": "a" * 40,
+        "needs.resolve_builds.outputs.baseline_sha": "",
         "vars.RELEASE_QA_LABEL_ACTORS": "",
         "inputs.tag": "v1.0.0-weekly.test",
     } | overrides
+    expression = expression.replace(
+        "needs.*.result",
+        repr([value for key, value in values.items() if key.endswith(".result")]),
+    )
     expression = expression.removeprefix("${{").removesuffix("}}").strip()
     expression = re.sub(
         r"\b(?:github|vars|inputs|needs)\.[\w.]+",
@@ -51,15 +59,18 @@ def evaluate(expression, **overrides):
         expression.replace("&&", " and ").replace("||", " or "),
         {"__builtins__": {}},
         {
-            "contains": lambda text, part: part.lower() in text.lower(),
+            "contains": lambda text, part: (
+                part.lower() in (text.lower() if isinstance(text, str) else text)
+            ),
             "format": lambda template, *args: template.format(*args),
+            "startsWith": lambda text, prefix: text.lower().startswith(prefix.lower()),
             "always": lambda: True,
-            "cancelled": lambda: False,
+            "cancelled": lambda: cancelled,
         },
     )
 
 
-def reachable(**event):
+def reachable(*, failed_job=None, **event):
     results = {}
     reached = []
     for name, job in workflow()["jobs"].items():
@@ -72,15 +83,66 @@ def reachable(**event):
             if condition
             else all(results[f"needs.{dep}.result"] == "success" for dep in needs)
         )
-        results[f"needs.{name}.result"] = "success" if active else "skipped"
+        result = "skipped"
         if active:
             reached.append(name)
+            result = "failure" if name == failed_job else "success"
+        results[f"needs.{name}.result"] = result
     return reached
+
+
+class DispatchReportTests(unittest.TestCase):
+    def test_tagged_qa_routes_direct_dispatch_and_weekly_call(self):
+        guard = workflow()["jobs"]["resolve_builds"]["steps"][0]["if"]
+        prepared = ["prepare", "review", "report"]
+        dispatch = "workflow_dispatch"
+        for caller, event, branch, expected in (
+            ("release-qa", dispatch, "v1.0-dev", ["resolve_builds", *prepared]),
+            ("release-qa", dispatch, "feature", ["resolve_builds", "report"]),
+            ("weekly-build", dispatch, "v1.0-dev", prepared),
+            ("weekly-build", dispatch, "feature", []),
+            ("weekly-build", "schedule", "v1.0-dev", prepared),
+        ):
+            with self.subTest(caller=caller, event=event, branch=branch):
+                ref = f"refs/heads/{branch}"
+                context = {
+                    "github.event_name": event,
+                    "github.ref": ref,
+                    "github.workflow_ref": f"owner/repo/.github/workflows/{caller}.yml@{ref}",
+                    "inputs.tag": "v1.0.0-weekly.test",
+                }
+                failed_job = "resolve_builds" if evaluate(guard, **context) else None
+                self.assertEqual(reachable(failed_job=failed_job, **context), expected)
+
+    def test_report_after_early_dispatch_failure(self):
+        report = workflow()["jobs"]["report"]
+        for job in ("resolve_builds", "build_new", "build_baseline"):
+            for result, cancelled, expected in (
+                ("failure", False, True),
+                ("cancelled", False, True),
+                ("failure", True, False),
+                ("cancelled", True, False),
+            ):
+                with self.subTest(job=job, result=result, cancelled=cancelled):
+                    outcomes = {"resolve_builds": "success", job: result}
+                    needs = {
+                        f"needs.{dep}.result": outcomes.get(dep, "skipped")
+                        for dep in report["needs"]
+                    }
+                    self.assertEqual(
+                        evaluate(
+                            report["if"],
+                            cancelled=cancelled,
+                            **{"github.event_name": "workflow_dispatch"},
+                            **needs,
+                        ),
+                        expected,
+                    )
 
 
 class LabelAuthorizationTests(unittest.TestCase):
     def test_label_actor_allowlist_and_exact_membership(self):
-        condition = next(iter(workflow()["jobs"].values()))["if"]
+        condition = workflow()["jobs"]["prepare_pr"]["if"]
         for actors, sender, allowed in (
             ("", "lklimek", True),
             ("", "someone", False),
@@ -117,24 +179,11 @@ class LabelAuthorizationTests(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertEqual(reachable(**change), [])
 
-    def test_label_path_is_read_only_and_trusted_prepare_stays_exclusive(self):
+    def test_label_path_is_read_only(self):
         jobs = workflow()["jobs"]
         self.assertEqual(reachable(), ["prepare_pr", "review", "report"])
         for name in reachable():
             self.assertNotIn("write", jobs[name].get("permissions", {}).values())
-        for event in ("workflow_dispatch", "workflow_call", "schedule"):
-            self.assertEqual(
-                reachable(
-                    **{"github.event_name": event, "github.ref": "refs/heads/v1.0-dev"}
-                ),
-                ["prepare", "review", "report"],
-            )
-            self.assertEqual(
-                reachable(
-                    **{"github.event_name": event, "github.ref": "refs/heads/feature"}
-                ),
-                [],
-            )
 
     def test_non_qa_labels_have_unique_concurrency_groups(self):
         group = workflow()["concurrency"]["group"]

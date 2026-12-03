@@ -112,28 +112,12 @@ pub(super) fn take_mnemonic_source(
     })
 }
 
-/// Checks a `--mnemonic-stdin` / `--mnemonic-file` call before the phrase is
-/// read, so a mistyped command never consumes it.
-///
-/// `takes_mnemonic` is whether the tool declares the parameter, `None` when
-/// unknown over HTTP: the server is then the authority.
-///
-/// # Errors
-///
-/// [`MnemonicArgError`] when the phrase is also inline or the tool takes no
-/// phrase.
-pub(super) fn check_request(
-    tool: &str,
+/// A mnemonic source flag and an inline phrase cannot be used together.
+pub(super) fn reject_inline_and_flag(
     arguments: &Map<String, Value>,
-    takes_mnemonic: Option<bool>,
 ) -> Result<(), MnemonicArgError> {
     if arguments.contains_key(MNEMONIC_PARAM) {
         return Err(MnemonicArgError::InlineAndFlag);
-    }
-    if takes_mnemonic == Some(false) {
-        return Err(MnemonicArgError::ToolTakesNoMnemonic {
-            tool: tool.to_owned(),
-        });
     }
     Ok(())
 }
@@ -287,19 +271,11 @@ mod tests {
     }
 
     #[test]
-    fn a_phrase_request_is_checked_before_the_phrase_is_read() {
-        let tool = "core-wallet-import";
-        assert!(check_request(tool, &inline(false), Some(true)).is_ok());
-        assert!(check_request(tool, &inline(false), None).is_ok());
-
-        let error = check_request(tool, &inline(true), Some(true)).expect_err("inline and a flag");
+    fn a_phrase_source_flag_conflicts_with_an_inline_phrase() {
+        assert!(reject_inline_and_flag(&inline(false)).is_ok());
+        let error = reject_inline_and_flag(&inline(true)).expect_err("inline and a flag");
         assert!(matches!(error, MnemonicArgError::InlineAndFlag));
         assert_no_phrase(&error);
-
-        assert!(matches!(
-            check_request("core-wallets-list", &inline(false), Some(false)),
-            Err(MnemonicArgError::ToolTakesNoMnemonic { tool }) if tool == "core-wallets-list"
-        ));
     }
 
     #[test]

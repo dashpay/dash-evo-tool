@@ -194,7 +194,7 @@ enum SecretParam {
 /// printed here.
 async fn prepare_tool_call(
     args: &[String],
-    endpoint: &connect::Endpoint<'_>,
+    endpoint: &mut connect::Endpoint<'_>,
     stdin: &mut dyn secret_source::SecretStdin,
 ) -> Result<Option<CallToolRequestParams>, String> {
     use password::describe;
@@ -252,14 +252,38 @@ async fn prepare_tool_call(
         if reads_keys {
             private_key::ensure_safe_destination(addr).map_err(|e| describe(&e))?;
         }
+        if password_source.is_some() {
+            password::ensure_safe_destination(addr).map_err(|e| describe(&e))?;
+        }
     }
-    // Mnemonic and key flags use the help cache over HTTP.
-    let takes = |param: &str| help::tool_takes_param(&mcp_name, param, http_addr.is_none());
     if mnemonic_source.is_some() {
-        mnemonic::check_request(tool_name, &arguments, takes(mnemonic::MNEMONIC_PARAM))
-            .map_err(|e| describe(&e))?;
+        mnemonic::reject_inline_and_flag(&arguments).map_err(|e| describe(&e))?;
     } else if let Some(warning) = mnemonic::inline_mnemonic_warning(&arguments) {
         eprintln!("{warning}");
+    }
+
+    let password_tool = if password_source.is_some() {
+        let tool = endpoint
+            .password_tool(&mcp_name)
+            .await?
+            .ok_or_else(|| help::unknown_tool_message(tool_name))?;
+        if !help::declares(&tool, password::PASSWORD_PARAM) {
+            return Err(describe(&password::PasswordArgError::ToolTakesNoPassword {
+                tool: tool_name.clone(),
+            }));
+        }
+        Some(tool)
+    } else {
+        None
+    };
+    let takes = |param: &str| match &password_tool {
+        Some(tool) => Some(help::declares(tool, param)),
+        None => help::tool_takes_param(&mcp_name, param, http_addr.is_none()),
+    };
+    if mnemonic_source.is_some() && takes(mnemonic::MNEMONIC_PARAM) == Some(false) {
+        return Err(describe(&mnemonic::MnemonicArgError::ToolTakesNoMnemonic {
+            tool: tool_name.clone(),
+        }));
     }
     for (role, _) in &key_sources {
         if takes(role.param()) == Some(false) {
@@ -281,30 +305,6 @@ async fn prepare_tool_call(
         };
         return Err(describe(&error));
     }
-    if password_source.is_some() {
-        let takes_password = if let Some(addr) = http_addr {
-            password::ensure_safe_destination(addr).map_err(|e| describe(&e))?;
-            let client = endpoint.client().await.map_err(|e| e.to_string())?;
-            let tools = client
-                .peer()
-                .list_all_tools()
-                .await
-                .map_err(connect::format_service_error)?;
-            tools
-                .iter()
-                .find(|tool| tool.name == mcp_name)
-                .is_some_and(|tool| help::declares(tool, password::PASSWORD_PARAM))
-        } else {
-            takes(password::PASSWORD_PARAM) == Some(true)
-        };
-        if !takes_password {
-            let error = password::PasswordArgError::ToolTakesNoPassword {
-                tool: tool_name.clone(),
-            };
-            return Err(describe(&error));
-        }
-    }
-
     // Every secret is held in zeroizing memory until all are read, so a
     // failed read leaves no plain copy behind.
     let mut requested: Vec<(SecretParam, &secret_source::SecretSource)> = Vec::new();
@@ -371,11 +371,11 @@ async fn run(cli: Cli) -> Result<(), String> {
     let use_stdio = standalone || bearer.is_none();
     let http_addr = (!use_stdio).then(|| resolve_addr(addr));
 
-    let endpoint = connect::Endpoint::new(http_addr.as_deref(), bearer);
+    let mut endpoint = connect::Endpoint::new(http_addr.as_deref(), bearer);
     let action = match command.unwrap_or(Commands::Tools) {
         Commands::Tools => Action::ListTools,
         Commands::Tool(args) => {
-            match prepare_tool_call(&args, &endpoint, &mut secret_source::ProcessStdin).await? {
+            match prepare_tool_call(&args, &mut endpoint, &mut secret_source::ProcessStdin).await? {
                 Some(request) => Action::CallTool(Box::new(request)),
                 None => return Ok(()),
             }
@@ -385,7 +385,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         Commands::Headless => unreachable!(),
     };
 
-    let client = endpoint.client().await.map_err(|e| e.to_string())?;
+    let client = endpoint.into_client().await.map_err(|e| e.to_string())?;
 
     match action {
         Action::ListTools => {
@@ -394,7 +394,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .list_all_tools()
                 .await
                 .map_err(connect::format_service_error)?;
-            cache::save_cache(client, &tools);
+            cache::save_cache(&client, &tools);
             help::print_help(Some(&tools));
         }
         Action::CallTool(request) => {
@@ -447,7 +447,7 @@ mod tests {
     ) -> Result<Option<CallToolRequestParams>, String> {
         futures::executor::block_on(super::prepare_tool_call(
             args,
-            &connect::Endpoint::new(http_addr, None),
+            &mut connect::Endpoint::new(http_addr, None),
             stdin,
         ))
     }

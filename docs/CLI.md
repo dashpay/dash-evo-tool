@@ -120,8 +120,10 @@ pass show dash/det-wallets | det-cli app-storage-update --password-stdin
   is refused before the password is read, `0.0.0.0` included. Use
   `--addr http://127.0.0.1:<port>/mcp` instead.
 - Before reading any secret for a command with a password flag, the CLI checks
-  that the active server lists a password parameter for that command. In HTTP
-  mode this requires a live connection, even when command help is cached.
+  that the active server lists each secret parameter supplied with a stdin or
+  file flag. In HTTP mode this requires a live connection, even when command
+  help is cached.
+  If that session expires, run the command again to verify the new session.
 - Once the update has finished, other commands need no password.
 
 ## Importing a wallet without showing its recovery phrase

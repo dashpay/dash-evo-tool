@@ -166,24 +166,24 @@ pub(super) fn tool_takes_param(mcp_name: &str, param: &str, in_process: bool) ->
         return Some(
             router
                 .get(mcp_name)
-                .is_some_and(|tool| declares(tool, param)),
+                .is_some_and(|tool| property(tool, param).is_some()),
         );
     }
     let cache = load_cache().filter(|c| c.version == PKG_VERSION)?;
     let tool = cache.tools.iter().find(|t| *t.name == *mcp_name)?;
-    Some(declares(tool, param))
+    Some(property(tool, param).is_some())
+}
+
+fn property<'a>(tool: &'a Tool, param: &str) -> Option<&'a serde_json::Value> {
+    tool.input_schema.get("properties")?.get(param)
 }
 
 pub(super) fn declares(tool: &Tool, param: &str) -> bool {
-    let Some(schema) = tool
-        .input_schema
-        .get("properties")
-        .and_then(|props| props.get(param))
-    else {
-        return false;
-    };
     // JSON schemas are objects or booleans. A false schema forbids every value.
-    param != super::password::PASSWORD_PARAM || schema.is_object() || schema.as_bool() == Some(true)
+    matches!(
+        property(tool, param),
+        Some(serde_json::Value::Object(_) | serde_json::Value::Bool(true))
+    )
 }
 
 /// Print help output with integrated tool list.

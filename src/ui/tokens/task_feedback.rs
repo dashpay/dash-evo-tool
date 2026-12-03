@@ -107,6 +107,7 @@ mod refresh_tests {
         let ctx = egui::Context::default();
         let feedback = Feedback {
             ctx: &ctx,
+            active_network: dash_sdk::dpp::dashcore::Network::Testnet,
             contexts: &Default::default(),
             delivery: ResultDelivery {
                 sender_in_view: true,

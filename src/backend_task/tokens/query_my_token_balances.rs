@@ -708,7 +708,7 @@ mod tests {
         let sdk = f.ctx.sdk();
 
         assert!(matches!(
-            f.ctx.query_my_token_balances(&sdk, f.sender.clone()).await,
+            f.ctx.query_my_token_balances(f.sender.clone()).await,
             Err(TaskError::MasternodeListSyncPending)
         ));
         assert!(matches!(
@@ -742,7 +742,7 @@ mod tests {
         backend.mark_started_for_test();
         f.ctx.connection_status().set_masternodes_ready(true);
         assert!(refused(
-            f.ctx.query_my_token_balances(&sdk, f.sender.clone()).await
+            f.ctx.query_my_token_balances(f.sender.clone()).await
         ));
         assert!(refused(
             f.ctx
@@ -752,13 +752,13 @@ mod tests {
 
         backend.mark_masternodes_ready_for_test();
         assert!(matches!(
-            f.ctx.query_my_token_balances(&sdk, f.sender.clone()).await,
+            f.ctx.query_my_token_balances(f.sender.clone()).await,
             Err(TaskError::NoIdentitiesFound)
         ));
 
         backend.stop_in_place().await;
         assert!(matches!(
-            f.ctx.query_my_token_balances(&sdk, f.sender.clone()).await,
+            f.ctx.query_my_token_balances(f.sender.clone()).await,
             Err(TaskError::TokenBalanceRefreshDisconnected)
         ));
     }
@@ -768,18 +768,15 @@ mod tests {
     #[tokio::test]
     async fn a_refused_read_names_why_when_waiting_would_not_help() {
         let f = fixture().await;
-        let sdk = f.ctx.sdk();
         assert!(matches!(
-            f.ctx.query_my_token_balances(&sdk, f.sender.clone()).await,
+            f.ctx.query_my_token_balances(f.sender.clone()).await,
             Err(TaskError::TokenBalanceRefreshDisconnected)
         ));
 
         let dir = tempfile::tempdir().expect("tempdir");
         let unwired = crate::context::test_support::test_app_context(dir.path());
         assert!(matches!(
-            unwired
-                .query_my_token_balances(&unwired.sdk(), f.sender.clone())
-                .await,
+            unwired.query_my_token_balances(f.sender.clone()).await,
             Err(TaskError::WalletBackendNotYetWired)
         ));
     }

@@ -266,6 +266,7 @@ async fn run_token_balance_sync_if_idle<
     mut is_syncing: IsSyncing,
     mut baseline: Baseline,
     mut sync_now: SyncNow,
+    mut accept_pass: impl FnMut(&R, bool) -> bool,
     admission: &TokenSyncAdmission,
     wait_limit: std::time::Duration,
 ) -> Result<(T, R), TokenBalanceSyncError>
@@ -305,9 +306,13 @@ where
         if stopped() {
             return Err(TokenBalanceSyncError::SyncStopped);
         }
-        if !is_syncing() {
+        if accept_pass(&summary, is_syncing()) {
             return Ok((read, summary));
         }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(TokenBalanceSyncError::UpstreamPassStillRunning);
+        }
+        tokio::time::sleep(UPSTREAM_PASS_POLL).await;
     }
 }
 
@@ -2675,12 +2680,6 @@ impl WalletBackend {
             .store(true, Ordering::SeqCst);
     }
 
-    /// Report this backend's masternode list as synced, as its event bridge does.
-    #[cfg(test)]
-    pub(crate) fn mark_masternodes_ready_for_test(&self) {
-        self.inner.coordinator_gate.on_masternodes_ready();
-    }
-
     /// Hold starts and stops pending, so tests can join multiple callers to
     /// one flight or pin a stop on its way.
     #[cfg(any(test, feature = "testing"))]
@@ -3776,6 +3775,14 @@ impl WalletBackend {
                     || identity_sync.is_syncing(),
                     || TokenBalanceStore::read_upstream(identity_sync),
                     || identity_sync.sync_now(),
+                    |summary, upstream_busy| {
+                        if wait_until.is_some() {
+                            // The creator needs a pass that sees its newly cached token.
+                            summary.pass_ran()
+                        } else {
+                            !upstream_busy
+                        }
+                    },
                     &self.inner.token_sync_admission,
                     wait_limit,
                 )
@@ -5186,11 +5193,32 @@ mod tests {
             || busy.borrow_mut().next().unwrap_or(false),
             || async {},
             || async { sync_calls.set(sync_calls.get() + 1) },
+            |_, upstream_busy| !upstream_busy,
             &TokenSyncAdmission::default(),
             UPSTREAM_PASS_WAIT_LIMIT,
         )
         .await;
         assert_eq!(outcome, Ok(((), ())));
+        assert_eq!(sync_calls.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn creator_refresh_retries_a_skipped_pass_even_when_upstream_looks_idle() {
+        let sync_calls = std::cell::Cell::new(0);
+        let outcome = run_token_balance_sync_if_idle(
+            || false,
+            || std::future::ready(sync_calls.get()),
+            || {
+                let calls = sync_calls.get() + 1;
+                sync_calls.set(calls);
+                std::future::ready(calls == 2)
+            },
+            |pass_ran, _| *pass_ran,
+            &TokenSyncAdmission::default(),
+            UPSTREAM_PASS_WAIT_LIMIT,
+        )
+        .await;
+        assert_eq!(outcome, Ok((1, true)));
         assert_eq!(sync_calls.get(), 2);
     }
 
@@ -5207,6 +5235,7 @@ mod tests {
                 admission.reopen();
                 std::future::ready(())
             },
+            |_, upstream_busy| !upstream_busy,
             &admission,
             UPSTREAM_PASS_WAIT_LIMIT,
         )
@@ -5224,6 +5253,7 @@ mod tests {
             || false,
             || async {},
             || async { sync_called.set(true) },
+            |_, upstream_busy| !upstream_busy,
             &admission,
             UPSTREAM_PASS_WAIT_LIMIT,
         )
@@ -5249,6 +5279,7 @@ mod tests {
             },
             || async {},
             || async { pass_ran.set(true) },
+            |_, upstream_busy| !upstream_busy,
             &admission,
             UPSTREAM_PASS_WAIT_LIMIT,
         );
@@ -5272,6 +5303,7 @@ mod tests {
                 std::future::ready(())
             },
             || async { sync_called.set(true) },
+            |_, upstream_busy| !upstream_busy,
             &admission,
             UPSTREAM_PASS_WAIT_LIMIT,
         )
@@ -5289,6 +5321,7 @@ mod tests {
             || true,
             || async {},
             || async {},
+            |_, upstream_busy| !upstream_busy,
             &admission,
             std::time::Duration::from_millis(300),
         );
@@ -5336,7 +5369,7 @@ mod tests {
         backend.inner.token_sync_admission.close();
         backend.inner.token_sync_admission.defer_reopen();
         backend.mark_started_for_test();
-        backend.mark_masternodes_ready_for_test();
+        backend.mark_quorum_keys_ready_for_test();
         let admitted = backend.admit_token_balance_read();
         backend.shutdown().await;
         assert_eq!(admitted, Ok(()));

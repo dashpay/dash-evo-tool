@@ -341,7 +341,7 @@ mod tests {
             .await
             .expect("wallet backend");
         let backend = ctx.wallet_backend().expect("wired wallet backend");
-        backend.mark_masternodes_ready_for_test();
+        backend.mark_quorum_keys_ready_for_test();
 
         *crate::wallet_backend::poison::MutexRecover::lock_recover(
             &backend.inner.token_balances.write_during_baseline_read,
@@ -388,7 +388,7 @@ mod tests {
             .await
             .expect("wallet backend");
         let backend = ctx.wallet_backend().expect("wired wallet backend");
-        backend.mark_masternodes_ready_for_test();
+        backend.mark_quorum_keys_ready_for_test();
 
         backend.apply_known_token_balance(identity_id, token_id, 0);
         backend.unwatch_identity_token(identity_id, token_id).await;
@@ -426,7 +426,7 @@ mod tests {
             .await
             .expect("wallet backend");
         let backend = ctx.wallet_backend().expect("wired wallet backend");
-        backend.mark_masternodes_ready_for_test();
+        backend.mark_quorum_keys_ready_for_test();
 
         backend.apply_known_token_balance(identity_id, token_id, 20);
         let outcome = backend

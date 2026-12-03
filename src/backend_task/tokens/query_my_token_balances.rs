@@ -475,7 +475,7 @@ mod tests {
         for shutdown in [false, true] {
             let f = fixture().await;
             let backend = f.ctx.wallet_backend().unwrap();
-            backend.mark_masternodes_ready_for_test();
+            backend.mark_quorum_keys_ready_for_test();
             if shutdown {
                 backend.shutdown().await;
             } else {
@@ -520,7 +520,7 @@ mod tests {
         let store = counted_identity(&f, identity);
         register_token(&f.ctx, old, "Alpha");
         let backend = f.ctx.wallet_backend().unwrap();
-        backend.mark_masternodes_ready_for_test();
+        backend.mark_quorum_keys_ready_for_test();
         let held_response = sdk.mock();
         let running = backend.clone();
         let first = tokio::spawn(async move {
@@ -573,7 +573,7 @@ mod tests {
         f.ctx
             .wallet_backend()
             .unwrap()
-            .mark_masternodes_ready_for_test();
+            .mark_quorum_keys_ready_for_test();
         let guard = f.ctx.begin_token_balance_refresh().await.unwrap();
         let before = store.read_count();
         f.ctx.spawn_token_creation_balance_refresh(f.sender.clone());
@@ -595,7 +595,7 @@ mod tests {
         f.ctx
             .wallet_backend()
             .unwrap()
-            .mark_masternodes_ready_for_test();
+            .mark_quorum_keys_ready_for_test();
         let _guard = f.ctx.begin_token_balance_refresh().await.unwrap();
         let before = store.read_count();
         f.ctx.spawn_token_creation_balance_refresh(f.sender.clone());
@@ -750,7 +750,7 @@ mod tests {
                 .await
         ));
 
-        backend.mark_masternodes_ready_for_test();
+        backend.mark_quorum_keys_ready_for_test();
         assert!(matches!(
             f.ctx.query_my_token_balances(f.sender.clone()).await,
             Err(TaskError::NoIdentitiesFound)
@@ -803,7 +803,7 @@ mod tests {
             .expect("wallet backend");
         let backend = ctx.wallet_backend().expect("wired wallet backend");
         backend.mark_started_for_test();
-        backend.mark_masternodes_ready_for_test();
+        backend.mark_quorum_keys_ready_for_test();
         let token = ident(2);
         register_token(&ctx, token, "Coffee");
 

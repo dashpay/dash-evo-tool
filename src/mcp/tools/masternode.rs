@@ -41,6 +41,7 @@ pub struct MasternodeIdentityLoad;
 /// zeroize-on-drop from the moment they are deserialized — no intermediate
 /// plain-`String` window exists before or during the SPV wait.
 #[derive(Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct MasternodeIdentityLoadParams {
     /// ProTxHash of the masternode/evonode (its identity ID). Accepts hex (the
     /// canonical encoding) or Base58.
@@ -261,6 +262,7 @@ impl AsyncTool<DashMcpService> for MasternodeIdentityLoad {
 pub struct MasternodeCreditsWithdraw;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct MasternodeCreditsWithdrawParams {
     /// Base58 identity ID of the loaded masternode/evonode identity.
     pub identity_id: String,

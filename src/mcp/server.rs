@@ -333,7 +333,17 @@ impl ServerHandler for DashMcpService {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let tcc = ToolCallContext::new(self, request, context);
-        self.tool_router.call(tcc).await
+        // Typed AsyncTool handlers return domain failures as ErrorData. rmcp returns
+        // argument decoding failures as error results whose text can include the input.
+        match self.tool_router.call(tcc).await? {
+            CallToolResponse::Complete(result) if result.is_error == Some(true) => {
+                Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "Invalid tool arguments. Check the field names and types with tool_describe.",
+                )])
+                .into())
+            }
+            response => Ok(response),
+        }
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {

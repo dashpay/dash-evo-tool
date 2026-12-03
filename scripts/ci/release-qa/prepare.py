@@ -193,7 +193,9 @@ def main():
     (context / "inputs.json").write_text(
         json.dumps(
             {
-                "new_tag": "" if new_ref else new,
+                # Tag-only controllers use this field for the det-cli version check.
+                "new_tag": new_version if new_ref else new,
+                "new_ref": os.environ["GITHUB_REF"] if new_ref else "",
                 "new_version": new_version,
                 "new_sha": new_sha,
                 "baseline": baseline,

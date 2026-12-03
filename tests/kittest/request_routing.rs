@@ -1513,16 +1513,118 @@ fn add_existing(
 /// Open the Load Identity form and start its wallet search, recorded as the
 /// form's dispatch. Returns the dispatch.
 fn searching_form(harness: &mut App) -> BackendTaskContext {
+    let (wallet, _) = open_wallet_search(harness);
+    start_identity_search(
+        harness,
+        dash_evo_tool::backend_task::identity::IdentityTask::SearchIdentitiesUpToIndex(wallet, 5),
+    )
+}
+
+fn open_wallet_search(
+    harness: &mut App,
+) -> (dash_evo_tool::model::wallet::WalletArcRef, WalletSeedHash) {
     let app_context = harness.state().current_app_context().clone();
+    let hash = insert_wallet(&app_context, dash_evo_tool::test_support::keys::seed());
+    let wallet = app_context.wallet_context().hd_wallet(&hash).unwrap();
     harness
         .state_mut()
         .screen_stack
         .push(ScreenType::AddExistingIdentity.create_screen(&app_context));
-    add_existing(harness).begin_wallet_search_for_test();
-    let request = BackendTaskContext::for_dispatch_for_test(&BackendTask::None);
+    (wallet.into(), hash)
+}
+
+fn start_identity_search(
+    harness: &mut App,
+    task: dash_evo_tool::backend_task::identity::IdentityTask,
+) -> BackendTaskContext {
+    let request = add_existing(harness).begin_search_for_test(task);
     harness.state_mut().test_record_visible_dispatch(&request);
     harness.run_steps(3);
     request
+}
+
+#[test]
+fn superseded_wallet_search_cannot_replace_the_new_search_on_the_same_wallet() {
+    use dash_evo_tool::backend_task::identity::IdentityTask;
+    in_app(|| {
+        let mut harness = mount_app(RootScreenType::RootScreenIdentityHub);
+        let network = harness.state().current_app_context().network();
+        let (wallet, hash) = open_wallet_search(&mut harness);
+        let index = start_identity_search(
+            &mut harness,
+            IdentityTask::SearchIdentityFromWallet(wallet.clone(), 4),
+        );
+        let found = start_identity_search(
+            &mut harness,
+            IdentityTask::SearchIdentitiesUpToIndex(wallet.clone(), 3),
+        );
+        let scan = start_identity_search(
+            &mut harness,
+            IdentityTask::SearchIdentitiesUpToIndex(wallet.clone(), 5),
+        );
+        let current = start_identity_search(
+            &mut harness,
+            IdentityTask::SearchIdentityFromWallet(wallet, 9),
+        );
+        let current_progress = add_existing(&mut harness)
+            .search_banner_text_for_test()
+            .unwrap();
+        let index_error = TaskError::WalletIdentityNotFound {
+            identity_index: 4,
+            auth_key_count: 5,
+        };
+        let old_index_message = index_error.to_string();
+        for stale in [
+            search_progress(&scan, network, 3),
+            TaskResult::Error {
+                context: scan,
+                error: TaskError::NoWalletIdentitiesFound {
+                    wallet_seed_hash: hash,
+                    max_index: 5,
+                },
+            },
+            TaskResult::Error {
+                context: index,
+                error: index_error,
+            },
+            search_found(found),
+        ] {
+            deliver(&mut harness, stale);
+            assert!(
+                add_existing(&mut harness).is_searching_for_test(),
+                "a superseded result ended the current search"
+            );
+            assert_eq!(
+                add_existing(&mut harness)
+                    .search_banner_text_for_test()
+                    .as_deref(),
+                Some(current_progress.as_str()),
+                "the current search must keep its own progress"
+            );
+        }
+        assert!(
+            harness
+                .query_by_label_contains(&old_index_message)
+                .is_none()
+        );
+        let error = TaskError::WalletIdentityNotFound {
+            identity_index: 9,
+            auth_key_count: 5,
+        };
+        let message = error.to_string();
+        deliver(
+            &mut harness,
+            TaskResult::Error {
+                context: current,
+                error,
+            },
+        );
+        assert!(!add_existing(&mut harness).is_searching_for_test());
+        assert!(
+            harness.query_by_label_contains(&message).is_some(),
+            "the active search failure is actionable"
+        );
+    });
 }
 
 /// A progress report the search `request` sends from `network` at `step`.

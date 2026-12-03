@@ -21,7 +21,7 @@ impl TokensScreen {
             match self.app_context.token_registration_record() {
                 Ok(record) => {
                     self.creator_workspace.recovery = record.filter(|record| {
-                        record.status != RegistrationStatus::NotSubmitted
+                        !record.status.can_retry()
                             && (record.blocks_registration()
                                 || Some(record.attempt_id)
                                     != self.creator_workspace.dismissed_receipt)
@@ -46,6 +46,12 @@ impl TokensScreen {
                 ui.heading(match record.status {
                     RegistrationStatus::Confirmed => "Token created",
                     RegistrationStatus::Conflict => "Creation conflict",
+                    RegistrationStatus::ReportedExistingContract => "Contract already exists",
+                    RegistrationStatus::ReportedRejection
+                    | RegistrationStatus::ReportedContractIssue(_)
+                    | RegistrationStatus::ReportedMissingGroupMember(_) => {
+                        "Network reported a rejection"
+                    }
                     _ => "Creation not yet confirmed",
                 });
                 ui.label(format!("Network: {}", record.network));
@@ -102,7 +108,16 @@ impl TokensScreen {
                         };
                     }
                 } else {
-                    ui.label(if record.status==RegistrationStatus::Conflict {"A contract with this ID contains different settings. This app will not treat it as your reviewed token or make another paid attempt."}else{"The result may still arrive. Check status without paying again. Closing this screen or restarting the app preserves this record and the block on another creation."});
+                    if record.status == RegistrationStatus::Conflict {
+                        ui.label("A contract with this ID contains different settings. This app will not treat it as your reviewed token or make another paid attempt.");
+                    } else {
+                        ui.label(
+                            record
+                                .status
+                                .pending_message(record.network, record.contract_id),
+                        );
+                        ui.label("Closing this screen or restarting the app preserves this record and the block on another creation.");
+                    }
                 }
                 if ui
                     .add_enabled(
@@ -254,7 +269,8 @@ impl TokensScreen {
                     owner: owner.identity.id(),
                     signing_key: Box::new(key.clone()),
                 };
-                self.creator_workspace.pending_draft = Some(self.creator_workspace.draft.clone());
+                self.creator_workspace.pending_draft =
+                    Some((owner.identity.id(), self.creator_workspace.draft.clone()));
                 action = self.begin_workspace_task(task);
             }
         });
@@ -337,6 +353,8 @@ impl TokensScreen {
                     )
                     .clicked()
                 {
+                    self.creator_workspace.pending_draft =
+                        Some((prepared.contract.owner_id(), draft));
                     action = self.begin_workspace_task(TokenTask::SubmitTokenCreation {
                         prepared: Box::new(prepared),
                     });
@@ -367,13 +385,14 @@ impl TokensScreen {
         }
         match result {
             BackendTaskSuccessResult::TokenCreationPrepared(prepared) => {
-                let snapshot = self.creator_workspace.pending_draft.take();
-                if snapshot.as_ref() == Some(&self.creator_workspace.draft) {
-                    self.creator_workspace.reviewed_draft = snapshot;
+                if let Some((owner, draft)) = self.creator_workspace.pending_draft.take()
+                    && self.is_current_creator_draft(owner, &draft)
+                {
+                    self.creator_workspace.reviewed_draft = Some(draft);
                     self.creator_workspace.prepared = Some(*prepared.clone());
                 } else {
                     self.creator_workspace.prepared = None;
-                    self.creator_workspace.notice=Some("The draft changed during preparation. Prepare it again to review the current settings.".into());
+                    self.creator_workspace.notice = Some("The draft or its owner changed during preparation. Check the settings again.".into());
                 }
                 self.creator_workspace.acknowledged = false;
             }
@@ -610,7 +629,13 @@ mod tests {
         let mut screen =
             TokensScreen::new(&context, super::super::super::TokensSubscreen::TokenCreator);
         screen.creator_workspace.draft = TokenDraft::example(false);
-        screen.creator_workspace.pending_draft = Some(screen.creator_workspace.draft.clone());
+        let owner = prepared(&context).contract.owner_id();
+        screen.selected_identity = Some(crate::context::test_support::bare_user_identity(
+            owner,
+            context.network,
+        ));
+        screen.creator_workspace.pending_draft =
+            Some((owner, screen.creator_workspace.draft.clone()));
         let request = BackendTaskContext::for_dispatch_on(&BackendTask::None, context.network);
         screen.creator_workspace.pending = Some(request.clone());
         screen.creator_workspace.draft.names[0].singular = "Edited while waiting".into();
@@ -625,6 +650,316 @@ mod tests {
         );
         assert!(screen.creator_workspace.pending.is_none());
     }
+    #[test]
+    fn creator_feedback_corrected_draft_and_confirmed_receipt_retire_stale_banners() {
+        use crate::ui::components::message_banner::global_banner_texts;
+        use crate::ui::task_feedback::{self, Feedback, ResultDelivery};
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let (screen, record) = confirmed_but_unsaved(&context);
+        let ctx = context.egui_ctx();
+        let feedback = Feedback {
+            ctx,
+            active_network: context.network,
+            contexts: &Default::default(),
+            delivery: ResultDelivery {
+                sender_in_view: true,
+                sender_gone: false,
+            },
+        };
+        let request = BackendTaskContext::for_dispatch_on(&BackendTask::None, context.network);
+        MessageBanner::set_global(ctx, "Independent notice", MessageType::Warning);
+        let invalid = TaskError::InvalidTokenDraft {
+            source: Box::new(crate::model::token_creator::DraftError::new(
+                Section::Supply,
+                "Supply",
+                crate::model::token_creator::DraftIssue::Supply,
+            )),
+        };
+        for error in [
+            invalid,
+            TaskError::TokenCreatorUnconfirmed {
+                network: record.network,
+                contract_id: record.contract_id,
+                source: Box::new(dash_sdk::Error::Generic("response lost".into())),
+            },
+        ] {
+            if !task_feedback::on_error(&feedback, &request, &error) {
+                MessageBanner::set_global_with_error(ctx, &error);
+            }
+        }
+        let outcome = screen.creator_workspace.outcome.unwrap();
+        task_feedback::on_success(
+            &feedback,
+            &request,
+            &BackendTaskSuccessResult::TokenCreationOutcome(Box::new(outcome)),
+        );
+        let texts = global_banner_texts(ctx);
+        assert!(texts.iter().any(|text| text == "Independent notice"));
+        assert!(texts.iter().any(|text| text.contains("token was created")));
+        assert_eq!(texts.len(), 2, "{texts:?}");
+    }
+
+    #[test]
+    fn creator_review_feedback_final_receipt_retires_rejections_and_conflicts() {
+        use crate::ui::components::message_banner::global_banner_texts;
+        use crate::ui::task_feedback::{self, Feedback, ResultDelivery};
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let (screen, record) = confirmed_but_unsaved(&context);
+        let feedback = Feedback {
+            ctx: context.egui_ctx(),
+            active_network: context.network,
+            contexts: &Default::default(),
+            delivery: ResultDelivery {
+                sender_in_view: false,
+                sender_gone: true,
+            },
+        };
+        let request = BackendTaskContext::for_dispatch_on(&BackendTask::None, context.network);
+        let rejection = TaskError::RegistrationGroupMemberNotFound {
+            member_id: record.owner,
+            source: Box::new(dash_sdk::Error::Generic("test refusal".into())),
+        };
+        for error in [
+            TaskError::TokenCreatorRejected {
+                network: record.network,
+                contract_id: record.contract_id,
+                owner: record.owner,
+                source: std::sync::Arc::new(rejection),
+            },
+            TaskError::TokenCreatorConflict {
+                network: record.network,
+                contract_id: record.contract_id,
+            },
+        ] {
+            if !task_feedback::on_error(&feedback, &request, &error) {
+                MessageBanner::set_global_with_error(feedback.ctx, &error);
+            }
+        }
+        let outcome = screen.creator_workspace.outcome.unwrap();
+        task_feedback::on_success(
+            &feedback,
+            &request,
+            &BackendTaskSuccessResult::TokenCreationOutcome(Box::new(outcome)),
+        );
+        let texts = global_banner_texts(feedback.ctx);
+        assert!(
+            texts.iter().all(|text| text.contains("token was created")),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn creator_review_feedback_hidden_draft_remains_actionable_until_its_issuer_prepares_again() {
+        use crate::ui::components::message_banner::global_banner_texts;
+        use crate::ui::task_feedback::{self, Feedback, ResultDelivery};
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::context::test_support::test_app_context(dir.path());
+        let prepared = prepared(&app);
+        let owner = prepared.contract.owner_id();
+        let other = dash_sdk::platform::Identifier::from([9; 32]);
+        let error = TaskError::InvalidTokenDraft {
+            source: Box::new(crate::model::token_creator::DraftError::new(
+                Section::Supply,
+                "Supply",
+                crate::model::token_creator::DraftIssue::Supply,
+            )),
+        };
+        let feedback = Feedback {
+            ctx: app.egui_ctx(),
+            active_network: app.network,
+            contexts: &Default::default(),
+            delivery: ResultDelivery {
+                sender_in_view: false,
+                sender_gone: true,
+            },
+        };
+        for issuer in [owner, other] {
+            let task = BackendTask::TokenTask(Box::new(TokenTask::PrepareTokenCreation {
+                draft: Box::new(TokenDraft::example(false)),
+                owner: issuer,
+                signing_key: Box::new(prepared.key.clone()),
+            }));
+            let request = BackendTaskContext::for_dispatch_on(&task, app.network);
+            if !task_feedback::on_error(&feedback, &request, &error) {
+                MessageBanner::set_global_with_error(feedback.ctx, &error);
+            }
+        }
+        let texts = global_banner_texts(feedback.ctx);
+        assert!(texts.iter().any(|text| text.contains(&format!("{owner}"))));
+        task_feedback::on_success(
+            &feedback,
+            &BackendTaskContext::Other,
+            &BackendTaskSuccessResult::TokenCreationPrepared(Box::new(prepared)),
+        );
+        let texts = global_banner_texts(feedback.ctx);
+        assert_eq!(texts.len(), 1);
+        assert!(texts[0].contains(&format!("{other}")));
+    }
+
+    #[test]
+    fn registration_feedback_owner_change_corrects_duplicate_schedule_without_editing_draft() {
+        use crate::model::token_creator::{
+            DraftIssue, Recipient, ScheduleDraft, amount::TokenAmountInput,
+        };
+        use crate::ui::ScreenLike;
+        use egui_kittest::kittest::Queryable;
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let mut screen = authorized_review(&context);
+        let issuer = screen.selected_identity.clone().unwrap();
+        let owner = issuer.identity.id();
+        screen.identities.insert(owner, issuer);
+        let new_owner = dash_sdk::platform::Identifier::from([94; 32]);
+        let draft = &mut screen.creator_workspace.draft;
+        *draft = TokenDraft::example(false);
+        draft.scheduled_enabled = true;
+        for (i, recipient) in [
+            Recipient::Owner,
+            Recipient::Identity(owner.to_string(Encoding::Base58)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            draft.scheduled.push(ScheduleDraft {
+                id: i as u64,
+                timestamp: Some(4_000_000_000_000),
+                recipient,
+                amount: TokenAmountInput::tokens("1"),
+            });
+        }
+        draft.reconcile_policy();
+        let checked = draft.clone();
+        let source = checked
+            .parse(owner, context.network, context.platform_version(), 0)
+            .unwrap_err();
+        assert!(matches!(source.issue, DraftIssue::DuplicateSchedule));
+        checked
+            .parse(new_owner, context.network, context.platform_version(), 0)
+            .unwrap();
+        let message = format!("{}: {source}", source.field);
+        let (mut harness, _) = render_review(screen);
+        harness.get_by_label("Check settings").click();
+        harness.run_steps(2);
+        let request = harness.state().creator_workspace.pending.clone().unwrap();
+        harness.state_mut().display_backend_task_error(
+            &request,
+            &TaskError::InvalidTokenDraft {
+                source: Box::new(source),
+            },
+        );
+        let mut harness = crate::test_support::harness_builder_with_app_fonts()
+            .with_size(egui::vec2(1250.0, 1700.0))
+            .build_ui_state(
+                |ui, screen: &mut TokensScreen| {
+                    screen.render_token_workspace(&ui.ctx().clone(), ui);
+                },
+                harness.into_state(),
+            );
+        harness.run();
+        harness.get_by_label(&message);
+        harness.state_mut().selected_identity = Some(
+            crate::context::test_support::bare_user_identity(new_owner, context.network),
+        );
+        harness.run_steps(2);
+        assert_eq!(harness.state().creator_workspace.draft, checked);
+        assert!(harness.query_by_label(&message).is_none());
+    }
+
+    #[test]
+    fn creator_review_feedback_submit_validation_tracks_the_submitted_draft() {
+        use crate::model::token_creator::{
+            Recipient, ScheduleDraft,
+            amount::TokenAmountInput,
+            contract::{canonical_contract, validate_submission_time},
+        };
+        use crate::ui::ScreenLike;
+        use egui_kittest::kittest::Queryable;
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let mut screen = authorized_review(&context);
+        let mut prepared = screen.creator_workspace.prepared.take().unwrap();
+        let owner = prepared.contract.owner_id();
+        let issuer = screen.selected_identity.clone().unwrap();
+        screen.identities.insert(owner, issuer);
+        let draft = &mut screen.creator_workspace.draft;
+        *draft = TokenDraft::example(false);
+        draft.scheduled_enabled = true;
+        draft.scheduled.push(ScheduleDraft {
+            id: 1,
+            timestamp: Some(1000),
+            recipient: Recipient::Owner,
+            amount: TokenAmountInput::tokens("1"),
+        });
+        draft.reconcile_policy();
+        let version = context.platform_version();
+        prepared.contract = canonical_contract(
+            owner,
+            3,
+            draft.parse(owner, context.network, version, 0).unwrap(),
+            version,
+        )
+        .unwrap();
+        prepared.protocol_version = version.protocol_version;
+        screen.creator_workspace.recovery_loaded = true;
+        let (mut harness, actions) = render_review(screen);
+        harness.get_by_label("Check settings").click();
+        harness.run_steps(2);
+        let request = harness.state().creator_workspace.pending.clone().unwrap();
+        harness.state_mut().display_backend_task_result(
+            &request,
+            BackendTaskSuccessResult::TokenCreationPrepared(Box::new(prepared)),
+        );
+        harness.run_steps(2);
+        harness
+            .get_by_label(
+                "I reviewed the amounts, recipients, permissions and irreversible settings.",
+            )
+            .click();
+        harness.run_steps(2);
+        assert!(harness.state().creator_workspace.acknowledged);
+        harness.get_by_label("Create token and pay fees").click();
+        harness.run_steps(2);
+        let actions = actions.borrow();
+        let Some(AppAction::BackendTaskWithContext {
+            task: BackendTask::TokenTask(task),
+            context: submitted,
+        }) = actions.last()
+        else {
+            panic!("expected a submission")
+        };
+        let TokenTask::SubmitTokenCreation { prepared } = task.as_ref() else {
+            panic!("expected immutable submission")
+        };
+        let source = validate_submission_time(&prepared.contract, 1000).unwrap_err();
+        let message = format!("{}: {source}", source.field);
+        harness.state_mut().display_backend_task_error(
+            submitted,
+            &TaskError::InvalidTokenDraft {
+                source: Box::new(source),
+            },
+        );
+        let mut harness = crate::test_support::harness_builder_with_app_fonts()
+            .with_size(egui::vec2(1250.0, 1700.0))
+            .build_ui_state(
+                |ui, screen: &mut TokensScreen| {
+                    screen.render_token_workspace(&ui.ctx().clone(), ui);
+                },
+                harness.into_state(),
+            );
+        harness.run();
+        harness.get_by_label(&message);
+        harness.get_by_label("Go to Distribution").click();
+        harness.run_steps(2);
+        harness
+            .get_by_label("Enable scheduled distributions")
+            .click();
+        harness.run_steps(2);
+        assert!(!harness.state().creator_workspace.draft.scheduled_enabled);
+        assert!(harness.query_by_label(&message).is_none());
+    }
+
     #[test]
     fn checkpoint_p4_invalid_draft_keeps_the_field_and_safe_correction() {
         let dir = tempfile::tempdir().unwrap();
@@ -720,6 +1055,20 @@ mod tests {
         (screen, record)
     }
 
+    #[test]
+    fn reported_existing_contract_offers_to_check_whether_it_was_accepted() {
+        use egui_kittest::kittest::Queryable;
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let (mut screen, mut record) = confirmed_but_unsaved(&context);
+        record.status = RegistrationStatus::ReportedExistingContract;
+        screen.creator_workspace.recovery = Some(record);
+        screen.creator_workspace.outcome = None;
+        let (harness, _) = render_review(screen);
+        harness.get_by_label("Contract already exists");
+        harness.get_by_label("Check status · no payment");
+    }
+
     fn render_review(
         screen: TokensScreen,
     ) -> (
@@ -729,7 +1078,7 @@ mod tests {
         let actions = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let seen = actions.clone();
         let mut harness = crate::test_support::harness_builder_with_app_fonts()
-            .with_size(egui::vec2(1000.0, 1600.0))
+            .with_size(egui::vec2(1000.0, 3200.0))
             .build_ui_state(
                 move |ui, screen: &mut TokensScreen| {
                     let action = screen.render_workspace_review(ui);

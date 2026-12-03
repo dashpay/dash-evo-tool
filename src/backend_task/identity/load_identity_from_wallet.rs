@@ -248,6 +248,7 @@ impl AppContext {
         if summary.found == 0 {
             return Err(TaskError::NoWalletIdentitiesFound {
                 max_index: seed_identity_index,
+                wallet_seed_hash: wallet_arc_ref.seed_hash,
             });
         }
 

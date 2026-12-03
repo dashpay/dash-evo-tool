@@ -260,7 +260,7 @@ class HardeningTests(unittest.TestCase):
                     ) as request,
                     patch.object(wallet, "det") as det,
                     patch.object(
-                        wallet.fixture_refunds,
+                        wallet,
                         "payout_seen",
                         return_value={"spentTxId": None},
                     ),

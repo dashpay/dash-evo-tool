@@ -208,18 +208,6 @@ def payout_action(status, body):
     return "stop"
 
 
-def refund_amount(balance, payout):
-    # One P2PKH faucet input, 1 duff/byte, 226 duffs including change allowance.
-    # Its sub-dust remainder becomes miner fee; no change output is created.
-    if (
-        type(balance) is not int
-        or type(payout) is not int
-        or not 772 < balance <= payout
-    ):
-        raise ValueError("Refund requires one funded, spendable faucet output")
-    return balance - 226
-
-
 def is_wif(candidate):
     try:
         payload = b58check_decode(candidate)

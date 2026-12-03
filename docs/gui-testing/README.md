@@ -150,43 +150,26 @@ flow needs its prerequisites. Core payments and identity transfers stay within
 this run. Registrations and network fees are consumed. Tokens and public
 documents have no tDASH redemption value.
 
-POST stops the GUI and keeps one `det-cli serve` stdio session open for fixture
-cleanup. The Testnet balance read initializes the wallet and chain proof verifier
-used by subsequent writes and completed-withdrawal queries in the same process.
-After a lost reply, POST reaps that process before opening at most one replacement.
-It verifies the same Testnet wallet and warms the verifier again. It can then
-check settlement and submit one withdrawal per untouched, verified identity.
-A lost Core send, transfer or withdrawal is never submitted again.
-It checks even change and multiple Core outputs against public testnet transactions
-and the synchronized wallet balance, then makes one fee-adjusted send to the
-saved faucet address. The public columns of `det-testnet.sqlite` supply the
-input inventory that the tagged CLI omits. A changed schema or disagreement
-leaves cleanup incomplete. The controller matches the settling transaction's
-inputs, destination and amount. For each burner-bound User identity it compares
-the current public Platform balance against the withdrawal minimum, submits at
-most one withdrawal to the same faucet address and checks completed withdrawal
-documents plus the residual balance. The budget example allows for two participants.
-Create the number of identities a changed flow requires within that total budget.
-With multiple eligible burner identities the controller can first consolidate
-credits in the largest balance, making at most one transfer per donor. It
-matches each receipt, including its fee, against both public balances before
-proceeding. An ambiguous transfer stops writes to its source and recipient.
-The controller still attempts withdrawals from other eligible identities. Combined residuals keep the verdict incomplete
-when they cover the transfer reserve, minimum transfer and withdrawal costs. The controller checks the Testnet Platform
-Explorer's sync state and active protocol (14 or 15) and reads the epoch fee
-multiplier before computing each identity withdrawal. Core dust and credits below the Core
-withdrawal threshold are itemized where applicable. A queued or unverifiable
-withdrawal, foreign identity, outstanding asset lock or unsupported funded pool
-leaves cleanup incomplete. The agent has no controller CLI or platform explorer
-access. No wallet data is uploaded; losing the runner can prevent cleanup.
+POST stops the GUI and opens one Testnet `det-cli serve` session. It reads the
+burner wallet's Core balance and makes at most one send to the saved faucet
+address. The amount is capped by the planned payout and leaves 226 duffs for a
+standard one-input send. When GUI spending was enabled, POST also lists the
+wallet bindings in DET. For each burner-owned identity it reads the current
+balance from Testnet Platform Explorer. A balance within the payout cap can
+fund one withdrawal to the faucet, rounded down to whole duffs after reserving
+400 million credits for fees. Amounts below the withdrawal minimum are skipped.
 
-A fresh tagged CLI server starts with an empty shielded balance cache. For the
-isolated, single-payout profile, POST checks the public funding paths into Orchard.
-A shielded asset-lock recipient, a used Platform address (including a drained
-address with a recorded block height), or a pending shielded operation or private
-payment journal entry prevents PASS. A missing database or an incompatible schema
-also prevents PASS. External funding of the burner is outside this fixture policy.
-
+Immediately before each write the controller saves its arguments and marks
+the refund `unknown` in the run's wallet journal. Repeating POST cannot repeat
+the write. One final read-only pass checks the Core transaction ID in Testnet
+Insight and each planned withdrawal in the owner's public Platform Explorer
+history. A confirmed or InstantSend-locked payment to the faucet, or a completed
+withdrawal matching the owner, address, amount and start time, is marked `sent`.
+Missing or delayed evidence leaves that refund `unknown` and the run incomplete.
+These observations depend on the public indexes. If the faucet payment was
+unconfirmed during funding and POST finds an empty burner, it can still arrive
+later and the refund stays `unknown`. Fees, small balances and funds in other
+pools may remain in the disposable profile. No wallet data is uploaded.
 
 Claude uses pinned CLI `2.1.331`, `--permission-mode default`, 600 turns and a
 130-minute process timeout inside a 132-minute agent step and a 220-minute review

@@ -620,10 +620,6 @@ def _finish():
             from wallet import REFUND_WARNING
 
             output.write(f"\nWARNING: {REFUND_WARNING}\n")
-        if wallet.get("cli_shutdown_warning") is True:
-            from wallet import CLI_SHUTDOWN_WARNING
-
-            output.write(f"\nWARNING: {CLI_SHUTDOWN_WARNING}\n")
     export_report(value)
 
 

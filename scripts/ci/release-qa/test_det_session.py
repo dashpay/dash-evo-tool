@@ -7,8 +7,8 @@ from pathlib import Path
 
 
 class DetSessionTests(unittest.TestCase):
-    def test_one_process_warms_the_backend_before_querying_proofs(self):
-        from det_session import ReplyLost, session
+    def test_one_testnet_session_refuses_calls_after_losing_a_reply(self):
+        from det_session import session
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -64,14 +64,14 @@ for line in sys.stdin:
                 with self.assertRaises(RuntimeError) as error:
                     call("identity-list", timeout=2)
                 self.assertNotIn("private detail", str(error.exception))
-                with self.assertRaises(ReplyLost):
+                with self.assertRaises(ConnectionError):
                     call("core-funds-send", timeout=0.05)
                 with self.assertRaises(ValueError):
                     call("core-funds-send", timeout=1)
             self.assertEqual((root / "writes").read_text(), "attempt\n")
 
             with session(root, time.monotonic() + 5) as call:
-                with self.assertRaises(ReplyLost):
+                with self.assertRaises(ConnectionError):
                     call("close-stream", timeout=1)
                 with self.assertRaises(ValueError):
                     call("core-funds-send", timeout=1)

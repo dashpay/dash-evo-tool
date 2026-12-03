@@ -3,17 +3,9 @@
 import asyncio
 import json
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 
 from logic import isolated_env
-
-
-class ReplyLost(ConnectionError):
-    """A dispatched request may have completed without delivering its reply."""
-
-
-class CallNotSent(ValueError):
-    """The controller refused the operation before writing to the pipe."""
 
 
 @contextmanager
@@ -61,10 +53,10 @@ def session(root, deadline):
         def request(method, params, timeout):
             nonlocal request_id, usable
             if not usable:
-                raise CallNotSent("The fixture CLI session is no longer available")
+                raise ValueError("The fixture CLI session is no longer available")
             budget = min(timeout, deadline - time.monotonic())
             if budget <= 0:
-                raise CallNotSent("Fixture CLI deadline expired")
+                raise ValueError("Fixture CLI deadline expired")
             request_id += 1
             try:
                 reply = loop.run(
@@ -74,7 +66,7 @@ def session(root, deadline):
                 # The server may still have the request in flight. Never start
                 # another operation on this connection after losing its reply.
                 usable = False
-                raise ReplyLost("The fixture CLI reply was lost") from None
+                raise ConnectionError("The fixture CLI reply was lost") from None
             if "error" in reply:
                 raise RuntimeError("The fixture CLI rejected the request")
             if not isinstance(reply.get("result"), dict):
@@ -140,88 +132,3 @@ def session(root, deadline):
                     raise
             if code and usable:
                 raise RuntimeError("The fixture CLI did not exit cleanly")
-
-
-@contextmanager
-def refund_session(root, deadline, wallet_id):
-    """Reap a broken CLI and verify the same burner before continuing once."""
-    reads = {
-        "core-wallets-list",
-        "core-balances-get",
-        "identity-list",
-        "platform-withdrawals-get",
-    }
-    with ExitStack() as processes:
-        active = processes.enter_context(session(root, deadline))
-        recovery_started = False
-        unavailable_ids = set()
-
-        def call(tool, *, timeout, **args):
-            nonlocal active, recovery_started
-            end = min(deadline, time.monotonic() + timeout)
-
-            def budget():
-                seconds = end - time.monotonic()
-                if seconds <= 0:
-                    raise CallNotSent("No time remains for fixture verification")
-                return seconds
-
-            if active is None or recovery_started:
-                # The sweep has already authenticated each withdrawal's owner
-                # and recorded its intent. Never resume Core sends or transfers.
-                if tool not in reads and not (
-                    tool == "identity-credits-withdraw"
-                    and args.get("wallet_id") == wallet_id
-                    and args.get("identity_id")
-                    and args["identity_id"] not in unavailable_ids
-                ):
-                    raise CallNotSent("The write cannot safely follow a lost reply")
-            if active is None:
-                if recovery_started:
-                    raise CallNotSent("The replacement fixture CLI is unavailable")
-                recovery_started = True
-                try:
-                    processes.close()
-                    budget()
-                    new = processes.enter_context(session(root, deadline))
-                    inventory = new("core-wallets-list", timeout=budget())
-                    if [row["seed_hash"] for row in inventory["wallets"]] != [
-                        wallet_id
-                    ]:
-                        raise ValueError("Unexpected burner")
-                    balance = new(
-                        "core-balances-get", wallet_id=wallet_id, timeout=budget()
-                    )
-                    if not all(
-                        type(balance[k]) is int and balance[k] >= 0
-                        for k in ("total_duffs", "unconfirmed_duffs")
-                    ):
-                        raise ValueError("Invalid balance")
-                except (
-                    OSError,
-                    RuntimeError,
-                    ValueError,
-                    KeyError,
-                    TypeError,
-                ) as error:
-                    raise CallNotSent(
-                        "The replacement fixture CLI could not verify the burner"
-                    ) from error
-                active = new
-            allowance = budget()
-            if tool == "identity-credits-withdraw":
-                unavailable_ids.add(args["identity_id"])
-            try:
-                return active(tool, timeout=allowance, **args)
-            except ReplyLost:
-                active = None
-                if tool == "identity-credits-transfer":
-                    unavailable_ids.update(
-                        (args["from_identity_id"], args["to_identity_id"])
-                    )
-                if tool not in reads or recovery_started:
-                    raise
-                # Only reads can be replayed. A write moves on to reconciliation.
-                return call(tool, timeout=budget(), **args)
-
-        yield call

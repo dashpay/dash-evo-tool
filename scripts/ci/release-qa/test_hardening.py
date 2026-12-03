@@ -202,13 +202,13 @@ class HardeningTests(unittest.TestCase):
                 "test", {"c": 1, "s": 8, "d": 1}, deadline=time.monotonic() - 1
             )
 
-    def test_faucet_retry_contract(self):
+    def test_faucet_attempts_one_explicit_soft_payout(self):
         stale = (503, {"detailMessage": "stale coin view, please retry"})
         hard = (429, {"requiresHardCaptcha": True})
         sent = (200, {"txid": "a" * 64})
         for responses, expected in (
-            ([stale] * 5, "not_reached"),
-            ([stale, sent], "sent"),
+            ([stale], "not_reached"),
+            ([sent], "sent"),
             ([hard], "not_reached"),
             ([(429, {"detail": "limit"})], "not_reached"),
             ([(503, {"error": "Faucet has insufficient funds"})], "not_reached"),
@@ -243,8 +243,10 @@ class HardeningTests(unittest.TestCase):
                 )
                 config = {
                     "network": "testnet",
-                    "depositAddress": ADDRESS,
+                    "depositAddress": "yXH5g3P9cV3mLyZChHJv1F9qUtbu3MrzEu",
                     "coreFaucetAmount": 1,
+                    "status": "ok",
+                    "amountLimits": {"turnstileAbove": 10},
                     "capEndpoint": "https://faucet.thepasta.org/soft/",
                     "hardCapEndpoint": "https://faucet.thepasta.org/hard/",
                 }
@@ -257,7 +259,13 @@ class HardeningTests(unittest.TestCase):
                         wallet, "request", side_effect=[(200, config), *responses]
                     ) as request,
                     patch.object(wallet, "det") as det,
+                    patch.object(
+                        wallet,
+                        "payout_seen",
+                        return_value={"spentTxId": None},
+                    ),
                 ):
+                    wallet.fund()
                     wallet.fund()
                 det.assert_not_called()  # GUI is running: funding must use HTTP only.
                 state = json.loads(path.read_text())
@@ -268,6 +276,7 @@ class HardeningTests(unittest.TestCase):
                 )
                 self.assertEqual(request.call_count, 1 + len(responses))
                 payloads = [call.args[1] for call in request.call_args_list[1:]]
+                self.assertEqual([p["amount"] for p in payloads], [1.25])
                 self.assertEqual(
                     len({p.get("capToken", p.get("hardCapToken")) for p in payloads}),
                     len(responses),

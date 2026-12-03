@@ -16,7 +16,8 @@ OLD launch, user-level `desktop-gui` skill or shared mnemonic fixture is needed.
 The controller attempts wallet import with the same zip's `det-cli`; a wallet
 may be absent if provisioning failed. Read `wallet-status.json`, never `.env`,
 vaults or credentials. If funding or sync is unavailable, capture reachable layouts and record affected shots as not reached;
-do not import another wallet, request funds, or broadcast. Keep the existing
+never import another wallet or request funds. A funded CI run uses the fixture
+and broadcast rules in release-review’s CI section. Keep the existing
 NEW-only spotlight style and coverage table. Driver: `/usr/local/bin/qa-ui`
 (`release-review/ci-prompt.md` documents its commands and AT-SPI tree). Write
 `spec.json` and `meta.json`, then use `qa-ui gallery` to run the existing render

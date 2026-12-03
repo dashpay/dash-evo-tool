@@ -563,7 +563,9 @@ def _finish():
             value = "INCOMPLETE"
         elif wallet.get("refund") not in ("sent", "not_needed", "skipped_no_address"):
             value = "INCOMPLETE"
-        elif wallet.get("funding") not in ("sent", "replay"):
+        elif wallet.get("funding") not in ("sent", "replay") or (
+            wallet.get("payout_attempted") and wallet.get("fixture_ready") is not True
+        ):
             value = "NOTE"
     if wallet.get("warning"):
         from wallet import REFUND_WARNING

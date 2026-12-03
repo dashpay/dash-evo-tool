@@ -8,13 +8,17 @@ from urllib.parse import urlsplit
 
 CAPTURE_NAME = r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,80}"
 CI_LIMITS = {
-    "ci_no_identity",
-    "ci_no_broadcast",
     "ci_no_secrets",
     "ci_new_only",
     "ci_fixed_viewport",
 }
-GAP_CATEGORIES = CI_LIMITS | {"funding", "network", "app_error", "navigation"}
+GAP_CATEGORIES = CI_LIMITS | {
+    "funding",
+    "network",
+    "app_error",
+    "navigation",
+    "fixture_unavailable",
+}
 
 
 def isolated_env(root, *, display=False):
@@ -35,14 +39,18 @@ def isolated_env(root, *, display=False):
     return result
 
 
-def b58check_decode(value):
+def b58decode(value):
     alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
     number = 0
     for char in value:
         number = number * 58 + alphabet.index(char)
-    decoded = b"\0" * (len(value) - len(value.lstrip("1"))) + number.to_bytes(
+    return b"\0" * (len(value) - len(value.lstrip("1"))) + number.to_bytes(
         (number.bit_length() + 7) // 8, "big"
     )
+
+
+def b58check_decode(value):
+    decoded = b58decode(value)
     payload, checksum = decoded[:-4], decoded[-4:]
     if (
         len(decoded) < 5
@@ -176,6 +184,8 @@ def cap_solve(token, challenge, *, deadline=None):
 def payout_action(status, body):
     if not isinstance(body, dict):
         return "stop"
+    if status == 200 and body.get("dryRun") is True:
+        return "refused"
     if status == 200 and re.fullmatch(r"[0-9a-f]{64}", body.get("txid", "")):
         return "replay" if body.get("replay") is True else "sent"
     if status == 429 and (
@@ -196,18 +206,6 @@ def payout_action(status, body):
     ):
         return "refused"
     return "stop"
-
-
-def refund_amount(balance, payout):
-    # One P2PKH faucet input, 1 duff/byte, 226 duffs including change allowance.
-    # Its sub-dust remainder becomes miner fee; no change output is created.
-    if (
-        type(balance) is not int
-        or type(payout) is not int
-        or not 772 < balance <= payout
-    ):
-        raise ValueError("Refund requires one funded, spendable faucet output")
-    return balance - 226
 
 
 def is_wif(candidate):

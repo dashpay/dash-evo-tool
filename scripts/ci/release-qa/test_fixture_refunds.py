@@ -3,6 +3,7 @@
 import json
 import tempfile
 from datetime import datetime, timezone
+from decimal import Decimal
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
@@ -68,6 +69,8 @@ class FixtureRefundTests(unittest.TestCase):
         self.assertFalse(self.observed)
         self.writes.append(key)
         self.on_write(key)
+        if key == "core":
+            self.paid_duffs = args["amount_duffs"]
         return {"txid": TX} if key == "core" else {}
 
     def platform(self, url, timeout):
@@ -106,7 +109,7 @@ class FixtureRefundTests(unittest.TestCase):
             "confirmations": 1,
             "vout": [
                 {
-                    "value": "0.09999774",
+                    "value": f"{Decimal(self.paid_duffs).scaleb(-8):.8f}",
                     "scriptPubKey": {"addresses": [REFUND_ADDRESS]},
                 }
             ],
@@ -249,18 +252,55 @@ class FixtureRefundTests(unittest.TestCase):
         self.entries = []
         for field in ("address", "amount", "txid", "unconfirmed"):
             with self.subTest(field=field):
-                tx = self.insight("tx", TX, timeout=1)
                 self.writes.clear()
                 self.observed.clear()
-                if field == "address":
-                    tx["vout"][0]["scriptPubKey"]["addresses"] = [ADDRESS]
-                elif field == "amount":
-                    tx["vout"][0]["value"] = "0.5"
-                elif field == "txid":
-                    tx["txid"] = "a" * 64
-                else:
-                    tx["confirmations"] = 0
-                with patch.object(wallet.insight, "query", return_value=tx) as observed:
+
+                def mismatch(*args, **kwargs):
+                    tx = self.insight(*args, **kwargs)
+                    if field == "address":
+                        tx["vout"][0]["scriptPubKey"]["addresses"] = [ADDRESS]
+                    elif field == "amount":
+                        tx["vout"][0]["value"] = "0.5"
+                    elif field == "txid":
+                        tx["txid"] = "a" * 64
+                    else:
+                        tx["confirmations"] = 0
+                    return tx
+
+                with patch.object(
+                    wallet.insight, "query", side_effect=mismatch
+                ) as observed:
                     saved = self.run_post()
                 self.assertEqual(saved["refunds"]["core"]["status"], "unknown")
                 observed.assert_called_once()
+
+    def test_refund_after_a_core_payment_to_self_spends_two_outputs_once(self):
+        self.entries = []
+        outputs = (5_000_000, 5_000_000)
+        self.core = sum(outputs)
+
+        def build_payment(key):
+            amount = self.saved()["refunds"][key]["plan"]["amount_duffs"]
+            self.assertGreater(amount, max(outputs))  # Both outputs must be selected.
+            minimum_fee = 10 + 148 * len(outputs) + 34
+            if amount + minimum_fee > self.core:
+                raise RuntimeError(
+                    "Insufficient funds for the two-input transaction fee"
+                )
+
+        self.on_write = build_payment
+        saved = self.run_post()
+        self.assertEqual(self.writes, ["core"])
+        self.assertEqual(saved["refunds"]["core"]["status"], "sent")
+        self.assertEqual(self.observed, ["core"])
+        self.assertEqual(saved["refund"], "sent")
+
+    def test_core_refund_leaves_a_standard_payment_after_the_fee_reserve(self):
+        self.entries = []
+        self.core = 75_545
+        self.assertEqual(self.run_post()["refund"], "not_needed")
+        self.assertEqual(self.writes, [])
+        self.core += 1
+        self.assertEqual(self.run_post()["refund"], "sent")
+        self.assertEqual(self.writes, ["core"])
+        self.assertEqual(self.paid_duffs, 546)

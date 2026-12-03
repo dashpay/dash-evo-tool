@@ -10,6 +10,9 @@ import insight
 from logic import b58decode
 
 PLATFORM = "https://testnet.platform-explorer.pshenmic.dev/identity/"
+# key-wallet's normal fee is 1 duff/byte: up to 500 P2PKH inputs at 148 bytes
+# each, plus the faucet output, change and transaction overhead.
+CORE_FEE_RESERVE_DUFFS = 75_000
 WITHDRAW_FEE = 400_000_000
 MIN_WITHDRAW = 1_190_000
 ERRORS = (
@@ -67,13 +70,13 @@ def submit_refunds(state, call, save, deadline):
         )["total_duffs"]
         if type(balance) is not int or not 0 <= balance <= payout:
             raise ValueError("Invalid burner balance")
-        # A standard one-input send reserves 226 duffs. Multi-input sends may need more.
-        if balance - 226 >= 546:
+        amount = balance - CORE_FEE_RESERVE_DUFFS
+        if amount >= 546:
             submit(
                 "core",
                 "core-funds-send",
                 address=destination,
-                amount_duffs=balance - 226,
+                amount_duffs=amount,
             )
         elif not funded_gui:
             complete = False  # The faucet payment could still arrive after POST.

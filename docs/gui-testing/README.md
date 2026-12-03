@@ -152,9 +152,11 @@ documents have no tDASH redemption value.
 
 POST stops the GUI and opens one Testnet `det-cli serve` session. It reads the
 burner wallet's Core balance and makes at most one send to the saved faucet
-address. The amount is capped by the planned payout and leaves 226 duffs for a
-standard one-input send. When GUI spending was enabled, POST also lists the
-wallet bindings in DET. For each burner-owned identity it reads the current
+address. The balance must fit within the planned payout. POST reserves 75,000
+duffs (0.00075 tDASH) for fees, enough for the builder's 500 P2PKH inputs at
+the default 1 duff per byte, including the faucet output and change. POST skips
+a Core send if the remainder is below 546 duffs. When GUI spending was enabled,
+POST also lists the wallet bindings in DET. For each burner-owned identity it reads the current
 balance from Testnet Platform Explorer. A balance within the payout cap can
 fund one withdrawal to the faucet, rounded down to whole duffs after reserving
 400 million credits for fees. Amounts below the withdrawal minimum are skipped.
@@ -168,8 +170,9 @@ withdrawal matching the owner, address, amount and start time, is marked `sent`.
 Missing or delayed evidence leaves that refund `unknown` and the run incomplete.
 These observations depend on the public indexes. If the faucet payment was
 unconfirmed during funding and POST finds an empty burner, it can still arrive
-later and the refund stays `unknown`. Fees, small balances and funds in other
-pools may remain in the disposable profile. No wallet data is uploaded.
+later and the refund stays `unknown`. Transaction fees are spent. Unused fee
+reserves, small balances and funds in other pools may remain in the disposable
+profile. No wallet database or key material is uploaded.
 
 Claude uses pinned CLI `2.1.331`, `--permission-mode default`, 600 turns and a
 130-minute process timeout inside a 132-minute agent step and a 220-minute review

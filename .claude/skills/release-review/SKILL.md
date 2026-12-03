@@ -57,7 +57,7 @@ Machine contract for `report.json` (write an incomplete draft early; set `comple
 ```json
 {
   "summary": {"verdict": "NOTE", "complete": true},
-  "scenarios": [{"id": "GUI-001", "status": "NOT_REACHED", "reason": "No funded wallet."}],
+  "scenarios": [{"id": "GUI-001", "title": "Check the balance of a funded wallet", "status": "NOT_REACHED"}],
   "findings": [],
   "not_reached": [{"id": "GUI-001", "category": "funding", "reason": "Faucet unavailable."}]
 }
@@ -77,13 +77,15 @@ planned scenario needs a result or an explicit gap. Use separate, write-once
 capture names for different states.
 Account for chunks without user-facing changes in `change_scope.internal_chunks`
 as filenames mapped to reasons. Show the mapping, source chunk references,
-uncovered changes and internal-only reasons in `report.md`. A passing or advisory
-run with missing source coverage or an invalid
-mapping yields `INCOMPLETE`. A documented uncovered behavior prevents `PASS`.
+uncovered changes and internal-only reasons in `report.md`. Missing source
+coverage or an invalid mapping yields `INCOMPLETE` for the agent's GUI report.
+A documented gap in an approved behavior or scenario prevents `PASS`.
 
 Scenario statuses: `PASS`, `NOTE`, `FAIL`, `NOT_REACHED`. Every NOT_REACHED scenario
 links by `id` to exactly one `not_reached` object with nonempty `id`, `reason` and
-one of these categories (also used for gaps outside the scenario list):
+one of these categories (also used for gaps outside the scenario list). The
+downgrade column applies to gaps outside the approved plan. Within the approved
+plan, every `NOT_REACHED` scenario prevents `PASS`.
 
 | Category | Declared scope / reason | Downgrade |
 |---|---|---|

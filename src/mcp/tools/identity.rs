@@ -125,6 +125,7 @@ impl AsyncTool<DashMcpService> for ListIdentitiesTool {
 pub struct IdentityCreditsTopup;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct IdentityTopupParams {
     /// Wallet alias or 64-char hex seed hash
     pub wallet_id: String,
@@ -235,6 +236,7 @@ impl AsyncTool<DashMcpService> for IdentityCreditsTopup {
 pub struct IdentityCreditsTopupFromPlatform;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct IdentityTopupFromPlatformParams {
     /// Wallet alias or 64-char hex seed hash
     pub wallet_id: String,
@@ -377,6 +379,7 @@ impl AsyncTool<DashMcpService> for IdentityCreditsTopupFromPlatform {
 pub struct IdentityCreditsTransfer;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct IdentityTransferParams {
     /// Wallet alias or 64-char hex seed hash
     pub wallet_id: String,
@@ -486,6 +489,7 @@ impl AsyncTool<DashMcpService> for IdentityCreditsTransfer {
 pub struct IdentityCreditsWithdraw;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct IdentityWithdrawParams {
     /// Wallet alias or 64-char hex seed hash
     pub wallet_id: String,
@@ -604,6 +608,7 @@ impl AsyncTool<DashMcpService> for IdentityCreditsWithdraw {
 pub struct IdentityCreditsToAddress;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct IdentityToAddressParams {
     /// Wallet alias or 64-char hex seed hash
     pub wallet_id: String,

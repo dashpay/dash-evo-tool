@@ -150,6 +150,55 @@ async fn wiring_does_not_start_chain_sync() {
     backend.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shielded_store_startup_failure_explains_manual_recovery() {
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    let path = ctx.data_dir().join("det-testnet-shielded.sqlite");
+    let corrupt = b"not a SQLite database";
+    std::fs::write(&path, corrupt).expect("write corrupt shielded store");
+
+    let error = ctx
+        .prepare_storage(sender)
+        .await
+        .expect_err("storage preparation must fail");
+    let TaskError::ShieldedStoreOpenFailed {
+        path: failed_path,
+        source,
+    } = &error
+    else {
+        panic!("expected a shielded store open failure, got {error:?}");
+    };
+    assert_eq!(failed_path, &path);
+    assert!(matches!(
+        source.as_ref(),
+        platform_wallet::error::PlatformWalletError::ShieldedStoreError(_)
+    ));
+    let message = error.to_string();
+    assert!(message.contains(&path.display().to_string()), "{message}");
+    let mut remaining = message.as_str();
+    for step in [
+        "Your wallets and keys are still saved",
+        "free space",
+        "wait at least 15 minutes after your most recent shielded payment, transfer, unshield or withdrawal",
+        "including those to your own wallets",
+        "close the app",
+        "back up the file together with any matching files ending in -wal, -shm, or -journal",
+        "Delete the file and those matching files manually",
+        "Reopen the app",
+        "create a new file",
+        "Wait for the sync to finish",
+        "check your shielded balances to confirm the rebuild",
+        "Do not repeat a payment that arrived",
+        "do not resend one you are unsure about based on the balance alone",
+    ] {
+        remaining = remaining
+            .split_once(step)
+            .unwrap_or_else(|| panic!("missing or out of order: {step:?} in {message}"))
+            .1;
+    }
+    assert_eq!(std::fs::read(&path).expect("read shielded store"), corrupt);
+}
+
 /// Once a context has completed storage preparation, later chokepoint calls
 /// return without replaying the drain or overwriting another migration status.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2506,6 +2555,10 @@ async fn clear_network_database_reports_incomplete_when_masternode_key_delete_fa
     use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt;
 
+    if !crate::test_support::file_modes_deny_access() {
+        eprintln!("skipped: file modes do not deny this process access");
+        return;
+    }
     let (ctx, sender, tmp) = offline_testnet_context();
     ctx.ensure_wallet_backend(sender)
         .await
@@ -2538,7 +2591,7 @@ async fn clear_network_database_reports_incomplete_when_masternode_key_delete_fa
             (target, key.id()),
             (
                 QualifiedIdentityPublicKey::from(key),
-                PrivateKeyData::Clear([0x70 + key_id as u8; 32]),
+                PrivateKeyData::Clear(crate::test_support::keys::secret_bytes()),
             ),
         );
     }
@@ -2591,31 +2644,728 @@ async fn clear_network_database_reports_incomplete_when_masternode_key_delete_fa
     }
 }
 
+/// When upstream refuses the shielded reset because one of its own shielded
+/// operations runs, Clear Database must delete nothing — no seed, no wallet
+/// record — and say to clear again once the operation has finished, instead
+/// of deleting the keys and leaving the shielded data behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn clear_network_database_reports_incomplete_when_shielded_clear_fails() {
+async fn clear_network_database_deletes_nothing_when_upstream_refuses_the_shielded_reset() {
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("ensure_wallet_backend should succeed offline");
+    let seed = crate::test_support::keys::seed();
+    let wallet = crate::model::wallet::Wallet::new_from_seed(seed, Network::Testnet, None, None)
+        .expect("build wallet");
+    let seed_hash = wallet.seed_hash();
+    ctx.register_wallet(wallet, &seed, WalletOrigin::Fresh)
+        .expect("register wallet");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    backend.set_clear_shielded_test_refusal(true);
+
+    let result = ctx.clear_network_database().await;
+
+    let seed_kept = WalletSeedView::new(&ctx.secret_store())
+        .get_raw(&seed_hash)
+        .expect("vault read")
+        .is_some();
+    let meta_kept = WalletMetaView::new(&ctx.app_kv())
+        .get(Network::Testnet, &seed_hash)
+        .is_some();
+    let wallet_loaded = ctx.wallet_context().has_hd_wallets();
+    backend.shutdown().await;
+
+    assert!(
+        matches!(result, Err(TaskError::WalletDataClearShieldedBusy { .. })),
+        "a refused shielded reset must stop the clear: {result:?}"
+    );
+    assert!(
+        seed_kept,
+        "the seed must not be deleted when nothing can be cleared"
+    );
+    assert!(
+        meta_kept,
+        "the wallet record must not be deleted when nothing can be cleared"
+    );
+    assert!(
+        wallet_loaded,
+        "the wallet must stay loaded when nothing was cleared"
+    );
+}
+
+/// While Clear Database excludes shielded operations, every DET shielded
+/// payment must wait for admission instead of running alongside the wipe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shielded_payments_wait_while_clear_database_excludes_them() {
     let (ctx, sender, _tmp) = offline_testnet_context();
     ctx.ensure_wallet_backend(sender)
         .await
         .expect("ensure_wallet_backend should succeed offline");
     let backend = ctx.wallet_backend().expect("backend wired");
-    backend.set_clear_shielded_test_failure(true);
+    let wallet = crate::model::wallet::Wallet::new_from_seed(
+        crate::test_support::keys::seed(),
+        Network::Testnet,
+        None,
+        None,
+    )
+    .expect("build wallet");
+    let seed_hash = wallet.seed_hash();
+    let path_index =
+        crate::wallet_backend::PlatformPathIndex::from_wallet(&wallet, Network::Testnet);
+    let orchard_keys = platform_wallet::wallet::shielded::OrchardKeySet::from_seed(
+        &crate::test_support::keys::seed(),
+        Network::Testnet,
+        0,
+    )
+    .expect("Orchard keys");
+    let orchard_raw = orchard_keys.address_at(0).to_raw_address_bytes();
+    let recipient = dash_sdk::dpp::address_funds::OrchardAddress::from_raw_bytes(&orchard_raw)
+        .expect("Orchard address");
+
+    type Payment =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), TaskError>> + Send>>;
+    let payments: Vec<(&str, Payment)> = vec![
+        ("shield from an asset lock", {
+            let backend = Arc::clone(&backend);
+            let funding =
+                platform_wallet::wallet::asset_lock::AssetLockFunding::FromWalletBalance {
+                    amount_duffs: 100_000,
+                    account_index: 0,
+                };
+            Box::pin(async move {
+                backend
+                    .shield_from_asset_lock(&seed_hash, funding, recipient, 0, None)
+                    .await
+            })
+        }),
+        ("shield from a balance", {
+            let backend = Arc::clone(&backend);
+            Box::pin(async move {
+                backend
+                    .shield_from_balance(&seed_hash, &path_index, 0, 0, 100_000)
+                    .await
+            })
+        }),
+        ("shielded transfer", {
+            let backend = Arc::clone(&backend);
+            Box::pin(async move {
+                backend
+                    .shielded_transfer(&seed_hash, 0, &orchard_raw, 100_000, [0; 36])
+                    .await
+            })
+        }),
+        ("unshield", {
+            let backend = Arc::clone(&backend);
+            Box::pin(async move {
+                backend
+                    .shielded_unshield(&seed_hash, 0, "unused", 100_000)
+                    .await
+            })
+        }),
+        ("shielded withdrawal", {
+            let backend = Arc::clone(&backend);
+            Box::pin(async move {
+                backend
+                    .shielded_withdraw(&seed_hash, 0, "unused", 100_000, 1)
+                    .await
+            })
+        }),
+    ];
+
+    let exclusion = backend
+        .try_exclude_shielded_operations()
+        .expect("no shielded operation runs yet");
+    let mut waiting = Vec::new();
+    for (name, payment) in payments {
+        let requests_before = backend.shielded_admission_requests();
+        let task = tokio::spawn(payment);
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while backend.shielded_admission_requests() == requests_before {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the {name} must ask for shielded admission"));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !task.is_finished(),
+            "the {name} must wait while Clear Database excludes shielded operations"
+        );
+        waiting.push((name, task));
+    }
+    drop(exclusion);
+    for (name, task) in waiting {
+        // Only admission matters here: the payment then fails, because the
+        // test wallet is not loaded.
+        let _outcome = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+            .await
+            .unwrap_or_else(|_| panic!("the {name} must go on once Clear Database ends"))
+            .expect("payment task");
+    }
+    backend.shutdown().await;
+}
+
+/// A shielded bind that already holds its wallet handle and seed when Clear
+/// Database starts must make the clear refuse, deleting nothing: otherwise the
+/// bind resumes after the shielded reset and writes the wallet's shielded
+/// state back while its seed is being deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_network_database_refuses_while_a_shielded_bind_runs() {
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    let seed = crate::test_support::keys::seed();
+    let wallet = crate::model::wallet::Wallet::new_from_seed(seed, Network::Testnet, None, None)
+        .expect("build wallet");
+    let seed_hash = wallet.seed_hash();
+    ctx.register_wallet(wallet, &seed, WalletOrigin::Fresh)
+        .expect("register wallet");
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("ensure_wallet_backend should succeed offline");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    backend
+        .register_wallet_from_seed(&seed_hash, &seed, Some(0))
+        .await
+        .expect("persist upstream wallet");
+    let barrier = backend.set_shielded_bind_test_barrier();
+    let bind = tokio::spawn({
+        let backend = backend.clone();
+        async move { backend.ensure_shielded_bound(&seed_hash, &seed).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(30), barrier.wait())
+        .await
+        .expect("the bind reaches its pause");
+
+    let result = ctx.clear_network_database().await;
+    let seed_kept = WalletSeedView::new(&ctx.secret_store())
+        .get_raw(&seed_hash)
+        .expect("vault read")
+        .is_some();
+    let meta_kept = WalletMetaView::new(&ctx.app_kv())
+        .get(Network::Testnet, &seed_hash)
+        .is_some();
+    barrier.wait().await;
+    let bind = bind.await.expect("bind task");
+    backend.shutdown().await;
+
+    assert!(
+        matches!(result, Err(TaskError::WalletDataClearShieldedBusy { .. })),
+        "a running shielded bind must stop the clear: {result:?}"
+    );
+    assert!(
+        seed_kept,
+        "the seed must not be deleted while the bind runs"
+    );
+    assert!(
+        meta_kept,
+        "the wallet record must not be deleted while the bind runs"
+    );
+    assert!(bind.is_ok(), "the bind finishes once released: {bind:?}");
+}
+
+/// A wallet bootstrap registers the wallet upstream and binds its shielded
+/// keys as one operation. Clear must not delete the seed while that
+/// registration is under way, or the wallet is published and bound afterwards
+/// with no saved seed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_network_database_refuses_while_a_wallet_bootstrap_registers() {
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("ensure_wallet_backend should succeed offline");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let seed = crate::test_support::keys::seed();
+    let wallet = crate::model::wallet::Wallet::new_from_seed(seed, Network::Testnet, None, None)
+        .expect("build wallet");
+    let seed_hash = wallet.seed_hash();
+    WalletSeedView::new(&ctx.secret_store())
+        .set_raw(&seed_hash, &seed)
+        .expect("save the seed");
+    let wallet = Arc::new(std::sync::RwLock::new(wallet));
+    ctx.wallet_context()
+        .insert_test_wallet(seed_hash, Arc::clone(&wallet));
+
+    let pause = backend.set_registration_test_pause();
+    let bootstrap = tokio::spawn({
+        let ctx = Arc::clone(&ctx);
+        async move { ctx.bootstrap_wallet_addresses_jit(&wallet).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("the bootstrap reaches registration");
+    let result = ctx.clear_network_database().await;
+    let seed_kept = WalletSeedView::new(&ctx.secret_store())
+        .get_raw(&seed_hash)
+        .expect("vault read")
+        .is_some();
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("the bootstrap resumes");
+    tokio::time::timeout(std::time::Duration::from_secs(30), bootstrap)
+        .await
+        .expect("the bootstrap finishes")
+        .expect("bootstrap task");
+    let registered = backend.is_wallet_registered(&seed_hash);
+    backend.shutdown().await;
+
+    assert!(
+        matches!(result, Err(TaskError::WalletDataClearShieldedBusy { .. })),
+        "a running wallet bootstrap must stop the clear: {result:?}"
+    );
+    assert!(seed_kept, "a refused clear must keep the seed");
+    assert!(registered, "the bootstrap finishes its registration");
+}
+
+/// A wallet bootstrap that starts while Clear Database runs must not register
+/// or bind the cleared wallet once the clear has finished, even though the
+/// seed was still saved when it started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wallet_bootstrap_started_during_a_clear_does_not_restore_the_wallet() {
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("ensure_wallet_backend should succeed offline");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let seed = crate::test_support::keys::seed();
+    let wallet = crate::model::wallet::Wallet::new_from_seed(seed, Network::Testnet, None, None)
+        .expect("build wallet");
+    let seed_hash = wallet.seed_hash();
+    WalletSeedView::new(&ctx.secret_store())
+        .set_raw(&seed_hash, &seed)
+        .expect("save the seed");
+    WalletMetaView::new(&ctx.app_kv())
+        .set(
+            Network::Testnet,
+            &seed_hash,
+            &WalletMeta {
+                xpub_encoded: wallet
+                    .master_bip44_ecdsa_extended_public_key
+                    .encode()
+                    .to_vec(),
+                ..Default::default()
+            },
+        )
+        .expect("save the wallet record");
+    let wallet = Arc::new(std::sync::RwLock::new(wallet));
+    ctx.wallet_context()
+        .insert_test_wallet(seed_hash, Arc::clone(&wallet));
+
+    let pause = backend.set_clear_test_pause();
+    let clear = tokio::spawn({
+        let ctx = Arc::clone(&ctx);
+        async move { ctx.clear_network_database().await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("the clear reaches its pause");
+
+    let requests_before = backend.shielded_admission_requests();
+    let bootstrap = tokio::spawn({
+        let ctx = Arc::clone(&ctx);
+        async move { ctx.bootstrap_wallet_addresses_jit(&wallet).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while backend.shielded_admission_requests() == requests_before {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the bootstrap waits for admission");
+
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("the clear resumes");
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), clear)
+        .await
+        .expect("the clear finishes")
+        .expect("clear task");
+    tokio::time::timeout(std::time::Duration::from_secs(30), bootstrap)
+        .await
+        .expect("the bootstrap finishes")
+        .expect("bootstrap task");
+    let seed_left = WalletSeedView::new(&ctx.secret_store())
+        .get_raw(&seed_hash)
+        .expect("vault read")
+        .is_some();
+    let registered = backend.is_wallet_registered(&seed_hash);
+    let upstream = backend.upstream_wallet_ids().await;
+    backend.shutdown().await;
+
+    assert!(result.is_ok(), "{result:?}");
+    assert!(!seed_left, "the clear deletes the seed");
+    assert!(
+        !registered,
+        "the bootstrap must not register the cleared wallet"
+    );
+    assert!(
+        upstream.is_empty(),
+        "upstream wallets restored: {upstream:?}"
+    );
+}
+
+/// Clear Database reports success only once the upstream wallet is removed,
+/// while its shielded exclusion still holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_network_database_removes_the_upstream_wallet_before_returning() {
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    let seed = crate::test_support::keys::seed();
+    let wallet = crate::model::wallet::Wallet::new_from_seed(seed, Network::Testnet, None, None)
+        .expect("build wallet");
+    let seed_hash = wallet.seed_hash();
+    ctx.register_wallet(wallet, &seed, WalletOrigin::Fresh)
+        .expect("register wallet");
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("ensure_wallet_backend should succeed offline");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    backend
+        .register_wallet_from_seed(&seed_hash, &seed, Some(0))
+        .await
+        .expect("persist upstream wallet");
+    assert!(!backend.upstream_wallet_ids().await.is_empty());
+
+    let result = ctx.clear_network_database().await;
+    let remaining = backend.upstream_wallet_ids().await;
+    backend.shutdown().await;
+
+    assert!(result.is_ok(), "{result:?}");
+    assert!(remaining.is_empty(), "upstream wallets left: {remaining:?}");
+}
+
+/// Removing a wallet cascades to the identities it owns and drops their
+/// stored records, which are the only list of their vault keys. Clear must
+/// delete those keys first, so a wallet-owned identity's vaulted key (kept
+/// outside any retained-import inventory) does not survive the clear.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_network_database_wipes_keys_of_a_wallet_owned_identity() {
+    use crate::model::qualified_identity::encrypted_key_storage::{KeyStorage, PrivateKeyData};
+    use crate::model::qualified_identity::qualified_identity_public_key::QualifiedIdentityPublicKey;
+    use crate::model::qualified_identity::{
+        IdentityStatus, IdentityType, PrivateKeyTarget, QualifiedIdentity,
+    };
+    use crate::wallet_backend::IdentityKeyView;
+    use dash_sdk::dpp::identity::Identity;
+    use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeyGettersV0;
+    use dash_sdk::dpp::version::PlatformVersion;
+    use dash_sdk::platform::{Identifier, IdentityPublicKey};
+    use std::collections::BTreeMap;
+
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    let seed = crate::test_support::keys::seed();
+    let wallet = crate::model::wallet::Wallet::new_from_seed(seed, Network::Testnet, None, None)
+        .expect("build wallet");
+    let seed_hash = wallet.seed_hash();
+    ctx.register_wallet(wallet, &seed, WalletOrigin::Fresh)
+        .expect("register wallet");
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("ensure_wallet_backend should succeed offline");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    backend
+        .register_wallet_from_seed(&seed_hash, &seed, Some(0))
+        .await
+        .expect("persist upstream wallet");
+
+    let pv = PlatformVersion::latest();
+    let key = IdentityPublicKey::random_key(1, Some(1), pv);
+    let key_id = key.id();
+    let mut private_keys = KeyStorage::default();
+    private_keys.insert_at(
+        (PrivateKeyTarget::PrivateKeyOnMainIdentity, key_id),
+        (
+            QualifiedIdentityPublicKey::from(key),
+            PrivateKeyData::Clear(crate::test_support::keys::secret_bytes()),
+        ),
+    );
+    let identity_id = Identifier::from([0x44u8; 32]);
+    let identity = Identity::create_basic_identity(identity_id, pv).expect("basic identity");
+    let qi = QualifiedIdentity {
+        identity,
+        associated_voter_identity: None,
+        associated_operator_identity: None,
+        associated_owner_key_id: None,
+        identity_type: IdentityType::User,
+        alias: None,
+        private_keys,
+        dpns_names: vec![],
+        associated_wallets: BTreeMap::new(),
+        secret_access: None,
+        wallet_index: Some(0),
+        top_ups: BTreeMap::new(),
+        status: IdentityStatus::Active,
+        network: Network::Testnet,
+    };
+    ctx.insert_local_qualified_identity(&qi, &None)
+        .expect("persist local identity");
+    backend
+        .ensure_identity_managed(&seed_hash, &qi.identity, 0)
+        .await
+        .expect("the wallet owns the identity upstream");
+
+    let store = ctx.secret_store();
+    let view = IdentityKeyView::new(&store, identity_id.to_buffer());
+    assert!(
+        view.get(&PrivateKeyTarget::PrivateKeyOnMainIdentity, key_id)
+            .expect("vault read before clear")
+            .is_some(),
+        "precondition: the identity private key is in the vault before clear"
+    );
+
+    let result = ctx.clear_network_database().await;
+    let key_left = view
+        .get(&PrivateKeyTarget::PrivateKeyOnMainIdentity, key_id)
+        .expect("vault read after clear")
+        .is_some();
+    backend.shutdown().await;
+
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        !key_left,
+        "the wallet-owned identity's vault key must be deleted"
+    );
+}
+
+/// Run Clear Database with a failing shielded reset, set up by `fail`, over a
+/// wallet registered upstream, a stored identity with a vaulted key and an
+/// upgrade backup, and assert that none of it was deleted. Returns the error.
+async fn clear_with_failing_shielded_reset(
+    fail: impl FnOnce(&crate::wallet_backend::WalletBackend),
+) -> TaskError {
+    use crate::model::qualified_identity::encrypted_key_storage::{KeyStorage, PrivateKeyData};
+    use crate::model::qualified_identity::qualified_identity_public_key::QualifiedIdentityPublicKey;
+    use crate::model::qualified_identity::{
+        IdentityStatus, IdentityType, PrivateKeyTarget, QualifiedIdentity,
+    };
+    use crate::wallet_backend::IdentityKeyView;
+    use dash_sdk::dpp::identity::Identity;
+    use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeyGettersV0;
+    use dash_sdk::dpp::version::PlatformVersion;
+    use dash_sdk::platform::{Identifier, IdentityPublicKey};
+    use std::collections::BTreeMap;
+
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    let seed = crate::test_support::keys::seed();
+    let wallet = crate::model::wallet::Wallet::new_from_seed(seed, Network::Testnet, None, None)
+        .expect("build wallet");
+    let seed_hash = wallet.seed_hash();
+    ctx.register_wallet(wallet, &seed, WalletOrigin::Fresh)
+        .expect("register wallet");
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("ensure_wallet_backend should succeed offline");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    backend
+        .register_wallet_from_seed(&seed_hash, &seed, Some(0))
+        .await
+        .expect("persist upstream wallet");
+
+    let pv = PlatformVersion::latest();
+    let key = IdentityPublicKey::random_key(1, Some(1), pv);
+    let key_id = key.id();
+    let mut private_keys = KeyStorage::default();
+    private_keys.insert_at(
+        (PrivateKeyTarget::PrivateKeyOnMainIdentity, key_id),
+        (
+            QualifiedIdentityPublicKey::from(key),
+            PrivateKeyData::Clear(crate::test_support::keys::secret_bytes()),
+        ),
+    );
+    let identity_id = Identifier::from([0x55u8; 32]);
+    let qi = QualifiedIdentity {
+        identity: Identity::create_basic_identity(identity_id, pv).expect("basic identity"),
+        associated_voter_identity: None,
+        associated_operator_identity: None,
+        associated_owner_key_id: None,
+        identity_type: IdentityType::User,
+        alias: None,
+        private_keys,
+        dpns_names: vec![],
+        associated_wallets: BTreeMap::new(),
+        secret_access: None,
+        wallet_index: None,
+        top_ups: BTreeMap::new(),
+        status: IdentityStatus::Active,
+        network: Network::Testnet,
+    };
+    ctx.insert_local_qualified_identity(&qi, &None)
+        .expect("persist local identity");
+    let backup = ctx
+        .data_dir()
+        .join("det-testnet.sqlite.platform-67d4ef3-backup-fixture.sqlite");
+    std::fs::write(&backup, b"old wallet history").unwrap();
+    fail(&backend);
 
     let result = ctx.clear_network_database().await;
 
+    let seed_kept = WalletSeedView::new(&ctx.secret_store())
+        .get_raw(&seed_hash)
+        .expect("vault read")
+        .is_some();
+    let meta_kept = WalletMetaView::new(&ctx.app_kv())
+        .get(Network::Testnet, &seed_hash)
+        .is_some();
+    let wallet_loaded = ctx.wallet_context().has_hd_wallets();
+    let upstream_kept =
+        backend.is_wallet_registered(&seed_hash) && !backend.upstream_wallet_ids().await.is_empty();
+    let identity_kept = ctx.local_identity_ids().expect("list identities") == vec![identity_id];
+    let identity_key_kept = IdentityKeyView::new(&ctx.secret_store(), identity_id.to_buffer())
+        .get(&PrivateKeyTarget::PrivateKeyOnMainIdentity, key_id)
+        .expect("identity vault read")
+        .is_some();
+    let backup_kept = backup.exists();
     backend.shutdown().await;
-    match result {
-        Err(TaskError::WalletDataClearIncomplete {
-            failed,
-            first_error,
-        }) => {
-            assert_eq!(failed, 1, "the shielded clear should be the only failure");
-            assert!(
-                matches!(*first_error, TaskError::WalletDataClearUnavailable),
-                "the aggregate must preserve the shielded clear error"
-            );
+
+    assert!(seed_kept, "the seed must not be deleted");
+    assert!(meta_kept, "the wallet record must not be deleted");
+    assert!(wallet_loaded, "the wallet must stay loaded");
+    assert!(upstream_kept, "the upstream wallet must not be removed");
+    assert!(identity_kept, "the identity must stay listed");
+    assert!(identity_key_kept, "the identity key must not be deleted");
+    assert!(backup_kept, "the upgrade backup must not be deleted");
+    result.expect_err("a failed shielded reset must stop the clear")
+}
+
+/// Upstream keeps the shielded notes when the commitment-tree reset fails and
+/// the caller must keep its own data: Clear Database stops before deleting
+/// anything and says the shielded data may be partly reset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_network_database_deletes_nothing_when_the_commitment_tree_reset_fails() {
+    let error = clear_with_failing_shielded_reset(|backend| {
+        backend.set_clear_shielded_test_error(
+            platform_wallet::error::PlatformWalletError::ShieldedStoreError(
+                "reset_commitment_tree failed: disk I/O error".into(),
+            ),
+        )
+    })
+    .await;
+    assert!(
+        matches!(error, TaskError::WalletDataClearShieldedResetFailed { .. }),
+        "{error:?}"
+    );
+}
+
+/// A subwallet purge fails after the tree was reset: still nothing of DET's is
+/// deleted, and the error does not claim that nothing was cleared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_network_database_deletes_nothing_when_the_subwallet_purge_fails() {
+    let error = clear_with_failing_shielded_reset(|backend| {
+        backend.set_clear_shielded_test_error(
+            platform_wallet::error::PlatformWalletError::ShieldedStoreError(
+                "purge_all_subwallets failed: database is locked".into(),
+            ),
+        )
+    })
+    .await;
+    assert!(
+        matches!(error, TaskError::WalletDataClearShieldedResetFailed { .. }),
+        "{error:?}"
+    );
+    assert!(!error.to_string().contains("nothing was"), "{error}");
+}
+
+/// Without a shielded coordinator the shielded store cannot be reset, so
+/// Clear Database deletes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_network_database_deletes_nothing_without_a_shielded_coordinator() {
+    let error = clear_with_failing_shielded_reset(|backend| {
+        backend.set_clear_shielded_test_coordinator_missing()
+    })
+    .await;
+    assert!(
+        matches!(error, TaskError::WalletDataClearShieldedUnavailable { .. }),
+        "{error:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_network_database_shielded_store_failure_explains_manual_recovery() {
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let path = ctx.data_dir().join("det-testnet-shielded.sqlite");
+    backend.set_clear_shielded_test_error(
+        platform_wallet::error::PlatformWalletError::ShieldedStoreError(
+            "database disk image is malformed".into(),
+        ),
+    );
+    let reset_failure = ctx
+        .clear_network_database()
+        .await
+        .expect_err("reset failed");
+    backend.set_clear_shielded_test_coordinator_missing();
+    let unavailable = ctx
+        .clear_network_database()
+        .await
+        .expect_err("store unavailable");
+    backend.shutdown().await;
+
+    for error in [reset_failure, unavailable] {
+        let message = error.to_string();
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        let (before_deletion, after_deletion) = message
+            .split_once("Delete the file and those matching files manually")
+            .unwrap_or_else(|| panic!("missing backup and deletion advice: {message}"));
+        let mut before = before_deletion;
+        for step in [
+            "wait at least 15 minutes after your most recent shielded payment, transfer, unshield or withdrawal",
+            "including those to your own wallets",
+            "close the app",
+            "back up the file together with any matching files ending in -wal, -shm, or -journal",
+        ] {
+            before = before
+                .split_once(step)
+                .unwrap_or_else(|| panic!("missing or out of order: {step:?} in {message}"))
+                .1;
         }
-        other => panic!("shielded clear failure must make clear incomplete: {other:?}"),
+        assert!(after_deletion.contains("sync again"), "{message}");
+        let mut remaining = after_deletion;
+        for step in [
+            "then check your shielded balances to confirm the rebuild",
+            "clear your data again",
+            "Do not repeat a payment that arrived",
+            "do not resend one you are unsure about based on the balance alone",
+        ] {
+            remaining = remaining
+                .split_once(step)
+                .unwrap_or_else(|| panic!("missing or out of order: {step:?} in {message}"))
+                .1;
+        }
     }
+}
+
+/// A shielded sync pass that does not stop in time makes upstream refuse the
+/// reset: nothing is deleted and the user waits for it to finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_network_database_deletes_nothing_when_shielded_sync_does_not_stop() {
+    let error = clear_with_failing_shielded_reset(|backend| {
+        backend.set_clear_shielded_test_error(
+            platform_wallet::error::PlatformWalletError::ShutdownIncomplete(
+                "shielded sync pass did not drain".into(),
+            ),
+        )
+    })
+    .await;
+    assert!(
+        matches!(error, TaskError::WalletDataClearShieldedBusy { .. }),
+        "{error:?}"
+    );
+}
+
+/// A shielded operation in flight makes upstream refuse the reset: nothing is
+/// deleted and the user waits for it to finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_network_database_deletes_nothing_while_a_shielded_operation_holds_upstream() {
+    let error = clear_with_failing_shielded_reset(|backend| {
+        backend.set_clear_shielded_test_error(
+            platform_wallet::error::PlatformWalletError::ShieldedOperationInProgress,
+        )
+    })
+    .await;
+    assert!(
+        matches!(error, TaskError::WalletDataClearShieldedBusy { .. }),
+        "{error:?}"
+    );
 }
 
 /// A legacy shielded-file removal failure must not skip upgrade-backup removal:
@@ -4121,7 +4871,9 @@ async fn import_discovery_waits_for_the_masternode_list() {
         "import-time identity lookups must not start before the masternode list is synced"
     );
 
-    ctx.connection_status().set_masternodes_ready(true);
+    ctx.wallet_backend()
+        .expect("backend wired")
+        .mark_quorum_keys_ready_for_test();
     wait_for_identity_lookups(&ctx, &seed_hash).await;
 }
 
@@ -4129,11 +4881,83 @@ async fn import_discovery_waits_for_the_masternode_list() {
 async fn import_discovery_starts_at_once_when_the_masternode_list_is_synced() {
     let (ctx, _tmp, seed_hash, wallet) =
         context_with_imported_wallet(crate::test_support::keys::seed()).await;
-    ctx.connection_status().set_masternodes_ready(true);
+    ctx.wallet_backend()
+        .expect("backend wired")
+        .mark_quorum_keys_ready_for_test();
 
     ctx.queue_wallet_identity_discovery(&wallet, 4);
 
     wait_for_identity_lookups(&ctx, &seed_hash).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_discovery_shared_readiness_does_not_release_wait_or_prevent_shutdown() {
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    ctx.connection_status().set_masternodes_ready(true);
+    assert!(
+        !ctx.wallet_backend()
+            .expect("backend wired")
+            .quorum_keys_ready()
+    );
+
+    let wait = ctx.wait_for_masternodes_ready();
+    tokio::pin!(wait);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut wait)
+            .await
+            .is_err(),
+        "another network's readiness must not release the importing network's wait"
+    );
+
+    ctx.subtasks.cancellation_token.cancel();
+    assert!(
+        !tokio::time::timeout(std::time::Duration::from_secs(1), wait)
+            .await
+            .expect("shutdown must cancel the pending wait"),
+        "shutdown must not report this network as ready"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_discovery_keeps_custom_depth_until_its_own_network_is_ready() {
+    use crate::model::identity_discovery::IDENTITY_GAP_LIMIT;
+
+    let (ctx, _tmp, seed_hash, wallet) =
+        context_with_imported_wallet(crate::test_support::keys::seed()).await;
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let max_identity_index = IDENTITY_GAP_LIMIT + 3;
+    ctx.connection_status().set_masternodes_ready(true);
+    assert!(!backend.quorum_keys_ready());
+
+    // The import screen queues this exact request with its chosen search depth.
+    ctx.queue_wallet_identity_discovery(&wallet, max_identity_index);
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    assert!(
+        !identity_lookups_started(&ctx, &seed_hash),
+        "another network's readiness must not spend the queued import scan"
+    );
+    assert!(ctx.subtasks.is_active("wallet_identity_discovery"));
+
+    // The importing network can become ready even when the shared UI flag is false.
+    ctx.connection_status().set_masternodes_ready(false);
+    backend.mark_quorum_keys_ready_for_test();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while ctx.subtasks.is_active("wallet_identity_discovery") {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the queued import scan must finish after its own network becomes ready");
+    let cache = backend
+        .auth_pubkey_cache()
+        .get(Network::Testnet, &seed_hash);
+    assert!(
+        cache.get(Network::Testnet, max_identity_index, 0).is_some(),
+        "the scan must retain the requested index beyond the default search window"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8109,6 +8933,638 @@ async fn update_backup_retention_prunes_only_after_wallet_backend_opens() {
     );
     assert!(!backup.exists());
     ctx.wallet_backend().unwrap().shutdown().await;
+}
+
+/// Where the user searches a wallet for identities again.
+const IDENTITY_SEARCH_ROUTE: &str =
+    "Identities > Add > Load an existing identity > From my wallet > Search Wallet for Identities";
+
+/// A registered, locked password-protected wallet named "Savings" on a wired
+/// offline backend, with no session-cached seed.
+async fn context_with_locked_protected_wallet(
+    seed: [u8; 64],
+    password: &str,
+    prompt: Option<Arc<dyn crate::wallet_backend::SecretPrompt>>,
+) -> (
+    Arc<AppContext>,
+    tempfile::TempDir,
+    WalletSeedHash,
+    Arc<RwLock<Wallet>>,
+) {
+    let (ctx, sender, tmp) = offline_testnet_context();
+    if let Some(prompt) = prompt {
+        // The backend captures this host when it constructs SecretAccess.
+        ctx.install_secret_prompt(prompt);
+    }
+    let wallet = Wallet::new_from_seed(
+        seed,
+        Network::Testnet,
+        Some("Savings".to_string()),
+        Some(&Secret::new(password)),
+    )
+    .expect("build protected wallet");
+    let (seed_hash, wallet) = ctx
+        .register_wallet(wallet, &seed, WalletOrigin::Imported)
+        .expect("register protected wallet");
+    wallet.write_recover().wallet_seed.close();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("ensure_wallet_backend should succeed offline");
+    ctx.handle_wallet_locked(&wallet);
+    ctx.sdk.store(Arc::new(dash_sdk::Sdk::new_mock()));
+    (ctx, tmp, seed_hash, wallet)
+}
+
+#[test]
+fn only_an_operation_scoped_unlock_before_readiness_gets_a_search_notice() {
+    use super::unlock::unlock_discovery_notice;
+    use crate::model::identity_discovery::DiscoveryReadiness;
+
+    for readiness in [
+        DiscoveryReadiness::Ready,
+        DiscoveryReadiness::Syncing,
+        DiscoveryReadiness::SyncStopped,
+    ] {
+        for retention in [
+            WalletUnlockRetention::UntilAppClose,
+            WalletUnlockRetention::UntilStorageUpdateComplete,
+        ] {
+            assert_eq!(
+                unlock_discovery_notice(retention, readiness, "Savings"),
+                None,
+                "{retention:?} leaves the seed to a later search, so it needs no notice",
+            );
+        }
+    }
+    assert_eq!(
+        unlock_discovery_notice(
+            WalletUnlockRetention::OperationOnly,
+            DiscoveryReadiness::Ready,
+            "Savings"
+        ),
+        None,
+        "a ready network searches during the unlock itself",
+    );
+
+    let syncing = unlock_discovery_notice(
+        WalletUnlockRetention::OperationOnly,
+        DiscoveryReadiness::Syncing,
+        "Savings",
+    )
+    .expect("an operation-scoped unlock while syncing must explain the skipped search");
+    assert!(syncing.contains("“Savings”"), "{syncing}");
+    assert!(
+        syncing.contains("Connect to the wallet's network if needed"),
+        "{syncing}"
+    );
+    assert!(syncing.contains("Once sync finishes"), "{syncing}");
+    let stopped = unlock_discovery_notice(
+        WalletUnlockRetention::OperationOnly,
+        DiscoveryReadiness::SyncStopped,
+        "Savings",
+    )
+    .expect("an operation-scoped unlock while sync is stopped must explain the skipped search");
+    assert!(stopped.contains("“Savings”"), "{stopped}");
+    assert!(
+        stopped.contains("Make sure you are connected to the wallet's network"),
+        "{stopped}"
+    );
+    assert!(stopped.contains("Once sync finishes"), "{stopped}");
+    for text in [&syncing, &stopped] {
+        assert!(text.contains(IDENTITY_SEARCH_ROUTE), "{text}");
+        assert!(!text.contains("minute"), "no time promise: {text}");
+    }
+}
+
+/// D37: an unlock for one operation forgets the seed when its own work ends,
+/// so a search it cannot run yet is never made up by the later sweep. The
+/// user must hear that right away; other retentions keep the seed for the
+/// sweep, and a storage update unlock is no request to search.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_operation_scoped_unlock_before_readiness_tells_the_user_at_once() {
+    let password = "correct-wallet-password";
+    let (ctx, _tmp, seed_hash, wallet) =
+        context_with_locked_protected_wallet(crate::test_support::keys::seed(), password, None)
+            .await;
+    ctx.connection_status().set_spv_status(SpvStatus::Syncing);
+    let notices = || search_notices(&ctx);
+
+    for retention in [
+        WalletUnlockRetention::UntilStorageUpdateComplete,
+        WalletUnlockRetention::UntilAppClose,
+    ] {
+        wallet
+            .write_recover()
+            .wallet_seed
+            .open(password)
+            .expect("the correct password opens the wallet");
+        ctx.handle_wallet_unlocked(&wallet, password, retention)
+            .expect("the correct password must unlock the wallet");
+        assert!(
+            notices().is_empty(),
+            "{retention:?} must not raise the notice"
+        );
+        ctx.handle_wallet_locked(&wallet);
+        wallet.write_recover().wallet_seed.close();
+    }
+
+    wallet
+        .write_recover()
+        .wallet_seed
+        .open(password)
+        .expect("the correct password opens the wallet");
+    ctx.handle_wallet_unlocked(&wallet, password, WalletUnlockRetention::OperationOnly)
+        .expect("the correct password must unlock the wallet");
+    let shown = notices();
+    assert_eq!(shown.len(), 1, "exactly one notice: {shown:?}");
+    assert!(
+        shown[0].starts_with("Identities in wallet “Savings” cannot be searched yet."),
+        "{}",
+        shown[0]
+    );
+    assert!(shown[0].contains(IDENTITY_SEARCH_ROUTE), "{}", shown[0]);
+
+    ctx.clear_wallet_search_notices();
+    assert!(
+        notices().is_empty(),
+        "leaving the network removes its notices"
+    );
+    ctx.handle_wallet_unlocked(&wallet, password, WalletUnlockRetention::OperationOnly)
+        .expect("the correct password must unlock the wallet");
+    assert_eq!(notices().len(), 1, "a new unlock raises the notice again");
+    ctx.remove_wallet(&seed_hash).expect("remove the wallet");
+    assert!(
+        notices().is_empty(),
+        "removing the wallet removes its notice"
+    );
+
+    ctx.wallet_backend()
+        .expect("backend wired")
+        .shutdown()
+        .await;
+}
+
+/// The "cannot be searched" notices currently shown.
+fn search_notices(ctx: &Arc<AppContext>) -> Vec<String> {
+    crate::ui::components::message_banner::global_banner_texts(ctx.egui_ctx())
+        .into_iter()
+        .filter(|text| text.contains("cannot be searched"))
+        .collect()
+}
+
+/// A mock SDK answering every lookup of a first discovery window over `wallet`
+/// with "no identity", so a full pass completes offline.
+async fn sdk_finding_no_wallet_identities(seed: &[u8; 64], wallet: &Wallet) -> dash_sdk::Sdk {
+    use dash_sdk::dpp::identity::Identity;
+    use dash_sdk::platform::types::identity::NonUniquePublicKeyHashQuery;
+
+    // The scan probes this many auth keys per identity index.
+    const AUTH_KEY_LOOKUP_WINDOW: u32 = 12;
+    let mut queries = Vec::new();
+    for identity_index in 0..crate::model::identity_discovery::IDENTITY_GAP_LIMIT {
+        for key_index in 0..AUTH_KEY_LOOKUP_WINDOW {
+            let key = wallet
+                .identity_authentication_ecdsa_public_key_from_seed(
+                    seed,
+                    Network::Testnet,
+                    identity_index,
+                    key_index,
+                )
+                .expect("derive an identity auth key");
+            queries.push(NonUniquePublicKeyHashQuery {
+                key_hash: key.pubkey_hash().into(),
+                after: None,
+            });
+        }
+    }
+    let mut sdk = dash_sdk::Sdk::new_mock();
+    for query in queries {
+        sdk.mock()
+            .expect_fetch(query, None::<Identity>)
+            .await
+            .expect("register the lookup");
+    }
+    sdk
+}
+
+/// The notice an unlock raised before sync must go once the wallet is in fact
+/// searched later, not linger next to the search's results.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_search_notice_goes_once_the_wallet_is_searched_after_sync() {
+    let password = "correct-wallet-password";
+    let seed = crate::test_support::keys::seed();
+    let (ctx, _tmp, seed_hash, wallet) =
+        context_with_locked_protected_wallet(seed, password, None).await;
+    let snapshot = wallet.read_recover().clone();
+    ctx.sdk.store(Arc::new(
+        sdk_finding_no_wallet_identities(&seed, &snapshot).await,
+    ));
+    ctx.connection_status().set_spv_status(SpvStatus::Syncing);
+    let backend = ctx.wallet_backend().expect("backend wired");
+
+    unlock_for_one_operation_before_sync(&ctx, &seed_hash, &wallet, password).await;
+
+    backend.mark_quorum_keys_ready_for_test();
+    ctx.handle_wallet_unlocked(&wallet, password, WalletUnlockRetention::UntilAppClose)
+        .expect("the correct password must unlock the wallet");
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !search_notices(&ctx).is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a completed search must remove the notice: {:?}",
+            search_notices(&ctx)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    backend.shutdown().await;
+}
+
+/// Unlock `wallet` for one operation while the network is not ready, then
+/// wait until that unlock's own pass has ended, skipping the search and
+/// forgetting the seed, with the notice still up.
+async fn unlock_for_one_operation_before_sync(
+    ctx: &Arc<AppContext>,
+    seed_hash: &WalletSeedHash,
+    wallet: &Arc<RwLock<Wallet>>,
+    password: &str,
+) {
+    wallet
+        .write_recover()
+        .wallet_seed
+        .open(password)
+        .expect("the correct password opens the wallet");
+    ctx.handle_wallet_unlocked(wallet, password, WalletUnlockRetention::OperationOnly)
+        .expect("the correct password must unlock the wallet");
+    assert_eq!(search_notices(ctx).len(), 1, "precondition: notice shown");
+    // The pass ends by releasing its claim on the seed, which forgets it.
+    let secrets = ctx.wallet_backend().expect("backend wired").secret_access();
+    let scope = crate::wallet_backend::SecretScope::HdSeed {
+        seed_hash: *seed_hash,
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while secrets.can_resolve_without_prompt(&scope) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the unlock's own pass never ended"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        search_notices(ctx).len(),
+        1,
+        "a skipped search leaves the notice up"
+    );
+}
+
+/// An explicit search the network can answer is the retry the notice asks
+/// for, in either search mode and whatever its outcome, so it removes the
+/// notice; a search refused because the network is not ready keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admitted_explicit_search_removes_the_notice_and_a_refused_one_keeps_it() {
+    use crate::backend_task::identity::IdentityTask;
+    use crate::wallet_backend::secret_prompt::test_support::{ScriptedAnswer, TestPrompt};
+
+    let password = "correct-wallet-password";
+    for specific_index in [true, false] {
+        let prompt = Arc::new(TestPrompt::new((0..128).map(|_| ScriptedAnswer::Cancel)));
+        let (ctx, _tmp, seed_hash, wallet) = context_with_locked_protected_wallet(
+            crate::test_support::keys::seed(),
+            password,
+            Some(prompt.clone()),
+        )
+        .await;
+        ctx.connection_status().set_spv_status(SpvStatus::Syncing);
+        unlock_for_one_operation_before_sync(&ctx, &seed_hash, &wallet, password).await;
+        let (tx, _rx) = tokio::sync::mpsc::channel::<TaskResult>(256);
+        let sender = SenderAsync::new(tx, ctx.egui_ctx().clone());
+        let task = || {
+            if specific_index {
+                IdentityTask::SearchIdentityFromWallet(Arc::clone(&wallet).into(), 0)
+            } else {
+                IdentityTask::SearchIdentitiesUpToIndex(Arc::clone(&wallet).into(), 5)
+            }
+        };
+
+        let refused = ctx
+            .run_identity_task(task(), &ctx.sdk(), sender.clone())
+            .await;
+        assert!(
+            matches!(refused, Err(TaskError::WalletIdentityDiscoveryNotReady)),
+            "{refused:?}"
+        );
+        assert_eq!(prompt.ask_count(), 0, "refusal must precede any prompt");
+        assert_eq!(
+            search_notices(&ctx).len(),
+            1,
+            "a search refused for readiness keeps the notice (specific index: {specific_index})"
+        );
+
+        ctx.wallet_backend()
+            .expect("backend wired")
+            .mark_quorum_keys_ready_for_test();
+        let error = ctx
+            .run_identity_task(task(), &ctx.sdk(), sender)
+            .await
+            .expect_err("the user cancelled the first password prompt");
+        assert_eq!(prompt.ask_count(), 1, "cancelling must end the search");
+        if specific_index {
+            assert!(
+                matches!(error, TaskError::SecretPromptCancelled),
+                "{error:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    error,
+                    TaskError::WalletIdentityDiscoveryCancelled {
+                        stored: 0,
+                        unconfirmed_saves: false,
+                    }
+                ),
+                "{error:?}"
+            );
+            assert_eq!(
+                error.to_string(),
+                "Wallet identity search was cancelled. No identities were saved. Search again when you are ready.",
+            );
+        }
+        assert!(
+            search_notices(&ctx).is_empty(),
+            "an admitted search removes the notice (specific index: {specific_index})"
+        );
+
+        ctx.wallet_backend()
+            .expect("backend wired")
+            .shutdown()
+            .await;
+    }
+}
+
+/// An explicit search the network cannot verify yet is refused before it
+/// prompts or looks anything up, with recovery advice valid after a switch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_explicit_wallet_identity_search_before_readiness_is_refused_before_any_lookup() {
+    use crate::backend_task::identity::IdentityTask;
+
+    let (ctx, _tmp, seed_hash, wallet) =
+        context_with_imported_wallet(crate::test_support::keys::seed()).await;
+    let (tx, _rx) = tokio::sync::mpsc::channel::<TaskResult>(32);
+    let sender = SenderAsync::new(tx, ctx.egui_ctx().clone());
+    let search = |task: IdentityTask| {
+        let ctx = Arc::clone(&ctx);
+        let sender = sender.clone();
+        async move { ctx.run_identity_task(task, &ctx.sdk(), sender).await }
+    };
+
+    for (status, refusal) in [
+        (
+            SpvStatus::Syncing,
+            "Identities in this wallet cannot be searched yet. Connect to the wallet's network if needed, then search again once sync finishes.",
+        ),
+        (
+            SpvStatus::Stopped,
+            "Identities in this wallet cannot be searched yet. Make sure you are connected to the wallet's network, then search again once sync finishes.",
+        ),
+    ] {
+        ctx.connection_status().set_spv_status(status);
+        for task in [
+            IdentityTask::SearchIdentitiesUpToIndex(Arc::clone(&wallet).into(), 5),
+            IdentityTask::SearchIdentityFromWallet(Arc::clone(&wallet).into(), 0),
+        ] {
+            let error = search(task)
+                .await
+                .expect_err("a search the network cannot verify must not succeed");
+            assert_eq!(error.to_string(), refusal, "{status:?}: {error:?}");
+        }
+    }
+    assert!(
+        !identity_lookups_started(&ctx, &seed_hash),
+        "a refused search must not derive lookup keys"
+    );
+    assert!(matches!(
+        search(IdentityTask::SearchIdentityFromWallet(wallet.into(), 0)).await,
+        Err(TaskError::WalletIdentityDiscoverySyncStopped)
+    ));
+
+    ctx.wallet_backend()
+        .expect("backend wired")
+        .shutdown()
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_discovery_reports_saved_identity_and_stops_after_the_matching_key() {
+    let error = cancel_discovery_after_saving_an_identity(false).await;
+    assert!(
+        matches!(
+            error,
+            TaskError::WalletIdentityDiscoveryCancelled {
+                stored: 1,
+                unconfirmed_saves: false,
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "Wallet identity search was cancelled. One identity was saved. Search again when you are ready.",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_discovery_reports_an_unconfirmed_save() {
+    let error = cancel_discovery_after_saving_an_identity(true).await;
+    assert!(
+        matches!(
+            error,
+            TaskError::WalletIdentityDiscoveryCancelled {
+                stored: 0,
+                unconfirmed_saves: true,
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "Wallet identity search was cancelled. A save could not be confirmed. Check your identities before searching again.",
+    );
+}
+
+async fn cancel_discovery_after_saving_an_identity(fail_balance_watermark: bool) -> TaskError {
+    use crate::backend_task::identity::IdentityTask;
+    use crate::model::derived_identity_key::recovery_scan_bound;
+    use crate::wallet_backend::secret_prompt::test_support::{ScriptedAnswer, TestPrompt};
+    use dash_sdk::platform::types::identity::NonUniquePublicKeyHashQuery;
+    use dash_sdk::platform::{Identifier, Identity};
+
+    let seed = crate::test_support::keys::seed();
+    let password = rand::random::<u128>().to_string();
+    let prompt = Arc::new(TestPrompt::new((0..128).map(|_| ScriptedAnswer::Cancel)));
+    let (ctx, _tmp, seed_hash, wallet) =
+        context_with_locked_protected_wallet(seed, &password, Some(prompt.clone())).await;
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let cache = backend.auth_pubkey_cache();
+    let mut sdk = dash_sdk::Sdk::new_mock();
+    let saved_id = Identifier::from([41; 32]);
+    let cancelled_id = Identifier::from([42; 32]);
+
+    // Warm the first identity's full key map, but only the next identity's
+    // lookup key. Its match prompts when the scan tries to build the key map.
+    for (index, id, cached_key_count) in [
+        (0, saved_id, recovery_scan_bound(0) + 1),
+        (1, cancelled_id, 1),
+    ] {
+        for key_index in 0..cached_key_count {
+            let key = wallet
+                .read_recover()
+                .identity_authentication_ecdsa_public_key_from_seed(
+                    &seed,
+                    Network::Testnet,
+                    index,
+                    key_index,
+                )
+                .expect("derive wallet auth key");
+            cache
+                .update(Network::Testnet, &seed_hash, |cache| {
+                    cache.insert(Network::Testnet, index, key_index, &key);
+                })
+                .expect("cache public key");
+            if key_index == 0 {
+                let identity = Identity::create_basic_identity(id, ctx.platform_version())
+                    .expect("basic identity");
+                let query = NonUniquePublicKeyHashQuery {
+                    key_hash: key.pubkey_hash().into(),
+                    after: None,
+                };
+                sdk.mock()
+                    .expect_fetch(query, Some(identity))
+                    .await
+                    .expect("mock identity lookup");
+            }
+        }
+    }
+    ctx.sdk.store(Arc::new(sdk));
+    backend.mark_quorum_keys_ready_for_test();
+    if fail_balance_watermark {
+        // The identity record is already saved when the separate watermark write fails.
+        let store = ctx.det_kv().expect("kv handle").failing_store();
+        store.fail_next_puts_containing("det:identity_balance_watermark:v1", 1);
+        ctx.set_det_kv_override_for_test(crate::wallet_backend::DetKv::from_store(store));
+    }
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(32);
+    let sender = SenderAsync::new(tx, ctx.egui_ctx().clone());
+    let task = IdentityTask::SearchIdentitiesUpToIndex(Arc::clone(&wallet).into(), 0);
+    let error = ctx
+        .run_identity_task(task, &ctx.sdk(), sender)
+        .await
+        .expect_err("cancellation ends an incomplete search");
+    assert!(
+        ctx.get_identity_by_id(&saved_id)
+            .expect("read saved identity")
+            .is_some()
+    );
+    assert!(
+        ctx.get_identity_by_id(&cancelled_id)
+            .expect("read cancelled identity")
+            .is_none()
+    );
+    assert_eq!(
+        prompt.ask_count(),
+        1,
+        "no later index may prompt after cancel"
+    );
+    backend.shutdown().await;
+    error
+}
+
+/// A pass whose lookups failed has not shown the wallet holds no identities,
+/// so it must not end with a clean, empty result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scan_whose_lookups_fail_does_not_report_a_clean_result() {
+    use crate::model::identity_discovery::DiscoveryIntent;
+
+    let (ctx, _tmp, _seed_hash, wallet) =
+        context_with_imported_wallet(crate::test_support::keys::seed()).await;
+
+    let outcome = ctx
+        .discover_identities_gap_limited(&wallet, 0, true, DiscoveryIntent::UserRequested, None)
+        .await;
+
+    assert!(
+        outcome.is_err(),
+        "failed lookups must surface instead of an empty summary: {outcome:?}"
+    );
+    ctx.wallet_backend()
+        .expect("backend wired")
+        .shutdown()
+        .await;
+}
+
+/// A background pass that cannot search a wallet without its password has not
+/// searched it, so it reports that rather than an empty, completed pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scan_that_skips_a_wallet_needing_unlock_says_so() {
+    use crate::model::identity_discovery::DiscoveryIntent;
+
+    let password = "correct-wallet-password";
+    let (ctx, _tmp, seed_hash, wallet) =
+        context_with_locked_protected_wallet(crate::test_support::keys::seed(), password, None)
+            .await;
+    ctx.connection_status().set_spv_status(SpvStatus::Syncing);
+    unlock_for_one_operation_before_sync(&ctx, &seed_hash, &wallet, password).await;
+    ctx.wallet_backend()
+        .expect("backend wired")
+        .mark_quorum_keys_ready_for_test();
+
+    let outcome = ctx
+        .discover_identities_gap_limited(&wallet, 0, false, DiscoveryIntent::Automatic, None)
+        .await;
+
+    assert!(
+        matches!(outcome, Err(TaskError::AuthKeyUnlockRequired)),
+        "a skipped wallet must be reported as needing unlock: {outcome:?}"
+    );
+    assert_eq!(
+        search_notices(&ctx).len(),
+        1,
+        "a pass that skipped the wallet has not searched it, so the notice stays"
+    );
+    ctx.wallet_backend()
+        .expect("backend wired")
+        .shutdown()
+        .await;
+}
+
+/// Clearing the network's data removes every wallet, so no notice may keep
+/// naming one, even when part of the clear fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clearing_the_network_database_removes_search_notices() {
+    let password = "correct-wallet-password";
+    for partial_failure in [false, true] {
+        let (ctx, _tmp, seed_hash, wallet) =
+            context_with_locked_protected_wallet(crate::test_support::keys::seed(), password, None)
+                .await;
+        ctx.connection_status().set_spv_status(SpvStatus::Syncing);
+        unlock_for_one_operation_before_sync(&ctx, &seed_hash, &wallet, password).await;
+        let backend = ctx.wallet_backend().expect("backend wired");
+        backend.set_forget_wallet_local_state_test_failure(partial_failure);
+
+        let result = ctx.clear_network_database().await;
+
+        assert_eq!(
+            result.is_err(),
+            partial_failure,
+            "only the forced failure makes the clear incomplete: {result:?}"
+        );
+        assert!(
+            search_notices(&ctx).is_empty(),
+            "a cleared network keeps no notice (partial failure: {partial_failure})"
+        );
+        backend.shutdown().await;
+    }
 }
 
 mod deletion_sentinel;

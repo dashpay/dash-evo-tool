@@ -49,20 +49,24 @@ Bot accounts, forks, other labels and other PR actions do not run QA.
 Unrelated label events use separate concurrency groups and cannot displace a
 queued QA run.
 
-Label rehearsals use the newest published weekly; builds older than #1173 lack `--mnemonic-stdin`, so those rehearsals run unfunded and end NOTE.
-
-Only label a PR whose exact head has been reviewed and trusted: this path checks
-out the event's PR head SHA and executes its controller and skills with access
-to the maintainer's OAuth token during the agent step. It reviews the newest
-**published weekly pre-release** as NEW and selects the baseline automatically
-as described above. It is report-only: no sealing, finalization, release edits or
-publication; the burner may be funded and refunded normally. Every job reachable
-from the label path has read-only repository permissions. Its `prepare_pr` job
-reads only published assets. The mutually exclusive `prepare` job for weekly or
+Only label a PR whose exact head has been reviewed and trusted. The `prepare_pr`
+job runs `prepare.py` from that head to select and verify the zip and assemble
+the comparison data. It selects the newest **published weekly pre-release** as
+NEW and the baseline automatically. Builds older than #1173 lack
+`--mnemonic-stdin`, so those rehearsals run unfunded and end NOTE.
+The label run produces a report and may fund and refund the burner. Every job
+on this path has read-only repository permissions, and `prepare_pr` reads only
+published assets. The mutually exclusive `prepare` job for weekly or
 manual runs alone has `contents: write` to read draft assets; it never executes
 release binaries. Normal weekly runs reuse their build artifact.
 Once the workflow exists on the default branch, `workflow_dispatch` can override
 `tag`, `baseline` and `run_id`.
+
+For every entry point, `review` checks out `dashpay/dash-evo-tool` at
+`refs/heads/v1.0-dev` once. That checkout supplies the controller, prompt and
+skills, so hosted runs exercise changes to them after they reach `v1.0-dev`.
+The running workflow and the preparation code still need to be trusted. The
+tested binary and the agent run under the same user on the review runner.
 
 For stronger protection, an administrator may move
 `CLAUDE_CODE_OAUTH_TOKEN_LKLIMEK` into a protected GitHub Environment, remove the
@@ -551,6 +555,7 @@ contract](#ab-build-comparison-contract) above applied in each file's own
 
 | Scenario | What it verifies |
 |---|---|
+| [`token-creator-workspace.md`](scenarios/token-creator-workspace.md) | Seven-section drafting, exact amounts, advanced settings, help/focus, final review and optional separately authorized testnet registration/recovery |
 | [`identity-key-recovery-migration.md`](scenarios/identity-key-recovery-migration.md) | Key-placement resolution and legacy-key recovery (#941, #945, #946, #948): keys found/signed/restored/removed correctly regardless of internal filing convention; Keys screen reachable from every interface level; same-numbered-key collisions never cross-contaminate |
 | [`wallet-max-send-asset-lock.md`](scenarios/wallet-max-send-asset-lock.md) | "Max" agrees with what the wallet can build/send across Shield/Fund-Platform-Address/Create-Identity/Top-Up/Transfer/Withdraw (#937, #927), including dust-wallet and rapid-UTXO-churn variants |
 | [`dpns-registration-flow.md`](scenarios/dpns-registration-flow.md) | Usernames in Identities: list, request, availability and review, contested-vs-registered messaging, request status, make-main, and DashPay social-profile save feedback (#918, #901) |

@@ -390,11 +390,13 @@ fn resolve_withdrawal_plan(
             message: match key_mode {
                 KeyMode::Owner => "The owner key needed for owner-mode withdrawals is not loaded. \
                                    Run masternode-identity-load --owner-private-key-stdin in det-cli, \
-                                   or set the MCP JSON field owner_private_key on masternode_identity_load."
+                                   or set the MCP JSON field owner_private_key on masternode_identity_load. \
+                                   Reloading replaces the loaded keys. Include every key you want to keep using."
                     .to_owned(),
                 KeyMode::Transfer => "The payout key needed for transfer-mode withdrawals is not loaded. \
                                       Run masternode-identity-load --payout-private-key-stdin in det-cli, \
-                                      or set the MCP JSON field payout_private_key on masternode_identity_load."
+                                      or set the MCP JSON field payout_private_key on masternode_identity_load. \
+                                      Reloading replaces the loaded keys. Include every key you want to keep using."
                     .to_owned(),
             },
         })?;
@@ -915,11 +917,12 @@ mod tests {
         let qi = masternode_fixture(false, true);
         let err = resolve_withdrawal_plan(&qi, KeyMode::Owner, "", Network::Testnet).unwrap_err();
         assert!(matches!(err, McpToolError::InvalidParam { .. }));
+        let message = err.to_string();
         assert!(
-            err.to_string()
-                .contains("masternode-identity-load --owner-private-key-stdin")
-                && err.to_string().contains("MCP JSON field owner_private_key"),
-            "message names the protected CLI flag and MCP field: {err}"
+            message.contains("masternode-identity-load --owner-private-key-stdin")
+                && message.contains("MCP JSON field owner_private_key")
+                && message.contains("Reloading replaces the loaded keys."),
+            "message names both inputs and explains what reloading does: {err}"
         );
     }
 
@@ -930,13 +933,12 @@ mod tests {
         let addr = testnet_core_address();
         let err =
             resolve_withdrawal_plan(&qi, KeyMode::Transfer, &addr, Network::Testnet).unwrap_err();
+        let message = err.to_string();
         assert!(
-            err.to_string()
-                .contains("masternode-identity-load --payout-private-key-stdin")
-                && err
-                    .to_string()
-                    .contains("MCP JSON field payout_private_key"),
-            "message names the protected CLI flag and MCP field: {err}"
+            message.contains("masternode-identity-load --payout-private-key-stdin")
+                && message.contains("MCP JSON field payout_private_key")
+                && message.contains("Reloading replaces the loaded keys."),
+            "message names both inputs and explains what reloading does: {err}"
         );
     }
 

@@ -6,10 +6,12 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 import insight
+from change_scope import APPROVED_PLAN, PLAN_DRAFT, valid_plan
 from logic import CAPTURE_NAME, has_secret
 
 ROOT = Path(os.environ["QA_ROOT"])
@@ -53,6 +55,25 @@ def tree():
     print(text)
 
 
+def approve_plan():
+    plan = json.loads((OUT / PLAN_DRAFT).read_text())
+    chunks = json.loads((ROOT / "context/chunks/index.json").read_text())
+    if not valid_plan(plan, chunks):
+        raise ValueError(
+            "The change plan must account for every chunk and pin named scenario captures"
+        )
+    observed = sorted(path.name for path in (ROOT / "reviewed-chunks").glob("*.txt"))
+    if observed != sorted(chunks):
+        raise ValueError(
+            "The change plan requires a delegated full read of every chunk"
+        )
+    with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+        approved = Path(temp) / APPROVED_PLAN
+        approved.write_text(json.dumps(plan, indent=2))
+        os.link(approved, ROOT / APPROVED_PLAN)
+    print("Approved the release QA change plan")
+
+
 def main():
     command, *args = sys.argv[1:]
     if command == "insight":
@@ -60,7 +81,14 @@ def main():
             raise ValueError("Expected insight addr ADDRESS or insight tx TXID")
         print(json.dumps(insight.query(*args)))
         return
-    wid = (ROOT / "window").read_text().strip()
+    if command == "approve-plan" and not args:
+        approve_plan()
+        return
+    if command == "tree" and not args:
+        tree()
+        return
+    if not (ROOT / APPROVED_PLAN).is_file():
+        raise ValueError("Approve the change plan before running GUI tests")
     if command == "click" and len(args) == 2:
         x, y = map(int, args)
         if not (0 <= x < 1280 and 0 <= y < 800):
@@ -69,7 +97,7 @@ def main():
             "xdotool",
             "windowactivate",
             "--sync",
-            wid,
+            (ROOT / "window").read_text().strip(),
             "mousemove",
             str(x),
             str(y),
@@ -103,7 +131,7 @@ def main():
             "xdotool",
             "windowactivate",
             "--sync",
-            wid,
+            (ROOT / "window").read_text().strip(),
             "key",
             "--clearmodifiers",
             args[0],
@@ -113,7 +141,7 @@ def main():
             "xdotool",
             "windowactivate",
             "--sync",
-            wid,
+            (ROOT / "window").read_text().strip(),
             "type",
             "--clearmodifiers",
             "--",
@@ -127,10 +155,12 @@ def main():
         if args[0] == "00-smoke":
             raise ValueError("The smoke screenshot is reserved")
         path = OUT / "new" / (name(args[0]) + ".png")
-        run("scrot", "-o", str(path))
+        with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+            capture = Path(temp) / "capture.png"
+            run("scrot", str(capture))
+            # Link publishes the completed image and refuses to replace an earlier state.
+            os.link(capture, path)
         print(path)
-    elif command == "tree" and not args:
-        tree()
     elif command == "gallery" and not args:
         spec = json.loads((OUT / "spec.json").read_text())
         for item in spec:

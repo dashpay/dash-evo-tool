@@ -5,6 +5,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -17,8 +18,14 @@ import run
 import prepare
 import wallet
 import ui
+from change_scope import APPROVED_PLAN, PLAN_DRAFT, write_chunks
 from test_process_and_export import REPORT, SOURCE
 from test_security_followup import evaluate, reachable, workflow
+
+
+NAVIGATION = {
+    "GUI-1": {"title": "Navigate the changed build", "images": ["navigation"]}
+}
 
 
 class ReviewFixTests(unittest.TestCase):
@@ -34,7 +41,10 @@ class ReviewFixTests(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def evidence(self):
-        (self.root / "context").mkdir()
+        (self.root / "context/chunks").mkdir(parents=True)
+        (self.root / "context/chunks/index.json").write_text('["diff-0001.txt"]')
+        (self.root / "reviewed-chunks").mkdir()
+        (self.root / "reviewed-chunks/diff-0001.txt").touch()
         (self.root / "context/commits.txt").write_text("abcdef0123456 internal")
         for name in (
             "report.md",
@@ -60,9 +70,37 @@ class ReviewFixTests(unittest.TestCase):
             )
         )
         (self.out / "spec.json").write_text("{}")
-        (self.out / "report.json").write_text(json.dumps(REPORT))
+        scope = {
+            "reviewed_chunks": ["diff-0001.txt"],
+            "internal_chunks": {"diff-0001.txt": "Internal maintenance"},
+            "changes": [],
+        }
+        self.write_approved_plan(scope, NAVIGATION)
+        (self.out / "report.json").write_text(
+            json.dumps(
+                REPORT
+                | {
+                    "change_scope": scope,
+                    "scenarios": [
+                        {"id": "GUI-1", "status": "PASS", **NAVIGATION["GUI-1"]}
+                    ],
+                }
+            )
+        )
+        (self.out / "new").mkdir()
+        Image.new("RGB", (20, 20)).save(self.out / "new/navigation.png")
+        meta = run.read(self.out / "meta.json")
+        meta["images"] = [{"name": "navigation", "title": "Navigation"}]
+        (self.out / "meta.json").write_text(json.dumps(meta))
+        (self.out / "spec.json").write_text('{"navigation":[]}')
+        run.render_gallery()
         (self.root / "wallet.json").write_text('{"funding":"sent","refund":"sent"}')
         run.receipt(smoke=True, agent_ok=True, gui_stopped=True)
+
+    def write_approved_plan(self, scope, scenarios):
+        (self.root / APPROVED_PLAN).write_text(
+            json.dumps({"change_scope": scope, "scenarios": scenarios})
+        )
 
     def test_display_allowlist_and_init_reject_planted_files(self):
         (self.root / "display.json").write_text(
@@ -78,6 +116,61 @@ class ReviewFixTests(unittest.TestCase):
         execute.assert_not_called()
         (self.root / "display.json").unlink()
         (self.root / "extra.so").touch()
+        with self.assertRaisesRegex(ValueError, "Unexpected QA input"):
+            run.init()
+
+    def test_init_builds_coverage_from_the_public_bundle(self):
+        self.out.rmdir()
+        context = self.root / "context"
+        context.mkdir()
+        (context / "inputs.json").write_text('{"new_tag":"v1.0.0"}')
+        (context / "changes.diff").write_text("A change")
+        (context / "commits.txt").write_text("")
+        (context / "pull-requests.json").write_text("{}")
+        with zipfile.ZipFile(
+            self.root / "dash-evo-tool-linux-x86_64.zip", "w"
+        ) as archive:
+            for name in ("dash-evo-tool", "det-cli"):
+                archive.writestr(f"dash-evo-tool/{name}", "test binary")
+        with patch.object(run.subprocess, "check_output", return_value="det-cli 1.0.0"):
+            run.init()
+        self.assertEqual((context / "chunks/diff-0001.txt").read_text(), "A change")
+        self.assertEqual(
+            json.loads((context / "chunks/index.json").read_text()), ["diff-0001.txt"]
+        )
+
+    def test_init_accepts_prepared_chunks_and_rejects_unindexed_files(self):
+        self.out.rmdir()
+        context = self.root / "context"
+        context.mkdir()
+        (context / "inputs.json").write_text('{"new_tag":"v1.0.0"}')
+        (context / "changes.diff").write_text("A change")
+        (context / "pull-requests.json").write_text("{}")
+        write_chunks(context)
+        with zipfile.ZipFile(
+            self.root / "dash-evo-tool-linux-x86_64.zip", "w"
+        ) as archive:
+            for name in ("dash-evo-tool", "det-cli"):
+                archive.writestr(f"dash-evo-tool/{name}", "test binary")
+        extra = context / "chunks/diff-9999.txt"
+        extra.touch()
+        with self.assertRaisesRegex(ValueError, "Unexpected QA input"):
+            run.init()
+        extra.unlink()
+        with patch.object(run.subprocess, "check_output", return_value="det-cli 1.0.0"):
+            run.init()
+        self.assertTrue((self.root / "app/dash-evo-tool/det-cli").is_file())
+
+    def test_init_rejects_context_with_source_omitted_from_chunks(self):
+        self.out.rmdir()
+        context = self.root / "context"
+        context.mkdir()
+        (context / "inputs.json").write_text('{"new_tag":"v1.0.0"}')
+        (context / "changes.diff").write_text("A change\n")
+        (context / "pull-requests.json").write_text("{}")
+        write_chunks(context)
+        (context / "chunks/diff-0001.txt").unlink()
+        (context / "chunks/index.json").write_text("[]")
         with self.assertRaisesRegex(ValueError, "Unexpected QA input"):
             run.init()
 
@@ -102,13 +195,140 @@ class ReviewFixTests(unittest.TestCase):
         self.assertTrue(run.finish())
         self.assertEqual(run.read(self.root / "export/result.json")["verdict"], "PASS")
         page = (self.root / "export/index.html").read_text()
+        self.assertFalse((self.root / "export/visual-changelog.html").exists())
         self.assertIn("no user-visible change", page)
         self.assertNotIn("Stale gallery", page)
         self.assertFalse((self.out / "annotated/unlisted.png").exists())
         self.assertTrue((self.root / "export/new/00-smoke.png").exists())
         self.assertFalse(list((self.root / "export").rglob("unlisted.png")))
 
+    def test_finish_requires_delegated_reads_and_reports_uncovered_changes(self):
+        self.evidence()
+        path = self.out / "report.json"
+        report = json.loads(path.read_text())
+        marker = self.root / "reviewed-chunks/diff-0001.txt"
+        marker.unlink()
+        self.assertTrue(run.finish())
+        self.assertEqual(
+            run.read(self.root / "export/result.json")["verdict"], "INCOMPLETE"
+        )
+
+        marker.touch()
+        report["change_scope"]["internal_chunks"] = {}
+        report["change_scope"]["changes"] = [
+            {
+                "id": "C1",
+                "title": "Changed screen",
+                "chunks": ["diff-0001.txt"],
+                "scenarios": [],
+                "uncovered": "Testnet connection unavailable",
+            }
+        ]
+        scope = json.loads(json.dumps(report["change_scope"]))
+        del scope["changes"][0]["uncovered"]
+        self.write_approved_plan(scope, NAVIGATION)
+        path.write_text(json.dumps(report))
+        self.assertTrue(run.finish())
+        self.assertEqual(run.read(self.root / "export/result.json")["verdict"], "NOTE")
+
+    def test_finish_rejects_a_change_and_scenario_removed_after_approval(self):
+        self.evidence()
+        path = self.out / "report.json"
+        report = json.loads(path.read_text())
+        change = {
+            "id": "C1",
+            "title": "Changed screen",
+            "chunks": ["diff-0001.txt"],
+            "scenarios": ["GUI-2"],
+        }
+        self.write_approved_plan(
+            report["change_scope"] | {"changes": [change], "internal_chunks": {}},
+            NAVIGATION | {"GUI-2": {"title": "Changed screen", "images": ["changed"]}},
+        )
+        # The final report silently relabels the chunk and omits the second scenario.
+        for claimed in ("PASS", "FAIL"):
+            with self.subTest(claimed=claimed):
+                report["summary"] = {"complete": True, "verdict": claimed}
+                path.write_text(json.dumps(report))
+                self.assertTrue(run.finish())
+                self.assertEqual(
+                    run.read(self.root / "export/result.json")["verdict"], "INCOMPLETE"
+                )
+
+    def test_finish_rejects_a_gap_for_a_passing_scenario(self):
+        self.evidence()
+        path = self.out / "report.json"
+        report = json.loads(path.read_text())
+        gap = {
+            "id": "GUI-1",
+            "category": "ci_fixed_viewport",
+            "reason": "The scenario requires a different window size.",
+        }
+        report["not_reached"] = [gap]
+        path.write_text(json.dumps(report))
+        self.assertTrue(run.finish())
+        self.assertEqual(
+            run.read(self.root / "export/result.json")["verdict"], "INCOMPLETE"
+        )
+
+        gap["id"] = "SEPARATE-LIMIT"
+        path.write_text(json.dumps(report))
+        self.assertTrue(run.finish())
+        self.assertEqual(run.read(self.root / "export/result.json")["verdict"], "PASS")
+
+    def test_approval_is_required_before_gui_actions_and_cannot_be_replaced(self):
+        self.evidence()
+        snapshot = self.root / APPROVED_PLAN
+        snapshot.rename(self.out / PLAN_DRAFT)
+        marker = self.root / "reviewed-chunks/diff-0001.txt"
+        marker.unlink()
+        (self.root / "window").write_text("1")
+        with (
+            patch.object(ui, "ROOT", self.root),
+            patch.object(ui, "OUT", self.out),
+            patch.object(ui, "run") as command,
+        ):
+            with patch.object(ui.sys, "argv", ["qa-ui", "click", "0", "0"]):
+                with self.assertRaisesRegex(ValueError, "Approve the change plan"):
+                    ui.main()
+            command.assert_not_called()
+            with patch.object(ui.sys, "argv", ["qa-ui", "approve-plan"]):
+                with self.assertRaisesRegex(ValueError, "delegated full read"):
+                    ui.main()
+                self.assertFalse(snapshot.exists())
+                marker.touch()
+                ui.main()
+                approved = snapshot.read_bytes()
+                draft = self.out / PLAN_DRAFT
+                plan = json.loads(draft.read_text())
+                plan["scenarios"]["GUI-1"]["title"] = "Replacement"
+                draft.write_text(json.dumps(plan))
+                with self.assertRaises(FileExistsError):
+                    ui.main()
+                self.assertEqual(snapshot.read_bytes(), approved)
+
+    def test_capture_does_not_replace_an_existing_state(self):
+        (self.root / "window").write_text("1")
+        (self.out / "new").mkdir()
+        (self.root / "approved-plan.json").write_text("{}")
+        path = self.out / "new/changed.png"
+        path.write_bytes(b"first state")
+
+        def scrot(*args):
+            Path(args[-1]).write_bytes(b"later state")
+
+        with (
+            patch.object(ui, "ROOT", self.root),
+            patch.object(ui, "OUT", self.out),
+            patch.object(ui, "run", side_effect=scrot),
+            patch.object(ui.sys, "argv", ["qa-ui", "capture", "changed"]),
+        ):
+            with self.assertRaises(FileExistsError):
+                ui.main()
+        self.assertEqual(path.read_bytes(), b"first state")
+
     def test_ui_gallery_rerun_drops_removed_image_defects(self):
+        (self.root / APPROVED_PLAN).write_text("{}")
         (self.root / "window").write_text("1")
         (self.out / "new").mkdir()
         spec = {

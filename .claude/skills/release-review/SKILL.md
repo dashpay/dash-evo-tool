@@ -19,8 +19,11 @@ diff for changes in NEW. Do not resolve a development HEAD, fetch, build,
 create worktrees or run OLD.
 
 - Scope: verified changelog, functional GUI testing of NEW, and `visual-diff`.
-  Skip Phase 2 entirely. Reading the diff establishes expected GUI changes and
-  attribution; it is not a code/security/dependency review. No subagents.
+  Skip Phase 2 entirely. Use read-only `release-change-reviewer` subagents to
+  analyze all of the bounded diff and PR chunks. Reconcile affected behavior
+  against the PR claims and build the scenario list from that analysis. Each
+  changed user-facing behavior needs an exercised scenario, or an explicit
+  uncovered entry in the report. Diff attribution does not replace code review.
 - The controller runs launch smoke first, pauses the GUI to provision an ephemeral
   testnet wallet with the zip's `det-cli`, resumes the GUI, then attempts funding.
   Wallet/sync failure does not prevent the reachable GUI tour.
@@ -49,8 +52,8 @@ create worktrees or run OLD.
   coverage row. Internal-only commits use `images: []` and `note: "no user-visible change"`.
 - Finish with `report.json`, `report.md`, `verified-changelog.md`, `scenarios.md`,
   `story-checklist.md`, `spec.json`, `meta.json`, NEW captures, annotated images and
-  `index.html` (generated only by `qa-ui gallery`; never write HTML). The controller
-  makes `visual-changelog.html` with embedded images.
+  `index.html` (generated only by `qa-ui gallery`; never write HTML). The exported
+  gallery includes all the PNG files it references. Open it from the extracted artifact.
   Read every kept screenshot before completing the report; omit secret-bearing
   captures and document any exposure. No profiles, env files or keys in output.
 
@@ -59,15 +62,39 @@ Machine contract for `report.json` (write an incomplete draft early; set `comple
 ```json
 {
   "summary": {"verdict": "NOTE", "complete": true},
-  "scenarios": [{"id": "GUI-001", "status": "NOT_REACHED", "reason": "No funded wallet."}],
+  "scenarios": [{"id": "GUI-001", "title": "Check the balance of a funded wallet", "status": "NOT_REACHED"}],
   "findings": [],
   "not_reached": [{"id": "GUI-001", "category": "funding", "reason": "Faucet unavailable."}]
 }
 ```
 
+Include `change_scope.reviewed_chunks` as a list of the reviewed entries in
+`context/chunks/index.json`. Include `change_scope.changes` with one row per
+changed user-facing behavior. Each row has a stable `id`, a `title`, the
+supporting `chunks`, and `scenarios` containing the relevant scenario IDs. For
+any linked scenario that could not be exercised, add its concrete `uncovered`
+reason to the change. Every exercised scenario cites its gallery capture
+names in `scenarios[].images`. Use captures of the scenario itself.
+Before the tour, submit `change-plan.json` with `qa-ui approve-plan`. Approval
+freezes the behavior inventory, scenario IDs, titles and their evidence names.
+The controller exports the approved snapshot as `approved-plan.json`. Every
+planned scenario needs a result or an explicit gap. Use separate, write-once
+capture names for different states. Sharing an image requires matching explicit
+state labels in each scenario's `capture_states` mapping. For an early reproduced
+failure, record `FAIL`, the reached prefix of planned `images`, the missing suffix
+in `unreached_images` and a distinct gallery capture in `failure_image`.
+Account for chunks without user-facing changes in `change_scope.internal_chunks`
+as filenames mapped to reasons. Show the mapping, source chunk references,
+uncovered changes and internal-only reasons in `report.md`. Missing source
+coverage or an invalid mapping yields `INCOMPLETE` for the agent's GUI report.
+A documented gap in an approved behavior or scenario prevents `PASS`.
+
 Scenario statuses: `PASS`, `NOTE`, `FAIL`, `NOT_REACHED`. Every NOT_REACHED scenario
 links by `id` to exactly one `not_reached` object with nonempty `id`, `reason` and
-one of these categories (also used for gaps outside the scenario list):
+one of these categories (also used for gaps outside the scenario list). The
+downgrade column applies to gaps outside the approved plan. Within the approved
+plan, every `NOT_REACHED` scenario prevents `PASS`. A gap may use a scenario ID
+only when that scenario is marked `NOT_REACHED`.
 
 | Category | Declared scope / reason | Downgrade |
 |---|---|---|
@@ -88,7 +115,8 @@ reproduction count, recommendation and boolean `blocking`.
 This is the canonical CI verdict/publication contract: completed coverage with only
 declared scope limits may be PASS only with at least one exercised PASS scenario
 in addition to controller launch smoke. An all-NOT_REACHED report is NOTE. Start
-the reachable tour with a navigation scenario. Any finding or run-specific gap
+with an exercise derived from change analysis when the release changes a user-facing
+behavior. Otherwise exercise a navigation scenario. Any finding or run-specific gap
 means at least NOTE; a blocking finding, failed scenario or app-attributable crash/smoke failure
 means FAIL. Infrastructure failures, timeout/turn exhaustion, missing/invalid reports,
 unfinished tour, failed/partial export or pending/uncertain refund mean INCOMPLETE.

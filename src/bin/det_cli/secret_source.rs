@@ -38,7 +38,28 @@ pub(super) struct MissingFileOperand {
 }
 
 fn is_file_operand(value: &str) -> bool {
-    !value.is_empty() && !value.starts_with("--")
+    !value.is_empty() && (!value.starts_with("--") || value == "--help")
+}
+
+/// Recognize help options outside a protected file flag's operand.
+pub(super) fn wants_help(
+    params: &[String],
+    file_flags: impl Iterator<Item = &'static str> + Clone,
+) -> bool {
+    let mut params = params.iter().peekable();
+    while let Some(param) = params.next() {
+        if matches!(param.as_str(), "-h" | "--help") {
+            return true;
+        }
+        if file_flags.clone().any(|flag| flag == param)
+            && params
+                .peek()
+                .is_some_and(|operand| is_file_operand(operand))
+        {
+            params.next();
+        }
+    }
+    false
 }
 
 /// Check the original adjacency before extracting other source flags.

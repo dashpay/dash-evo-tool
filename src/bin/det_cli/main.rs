@@ -204,7 +204,11 @@ async fn prepare_tool_call(
     let tool_name = args.first().ok_or("tool name required".to_string())?;
     let mcp_name = tool_name.replace('-', "_");
 
-    if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+    let masternode_load = mcp_name == "masternode_identity_load";
+    let file_flags = [password::FILE_FLAG, mnemonic::FILE_FLAG]
+        .into_iter()
+        .chain(private_key::KeyRole::ALL.map(private_key::KeyRole::file_flag));
+    if secret_source::wants_help(&args[1..], file_flags.clone()) {
         if !help::print_tool_help(&mcp_name) {
             Err(format!("Unknown tool '{tool_name}'"))?;
         }
@@ -213,8 +217,6 @@ async fn prepare_tool_call(
 
     // First, so no flag takes a key argument as its file path.
     private_key::reject_inline_keys(&mcp_name, &args[1..]).map_err(|e| describe(&e))?;
-    let file_flags = std::iter::once(mnemonic::FILE_FLAG)
-        .chain(private_key::KeyRole::ALL.map(private_key::KeyRole::file_flag));
     secret_source::check_file_operands(&args[1..], file_flags).map_err(|e| describe(&e))?;
     let mut params = args[1..].to_vec();
     let password_source = password::take_password_source(&mut params).map_err(|e| describe(&e))?;
@@ -228,6 +230,15 @@ async fn prepare_tool_call(
     }
     let mut arguments = help::parse_params(&params).map_err(|e| e.to_string())?;
     password::reject_inline_password(&arguments).map_err(|e| describe(&e))?;
+    if masternode_load {
+        let router = dash_evo_tool::mcp::server::DashMcpService::tool_router();
+        let valid = router
+            .get(&mcp_name)
+            .is_some_and(|tool| arguments.keys().all(|arg| help::declares(tool, arg)));
+        if !valid || password_source.is_some() || mnemonic_source.is_some() {
+            return Err(help::ParameterSyntaxError.to_string());
+        }
+    }
     secret_source::ensure_one_stdin_reader(
         password_source
             .iter()
@@ -249,7 +260,7 @@ async fn prepare_tool_call(
         if mnemonic_source.is_some() || arguments.contains_key(mnemonic::MNEMONIC_PARAM) {
             mnemonic::ensure_safe_destination(addr).map_err(|e| describe(&e))?;
         }
-        if reads_keys {
+        if reads_keys || masternode_load {
             private_key::ensure_safe_destination(addr).map_err(|e| describe(&e))?;
         }
         if password_source.is_some() {
@@ -793,6 +804,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn masternode_load_rejects_unknown_arguments_without_echoing_them() {
+        for invalid in [
+            "ownerPrivateKey=fake-rejected-value",
+            " payout =fake-rejected-value",
+            "extra=fake-rejected-value",
+            "fake-rejected-value",
+            "--password-stdin",
+            "--mnemonic-file=fake-rejected-value",
+        ] {
+            let error = call(
+                &["masternode-identity-load", invalid, "network=testnet"],
+                Some("https://example.invalid/mcp"),
+            )
+            .expect_err("invalid masternode load argument");
+            assert!(error.contains("parameter"), "{error}");
+            assert!(!error.contains("fake-rejected-value"), "{error}");
+        }
+    }
+
+    #[test]
+    fn secret_file_operands_named_like_help_do_not_short_circuit() {
+        for (command, flag) in [
+            ("masternode-identity-load", "--owner-private-key-file"),
+            ("core-wallet-import", "--mnemonic-file"),
+            ("app-storage-update", "--password-file"),
+        ] {
+            for path in ["-h", "--help"] {
+                let error = call(&[command, flag, path], Some("http://example.invalid/mcp"))
+                    .expect_err("unsafe destination before reading the specified file");
+                assert!(error.contains("unencrypted"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn masternode_load_requires_safe_transport_even_without_key_sources() {
+        for tool in ["masternode-identity-load", "masternode_identity_load"] {
+            let error = call(
+                &[
+                    tool,
+                    "pro-tx-hash=abc",
+                    "node_type=evonode",
+                    "network=testnet",
+                ],
+                Some("http://example.invalid/mcp"),
+            )
+            .expect_err("unsafe destination before a request is built");
+            assert!(error.contains("unencrypted"), "{error}");
+            assert!(!error.contains("example.invalid"), "{error}");
+        }
+    }
+
     /// `masternode-identity-load` with `extra` between its other arguments.
     fn key_call(extra: &[String]) -> Vec<String> {
         let mut list = args_of(&["masternode-identity-load", "pro-tx-hash=abc"]);
@@ -1007,10 +1071,7 @@ mod tests {
                 Some(remote)
             )
             .expect_err("unencrypted remote"),
-            private_key::PrivateKeyArgError::InsecureDestination {
-                addr: remote.to_owned()
-            }
-            .to_string()
+            private_key::PrivateKeyArgError::InsecureDestination.to_string()
         );
     }
 
@@ -1129,10 +1190,7 @@ mod tests {
         .expect_err("unencrypted remote");
         assert_eq!(
             error,
-            private_key::PrivateKeyArgError::InsecureDestination {
-                addr: "http://192.168.1.5:9527/mcp".to_owned()
-            }
-            .to_string()
+            private_key::PrivateKeyArgError::InsecureDestination.to_string()
         );
     }
 

@@ -123,9 +123,9 @@ pub(super) enum PrivateKeyArgError {
     )]
     ToolTakesNoKeys { tool: String },
     #[error(
-        "A private key would travel unencrypted to {addr}. Send it only to this computer (127.0.0.1, ::1 or localhost) or to an https address."
+        "A private key would travel unencrypted. Send it only to this computer (127.0.0.1, ::1 or localhost) or to an https address."
     )]
-    InsecureDestination { addr: String },
+    InsecureDestination,
 }
 
 /// A private key could not be read, or was refused. No variant carries any
@@ -311,9 +311,7 @@ pub(super) fn ensure_safe_destination(addr: &str) -> Result<(), PrivateKeyArgErr
     if password::is_private_destination(addr) {
         Ok(())
     } else {
-        Err(PrivateKeyArgError::InsecureDestination {
-            addr: addr.to_owned(),
-        })
+        Err(PrivateKeyArgError::InsecureDestination)
     }
 }
 

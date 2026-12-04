@@ -683,14 +683,27 @@ mod precision_tests {
     use super::*;
 
     #[test]
-    fn unused_examples_do_not_block_whole_token_precision() {
-        let mut draft = TokenDraft::default();
-        let latent = draft.recurring.clone();
-        draft.change_precision(0).unwrap();
-        assert_eq!(draft.decimals, 0);
-        assert_eq!(draft.recurring, latent);
-        draft.change_precision(1).unwrap();
-        assert_eq!(draft.decimals, 1);
+    fn fixed_amount_accepts_whole_token_precision_and_preserves_inactive_steps() {
+        for enabled in [false, true] {
+            let mut draft = TokenDraft::default();
+            draft.recurring.enabled = enabled;
+            let latent_steps = draft.recurring.functions[FunctionKind::Stepwise as usize]
+                .steps
+                .clone();
+            draft.change_precision(0).unwrap();
+            assert_eq!(draft.decimals, 0);
+            let fixed = &draft.recurring.functions[FunctionKind::Fixed as usize];
+            assert_eq!(
+                fixed.amounts[&distributions::Parameter::Amount].parse(0),
+                Ok(1)
+            );
+            assert_eq!(
+                draft.recurring.functions[FunctionKind::Stepwise as usize].steps,
+                latent_steps
+            );
+            draft.change_precision(1).unwrap();
+            assert_eq!(draft.decimals, 1);
+        }
     }
 
     #[test]

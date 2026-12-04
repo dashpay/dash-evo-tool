@@ -58,6 +58,7 @@ struct NodeCardData {
     balance_credits: u64,
     node_type: IdentityType,
     key_presence: MasternodeKeyPresence,
+    has_voter_id: bool,
     contest_summary: MasternodeContestSummary,
     status: IdentityStatus,
 }
@@ -119,7 +120,6 @@ pub struct MasternodesScreen {
     votes: DPNSScreen,
     /// Arrival arms a contest refresh on the next idle frame.
     contests_arrival_refresh: bool,
-    last_arrival_refresh_ms: Option<u64>,
     /// The segment to persist through the backend once no user action is out.
     pending_segment_save: Option<MasternodesSegment>,
 }
@@ -160,7 +160,6 @@ impl MasternodesScreen {
             ),
             votes: DPNSScreen::new(app_context, VotesView::ToDecide),
             contests_arrival_refresh: false,
-            last_arrival_refresh_ms: None,
             pending_segment_save: None,
         };
         screen.reload();
@@ -236,36 +235,11 @@ impl MasternodesScreen {
             .load_local_masternode_identities()
             .unwrap_or_default();
 
-        // Votes are published and cached under the node's own ProTxHash; the
-        // voter identity only supplies the key that signs them. Resolve every
-        // node's voter_id up front and fetch all their summaries in one call:
-        // the contest cache, derived vote-poll ids, operation journal and
-        // schedule dismissals depend on the contest set, not the node, so an
-        // operator with a large fleet must not pay for them once per card.
-        let voter_ids: Vec<Identifier> = identities
-            .iter()
-            .filter(|qi| qi.associated_voter_identity.is_some())
-            .map(|qi| qi.identity.id())
-            .collect();
-        let summaries = self
-            .app_context
-            .masternode_contest_summaries(&voter_ids)
-            .unwrap_or_default();
-
         self.nodes = identities
             .into_iter()
             .map(|qi| {
                 let node_id = qi.identity.id();
                 let node_id_short = crate::model::identity_name::masternode_label(node_id, None);
-                let has_voter_id = qi.associated_voter_identity.is_some();
-                let contest_summary = if has_voter_id {
-                    summaries
-                        .get(&node_id)
-                        .copied()
-                        .unwrap_or_else(MasternodeContestSummary::unavailable)
-                } else {
-                    MasternodeContestSummary::default()
-                };
                 NodeCardData {
                     node_id,
                     node_id_short,
@@ -273,7 +247,8 @@ impl MasternodesScreen {
                     balance_credits: qi.identity.balance(),
                     node_type: qi.identity_type,
                     key_presence: qi.masternode_key_presence(),
-                    contest_summary,
+                    has_voter_id: qi.associated_voter_identity.is_some(),
+                    contest_summary: MasternodeContestSummary::default(),
                     status: qi.status,
                 }
             })
@@ -281,6 +256,27 @@ impl MasternodesScreen {
         self.nodes.sort_by_key(|node| {
             card_heading(node.alias.as_deref(), &node.node_id_short).to_lowercase()
         });
+        self.refresh_contest_summaries();
+    }
+
+    /// Votes are cached under the node's ProTxHash. Read all eligible cards in one batch.
+    fn refresh_contest_summaries(&mut self) {
+        let ids = self
+            .nodes
+            .iter()
+            .filter(|node| node.has_voter_id)
+            .map(|node| node.node_id)
+            .collect::<Vec<_>>();
+        let summaries = self
+            .app_context
+            .masternode_contest_summaries(&ids)
+            .unwrap_or_default();
+        for node in self.nodes.iter_mut().filter(|node| node.has_voter_id) {
+            node.contest_summary = summaries
+                .get(&node.node_id)
+                .copied()
+                .unwrap_or_else(MasternodeContestSummary::unavailable);
+        }
     }
 
     /// Settle the submitted load against the phase its own task reported, and
@@ -328,7 +324,6 @@ impl MasternodesScreen {
     /// actionable would let the user submit a cross-network operation. Drop back
     /// to the List view and reload from the now-active network's local store.
     pub fn reset_for_network_change(&mut self) {
-        self.last_arrival_refresh_ms = None;
         self.view = MasternodesView::List;
         self.pending_load = None;
         self.pending_removals.clear();
@@ -712,11 +707,17 @@ impl ScreenLike for MasternodesScreen {
         }
         if matches!(update.domain, CacheDomain::Identities | CacheDomain::All) {
             self.reload();
+        } else if update.domain == CacheDomain::Dpns {
+            self.refresh_contest_summaries();
         }
         if matches!(update.domain, CacheDomain::Dpns | CacheDomain::All) {
             self.votes.refresh();
             if let MasternodesView::Detail(detail) = &mut self.view {
-                detail.refresh_from_store();
+                if update.domain == CacheDomain::All {
+                    detail.refresh_from_store();
+                } else {
+                    detail.refresh_votes_from_store();
+                }
             }
         }
     }
@@ -854,28 +855,26 @@ impl ScreenLike for MasternodesScreen {
             action
         });
         // Never displace a user action; a refresh deferred here runs next frame.
-        if action == AppAction::None
-            && std::mem::take(&mut self.contests_arrival_refresh)
-            && (self.segment == MasternodesSegment::Votes
-                || !self.app_context.dpns_contest_refresh_running())
-            && background_refresh_due(
-                self.app_context.dpns_contests_refreshed_at_ms(),
-                if self.segment == MasternodesSegment::Votes {
-                    None
-                } else {
-                    self.last_arrival_refresh_ms
-                },
-                crate::utils::time::now_ms(),
-                ARRIVAL_REFRESH_MIN_GAP,
-            )
-        {
+        if action == AppAction::None && self.contests_arrival_refresh {
+            let now = crate::utils::time::now_ms();
+            let completed_at = self.app_context.dpns_contests_refreshed_at_ms();
             if self.segment == MasternodesSegment::Votes {
-                // Votes arrival keeps user-visible failures and completion-only throttling.
-                action = AppAction::BackendTask(BackendTask::ContestedResourceTask(
-                    ContestedResourceTask::QueryDPNSContests,
-                ));
-            } else {
-                self.last_arrival_refresh_ms = Some(crate::utils::time::now_ms());
+                self.contests_arrival_refresh = false;
+                if background_refresh_due(completed_at, None, now, ARRIVAL_REFRESH_MIN_GAP) {
+                    action = AppAction::BackendTask(BackendTask::ContestedResourceTask(
+                        ContestedResourceTask::QueryDPNSContests,
+                    ));
+                }
+            } else if !self.app_context.dpns_contest_refresh_running()
+                && background_refresh_due(
+                    completed_at,
+                    self.app_context.dpns_refresh_dispatched_at_ms(),
+                    now,
+                    ARRIVAL_REFRESH_MIN_GAP,
+                )
+            {
+                self.contests_arrival_refresh = false;
+                self.app_context.mark_dpns_refresh_dispatched(now);
                 action = AppAction::BackendTaskWithContext {
                     task: BackendTask::ContestedResourceTask(
                         ContestedResourceTask::RefreshContestsInBackground,
@@ -884,6 +883,9 @@ impl ScreenLike for MasternodesScreen {
                         network: self.app_context.network,
                     },
                 };
+            } else {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(1));
             }
         }
         if self.votes.take_load_node_request() {
@@ -1110,7 +1112,7 @@ mod tests {
                 (MasternodesScreen::new(&ctx), 0),
             );
         // A recent background attempt must not throttle the visible Votes refresh.
-        harness.state_mut().0.last_arrival_refresh_ms = Some(crate::utils::time::now_ms());
+        ctx.mark_dpns_refresh_dispatched(crate::utils::time::now_ms());
         harness
             .state_mut()
             .0
@@ -1164,8 +1166,10 @@ mod tests {
         harness.run_steps(3);
         assert_eq!(harness.state().1, 1, "never fetched: refresh immediately");
 
-        harness.state_mut().0.last_arrival_refresh_ms = Some(crate::utils::time::now_ms() - 60_001);
         harness.state_mut().0.refresh_on_arrival();
+        harness.run_steps(3);
+        assert_eq!(harness.state().1, 1, "defer this arrival during cooldown");
+        ctx.mark_dpns_refresh_dispatched(crate::utils::time::now_ms() - 60_001);
         harness.run_steps(3);
         assert_eq!(
             harness.state().1,
@@ -1218,6 +1222,27 @@ mod tests {
         );
 
         ctx.wallet_backend().expect("backend").shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dpns_cache_refresh_updates_existing_node_cards() {
+        let (ctx, _tmp) = offline_ctx().await;
+        let node = seed_masternode_with_voter(&ctx, 0x55, "voting-node");
+        let mut screen = MasternodesScreen::new(&ctx);
+        assert_eq!(screen.dpns_status_lines_for_test(), ["No open contests"]);
+        ctx.seed_dpns_contest_for_test("alpha", None, false);
+        let poll = ctx.dpns_vote_poll_id("alpha").unwrap();
+        ctx.cache_confirmed_dpns_vote(node, poll, ResourceVoteChoice::Lock)
+            .unwrap();
+        screen.cached_data_changed(crate::backend_task::CacheUpdate {
+            network: ctx.network,
+            domain: crate::backend_task::CacheDomain::Dpns,
+        });
+        assert_eq!(
+            screen.dpns_status_lines_for_test(),
+            ["Votes cast in all active contests"]
+        );
+        ctx.wallet_backend().unwrap().shutdown().await;
     }
 
     /// Picking a segment never writes storage from the UI: the choice is

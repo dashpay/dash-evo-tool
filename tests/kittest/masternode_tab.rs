@@ -1864,7 +1864,8 @@ fn contest_arrival_on_nodes_dispatches_one_silent_refresh() {
         let context = harness.state().current_app_context().clone();
         harness.state_mut().test_capture_dispatches();
         context.set_user_role(UserRole::Power);
-        seed_node(&context, 0x98, "mn-arrival", IdentityType::Masternode);
+        seed_node_with_voter_key(&context, 0x98, "mn-arrival");
+        assert_eq!(context.recompute_dpns_vote_attention().voting_nodes, 1);
         assert_eq!(context.dpns_contests_refreshed_at_ms(), None);
         harness.run_steps(3);
 
@@ -1926,7 +1927,21 @@ fn contest_notifications_update_the_open_node_detail() {
                 .query_by_label("There are no open name contests right now.")
                 .is_some()
         );
-        harness.get_by_label("Add voting key").click();
+        if let Some(keys) = harness.query_by_role_and_label(Role::DisclosureTriangle, "Keys") {
+            keys.scroll_to_me();
+            harness.run_steps(3);
+            harness
+                .get_by_role_and_label(Role::DisclosureTriangle, "Keys")
+                .click();
+            harness.run_steps(3);
+        }
+        harness
+            .get_by_role_and_label(Role::Button, "Add voting key")
+            .scroll_to_me();
+        harness.run_steps(3);
+        harness
+            .get_by_role_and_label(Role::Button, "Add voting key")
+            .click();
         harness.run_steps(3);
         harness
             .query_all_by_role(Role::PasswordInput)

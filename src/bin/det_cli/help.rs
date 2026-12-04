@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use rmcp::model::Tool;
 
 use super::PKG_VERSION;
@@ -21,6 +23,7 @@ pub(super) fn print_tool_help(mcp_name: &str) -> bool {
                 .description
                 .as_deref()
                 .unwrap_or("No description available");
+            let desc = description_for_help(desc, cfg!(unix));
             println!("{cli_name} -- {desc}");
             println!();
             println!("Usage: det-cli {cli_name} [key=value ...]");
@@ -137,12 +140,37 @@ fn source_flags(param: &str) -> Option<(&'static str, &'static str)> {
         .map(|role| (role.stdin_flag(), role.file_flag()))
 }
 
+fn description_for_help(description: &str, supports_files: bool) -> Cow<'_, str> {
+    use super::{mnemonic, password, private_key};
+
+    let mut description = Cow::Borrowed(description);
+    if supports_files {
+        return description;
+    }
+
+    // Cached tool metadata can include CLI file alternatives.
+    let flags = [password::FILE_FLAG, mnemonic::FILE_FLAG]
+        .into_iter()
+        .chain(private_key::KeyRole::ALL.map(private_key::KeyRole::file_flag));
+    for flag in flags {
+        let alternative = format!(" or {flag}");
+        if description.contains(&alternative) {
+            description = Cow::Owned(
+                description
+                    .replace(&format!("{alternative} <path>"), "")
+                    .replace(&alternative, ""),
+            );
+        }
+    }
+    description
+}
+
 /// How help lists the parameters in `properties`: the schema name (`None`
 /// for a det-cli flag), the spelling to type, and the description.
 fn param_entries(
     properties: &serde_json::Map<String, serde_json::Value>,
     supports_files: bool,
-) -> Vec<(Option<&str>, String, &str)> {
+) -> Vec<(Option<&str>, String, Cow<'_, str>)> {
     let mut entries: Vec<_> = properties
         .iter()
         .map(|(name, schema)| {
@@ -155,14 +183,18 @@ fn param_entries(
                 .get("description")
                 .and_then(|d| d.as_str())
                 .unwrap_or("");
-            (Some(name.as_str()), label, desc)
+            (
+                Some(name.as_str()),
+                label,
+                description_for_help(desc, supports_files),
+            )
         })
         .collect();
     if has_all_key_roles(properties) {
         entries.push((
             None,
             super::private_key::KEYS_STDIN_FLAG.to_owned(),
-            "Private keys from standard input, one <role>=<key> line each.",
+            Cow::Borrowed("Private keys from standard input, one <role>=<key> line each."),
         ));
     }
     entries
@@ -236,7 +268,8 @@ pub(super) fn print_help(tools: Option<&[Tool]>) {
     match tool_list {
         Some(tools) => {
             for tool in tools {
-                let desc = tool.description.as_deref().unwrap_or("");
+                let desc =
+                    description_for_help(tool.description.as_deref().unwrap_or(""), cfg!(unix));
                 let cli_name = tool.name.replace('_', "-");
                 println!("  {:<30} {}", cli_name, desc);
 
@@ -405,6 +438,23 @@ mod tests {
         }
         let notes = notes_for("masternode_identity_load", false).join("\n");
         assert!(notes.contains("--private-keys-stdin"), "{notes}");
+    }
+
+    #[test]
+    fn help_without_file_support_omits_file_alternatives_in_cached_descriptions() {
+        let router = dash_evo_tool::mcp::server::DashMcpService::tool_router();
+        let tool = router.get("app_storage_update").expect("registered tool");
+        let tool_description = tool.description.as_deref().expect("tool description");
+        let param_description = property(tool, "password")
+            .and_then(|schema| schema.get("description"))
+            .and_then(|description| description.as_str())
+            .expect("password description");
+        for description in [tool_description, param_description] {
+            assert!(description_for_help(description, true).contains("--password-file"));
+            let portable = description_for_help(description, false);
+            assert!(portable.contains("--password-stdin"), "{portable}");
+            assert!(!portable.contains("--password-file"), "{portable}");
+        }
     }
 
     #[test]

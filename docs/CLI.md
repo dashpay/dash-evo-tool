@@ -277,9 +277,15 @@ from a file or a pipe, never from the command line:
 | Payout | `--payout-private-key-file <path>` | `--payout-private-key-stdin` |
 
 `--private-keys-stdin` reads several keys from one pipe instead, one
-`<role>=<key>` line each (`owner`, `voting`, `payout`); leave out the keys you
-do not load. It is the way to load several keys in one call on Windows, where
-key files are refused.
+`<role>=<key>` line each (`owner`, `voting`, `payout`). Use it to load several
+keys in one call on Windows, where key files are refused.
+
+On the first load, supply at least the owner or payout key. You can omit the
+other roles. Reloading an existing identity replaces its saved key set with
+the keys you supply, whether from a file or a pipe. Include every key you want
+DET to keep. For example, reloading with only the owner key removes the saved
+payout key from DET. To withdraw in transfer mode again, reload with the payout
+key and any other keys you want to keep.
 
 - A key given on the command line is refused in any spelling
   (`owner-private-key=...`, `--owner_private_key=...`, the key as a separate

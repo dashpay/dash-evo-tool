@@ -441,9 +441,13 @@ pub(crate) fn signable_key_now<'a>(
 ) -> Option<&'a IdentityPublicKey> {
     identity.current_public_key(key).filter(|live| {
         identity.holds_obtainable_key(live)
-            && !key_caveats(live, scope, now_ms())
-                .iter()
-                .any(KeyCaveat::blocks_signing)
+            && crate::model::identity_key_usability::KeyRequirements::new(
+                live.purpose(),
+                &[live.security_level()],
+                scope,
+            )
+            .check(live, &crate::model::identity_key_usability::KeyLookupOnly)
+            .is_ok()
     })
 }
 
@@ -1598,7 +1602,7 @@ mod tests {
     #[test]
     fn pv15_limited_document_key_remains_usable_automatically_and_manually() {
         use crate::context::test_support::{auth_key, identity_holding};
-        use crate::model::identity_key_usability::{KeyRequirements, select_identity_signing_key};
+        use crate::model::identity_key_usability::{KeyLookupOnly, KeyRequirements};
         let limited = auth_key(1, SecurityLevel::CRITICAL).with_limits(Some(1_000), Some(u64::MAX));
         let identity = identity_holding(&[limited]);
         let scope = SigningScope::Document {
@@ -1616,13 +1620,9 @@ mod tests {
             vec![1]
         );
         assert_eq!(
-            select_identity_signing_key(
-                &identity.identity,
-                KeyRequirements::new(Purpose::AUTHENTICATION, &levels, scope),
-                1,
-                |_| true
-            )
-            .map(|key| key.id()),
+            KeyRequirements::new(Purpose::AUTHENTICATION, &levels, scope)
+                .select(&identity.identity, &KeyLookupOnly)
+                .map(|key| key.id()),
             Some(1)
         );
     }

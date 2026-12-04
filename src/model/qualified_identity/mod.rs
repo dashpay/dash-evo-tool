@@ -12,8 +12,8 @@ use crate::model::dpns_usernames::{
     DPNS_SIGNING_KEY_TYPES, dpns_security_levels, dpns_signing_requirement,
 };
 use crate::model::identity_key_usability::{
-    KeyRequirements, PLATFORM_SIGNING_KEY_TYPES, SigningScope, bounds_permit,
-    document_security_levels, now_ms, select_identity_signing_key,
+    KeyLookupOnly, KeyRequirements, PLATFORM_SIGNING_KEY_TYPES, SigningScope,
+    document_security_levels, now_ms,
 };
 use crate::model::qualified_identity::encrypted_key_storage::{
     KeyStorage, ResolvedPrivateKey, same_key,
@@ -393,6 +393,52 @@ impl Display for QualifiedIdentity {
     }
 }
 
+/// `QualifiedIdentity` as the signer upstream's key selector sees: it admits
+/// only keys whose private half this device can obtain
+/// ([`QualifiedIdentity::holds_obtainable_key`]). The identity's own
+/// [`Signer::can_sign_with`] is a cheaper per-frame check that also accepts a
+/// key filed under a wallet that is not on this device, or in the legacy
+/// encrypted form; selecting such a key would fail at signing time.
+///
+/// For key selection only: hand the identity itself to anything that signs.
+/// `sign` and `sign_create_witness` forward to the identity without
+/// re-checking [`QualifiedIdentity::holds_obtainable_key`], so a key this
+/// device cannot obtain still fails with the identity's own typed signing
+/// errors (e.g. a missing wallet seed) rather than a generic refusal.
+struct ObtainableKeys<'a>(&'a QualifiedIdentity);
+
+/// Names only the identity: the view carries no state of its own.
+impl std::fmt::Debug for ObtainableKeys<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ObtainableKeys")
+            .field(&self.0.identity.id())
+            .finish()
+    }
+}
+
+#[async_trait]
+impl Signer<IdentityPublicKey> for ObtainableKeys<'_> {
+    async fn sign(
+        &self,
+        key: &IdentityPublicKey,
+        data: &[u8],
+    ) -> Result<BinaryData, ProtocolError> {
+        self.0.sign(key, data).await
+    }
+
+    async fn sign_create_witness(
+        &self,
+        key: &IdentityPublicKey,
+        data: &[u8],
+    ) -> Result<dash_sdk::dpp::address_funds::AddressWitness, ProtocolError> {
+        self.0.sign_create_witness(key, data).await
+    }
+
+    fn can_sign_with(&self, key: &IdentityPublicKey) -> bool {
+        self.0.holds_obtainable_key(key)
+    }
+}
+
 #[async_trait]
 impl Signer<IdentityPublicKey> for QualifiedIdentity {
     async fn sign(
@@ -610,7 +656,7 @@ pub enum SigningKeyStatus {
 }
 
 /// The key a token transition's automatic choice picks and the
-/// [`SigningKeyStatus`] that choice gives, from one selection at one instant.
+/// [`SigningKeyStatus`] that choice gives, from one selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SigningKeySelection<'a> {
     /// The picked key; `Some` exactly when `status` is
@@ -1327,26 +1373,14 @@ impl QualifiedIdentity {
     }
 
     /// The key to sign with for `requirements` now: the automatic choice of
-    /// [`select_identity_signing_key`] among the keys whose private half this
+    /// [`KeyRequirements::select`] among the keys whose private half this
     /// device can obtain ([`Self::holds_obtainable_key`]), so a key filed
     /// under a missing wallet or in the legacy encrypted form is passed over
     /// for the next usable one. Upstream platform-wallet's order: every
-    /// qualifying unlimited key at any accepted level before any limited one,
-    /// then key id order, so a budgeted application key is spent only when no
-    /// unlimited key can sign.
+    /// qualifying unlimited key before any limited one, then key type, weakest
+    /// qualifying security level and key id.
     pub fn signing_key_now(&self, requirements: KeyRequirements<'_>) -> Option<&IdentityPublicKey> {
-        self.signing_key_at(requirements, now_ms())
-    }
-
-    /// [`Self::signing_key_now`] at `now` (ms since the epoch).
-    fn signing_key_at(
-        &self,
-        requirements: KeyRequirements<'_>,
-        now: TimestampMillis,
-    ) -> Option<&IdentityPublicKey> {
-        select_identity_signing_key(&self.identity, requirements, now, |key| {
-            self.holds_obtainable_key(key)
-        })
+        requirements.select(&self.identity, &ObtainableKeys(self))
     }
 
     /// The key to sign a batch of one token transfer or claim on
@@ -1357,25 +1391,15 @@ impl QualifiedIdentity {
         &self,
         contract_id: dash_sdk::platform::Identifier,
     ) -> Option<&IdentityPublicKey> {
-        self.single_token_transition_key_at(contract_id, now_ms())
-    }
-
-    /// [`Self::single_token_transition_key`] at `now` (ms since the epoch).
-    fn single_token_transition_key_at(
-        &self,
-        contract_id: dash_sdk::platform::Identifier,
-        now: TimestampMillis,
-    ) -> Option<&IdentityPublicKey> {
         use dash_sdk::dpp::identity::identity_public_key::accessors::v1::IdentityPublicKeyGettersV1;
 
         let scope = SigningScope::ContractWide { contract_id };
         SINGLE_TOKEN_TRANSITION_PURPOSES
             .into_iter()
             .filter_map(|purpose| {
-                self.signing_key_at(
+                self.signing_key_now(
                     KeyRequirements::new(purpose, &[SecurityLevel::CRITICAL], scope)
                         .with_key_types(PLATFORM_SIGNING_KEY_TYPES),
-                    now,
                 )
             })
             .min_by_key(|key| (key.has_limits(), key.purpose() != Purpose::AUTHENTICATION))
@@ -1404,7 +1428,7 @@ impl QualifiedIdentity {
     ) -> SigningKeySelection<'_> {
         let now = now_ms();
         let scope = SigningScope::ContractWide { contract_id };
-        let key = self.single_token_transition_key_at(contract_id, now);
+        let key = self.single_token_transition_key(contract_id);
         let status = if key.is_some() {
             SigningKeyStatus::Usable
         } else if SINGLE_TOKEN_TRANSITION_PURPOSES.into_iter().any(|purpose| {
@@ -1466,7 +1490,7 @@ impl QualifiedIdentity {
     ) -> SigningKeySelection<'_> {
         let now = now_ms();
         let requirements = Self::token_action_requirements(contract_id);
-        let key = self.signing_key_at(requirements, now);
+        let key = self.signing_key_now(requirements);
         let status = if key.is_some() {
             SigningKeyStatus::Usable
         } else if self.holds_contract_group_key_for(requirements, now) {
@@ -1498,7 +1522,7 @@ impl QualifiedIdentity {
             requirements.matches(key)
                 && !key.is_disabled()
                 && !key.is_expired_at(now)
-                && bounds_permit(key.contract_bounds(), requirements.scope).is_none()
+                && matches!(requirements.scope.bounds_check(key), dash_sdk::dpp::identity::identity_public_key::contract_bounds::BatchedTransitionBoundsCheck::RequiresContractGroupMembership { .. })
                 && self.holds_obtainable_key(key)
         })
     }
@@ -1518,7 +1542,7 @@ impl QualifiedIdentity {
             })
     }
 
-    /// The key [`select_identity_signing_key`] would pick for `requirements`
+    /// The key [`KeyRequirements::select`] would pick for `requirements`
     /// now, whether or not this device holds its private half. For
     /// informational lookups only (e.g. pointing the user at a key whose
     /// private half they should load) — never for signing; use
@@ -1527,7 +1551,7 @@ impl QualifiedIdentity {
         &self,
         requirements: KeyRequirements<'_>,
     ) -> Option<&IdentityPublicKey> {
-        select_identity_signing_key(&self.identity, requirements, now_ms(), |_| true)
+        requirements.select(&self.identity, &KeyLookupOnly)
     }
 
     pub fn available_withdrawal_keys(&self) -> Vec<&QualifiedIdentityPublicKey> {
@@ -3571,21 +3595,13 @@ pub(crate) mod withdrawal_key_tests {
     }
 
     /// Keys Platform refuses for a credit transfer or withdrawal, each with id
-    /// 1: expired, bound to a contract (refused outside a batch), and of a type
-    /// Platform does not verify.
+    /// 1: expired, and of a type Platform does not verify. Contract bounds are
+    /// not among the refusals: they limit only AUTHENTICATION keys.
     fn refused_credit_keys(purpose: Purpose) -> Vec<(&'static str, IdentityPublicKey)> {
-        use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
-        let mut bound = key(1, purpose);
-        if let IdentityPublicKey::V0(v0) = &mut bound {
-            v0.contract_bounds = Some(ContractBounds::SingleContract {
-                id: Identifier::new([0x09; 32]),
-            });
-        }
         let mut eddsa = key(1, purpose);
         eddsa.set_key_type(KeyType::EDDSA_25519_HASH160);
         vec![
             ("expired", key(1, purpose).with_limits(None, Some(1))),
-            ("contract bound", bound),
             ("EdDSA", eddsa),
         ]
     }
@@ -3854,8 +3870,8 @@ mod protocol_v14_compat_tests {
     use dash_sdk::platform::Identifier;
 
     /// Upstream platform-wallet's `usable_authentication_key` is the reference
-    /// order: every unlimited key at any accepted level comes before any
-    /// limited key, then key id order. A delegated (budgeted) HIGH key is not
+    /// order: unlimited keys precede limited keys, then the weakest qualifying
+    /// level precedes stronger levels for keys of the same type. A delegated (budgeted) HIGH key is not
     /// spent while an unlimited CRITICAL key is held.
     #[test]
     fn a_document_action_prefers_an_unlimited_key_at_any_accepted_level() {
@@ -3881,8 +3897,8 @@ mod protocol_v14_compat_tests {
             identity
                 .dashpay_signing_key(&contract, "contactRequest")
                 .map(|key| key.id()),
-            Some(1),
-            "key id order among unlimited keys, whatever their level"
+            Some(2),
+            "the weakest qualifying unlimited key preserves stronger keys"
         );
     }
 
@@ -3918,6 +3934,55 @@ mod protocol_v14_compat_tests {
                 "{unobtainable:?}"
             );
         }
+    }
+
+    /// A document requirement cannot widen the batch signature levels:
+    /// BatchTransitionV1 accepts CRITICAL, HIGH and MEDIUM, never MASTER.
+    #[test]
+    fn a_master_document_requirement_cannot_override_batch_signature_levels() {
+        use crate::context::test_support::{auth_key, identity_holding};
+        use dash_sdk::dpp::data_contract::config::DataContractConfig;
+        use dash_sdk::dpp::data_contract::document_type::DocumentType;
+        use dash_sdk::dpp::platform_value::platform_value;
+
+        let version = PlatformVersion::get(14).expect("protocol 14");
+        let config = DataContractConfig::default_for_version(version).expect("config");
+        let document_type = DocumentType::try_from_schema(
+            Identifier::new([1; 32]),
+            1,
+            config.version(),
+            "vault",
+            platform_value!({
+                "type": "object",
+                "signatureSecurityLevelRequirement": 0_u32,
+                "properties": {"value": {"type": "string", "maxLength": 20_u32, "position": 0_u32}},
+                "additionalProperties": false,
+            }),
+            None,
+            &BTreeMap::new(),
+            &config,
+            false,
+            &mut Vec::new(),
+            version,
+        )
+        .expect("a document type requiring MASTER");
+        let identity = identity_holding(&[
+            auth_key(1, SecurityLevel::CRITICAL),
+            auth_key(2, SecurityLevel::MASTER),
+        ]);
+        assert_eq!(
+            identity
+                .document_signing_key(
+                    SigningScope::Document {
+                        contract_id: Identifier::new([1; 32]),
+                        document_type_name: "vault",
+                    },
+                    &document_type.as_ref(),
+                    PLATFORM_SIGNING_KEY_TYPES,
+                )
+                .map(|key| key.id()),
+            None
+        );
     }
 
     /// Regression: the contactRequest and contactInfo key choices admitted
@@ -4115,7 +4180,7 @@ mod protocol_v14_compat_tests {
             "the CRITICAL key, never the MASTER key"
         );
 
-        // Every accepted level is one tier: the lowest key id wins.
+        // DIP-11 prefers the weakest qualifying key before key id.
         let qi = identity_holding(&[
             auth_key(1, SecurityLevel::MASTER),
             auth_key(2, SecurityLevel::CRITICAL),
@@ -4124,8 +4189,8 @@ mod protocol_v14_compat_tests {
         assert_eq!(
             qi.document_signing_key(scope, &preorder, DPNS_SIGNING_KEY_TYPES)
                 .map(|k| k.id()),
-            Some(2),
-            "key id order among accepted levels, as upstream orders them"
+            Some(3),
+            "the HIGH key signs before the stronger CRITICAL key"
         );
     }
 
@@ -4386,8 +4451,8 @@ mod protocol_v14_compat_tests {
         assert!(node.identity_update_signing_key().is_none());
     }
 
-    /// Regression: a key bound to a contract group, which only Platform can
-    /// match to the token's contract, is never picked automatically, and the
+    /// An authentication key bound to a contract group, which only Platform
+    /// can match to the token's contract, is never picked automatically, and the
     /// token gates then closed before the Advanced chooser that offers it.
     /// Such a key leaves the choice to the user; an expired one does not.
     #[test]
@@ -4414,12 +4479,19 @@ mod protocol_v14_compat_tests {
             qi.token_action_key_status(contract_id),
             SigningKeyStatus::ManualChoiceOnly
         );
-        for (case, key) in [("authentication", auth), ("transfer", transfer)] {
+        for (case, key, expected) in [
+            ("authentication", auth, SigningKeyStatus::ManualChoiceOnly),
+            ("transfer", transfer, SigningKeyStatus::Usable),
+        ] {
             let qi = identity_holding(std::slice::from_ref(&key));
-            assert!(qi.single_token_transition_key(contract_id).is_none());
+            // Contract bounds constrain only authentication keys in consensus.
+            assert_eq!(
+                qi.single_token_transition_key(contract_id).is_some(),
+                expected == SigningKeyStatus::Usable
+            );
             assert_eq!(
                 qi.single_token_transition_key_status(contract_id),
-                SigningKeyStatus::ManualChoiceOnly,
+                expected,
                 "{case}"
             );
             let expired = identity_holding(&[key.with_limits(None, Some(1))]);
@@ -4549,14 +4621,16 @@ mod protocol_v14_compat_tests {
     #[test]
     fn dpns_levels_match_the_explicit_key_check() {
         use crate::context::test_support::auth_key;
-        use crate::model::dpns_usernames::{chosen_key_can_sign_documents, dpns_security_levels};
+        use crate::model::dpns_usernames::{dpns_key_requirements, dpns_security_levels};
 
         for required in SecurityLevel::full_range() {
             let levels = dpns_security_levels(required);
             for level in SecurityLevel::full_range() {
                 assert_eq!(
                     levels.contains(&level),
-                    chosen_key_can_sign_documents(&auth_key(1, level), required),
+                    dpns_key_requirements(&levels)
+                        .check(&auth_key(1, level), &KeyLookupOnly)
+                        .is_ok(),
                     "required {required:?}, key {level:?}"
                 );
             }

@@ -894,6 +894,7 @@ As a user, I want the app to sign with a key that can actually sign the action, 
 - Creating or updating a contract (including registering a token contract) accepts a key with a spending limit or future expiry on verified protocol 14. On protocol 15, or before the network version is verified, both automatic and manual selection require a key without either restriction. Open forms follow newly verified network rules; the backend confirms them again before signing and sending.
 - Signing eligibility never hides imported identities, keys, contracts, documents, token prices or configuration. Disabled voting keys remain importable for history and key management but cannot cast votes.
 - For other actions where the user picks the key, limited and expired keys stay selectable, the key list marks them, and the key chooser shows a warning explaining the limit. Keys bound to another contract or document type are not offered.
+- A username registration checks the key the user picked before anything is paid: an expired key or a key bound elsewhere is refused with a message saying so.
 
 ### IDN-025: Check wallet identity search readiness before unlocking [Implemented]
 **Persona:** Alex, Priya

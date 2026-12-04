@@ -171,9 +171,14 @@ pub fn key_limits_update_signer<'a>(
 /// enabled MASTER authentication key, or an enabled CRITICAL one with no
 /// limits and no contract bounds.
 fn may_sign_key_limits_update(key: &IdentityPublicKey) -> bool {
-    crate::model::identity_key_usability::PLATFORM_SIGNING_KEY_TYPES.contains(&key.key_type())
-        && key.purpose() == Purpose::AUTHENTICATION
-        && key.disabled_at().is_none()
+    use crate::model::identity_key_usability::{KeyLookupOnly, KeyRequirements, SigningScope};
+    KeyRequirements::new(
+        Purpose::AUTHENTICATION,
+        &[SecurityLevel::MASTER, SecurityLevel::CRITICAL],
+        SigningScope::NonBatch,
+    )
+    .check(key, &KeyLookupOnly)
+    .is_ok()
         && match key.security_level() {
             SecurityLevel::MASTER => true,
             SecurityLevel::CRITICAL => !key.has_limits() && key.contract_bounds().is_none(),

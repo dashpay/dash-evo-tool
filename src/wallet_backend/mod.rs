@@ -3956,6 +3956,11 @@ fn map_shielded_op_error(e: platform_wallet::error::PlatformWalletError) -> Task
 
     // Exhaustive match — no `_` arm.
     match e {
+        source @ P::NoUsableSigningKey { .. } => TaskError::SigningKeyNotUsable { source: Box::new(source) },
+        source @ P::ShieldedPlanChanged { .. } => TaskError::ShieldedPlanChanged { source: Box::new(source) },
+        source @ P::ShieldedSpendTooManyNotes { .. } => TaskError::ShieldedSpendTooManyNotes { source: Box::new(source) },
+        source @ P::ShieldedWithdrawalAmountOutOfRange { .. } => TaskError::ShieldedWithdrawalAmountOutOfRange { source: Box::new(source) },
+        source @ P::NetworkProtocolVersionUnsupported { .. } => TaskError::NetworkProtocolVersionUnsupported { source: Box::new(source) },
         P::ShieldedNotBound => TaskError::ShieldedNotBound,
         other @ P::ShieldedInsufficientBalance { available, required } => {
             TaskError::ShieldedInsufficientBalance { available, required, source: Box::new(other) }
@@ -4570,6 +4575,11 @@ fn identity_op_error_kind(e: &platform_wallet::error::PlatformWalletError) -> Id
         | P::TokenConfigurationUnavailable { .. }
         | P::TokenShieldedInsufficientBalance { .. }
         | P::TokenShieldedPoolSpendPending { .. }
+        | P::NoUsableSigningKey { .. }
+        | P::ShieldedPlanChanged { .. }
+        | P::ShieldedSpendTooManyNotes { .. }
+        | P::ShieldedWithdrawalAmountOutOfRange { .. }
+        | P::NetworkProtocolVersionUnsupported { .. }
         | P::ShieldedOperationInProgress
         => IdentityOpErrorKind::Other,
     }
@@ -5845,6 +5855,57 @@ mod tests {
             matches!(mapped, TaskError::WalletBackend { .. }),
             "{mapped:?}"
         );
+    }
+
+    #[test]
+    fn signing_api_pin_preflight_errors_keep_sources_and_recovery_messages() {
+        use platform_wallet::error::PlatformWalletError as P;
+        let cases = [
+            (
+                P::NoUsableSigningKey {
+                    identity_id: dash_sdk::platform::Identifier::new([1; 32]),
+                    purposes: vec![],
+                    security_levels: vec![],
+                    key_types: vec![],
+                    transition: "test".to_string(),
+                },
+                "Add a suitable key",
+            ),
+            (
+                P::ShieldedPlanChanged {
+                    fresh_selection: None,
+                },
+                "Review the amount",
+            ),
+            (
+                P::ShieldedSpendTooManyNotes { needed: 3, max: 2 },
+                "smaller amount",
+            ),
+            (
+                P::ShieldedWithdrawalAmountOutOfRange {
+                    amount: 1,
+                    min: 2,
+                    max: 3,
+                },
+                "different amount",
+            ),
+            (
+                P::NetworkProtocolVersionUnsupported {
+                    network: 99,
+                    latest_supported: 15,
+                },
+                "Update the app",
+            ),
+        ];
+        for (source, action) in cases {
+            assert!(matches!(
+                identity_op_error_kind(&source),
+                IdentityOpErrorKind::Other
+            ));
+            let mapped = map_shielded_op_error(source);
+            assert!(mapped.to_string().contains(action));
+            assert!(std::error::Error::source(&mapped).is_some());
+        }
     }
 
     /// `map_shielded_op_error` must route an ambiguous post-broadcast

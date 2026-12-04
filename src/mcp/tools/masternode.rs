@@ -388,13 +388,13 @@ fn resolve_withdrawal_plan(
         .map(|k| k.identity_public_key.id())
         .ok_or_else(|| McpToolError::InvalidParam {
             message: match key_mode {
-                KeyMode::Owner => "The owner key (owner_private_key) needed for owner-mode \
-                                   withdrawals is not loaded. Re-run masternode-identity-load \
-                                   with owner_private_key included."
+                KeyMode::Owner => "The owner key needed for owner-mode withdrawals is not loaded. \
+                                   Run masternode-identity-load --owner-private-key-stdin in det-cli, \
+                                   or set the MCP JSON field owner_private_key on masternode_identity_load."
                     .to_owned(),
-                KeyMode::Transfer => "The payout key (payout_private_key) needed for \
-                                      transfer-mode withdrawals is not loaded. Re-run \
-                                      masternode-identity-load with payout_private_key included."
+                KeyMode::Transfer => "The payout key needed for transfer-mode withdrawals is not loaded. \
+                                      Run masternode-identity-load --payout-private-key-stdin in det-cli, \
+                                      or set the MCP JSON field payout_private_key on masternode_identity_load."
                     .to_owned(),
             },
         })?;
@@ -916,8 +916,10 @@ mod tests {
         let err = resolve_withdrawal_plan(&qi, KeyMode::Owner, "", Network::Testnet).unwrap_err();
         assert!(matches!(err, McpToolError::InvalidParam { .. }));
         assert!(
-            err.to_string().contains("owner_private_key"),
-            "message names the param: {err}"
+            err.to_string()
+                .contains("masternode-identity-load --owner-private-key-stdin")
+                && err.to_string().contains("MCP JSON field owner_private_key"),
+            "message names the protected CLI flag and MCP field: {err}"
         );
     }
 
@@ -929,8 +931,12 @@ mod tests {
         let err =
             resolve_withdrawal_plan(&qi, KeyMode::Transfer, &addr, Network::Testnet).unwrap_err();
         assert!(
-            err.to_string().contains("payout_private_key"),
-            "message names the param: {err}"
+            err.to_string()
+                .contains("masternode-identity-load --payout-private-key-stdin")
+                && err
+                    .to_string()
+                    .contains("MCP JSON field payout_private_key"),
+            "message names the protected CLI flag and MCP field: {err}"
         );
     }
 

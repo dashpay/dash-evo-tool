@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QA_ROOT", "/tmp/release-qa-tests-unused")
 import wallet
+from logic import b58check_decode
 
 ADDRESS = "yPrynRN6ViX2rCcRL5SoSi8ntcWgdHSEaS"
 REFUND_ADDRESS = "yXH5g3P9cV3mLyZChHJv1F9qUtbu3MrzEu"
@@ -340,6 +341,154 @@ class WalletTests(unittest.TestCase):
 
     def test_refund_retries_transient_insight_errors_while_waiting(self):
         self.check_confirmation_wait(120, transient_error=True)
+
+    def test_nonzero_cli_after_broadcast_needs_matching_chain_evidence(self):
+        for case in (
+            "instantlocked",
+            "confirmed",
+            "delayed",
+            "missing",
+            "ambiguous",
+            "wrong_txid",
+            "wrong_input",
+            "wrong_index",
+            "bool_index",
+            "extra_input",
+            "wrong_source",
+            "wrong_destination",
+            "wrong_destination_script",
+            "wrong_amount",
+            "extra_output",
+            "unconfirmed",
+            "bool_confirmations",
+            "insight_unavailable",
+            "late_failure",
+            "late_evidence",
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / "wallet.json"
+                payout, refund = "a" * 64, "b" * 64
+                coin = {
+                    "txid": payout,
+                    "vout": 1,
+                    "address": ADDRESS,
+                    "satoshis": 100_000_000,
+                    "confirmations": 1,
+                }
+                path.write_text(
+                    json.dumps(
+                        {
+                            "refund": "pending",
+                            "funding": "sent",
+                            "wallet_id": "id",
+                            "address": ADDRESS,
+                            "refund_address": REFUND_ADDRESS,
+                            "txid": payout,
+                            "payout_duffs": coin["satoshis"],
+                        }
+                    )
+                )
+                vin = {
+                    "txid": "c" * 64 if case == "wrong_input" else payout,
+                    "vout": {"wrong_index": 0, "bool_index": True}.get(case, 1),
+                    "addr": REFUND_ADDRESS if case == "wrong_source" else ADDRESS,
+                    "valueSat": coin["satoshis"],
+                }
+                vout = {
+                    "value": "0.99999773" if case == "wrong_amount" else "0.99999774",
+                    "scriptPubKey": {
+                        "type": "pubkeyhash",
+                        "addresses": [
+                            ADDRESS if case == "wrong_destination" else REFUND_ADDRESS
+                        ],
+                        "hex": "76a914"
+                        + b58check_decode(
+                            ADDRESS
+                            if case == "wrong_destination_script"
+                            else REFUND_ADDRESS
+                        )[1:].hex()
+                        + "88ac",
+                    },
+                }
+                transaction = {
+                    "txid": "c" * 64 if case == "wrong_txid" else refund,
+                    "vin": [vin] * (2 if case == "extra_input" else 1),
+                    "vout": [vout] * (2 if case == "extra_output" else 1),
+                    "confirmations": True
+                    if case == "bool_confirmations"
+                    else int(case == "confirmed"),
+                    "txlock": case
+                    not in ("confirmed", "unconfirmed", "bool_confirmations"),
+                }
+                history = [payout]
+                now = [0]
+
+                def send(argv, **kwargs):
+                    self.assertEqual(argv[2], "core-funds-send")
+                    self.assertIn("amount_duffs=99999774", argv)
+                    self.assertIn("address=" + REFUND_ADDRESS, argv)
+                    self.assertEqual(json.loads(path.read_text())["refund"], "unknown")
+                    if case == "late_failure":
+                        now[0] = 1484
+                    if case not in ("missing", "late_failure"):
+                        history.append(refund)
+                    if case == "ambiguous":
+                        history.append("c" * 64)
+                    return wallet.subprocess.CompletedProcess(argv, 1, "", "")
+
+                def query(kind, value, *, utxo=False, timeout):
+                    self.assertGreater(timeout, 0)
+                    self.assertLessEqual(timeout, 5)
+                    if utxo:
+                        self.assertEqual((kind, value), ("addr", ADDRESS))
+                        return [coin]
+                    self.assertEqual(execute.call_count, 1)
+                    if case == "late_failure":
+                        self.assertEqual(timeout, 1)
+                    if case == "insight_unavailable":
+                        raise OSError("offline")
+                    if kind == "addr":
+                        self.assertEqual(value, ADDRESS)
+                        visible = (
+                            [payout] if case == "delayed" and now[0] == 0 else history
+                        )
+                        return {"addrStr": ADDRESS, "transactions": visible}
+                    self.assertEqual((kind, value), ("tx", refund))
+                    if case == "late_evidence":
+                        now[0] = 121
+                    return transaction
+
+                with (
+                    patch.object(wallet, "STATE", path),
+                    patch.object(wallet.subprocess, "run", side_effect=send) as execute,
+                    patch.object(wallet.insight, "query", side_effect=query),
+                    patch.object(wallet.time, "monotonic", side_effect=lambda: now[0]),
+                    patch.object(
+                        wallet.time,
+                        "sleep",
+                        side_effect=lambda s: now.__setitem__(0, now[0] + s),
+                    ),
+                ):
+                    if case in ("instantlocked", "confirmed", "delayed"):
+                        wallet.refund()
+                        saved = json.loads(path.read_text())
+                        self.assertEqual(saved["refund"], "sent")
+                        self.assertEqual(saved["refund_txid"], refund)
+                        self.assertEqual(saved["refund_duffs"], 99_999_774)
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            wallet.refund()
+                        saved = json.loads(path.read_text())
+                        self.assertEqual(saved["refund"], "unknown")
+                        self.assertNotIn("refund_txid", saved)
+                    if case == "late_failure":
+                        self.assertEqual(now[0], 1485)
+                    elif case == "late_evidence":
+                        self.assertEqual(now[0], 121)
+                    else:
+                        self.assertLessEqual(now[0], 120)
+                    wallet.refund()
+                    execute.assert_called_once()
 
     def test_det_honors_send_timeout(self):
         with patch.object(wallet.subprocess, "run") as execute:

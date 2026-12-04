@@ -230,6 +230,14 @@ async fn prepare_tool_call(
     }
     let mut arguments = help::parse_params(&params).map_err(|e| e.to_string())?;
     password::reject_inline_password(&arguments).map_err(|e| describe(&e))?;
+    secret_source::ensure_one_stdin_reader(
+        password_source
+            .iter()
+            .chain(&mnemonic_source)
+            .chain(key_sources.iter().map(|(_, source)| source))
+            .chain(keys_stdin.then_some(&secret_source::SecretSource::Stdin)),
+    )
+    .map_err(|e| describe(&e))?;
     if masternode_load {
         let router = dash_evo_tool::mcp::server::DashMcpService::tool_router();
         let valid = router
@@ -239,14 +247,6 @@ async fn prepare_tool_call(
             return Err(help::ParameterSyntaxError.to_string());
         }
     }
-    secret_source::ensure_one_stdin_reader(
-        password_source
-            .iter()
-            .chain(&mnemonic_source)
-            .chain(key_sources.iter().map(|(_, source)| source))
-            .chain(keys_stdin.then_some(&secret_source::SecretSource::Stdin)),
-    )
-    .map_err(|e| describe(&e))?;
     let reads_keys = keys_stdin || !key_sources.is_empty();
     let reads_secret = password_source.is_some() || mnemonic_source.is_some() || reads_keys;
     // In-process the router is the server: a name it does not list is a typo,

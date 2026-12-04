@@ -1536,9 +1536,11 @@ As a developer working with a contract whose document type keeps only index entr
 
 - Query results for such a type say that its entries are rebuilt from the network's indexes, read-only, and carry computed IDs.
 - Replace, transfer, purchase and set price are not offered for such a type.
-- Delete fetches the identity's entries; selecting one prefills its values as editable JSON, checked before sending (missing, unknown or malformed values are refused with a reason).
+- Selecting a fetched entry prefills its values as editable JSON. Before sending, the form explains invalid JSON, unknown fields, missing required values and missing or invalid `$createdAt` when required by the index.
 - The confirmation explains that the network deletes the entry matching the supplied values and still charges the fee when no entry matches.
-- Offered only on networks that accept the delete (protocol version 14 and later).
+- Deletion is available when the document type permits it and the network supports it (protocol version 14 and later).
+
+---
 
 ## Developer and Power Tools (DEV)
 

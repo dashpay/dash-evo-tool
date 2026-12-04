@@ -3530,7 +3530,7 @@ pub enum TaskError {
     /// entry: such entries are rebuilt from the network's indexes and can
     /// only be deleted, by the values they were created with.
     #[error(
-        "Entries of this document type are read-only: they cannot be edited, replaced, transferred or sold. To remove one, select it from the fetched entries and delete it."
+        "Entries of this document type are read-only: they cannot be edited, replaced, transferred or sold. Use Delete Document if this type and network support deletion by values."
     )]
     IndexOnlyDocumentReadOnly,
 

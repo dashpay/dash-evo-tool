@@ -221,6 +221,10 @@ pub(crate) mod test_fixtures {
     /// upstream's yappr-likes fixture), a `stamp` indexOnly type whose
     /// entries commit to `$createdAt`, and a stored `note` type.
     pub(crate) fn index_only_contract() -> DataContract {
+        index_only_contract_with_like_deletion(true)
+    }
+
+    pub(crate) fn index_only_contract_with_like_deletion(can_delete: bool) -> DataContract {
         let json = serde_json::json!({
             "$formatVersion": "1",
             "id": "AY6xWncZUFv2GCrS5seqKthUfbW9yYyUXtF8diSuHQ4g",
@@ -231,7 +235,7 @@ pub(crate) mod test_fixtures {
                     "type": "object",
                     "indexOnly": true,
                     "documentsMutable": false,
-                    "canBeDeleted": true,
+                    "canBeDeleted": can_delete,
                     "indices": [
                         {
                             "name": "byLiker",

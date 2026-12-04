@@ -893,7 +893,7 @@ mod tests {
             qualified_identity: identity,
             identity_key: IdentityPublicKey::random_ecdsa_high_level_authentication_key(
                 1,
-                Some(1),
+                None,
                 pv(14),
             )
             .expect("a key")
@@ -924,7 +924,7 @@ mod tests {
             qualified_identity: identity,
             identity_key: IdentityPublicKey::random_ecdsa_high_level_authentication_key(
                 1,
-                Some(1),
+                None,
                 pv(14),
             )
             .expect("a key")

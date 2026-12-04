@@ -247,7 +247,7 @@ fn token_payment(
 }
 
 /// Shown for an action other than a delete on an indexOnly document type.
-const INDEX_ONLY_READ_ONLY_NOTICE: &str = "Entries of this document type are rebuilt from the network's indexes and are read-only: they cannot be edited, replaced, transferred or sold. To remove an entry, use Delete Document.";
+const INDEX_ONLY_READ_ONLY_NOTICE: &str = "Entries of this document type are rebuilt from the network's indexes and are read-only: they cannot be edited, replaced, transferred or sold. Use Delete Document if this type and network support deletion by values.";
 
 /// How an indexOnly entry is deleted, above its delete form.
 const INDEX_ONLY_DELETE_INTRO: &str = "Entries of this document type are rebuilt from the network's indexes. They are read-only, and an entry is deleted by the values it was created with, not by its ID. Fetch your entries and select the one to delete.";
@@ -822,9 +822,14 @@ impl DocumentActionScreen {
         let dark_mode = ui.style().visuals.dark_mode;
         ui.heading("3. Select the entry to delete:");
         ui.add_space(10.0);
-        ui.label(INDEX_ONLY_DELETE_INTRO);
-        ui.add_space(10.0);
-
+        if self
+            .selected_document_type
+            .as_ref()
+            .is_some_and(|ty| !ty.documents_can_be_deleted())
+        {
+            ui.label(IndexOnlyDeleteError::NotDeletable.to_string());
+            return action;
+        }
         if !FeatureGate::IndexOnlyDocumentDelete.is_available(&self.app_context) {
             ui.label(
                 RichText::new(INDEX_ONLY_DELETE_UNSUPPORTED)
@@ -833,6 +838,8 @@ impl DocumentActionScreen {
             return action;
         }
 
+        ui.label(INDEX_ONLY_DELETE_INTRO);
+        ui.add_space(10.0);
         match self.owned_documents_query() {
             Some(query) => {
                 if self.fetch_button(ui, "Fetch My Entries").clicked() {
@@ -3984,6 +3991,36 @@ mod tests {
             ..Default::default()
         }
         .into()
+    }
+
+    #[test]
+    fn index_only_read_only_notice_and_delete_form_respect_type_permissions() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let (_dir, mut screen) = index_only_screen(DocumentActionType::Delete, 14);
+        let contract = QualifiedContract {
+            contract: crate::model::index_only_document::test_fixtures::index_only_contract_with_like_deletion(false),
+            alias: None,
+        };
+        screen.selected_document_type = Some(owned_document_type(&contract, "like"));
+        screen.selected_contract = Some(contract);
+        let mut harness = Harness::builder().build_ui_state(
+            |ui, screen: &mut DocumentActionScreen| {
+                screen.render_index_only_delete_inputs(ui);
+            },
+            screen,
+        );
+        harness.run();
+        assert!(harness.query_by_label("Fetch My Entries").is_none());
+        harness.get_by_label(&IndexOnlyDeleteError::NotDeletable.to_string());
+        assert!(
+            INDEX_ONLY_READ_ONLY_NOTICE
+                .contains("if this type and network support deletion by values")
+        );
+        assert!(
+            TaskError::IndexOnlyDocumentReadOnly
+                .to_string()
+                .contains("if this type and network support deletion by values")
+        );
     }
 
     #[test]

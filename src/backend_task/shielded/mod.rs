@@ -67,6 +67,9 @@ const POST_SHIELD_ADDRESS_SYNC_WAIT: std::time::Duration = std::time::Duration::
 pub(super) fn shielded_operations_unavailable_error(ctx: &AppContext) -> Option<TaskError> {
     match FeatureGate::ShieldedOperations.first_unmet_check(ctx) {
         None => None,
+        Some(Check::IndexOnlyDocumentDeleteSupported) => {
+            Some(TaskError::IndexOnlyDeleteNotSupported)
+        }
         Some(Check::MinRole(_) | Check::Experimental(_)) => {
             Some(TaskError::ShieldedOperationsRoleUnavailable)
         }

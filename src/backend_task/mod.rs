@@ -406,6 +406,9 @@ impl BackendTask {
                 DocumentTask::BroadcastDocument {
                     qualified_identity, ..
                 }
+                | DocumentTask::DeleteIndexOnlyDocument {
+                    qualified_identity, ..
+                }
                 | DocumentTask::DeleteDocument {
                     qualified_identity, ..
                 }

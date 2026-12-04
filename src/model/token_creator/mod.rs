@@ -234,6 +234,12 @@ pub enum DraftIssue {
     DuplicateMember,
     #[error("Add at least two different group members.")]
     GroupTooSmall,
+    #[error(
+        "Group member {identity} is unavailable on this network. Check the ID or choose a regular identity."
+    )]
+    GroupMemberNotFound {
+        identity: dash_sdk::platform::Identifier,
+    },
     #[error("Enter approval power from 1 to 65,535.")]
     GroupPower,
     #[error(

@@ -6,7 +6,7 @@ use crate::backend_task::FeeResult;
 use crate::backend_task::error::TaskError;
 use crate::backend_task::{BackendTask, document::DocumentTask};
 use crate::context::AppContext;
-use crate::context::feature_gate::FeatureGate;
+use crate::context::feature_gate::{FeatureGate, IndexOnlyDeleteUnavailable};
 use crate::model::document::new_document_for_creation;
 use crate::model::fee_estimation::format_credits_as_dash;
 use crate::model::fee_estimation::{
@@ -251,9 +251,6 @@ const INDEX_ONLY_READ_ONLY_NOTICE: &str = "Entries of this document type are reb
 
 /// How an indexOnly entry is deleted, above its delete form.
 const INDEX_ONLY_DELETE_INTRO: &str = "Entries of this document type are rebuilt from the network's indexes. They are read-only, and an entry is deleted by the values it was created with, not by its ID. Fetch your entries and select the one to delete.";
-
-/// Shown instead of the indexOnly delete form on a network without it.
-const INDEX_ONLY_DELETE_UNSUPPORTED: &str = "This network does not support deleting entries of this document type yet. Try again after the network upgrades.";
 
 /// Above the editable values of the selected indexOnly entry.
 const INDEX_ONLY_VALUES_HINT: &str = "These are the values the network returned for this entry. If some were not returned, add them exactly as the entry was created with.";
@@ -830,11 +827,8 @@ impl DocumentActionScreen {
             ui.label(IndexOnlyDeleteError::NotDeletable.to_string());
             return action;
         }
-        if !FeatureGate::IndexOnlyDocumentDelete.is_available(&self.app_context) {
-            ui.label(
-                RichText::new(INDEX_ONLY_DELETE_UNSUPPORTED)
-                    .color(DashColors::warning_color(dark_mode)),
-            );
+        if let Err(reason) = IndexOnlyDeleteUnavailable::check(&self.app_context) {
+            ui.label(RichText::new(reason.to_string()).color(DashColors::warning_color(dark_mode)));
             return action;
         }
 
@@ -3963,11 +3957,13 @@ mod tests {
     /// and a key that can sign it, on a network at `protocol_version`.
     fn index_only_screen(
         action: DocumentActionType,
-        protocol_version: u32,
+        protocol_version: impl Into<Option<u32>>,
     ) -> (tempfile::TempDir, DocumentActionScreen) {
         let dir = tempfile::tempdir().unwrap();
         let context = crate::context::test_support::test_app_context(dir.path());
-        crate::context::test_support::prove_protocol_version(&context, protocol_version);
+        if let Some(version) = protocol_version.into() {
+            crate::context::test_support::prove_protocol_version(&context, version);
+        }
         let contract = QualifiedContract {
             contract: crate::model::index_only_document::test_fixtures::index_only_contract(),
             alias: None,
@@ -3991,6 +3987,39 @@ mod tests {
             ..Default::default()
         }
         .into()
+    }
+
+    #[test]
+    fn index_only_delete_explains_each_network_version_gate() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let latest = dash_sdk::dpp::version::PlatformVersion::latest().protocol_version;
+        let states = [
+            (
+                None,
+                "Wait for the connection to confirm the network version",
+            ),
+            (Some(latest + 1), "Update Dash Evo Tool"),
+            (Some(13), "after the network upgrades"),
+            (Some(14), "Fetch My Entries"),
+        ];
+        for (version, expected) in states {
+            let (_dir, screen) = index_only_screen(DocumentActionType::Delete, version);
+            let mut harness = Harness::builder().build_ui_state(
+                |ui, screen: &mut DocumentActionScreen| {
+                    screen.render_index_only_delete_inputs(ui);
+                },
+                screen,
+            );
+            harness.run();
+            assert!(
+                harness.query_by_label_contains(expected).is_some(),
+                "{version:?} should show {expected}"
+            );
+            assert_eq!(
+                harness.query_by_label("Fetch My Entries").is_some(),
+                version == Some(14)
+            );
+        }
     }
 
     #[test]

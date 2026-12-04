@@ -305,8 +305,7 @@ impl AppContext {
         Ok(self.get_contract_by_id(contract_id)?.map(|qc| qc.contract))
     }
 
-    /// Insert or repair a contract entry using a Platform-confirmed contract.
-    /// Readable existing records retain
+    /// Insert a contract entry if no record exists under its ID, mirroring
     /// the pre-C6 `INSERT OR IGNORE` semantics. Also persists token
     /// metadata for the requested positions in the local `token` table.
     pub fn insert_contract_if_not_exists(
@@ -319,22 +318,9 @@ impl AppContext {
         let kv = backend.kv();
         let key = contract_key(&data_contract.id());
 
-        // Preserve readable envelope metadata; unknown schemas are not repairable.
-        let mut alias = contract_alias.map(str::to_string);
-        let needs_write = match kv.get::<StoredContract>(DetScope::Global, &key) {
-            Ok(Some(stored)) => {
-                alias = stored.alias.clone();
-                match Self::decode_stored_contract_at(stored, self.platform_version()) {
-                    Ok(_) => false,
-                    Err(TaskError::ContractEncoding { .. }) => true,
-                    Err(error) => return Err(error),
-                }
-            }
-            Ok(None) => true,
-            Err(KvAdapterError::Decode(_) | KvAdapterError::Truncated) => true,
-            Err(error) => return Err(contract_err(error)),
-        };
-        if needs_write {
+        // Only write the contract entry if none exists yet (INSERT OR IGNORE),
+        // readable or not.
+        if !kv.contains(DetScope::Global, &key).map_err(contract_err)? {
             let contract_bytes = data_contract
                 .serialize_to_bytes_with_platform_version(self.platform_version())
                 .map_err(|source| TaskError::ContractEncoding {
@@ -342,7 +328,7 @@ impl AppContext {
                 })?;
             let stored = StoredContract {
                 contract_bytes,
-                alias,
+                alias: contract_alias.map(str::to_string),
             };
             kv.put(DetScope::Global, &key, &stored)
                 .map_err(contract_err)?;
@@ -1141,125 +1127,6 @@ mod tests {
     use crate::wallet_backend::kv_test_support::{InMemoryKv, StallingReadKv};
     use platform_wallet_storage::{KvError, KvStore, ObjectId};
     use std::sync::{Arc, Mutex};
-
-    #[tokio::test]
-    async fn unreadable_contract_is_repaired_for_every_token_import_mode() {
-        for envelope in [false, true] {
-            for mode in [
-                InsertTokensToo::AllTokensShouldBeAdded,
-                InsertTokensToo::SomeTokensShouldBeAdded(vec![0]),
-                InsertTokensToo::NoTokensShouldBeAdded,
-            ] {
-                let dir = tempfile::tempdir().unwrap();
-                let ctx = crate::context::test_support::wired_test_app_context(dir.path()).await;
-                let version = PlatformVersion::latest();
-                let owner = ident(7);
-                let params = crate::model::token_creator::TokenDraft::example(false)
-                    .parse(owner, ctx.network, version, 0)
-                    .unwrap();
-                let contract = crate::model::token_creator::contract::canonical_contract(
-                    owner, 7, params, version,
-                )
-                .unwrap();
-                let token_id = contract.token_id(0).unwrap();
-                ctx.put_unreadable_contract_entry_for_test(&contract.id(), envelope);
-                let adds_tokens = !matches!(mode, InsertTokensToo::NoTokensShouldBeAdded);
-                ctx.insert_contract_if_not_exists(&contract, None, mode)
-                    .unwrap();
-                assert_eq!(ctx.has_token_entry(&token_id).unwrap(), adds_tokens);
-                assert_eq!(
-                    ctx.get_contract_by_id(&contract.id())
-                        .unwrap()
-                        .unwrap()
-                        .contract,
-                    contract
-                );
-                assert_eq!(
-                    ctx.get_all_known_tokens_with_data_contract()
-                        .unwrap()
-                        .contains_key(&token_id),
-                    adds_tokens
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn future_schema_contract_is_preserved_without_token_import() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = crate::context::test_support::wired_test_app_context(dir.path()).await;
-        let contract = repair_test_contract(&ctx);
-        let store = ctx.wallet_backend().unwrap().kv().failing_store();
-        let key = contract_key(&contract.id());
-        ctx.wallet_backend()
-            .unwrap()
-            .kv()
-            .put(DetScope::Global, &key, &0u8)
-            .unwrap();
-        let future = store.get(&ObjectId::Global, &key).unwrap().unwrap()[0] + 1;
-        let raw = vec![future, 1, 2, 3];
-        store.put(&ObjectId::Global, &key, &raw).unwrap();
-        let result = ctx.insert_contract_if_not_exists(
-            &contract,
-            None,
-            InsertTokensToo::AllTokensShouldBeAdded,
-        );
-        assert!(matches!(result, Err(TaskError::ContractStorage {
-            source: KvAdapterError::SchemaVersion { found, .. },
-        }) if found == future));
-        assert_eq!(store.get(&ObjectId::Global, &key).unwrap(), Some(raw));
-        assert!(!ctx.has_token_entry(&contract.token_id(0).unwrap()).unwrap());
-    }
-
-    #[tokio::test]
-    async fn contract_bytes_repair_preserves_stored_alias() {
-        check_repair_alias(false, Some("Custom alias")).await;
-    }
-
-    #[tokio::test]
-    async fn envelope_repair_uses_caller_alias() {
-        check_repair_alias(true, Some("Caller alias")).await;
-    }
-
-    async fn check_repair_alias(envelope: bool, expected: Option<&str>) {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = crate::context::test_support::wired_test_app_context(dir.path()).await;
-        let contract = repair_test_contract(&ctx);
-        ctx.put_unreadable_contract_entry_for_test(&contract.id(), envelope);
-        if !envelope {
-            ctx.wallet_backend()
-                .unwrap()
-                .kv()
-                .put(
-                    DetScope::Global,
-                    &contract_key(&contract.id()),
-                    &StoredContract {
-                        contract_bytes: vec![0xff; 4],
-                        alias: Some("Custom alias".into()),
-                    },
-                )
-                .unwrap();
-        }
-        ctx.insert_contract_if_not_exists(
-            &contract,
-            if envelope { Some("Caller alias") } else { None },
-            InsertTokensToo::AllTokensShouldBeAdded,
-        )
-        .unwrap();
-        let stored = ctx.get_contract_by_id(&contract.id()).unwrap().unwrap();
-        assert_eq!(stored.contract, contract);
-        assert_eq!(stored.alias.as_deref(), expected);
-    }
-
-    fn repair_test_contract(ctx: &AppContext) -> DataContract {
-        let version = PlatformVersion::latest();
-        let owner = ident(7);
-        let params = crate::model::token_creator::TokenDraft::example(false)
-            .parse(owner, ctx.network, version, 0)
-            .unwrap();
-        crate::model::token_creator::contract::canonical_contract(owner, 7, params, version)
-            .unwrap()
-    }
 
     fn empty_kv() -> DetKv {
         DetKv::from_store(Arc::new(InMemoryKv::default()))

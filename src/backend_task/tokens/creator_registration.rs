@@ -456,11 +456,6 @@ impl AppContext {
     /// Saves the accepted contract and its token only where nothing is cached yet: a later
     /// configuration update may have replaced the creation-time settings.
     fn creator_cache_receipt(&self, accepted: &DataContract, alias: &str) -> Result<(), TaskError> {
-        self.insert_contract_if_not_exists(
-            accepted,
-            Some(alias),
-            crate::model::qualified_contract::InsertTokensToo::NoTokensShouldBeAdded,
-        )?;
         let cached = self
             .get_contract_by_id(&accepted.id())?
             .map(|cached| cached.contract);
@@ -476,7 +471,7 @@ impl AppContext {
                 }
             }
         }
-        // Preserve existing token metadata after ensuring the contract is readable.
+        // The contract entry itself is written only when absent.
         self.insert_contract_if_not_exists(
             contract,
             Some(alias),
@@ -1541,17 +1536,9 @@ mod tests {
                 .expect("restoring an unreadable contract must not break the registry");
             assert!(listed.contains_key(&healthy.token_id(0).unwrap()));
             assert!(outcome.journal_saved);
-            assert!(outcome.local_cache_saved, "{envelope}");
-            assert!(context.has_token_entry(&token_id).unwrap());
-            assert_eq!(
-                context
-                    .get_contract_by_id(&contract.id())
-                    .unwrap()
-                    .unwrap()
-                    .contract,
-                contract
-            );
-            assert!(listed.contains_key(&token_id));
+            assert!(!outcome.local_cache_saved, "{envelope}");
+            assert!(!context.has_token_entry(&token_id).unwrap());
+            assert!(context.get_contract_by_id(&contract.id()).is_err());
         }
     }
 

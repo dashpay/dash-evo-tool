@@ -74,7 +74,10 @@ Before the tour, submit `change-plan.json` with `qa-ui approve-plan`. Approval
 freezes the behavior inventory, scenario IDs, titles and their evidence names.
 The controller exports the approved snapshot as `approved-plan.json`. Every
 planned scenario needs a result or an explicit gap. Use separate, write-once
-capture names for different states.
+capture names for different states. Sharing an image requires matching explicit
+state labels in each scenario's `capture_states` mapping. For an early reproduced
+failure, record `FAIL`, the reached prefix of planned `images`, the missing suffix
+in `unreached_images` and a distinct gallery capture in `failure_image`.
 Account for chunks without user-facing changes in `change_scope.internal_chunks`
 as filenames mapped to reasons. Show the mapping, source chunk references,
 uncovered changes and internal-only reasons in `report.md`. Missing source

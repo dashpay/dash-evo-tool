@@ -11,7 +11,7 @@ from change_scope import (
     CHUNK_SIZE,
     LINE_SIZE,
     checked_coverage,
-    split_text,
+    bounded_chunks,
     validate_chunks,
     write_chunks,
 )
@@ -68,9 +68,40 @@ class ChangeScopeTests(unittest.TestCase):
                 b'{"number": 42}\nOne\nTwo\nThree',
             )
 
+    def test_chunk_provenance_identifies_continuations_and_original_lines(self):
+        diff = "diff --git a/send.rs b/send.rs\n" + "+ first\n" * CHUNK_LINES
+        diff += "diff --git a/list.rs b/list.rs\n+ second\n"
+        with tempfile.TemporaryDirectory() as temp:
+            context = Path(temp)
+            (context / "changes.diff").write_text(diff)
+            (context / "pull-requests.json").write_text(
+                json.dumps(
+                    {
+                        "42": {"number": 42, "body": "long" * CHUNK_SIZE},
+                        "43": {"number": 43, "body": "next"},
+                    }
+                )
+            )
+            write_chunks(context)
+            path = context / "chunks/sources.json"
+            sources = json.loads(path.read_text())
+            self.assertEqual(
+                sources["diff-0002.txt"][0],
+                {"source": "diff --git a/send.rs b/send.rs", "first": 601, "last": 601},
+            )
+            self.assertEqual(sources["diff-0002.txt"][1]["first"], 602)
+            self.assertEqual(
+                sources["pr-0002.txt"][0], {"source": "PR #42", "first": 2, "last": 2}
+            )
+            self.assertEqual(list(sources.values())[-1][-1]["source"], "PR #43")
+            sources["pr-0002.txt"][0]["source"] = "PR #43"
+            path.write_text(json.dumps(sources))
+            with self.assertRaises(ValueError):
+                validate_chunks(context / "chunks")
+
     def test_unicode_separators_stay_inside_a_read_line(self):
         source = ("a" * 800 + "\u2028") * 3
-        parts = list(split_text(source))
+        parts = [text for text, _ in bounded_chunks([("diff", 1, source)])]
         lines = "".join(parts).split("\n")
         self.assertTrue(all(len(line) <= LINE_SIZE for line in lines))
         self.assertEqual("".join(parts).replace("↩\n", ""), source)
@@ -90,9 +121,14 @@ class ChangeScopeTests(unittest.TestCase):
                 "changes": [change],
             },
             "scenarios": {
-                "GUI-1": {"title": "First check", "images": ["changed"]},
+                "GUI-1": {
+                    "title": "First check",
+                    "images": ["changed"],
+                    "capture_states": {"changed": "Wallet list"},
+                },
                 "GUI-2": {
                     "title": "Second check of the same state",
+                    "capture_states": {"changed": "Wallet list"},
                     "images": ["changed"],
                 },
             },
@@ -111,6 +147,11 @@ class ChangeScopeTests(unittest.TestCase):
             )
 
         self.assertIs(checked(), True)
+        state = plan["scenarios"]["GUI-2"].pop("capture_states")
+        self.assertIsNone(checked())
+        plan["scenarios"]["GUI-2"]["capture_states"] = {"changed": "Recipient error"}
+        self.assertIsNone(checked())
+        plan["scenarios"]["GUI-2"]["capture_states"] = state
         second = report["scenarios"][1]
         for pictures in ([], ["00-smoke"], ["not-in-gallery"], ["different-state"]):
             second["images"] = pictures
@@ -119,6 +160,19 @@ class ChangeScopeTests(unittest.TestCase):
         second["title"] = "Replaced check"
         self.assertIsNone(checked())
         second["title"] = plan["scenarios"]["GUI-2"]["title"]
+        second["status"] = "FAIL"
+        second["images"] = []
+        second["unreached_images"] = ["changed"]
+        second["failure_image"] = "different-state"
+        self.assertIs(checked(), True)
+        second["failure_image"] = "missing"
+        self.assertIsNone(checked())
+        second["failure_image"] = "changed"
+        self.assertIsNone(checked())
+        second["failure_image"] = "different-state"
+        second["unreached_images"] = []
+        self.assertIsNone(checked())
+        del second["failure_image"], second["unreached_images"]
         second["status"] = "NOT_REACHED"
         del second["images"]
         self.assertIsNone(checked())

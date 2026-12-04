@@ -12,7 +12,9 @@ If it is not, report incomplete and stop.
 1. Write an initial report.json with summary.complete=false. Delegate every entry
    of chunks/index.json to `release-change-reviewer` using the Agent tool. Group
    related chunks in batches of up to twelve exact absolute paths to fit the run
-   budget. Send up to three independent Agent calls in the same turn.
+   budget. Pass each assigned filename with its source and original line ranges from
+   chunks/sources.json (diff line numbers and per-PR lines including the metadata header).
+   Send up to three independent Agent calls in the same turn.
    Have each reviewer read every assigned chunk in full
    and identify changed behavior, source evidence and the scenario that would
    exercise it. A chunk can start or end inside a hunk or PR body. A line ending
@@ -41,7 +43,9 @@ If it is not, report incomplete and stop.
    List every reconciled behavior, every scenario and every reviewed chunk.
    Fill internal_chunks with a reason for each internal-only chunk. Pin the
    screenshot names for each scenario's expected state. Use distinct names for
-   different states. Several checks of the same state can cite one capture.
+   different states. To share a capture, put the same explicit state label in
+   each participating scenario's `capture_states` object, keyed by capture name
+   (for example `{"wallet-list": "Wallets list after import"}`).
    Run `/usr/local/bin/qa-ui approve-plan` once before the GUI tour. If it
    rejects the plan, fix the draft and retry. Approval freezes the inventory.
    Exercise every changed user-facing behavior in the states that matter,
@@ -80,7 +84,11 @@ If it is not, report incomplete and stop.
    the approved scenario IDs and titles once each. Record defects found outside
    the plan in `findings[]`. For an exercised scenario, cite
    its pinned names in `scenarios[].images` in the same order and include the
-   captures in the gallery. If a planned state was not reached, record
+   captures in the gallery. If a reproduced failure prevents later states, mark
+   the scenario FAIL. List its reached prefix in images, the remaining pinned
+   names in unreached_images, and a distinct gallery capture of the actual
+   defect in failure_image. Describe the blocked steps in report.md.
+   If a scenario could not be exercised, record
    NOT_REACHED without images and include the scenario's reason in not_reached.
    Launch smoke is separate evidence. Show the mapping, source chunk references,
    uncovered changes and reasons for internal-only chunks in report.md.

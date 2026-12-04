@@ -22,6 +22,7 @@ from change_scope import (
     REVIEWER,
     checked_coverage,
     validate_chunks,
+    write_chunks,
 )
 
 VISUAL = Path(__file__).resolve().parent / "visual"
@@ -90,7 +91,10 @@ def init():
         if p.name != "chunks"
     ):
         raise ValueError("Unexpected QA input in context")
-    validate_chunks(context / "chunks")
+    chunks = context / "chunks"
+    if not chunks.exists() and not chunks.is_symlink():
+        write_chunks(context)
+    validate_chunks(chunks)
     for directory in (ROOT, OUT, OUT / "new", ROOT / "data", ROOT / "home"):
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         directory.chmod(0o700)

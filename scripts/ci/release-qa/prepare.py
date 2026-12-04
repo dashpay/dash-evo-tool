@@ -10,8 +10,6 @@ import sys
 import tomllib
 from pathlib import Path
 
-from change_scope import write_chunks
-
 
 def run(*args):
     return subprocess.check_output(args, text=True, timeout=180).strip()
@@ -197,7 +195,6 @@ def main():
             }
         )
     )
-    write_chunks(context)
 
 
 def resolve_builds():

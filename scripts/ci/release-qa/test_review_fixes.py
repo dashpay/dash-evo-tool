@@ -118,6 +118,26 @@ class ReviewFixTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unexpected QA input"):
             run.init()
 
+    def test_init_builds_coverage_from_the_public_bundle(self):
+        self.out.rmdir()
+        context = self.root / "context"
+        context.mkdir()
+        (context / "inputs.json").write_text('{"new_tag":"v1.0.0"}')
+        (context / "changes.diff").write_text("A change")
+        (context / "commits.txt").write_text("")
+        (context / "pull-requests.json").write_text("{}")
+        with zipfile.ZipFile(
+            self.root / "dash-evo-tool-linux-x86_64.zip", "w"
+        ) as archive:
+            for name in ("dash-evo-tool", "det-cli"):
+                archive.writestr(f"dash-evo-tool/{name}", "test binary")
+        with patch.object(run.subprocess, "check_output", return_value="det-cli 1.0.0"):
+            run.init()
+        self.assertEqual((context / "chunks/diff-0001.txt").read_text(), "A change")
+        self.assertEqual(
+            json.loads((context / "chunks/index.json").read_text()), ["diff-0001.txt"]
+        )
+
     def test_init_accepts_prepared_chunks_and_rejects_unindexed_files(self):
         self.out.rmdir()
         context = self.root / "context"

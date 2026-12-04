@@ -876,7 +876,7 @@ impl ScreenLike for DocumentQueryScreen {
 /// rows are rebuilt from the network's indexes.
 fn index_only_results_notice(document_type: &DocumentType) -> Option<&'static str> {
     is_index_only(document_type.as_ref()).then_some(
-        "Entries of this document type are rebuilt from the network's indexes. They are read-only: they can be deleted, but not edited, replaced or transferred. Their IDs are computed from the entry and do not identify a stored document.",
+        "Entries of this document type are rebuilt from the network's indexes and are read-only. You can delete an entry on networks that support deletion by values if the document type allows it. Its computed ID does not identify a stored document.",
     )
 }
 
@@ -969,6 +969,7 @@ mod tests {
         };
         let notice = index_only_results_notice(&owned("like")).expect("a notice");
         assert!(notice.contains("read-only"));
+        assert!(notice.contains("networks that support deletion by values"));
         assert!(index_only_results_notice(&owned("note")).is_none());
     }
 

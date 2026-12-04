@@ -260,7 +260,7 @@ const INDEX_ONLY_VALUES_HINT: &str = "These are the values the network returned 
 
 /// The confirmation of an indexOnly delete: Platform matches the entry by
 /// its values and refuses a mismatch only after the fee is paid.
-const INDEX_ONLY_DELETE_WARNING: &str = "This entry is deleted by its values, not by its ID. If any value differs from what the entry was created with, the network refuses the delete and the fee is still charged. Check the values before you continue.";
+const INDEX_ONLY_DELETE_WARNING: &str = "The network deletes your entry matching the values you enter. If no entry matches, the delete fails and the fee is still charged. Check that the values identify the entry you want to delete.";
 
 impl DocumentActionScreen {
     pub fn new(
@@ -2130,7 +2130,7 @@ impl DocumentActionScreen {
         {
             return false;
         }
-        if self.selected_type_is_index_only() {
+        if self.action_type != DocumentActionType::Create && self.selected_type_is_index_only() {
             return self.is_index_only_delete()
                 && self.index_only_entry.is_some()
                 && FeatureGate::IndexOnlyDocumentDelete.is_available(&self.app_context)
@@ -4016,6 +4016,17 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn index_only_create_keeps_the_existing_create_action() {
+        let (_dir, mut screen) = index_only_screen(DocumentActionType::Create, 14);
+        assert!(!screen.can_broadcast());
+        screen.field_inputs.insert(
+            "postId".into(),
+            Identifier::new([7; 32]).to_string(Encoding::Base58),
+        );
+        assert!(screen.can_broadcast());
+    }
+
     /// Replace, transfer, purchase and set price are never offered for an
     /// indexOnly type, even with a document at hand.
     #[test]
@@ -4140,13 +4151,11 @@ mod tests {
         assert!(!screen.can_broadcast());
     }
 
-    /// The confirmation says in plain words that a value differing from the
-    /// original entry is refused after the fee is paid; other actions keep
-    /// their own confirmation text.
+    /// The delete confirmation identifies the target by its values and includes the fee.
     #[test]
     fn the_index_only_delete_confirmation_warns_about_mismatched_values() {
         let (_, text) = confirmation_title_and_text(None, true);
-        assert!(text.contains("differs from what the entry was created with"));
+        assert!(text.contains("entry matching the values you enter"));
         assert!(text.contains("the fee is still charged"));
 
         let quote = quote(ActionFeePricing::Fixed, 1_000, 0);

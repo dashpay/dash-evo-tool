@@ -56,7 +56,9 @@ pub enum IndexOnlyDeleteError {
         "This document type keeps full documents, so its documents are deleted by ID. Enter the document ID instead."
     )]
     NotIndexOnly,
-    #[error("Entries of this document type cannot be deleted.")]
+    #[error(
+        "Entries of this document type cannot be deleted. Choose a different document type and try again."
+    )]
     NotDeletable,
     #[error(
         "The values name a field this document type does not have: {path}. Remove it and try again."
@@ -328,6 +330,15 @@ mod tests {
             values: BTreeMap::from([("postId".to_string(), Value::Identifier(post))]),
             created_at: None,
         }
+    }
+
+    #[test]
+    fn index_only_non_deletable_notice_offers_a_next_step() {
+        assert!(
+            IndexOnlyDeleteError::NotDeletable
+                .to_string()
+                .contains("Choose a different document type")
+        );
     }
 
     #[test]

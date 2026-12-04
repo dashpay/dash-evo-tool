@@ -1359,8 +1359,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = crate::context::test_support::wired_test_app_context(dir.path()).await;
         crate::context::test_support::set_sdk_protocol_version(&ctx, 15);
-        ctx.connection_status()
-            .set_overall_state(OverallConnectionState::Synced);
+        let status = ctx.connection_status();
+        status.set_dapi_status(1, 1);
+        status.set_spv_status(crate::model::spv_status::SpvStatus::Running);
+        status.set_spv_connected_peers(1);
+        status.refresh_state();
+        assert_eq!(status.overall_state(), OverallConnectionState::Synced);
         let label = "alice-123";
         let charge = ctx
             .fee_estimator()

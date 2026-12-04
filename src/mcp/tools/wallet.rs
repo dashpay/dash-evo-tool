@@ -157,6 +157,7 @@ impl AsyncTool<DashMcpService> for WalletBalancesQuery {
 pub struct SendCoreFunds;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct SendFundsParams {
     /// Wallet alias or 64-char hex seed hash (sender)
     pub wallet_id: String,
@@ -361,6 +362,7 @@ impl AsyncTool<DashMcpService> for FetchPlatformBalances {
 pub struct ImportWallet;
 
 #[derive(Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ImportWalletParams {
     /// BIP-39 recovery phrase (12 or 24 words, space-separated)
     pub mnemonic: String,

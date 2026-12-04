@@ -9,35 +9,27 @@
 //! parameter. The tool itself (`src/mcp/tools/`) never learns where it came
 //! from.
 
-use std::io::{IsTerminal as _, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use platform_wallet_storage::secrets::{MAX_PASSPHRASE_LEN, SecretString};
 use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
+use super::secret_source::{
+    self, FileError, SecretSource, SecretStdin, SourceFlagError, StdinError,
+};
+
 /// Tool parameter the password is delivered as.
 pub(super) const PASSWORD_PARAM: &str = "password";
 
-const STDIN_FLAG: &str = "--password-stdin";
-const FILE_FLAG: &str = "--password-file";
+pub(super) const STDIN_FLAG: &str = "--password-stdin";
+pub(super) const FILE_FLAG: &str = "--password-file";
 
 /// Bytes read before giving up: the longest accepted password, a CRLF line
 /// ending, and one more byte so an over-long input is refused rather than
 /// silently truncated.
 const READ_LIMIT: usize = MAX_PASSPHRASE_LEN + 3;
-
-/// Permission bits that let anyone but the owner read or change the file.
-/// OpenSSH refuses a private key with any of them set.
-#[cfg(unix)]
-const GROUP_OR_OTHER_ACCESS: u32 = 0o077;
-
-/// Where the password comes from.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum PasswordSource {
-    Stdin,
-    File(PathBuf),
-}
 
 /// A password flag used wrongly on the command line.
 #[derive(Debug, thiserror::Error)]
@@ -125,38 +117,11 @@ pub(super) fn describe(error: &dyn std::error::Error) -> String {
 /// [`PasswordArgError::MissingFilePath`] when `--password-file` has no path.
 pub(super) fn take_password_source(
     params: &mut Vec<String>,
-) -> Result<Option<PasswordSource>, PasswordArgError> {
-    let mut source = None;
-    let mut kept = Vec::with_capacity(params.len());
-    let mut args = std::mem::take(params).into_iter();
-    while let Some(arg) = args.next() {
-        let named = if arg == STDIN_FLAG {
-            PasswordSource::Stdin
-        } else if arg == FILE_FLAG {
-            match args.next() {
-                Some(path) if !path.is_empty() && !path.starts_with("--") => {
-                    PasswordSource::File(PathBuf::from(path))
-                }
-                _ => return Err(PasswordArgError::MissingFilePath),
-            }
-        } else if let Some(path) = arg
-            .strip_prefix(FILE_FLAG)
-            .and_then(|rest| rest.strip_prefix('='))
-        {
-            if path.is_empty() {
-                return Err(PasswordArgError::MissingFilePath);
-            }
-            PasswordSource::File(PathBuf::from(path))
-        } else {
-            kept.push(arg);
-            continue;
-        };
-        if source.replace(named).is_some() {
-            return Err(PasswordArgError::ConflictingSources);
-        }
-    }
-    *params = kept;
-    Ok(source)
+) -> Result<Option<SecretSource>, PasswordArgError> {
+    secret_source::take_source(params, STDIN_FLAG, FILE_FLAG).map_err(|error| match error {
+        SourceFlagError::Repeated => PasswordArgError::ConflictingSources,
+        SourceFlagError::MissingPath => PasswordArgError::MissingFilePath,
+    })
 }
 
 /// Refuses a password passed as an ordinary `password=...` argument.
@@ -179,18 +144,19 @@ pub(super) fn reject_inline_password(
 ///
 /// [`PasswordReadError`] when the source cannot be read safely, or holds
 /// anything but exactly one non-empty line.
-pub(super) fn read_password(source: &PasswordSource) -> Result<SecretString, PasswordReadError> {
+pub(super) fn read_password(
+    source: &SecretSource,
+    stdin: &mut dyn SecretStdin,
+) -> Result<SecretString, PasswordReadError> {
     match source {
-        PasswordSource::Stdin => {
-            if std::io::stdin().is_terminal() {
-                return Err(PasswordReadError::StdinIsTerminal);
-            }
-            let raw = raw_stdin()
-                .and_then(|stdin| read_bounded(stdin, READ_LIMIT))
-                .map_err(|source| PasswordReadError::ReadStdin { source })?;
+        SecretSource::Stdin => {
+            let raw = stdin.read(READ_LIMIT).map_err(|error| match error {
+                StdinError::Terminal => PasswordReadError::StdinIsTerminal,
+                StdinError::Read(source) => PasswordReadError::ReadStdin { source },
+            })?;
             parse_password(&raw)
         }
-        PasswordSource::File(path) => read_password_file(path),
+        SecretSource::File(path) => read_password_file(path),
     }
 }
 
@@ -265,52 +231,25 @@ fn is_loopback_host(host: &str) -> bool {
     }
 }
 
-/// Adds the password to a tool call's arguments.
-///
-/// The JSON value is an ordinary `String`: the MCP transport serializes it,
-/// so that copy lives outside `SecretString`'s guarded memory — the residual
-/// every secret tool parameter shares.
-pub(super) fn insert_password(arguments: &mut Map<String, Value>, password: &SecretString) {
-    arguments.insert(
-        PASSWORD_PARAM.to_owned(),
-        Value::String(password.expose_secret().to_owned()),
-    );
-}
-
-#[cfg(unix)]
 fn read_password_file(path: &Path) -> Result<SecretString, PasswordReadError> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let read_error = |source: std::io::Error| PasswordReadError::ReadFile {
-        path: path.to_path_buf(),
-        source,
-    };
-    let file = std::fs::File::open(path).map_err(read_error)?;
-    // Checked on the opened descriptor rather than the path, so the file
-    // cannot be swapped between the check and the read.
-    let metadata = file.metadata().map_err(read_error)?;
-    if metadata.is_dir() {
-        return Err(PasswordReadError::NotAFile {
-            path: path.to_path_buf(),
-        });
-    }
-    let mode = metadata.permissions().mode();
-    if mode & GROUP_OR_OTHER_ACCESS != 0 {
-        return Err(PasswordReadError::InsecurePermissions {
-            path: path.to_path_buf(),
-            mode: mode & 0o7777,
-        });
-    }
-    let raw = read_bounded(file, READ_LIMIT).map_err(read_error)?;
+    let raw =
+        secret_source::read_owner_only_file(path, READ_LIMIT).map_err(|error| match error {
+            FileError::Read(source) => PasswordReadError::ReadFile {
+                path: path.to_path_buf(),
+                source,
+            },
+            FileError::NotAFile => PasswordReadError::NotAFile {
+                path: path.to_path_buf(),
+            },
+            #[cfg(unix)]
+            FileError::InsecurePermissions { mode } => PasswordReadError::InsecurePermissions {
+                path: path.to_path_buf(),
+                mode,
+            },
+            #[cfg(not(unix))]
+            FileError::UnsupportedOnPlatform => PasswordReadError::FileUnsupportedOnPlatform,
+        })?;
     parse_password(&raw)
-}
-
-#[cfg(not(unix))]
-fn read_password_file(_path: &Path) -> Result<SecretString, PasswordReadError> {
-    // TODO(windows): accept the file once its ACL is verified to grant access
-    // to the current user only, as OpenSSH for Windows does for private keys.
-    // Until then a file other users can read cannot be told apart, so refuse.
-    Err(PasswordReadError::FileUnsupportedOnPlatform)
 }
 
 /// Reads at most `limit` bytes into a zeroizing buffer allocated once up
@@ -379,17 +318,17 @@ mod tests {
     fn password_flags_are_taken_out_of_the_tool_arguments() {
         let mut params = args(&["network=testnet", "--password-stdin", "alias=x"]);
         let source = take_password_source(&mut params).expect("valid flags");
-        assert_eq!(source, Some(PasswordSource::Stdin));
+        assert_eq!(source, Some(SecretSource::Stdin));
         assert_eq!(params, args(&["network=testnet", "alias=x"]));
 
         let mut params = args(&["--password-file", "/run/pw", "network=testnet"]);
         let source = take_password_source(&mut params).expect("valid flags");
-        assert_eq!(source, Some(PasswordSource::File("/run/pw".into())));
+        assert_eq!(source, Some(SecretSource::File("/run/pw".into())));
         assert_eq!(params, args(&["network=testnet"]));
 
         let mut params = args(&["--password-file=/run/pw"]);
         let source = take_password_source(&mut params).expect("valid flags");
-        assert_eq!(source, Some(PasswordSource::File("/run/pw".into())));
+        assert_eq!(source, Some(SecretSource::File("/run/pw".into())));
         assert!(params.is_empty());
 
         let mut params = args(&["network=testnet"]);
@@ -526,7 +465,7 @@ mod tests {
         assert!(!debug.contains(PASSWORD), "Debug must redact: {debug}");
 
         let mut arguments = Map::new();
-        insert_password(&mut arguments, &secret);
+        secret_source::insert_secret(&mut arguments, PASSWORD_PARAM, &secret);
         assert_eq!(
             arguments.get(PASSWORD_PARAM).and_then(Value::as_str),
             Some(PASSWORD),
@@ -551,7 +490,7 @@ mod tests {
     fn an_owner_only_password_file_is_read() {
         for mode in [0o600, 0o400] {
             let (_dir, path) = password_file(mode);
-            let secret = read_password(&PasswordSource::File(path)).expect("owner-only file");
+            let secret = read_password_file(&path).expect("owner-only file");
             assert_eq!(secret.expose_secret(), PASSWORD, "mode {mode:o}");
         }
     }
@@ -561,8 +500,7 @@ mod tests {
     fn a_password_file_other_users_can_reach_is_refused() {
         for mode in [0o644, 0o640, 0o604, 0o620, 0o602, 0o660, 0o666] {
             let (_dir, path) = password_file(mode);
-            let error = read_password(&PasswordSource::File(path.clone()))
-                .expect_err("group- or world-accessible file");
+            let error = read_password_file(&path).expect_err("group- or world-accessible file");
             match &error {
                 PasswordReadError::InsecurePermissions {
                     path: reported,
@@ -586,7 +524,7 @@ mod tests {
     fn a_missing_file_or_a_directory_is_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
         let missing = dir.path().join("absent");
-        let error = read_password(&PasswordSource::File(missing)).expect_err("missing file");
+        let error = read_password_file(&missing).expect_err("missing file");
         assert!(matches!(error, PasswordReadError::ReadFile { .. }));
         assert!(
             describe(&error).contains("absent:"),
@@ -597,8 +535,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
             .expect("owner-only directory");
-        let error = read_password(&PasswordSource::File(dir.path().to_path_buf()))
-            .expect_err("a directory");
+        let error = read_password_file(dir.path()).expect_err("a directory");
         assert!(
             matches!(error, PasswordReadError::NotAFile { .. }),
             "{error:?}"

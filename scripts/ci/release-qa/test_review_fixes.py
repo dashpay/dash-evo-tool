@@ -18,6 +18,7 @@ import prepare
 import wallet
 import ui
 from test_process_and_export import REPORT, SOURCE
+from test_security_followup import evaluate, reachable, workflow
 
 
 class ReviewFixTests(unittest.TestCase):
@@ -197,21 +198,109 @@ class ReviewFixTests(unittest.TestCase):
         )
         self.assertEqual(workflow["on"]["pull_request"]["types"], ["labeled"])
         jobs = workflow["jobs"]
-        self.assertEqual(set(jobs), {"prepare_pr", "prepare", "review", "report"})
+        self.assertEqual(
+            set(jobs),
+            {
+                "resolve_builds",
+                "build_new",
+                "build_baseline",
+                "prepare_pr",
+                "prepare",
+                "prepare_source",
+                "review",
+                "report",
+            },
+        )
         self.assertIn("needs.prepare_pr.result != 'skipped'", jobs["report"]["if"])
         for name, job in jobs.items():
-            if name != "prepare":
+            if name not in {"prepare", "build_new", "build_baseline"}:
                 self.assertNotEqual(job.get("permissions", {}).get("contents"), "write")
-            for step in job["steps"]:
+            for step in job.get("steps", []):
                 self.assertNotRegex(
                     step.get("run", ""), r"gh release (edit|create|delete|upload)"
                 )
-                if "actions/checkout@" in step.get("uses", ""):
+                if "actions/checkout@" in step.get("uses", "") and name in {
+                    "prepare_pr",
+                    "prepare",
+                    "prepare_source",
+                }:
                     self.assertIn(
                         "github.event.pull_request.head.sha", step["with"]["ref"]
                     )
                 if "CLAUDE_CODE_OAUTH_TOKEN" in step.get("env", {}):
                     self.assertEqual(step.get("id"), "agent")
+
+    def test_controller_checkout_for_each_review_entry(self):
+        steps = workflow()["jobs"]["review"]["steps"]
+        repository = "dashpay/dash-evo-tool"
+        dev = "refs/heads/v1.0-dev"
+        dispatch = "workflow_dispatch"
+        for caller, trigger, ref, tag, preparation in (
+            ("release-qa", "pull_request", "refs/pull/1/merge", "", ["prepare_pr"]),
+            ("release-qa", dispatch, dev, "v1.0.0", ["resolve_builds", "prepare"]),
+            (
+                "release-qa",
+                dispatch,
+                "refs/heads/topic",
+                "",
+                ["resolve_builds", "build_new", "prepare_source"],
+            ),
+            ("weekly-build", "schedule", dev, "v1.0.0", ["prepare"]),
+            ("weekly-build", dispatch, dev, "v1.0.0", ["prepare"]),
+        ):
+            with self.subTest(caller=caller, trigger=trigger, ref=ref, tag=tag):
+                event = {
+                    "github.event_name": trigger,
+                    "github.repository": repository,
+                    "github.ref": ref,
+                    "github.workflow_ref": f"{repository}/.github/workflows/{caller}.yml@{ref}",
+                    "inputs.tag": tag,
+                }
+                self.assertEqual(reachable(**event), [*preparation, "review", "report"])
+                checkouts = [
+                    step["with"]
+                    for step in steps
+                    if step.get("uses", "").startswith("actions/checkout@")
+                    and evaluate(step.get("if", "True"), **event)
+                ]
+                self.assertEqual(len(checkouts), 1)
+                checkout = checkouts[0]
+                self.assertEqual(checkout["ref"], dev)
+                self.assertEqual(checkout.get("repository"), repository)
+                self.assertEqual(checkout.get("path", "."), ".")
+                self.assertEqual(checkout["persist-credentials"], "false")
+                setup_commands = [
+                    step["run"]
+                    for step in steps
+                    if "setup.sh" in step.get("run", "")
+                    and evaluate(step.get("if", "True"), **event)
+                ]
+                self.assertEqual(
+                    setup_commands, ["bash scripts/ci/release-qa/setup.sh"]
+                )
+
+    def test_review_uses_checkout_for_setup_and_prompt(self):
+        config = workflow()
+        review = config["jobs"]["review"]
+        steps = review["steps"]
+        setup = next(step for step in steps if "setup.sh" in step.get("run", ""))
+        for scope in (config, review):
+            self.assertNotIn(
+                "working-directory", scope.get("defaults", {}).get("run", {})
+            )
+        self.assertNotIn("working-directory", setup)
+        agent = next(step for step in steps if step.get("id") == "agent")
+        self.assertEqual(agent["run"], "python3 /opt/release-qa/run.py agent")
+        env = config.get("env", {}) | review.get("env", {}) | agent.get("env", {})
+        self.assertEqual(env["QA_SOURCE"], "${{ github.workspace }}")
+        (download,) = [
+            step["with"]
+            for step in steps
+            if step.get("uses", "").startswith("actions/download-artifact@")
+        ]
+        self.assertEqual(
+            download, {"name": "release-qa-input", "path": "${{ env.QA_ROOT }}"}
+        )
 
     def test_latest_weekly_ignores_drafts_stable_and_non_weekly(self):
         releases = [

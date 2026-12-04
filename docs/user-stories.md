@@ -640,6 +640,7 @@ As a user, I want to register a new identity on Dash Platform so that I can use 
 As a power user, I want to load an existing identity by its ID and owner private key so that I can manage an identity created elsewhere.
 
 - Enter identity ID and private key.
+- A node confirmed by the synced active-network masternode list cannot be imported as a personal identity. Power users can open Masternodes with its ID and detected type prefilled; other users receive instructions to enable Expert view in Settings. Unavailable or uncertain membership does not prevent personal imports.
 - Identity details are fetched and displayed.
 - Reachable from the Identities page at any time, including when identities are already loaded: the top-bar "Add" menu and the "Add a new identity" card both offer "Load an existing identity".
 
@@ -1513,6 +1514,21 @@ As a user, when a document action's token cost is optional, I want to choose not
 - A "Pay the token cost" option appears only when the token cost is optional.
 - Without it, the action carries no token payment and its network fee is paid from the identity's credits.
 
+---
+
+### DOC-012: View and claim a contract's fee pots [Implemented]
+**Persona:** Jordan
+
+As a contract owner or moderator, I want to see what my contract's document fees have collected and claim it, so that the fees reach my identity.
+
+- The Contracts screen offers "Fee Pots" on networks that support contract fees.
+- Both pots of a contract are shown with their balance and last payout (epoch, time, claimant).
+- Only an identity that receives a pot can claim it; the owner pot goes to the owner, the moderators pot to the whole moderation team.
+- A pot can be claimed once per epoch. The app shows the last payout's epoch but does not block a claim on it; a second claim in the same epoch is refused by the network, and the message says to try again once the next epoch starts.
+- After a claim, the pot and the claimant's new balance are shown.
+
+---
+
 ### DOC-013: Delete an entry of an indexOnly document type [Implemented]
 **Persona:** Jordan
 
@@ -1805,6 +1821,7 @@ As a masternode operator, I want to load my masternode or evonode identity headl
 
 - Identity is fetched by ProTxHash over the network and persisted locally.
 - Private keys are accepted as WIF or hex, never echoed back, and redacted in logs.
+- det-cli reads each key from standard input or an owner-only file (`--<role>-private-key-stdin` / `--<role>-private-key-file`), several keys per call, or all keys from one labeled pipe (`--private-keys-stdin`); a key given as a command-line argument is refused.
 - Output reports which keys loaded, the available withdrawal modes, and the registered payout address.
 - The 'network' parameter is required and must match the active network.
 

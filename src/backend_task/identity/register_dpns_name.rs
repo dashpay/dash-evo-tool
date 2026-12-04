@@ -10,7 +10,9 @@ use crate::{
             DpnsNameValidationResult, DpnsRegistrationOutcome, classify_dpns_registration_outcome,
             normalize_dpns_label, validate_dpns_name,
         },
-        fee_estimation::{contest_fee_credits, username_name_admission_reserve_credits},
+        fee_estimation::{
+            PlatformFeeEstimator, contest_fee_credits, username_name_admission_reserve_credits,
+        },
         identity_balance::{BalanceProvenance, BalanceWatermark},
         qualified_identity::{DPNSNameInfo, QualifiedIdentity},
     },
@@ -175,7 +177,11 @@ impl AppContext {
             return Err(TaskError::InvalidDpnsName { validation });
         }
 
-        let dpns_contract = self.dpns_contract();
+        let version = sdk.version();
+        let contracts = self
+            .system_contracts_at(version)
+            .map_err(|error| SdkError::Protocol(*error))?;
+        let dpns_contract = &contracts.dpns;
 
         let qualified_identity = input.qualified_identity;
 
@@ -185,16 +191,13 @@ impl AppContext {
         let domain_document_type = dpns_contract
             .document_type_for_name("domain")
             .map_err(|_| TaskError::DataContractNotFound)?;
-        let outcome = classify_dpns_registration_outcome(
-            &domain_document_type,
-            &input.name_input,
-            sdk.version(),
-        )
-        .map_err(|error| SdkError::Protocol(*error))?;
+        let outcome =
+            classify_dpns_registration_outcome(&domain_document_type, &input.name_input, version)
+                .map_err(|error| SdkError::Protocol(*error))?;
 
         // The approval is checked against the network contract's own contest
         // rule, so it can never cover a different charge than Platform applies.
-        if !contest_fee_fits_outcome(input.approved_contest_fee, outcome, sdk.version()) {
+        if !contest_fee_fits_outcome(input.approved_contest_fee, outcome, version) {
             return Err(TaskError::UsernameRegistrationTermsChanged);
         }
 
@@ -226,34 +229,37 @@ impl AppContext {
                 // A key the user chose may have expired: the chooser offers
                 // it with a warning, and Platform decides by network time.
                 .filter(|key| {
-                    chosen_key_can_sign_documents(
-                        key,
-                        dpns_signing_requirement(&self.dpns_contract()),
-                    )
+                    chosen_key_can_sign_documents(key, dpns_signing_requirement(dpns_contract))
                 }),
-            None => qualified_identity.username_registration_key(&dpns_contract),
+            None => qualified_identity.username_registration_key(dpns_contract),
         }
         .ok_or(TaskError::NoDocumentSigningKey)?;
 
         // The contest fund is charged too, so the settled fee (the whole
         // balance drop) compares against an estimate that includes it.
-        let estimated_fee = self.fee_estimator().estimate_username_registration_charge(
-            input.name_input.chars().count(),
-            outcome == DpnsRegistrationOutcome::PendingCommunityVote,
-            input.approved_contest_fee,
-        );
+        let estimated_fee = PlatformFeeEstimator::new(version, self.fee_multiplier_permille())
+            .estimate_username_registration_charge(
+                input.name_input.chars().count(),
+                outcome == DpnsRegistrationOutcome::PendingCommunityVote,
+                input.approved_contest_fee,
+            );
         // Read from Platform, not the request's copy of the identity: that copy
         // can predate a payment whose new balance was never read back, and an
         // optimistic balance would let the first document be paid for.
         let balance_before = IdentityBalance::fetch(sdk, qualified_identity.identity.id())
             .await?
             .ok_or(TaskError::IdentityNotFound)?;
-        // Refused here, not by the network: it would take the first document's
-        // fee and only then turn the second document down. The admission
-        // reserve is held, not charged, but the name document is refused
-        // without it.
-        let admission_reserve =
-            username_name_admission_reserve_credits(domain_document_type, sdk.version());
+        if sdk.version().protocol_version != version.protocol_version {
+            return Err(TaskError::UsernameRegistrationTermsChanged);
+        }
+        // Check the required balance before paying for the preorder. The network
+        // reserves a budget for its checks and bills for the checks it performs.
+        let admission_reserve = username_name_admission_reserve_credits(
+            domain_document_type,
+            &input.name_input,
+            outcome == DpnsRegistrationOutcome::PendingCommunityVote,
+            version,
+        );
         let required = estimated_fee.saturating_add(admission_reserve);
         if balance_before < required {
             return Err(TaskError::UsernameRegistrationBalanceTooLow {
@@ -600,6 +606,48 @@ mod tests {
         assert!(saved.dpns_names.iter().any(|name| name.name == "alice-123"));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn protocol_upgrade_during_name_checks_requires_a_new_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::test_app_context(dir.path());
+        let old = PlatformVersion::get(14).unwrap();
+        let mut sdk = dash_sdk::SdkBuilder::new_mock()
+            .with_initial_version(old)
+            .build()
+            .unwrap();
+        let identity = identity_with_signing_key(3);
+        expect_domain_lookup(&mut sdk, &ctx, "alice-123", false).await;
+        expect_live_balance(&mut sdk, identity.identity.id(), Some(u64::MAX)).await;
+        ctx.sdk.store(Arc::new(sdk));
+        let sdk = ctx.sdk();
+        assert_eq!(sdk.version().protocol_version, 14);
+        let broadcast = AtomicBool::new(false);
+        let result = ctx
+            .register_dpns_name_through(
+                &sdk,
+                RegisterDpnsNameInput {
+                    qualified_identity: identity,
+                    name_input: "alice-123".into(),
+                    approved_contest_fee: 0,
+                    signing_key_id: Some(1),
+                },
+                |_| {
+                    broadcast.store(true, Ordering::Release);
+                    async { Err::<ProvenRegistration, _>(unproven_broadcast_failure()) }
+                },
+            )
+            .await;
+        assert!(
+            sdk.version().protocol_version > 14,
+            "mock responses advance the SDK version"
+        );
+        assert!(
+            matches!(result, Err(TaskError::UsernameRegistrationTermsChanged)),
+            "{result:?}"
+        );
+        assert!(!broadcast.load(Ordering::Acquire));
+    }
+
     /// The registered name and its date come from the confirmed registration
     /// itself, next to the names the identity already had, with no re-read.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -677,32 +725,39 @@ mod tests {
         ctx.sdk.store(Arc::new(mock_sdk()));
         let vote_fee = crate::model::fee_estimation::contest_fee_credits(platform_version);
         let domain_contract = ctx.dpns_contract();
-        let admission_reserve =
+        let domain = domain_contract
+            .document_type_for_name("domain")
+            .expect("DPNS domain document type");
+        let admission_reserve = |label: &str, needs_vote: bool| {
             crate::model::fee_estimation::username_name_admission_reserve_credits(
-                domain_contract
-                    .document_type_for_name("domain")
-                    .expect("DPNS domain document type"),
+                domain,
+                label,
+                needs_vote,
                 platform_version,
-            );
+            )
+        };
         assert!(
-            admission_reserve > 0,
-            "the DPNS contract under test must pick the first preorder of a name"
+            admission_reserve("alice-123", false) > admission_reserve("alice", true),
+            "the DPNS contract under test must pick the first preorder of a name, \
+             reading competitors only for a name no vote decides"
         );
         // Short by the reserve: the balance covers both fees but not what Platform
         // holds back before admitting the name document. Short by one credit: just
         // under everything required.
-        for (label, approved_contest_fee, short_by) in [
-            ("alice-123", 0, admission_reserve),
-            ("alice", vote_fee, admission_reserve),
-            ("alice-123", 0, 1),
-            ("alice", vote_fee, 1),
+        for (label, approved_contest_fee, short_by_reserve) in [
+            ("alice-123", 0, true),
+            ("alice", vote_fee, true),
+            ("alice-123", 0, false),
+            ("alice", vote_fee, false),
         ] {
             let needs_vote = approved_contest_fee > 0;
+            let reserve = admission_reserve(label, needs_vote);
+            let short_by = if short_by_reserve { reserve } else { 1 };
             let required = ctx
                 .fee_estimator()
                 .estimate_username_registration(label.len(), needs_vote)
                 + approved_contest_fee
-                + admission_reserve;
+                + reserve;
             let mut identity = identity_with_signing_key(3);
             // The stored copy still covers everything; Platform's balance does not.
             identity.identity.set_balance(required);
@@ -804,7 +859,10 @@ mod tests {
         );
         let id = identity.identity.id();
         ctx.update_local_qualified_identity(&identity).unwrap();
-        let mut sdk = Sdk::new_mock();
+        let mut sdk = dash_sdk::SdkBuilder::new_mock()
+            .with_version(ctx.sdk_platform_version())
+            .build()
+            .unwrap();
         expect_domain_lookup(&mut sdk, &ctx, "alice-123", false).await;
         expect_live_balance(
             &mut sdk,
@@ -913,7 +971,10 @@ mod tests {
         let id = identity.identity.id();
         ctx.update_local_qualified_identity(&identity).unwrap();
         // No identity expectation: a read-back would fail.
-        let mut sdk = Sdk::new_mock();
+        let mut sdk = dash_sdk::SdkBuilder::new_mock()
+            .with_version(ctx.sdk_platform_version())
+            .build()
+            .unwrap();
         expect_domain_lookup(&mut sdk, &ctx, "alice-123", false).await;
         expect_live_balance(
             &mut sdk,

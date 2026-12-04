@@ -91,7 +91,7 @@ struct RegistrationReview {
     needs_vote: bool,
     registration_fee: u64,
     contest_fee: u64,
-    /// Held on the balance while the network checks the name; not charged.
+    /// Budget the balance must cover while the network checks the name.
     admission_reserve: u64,
 }
 
@@ -265,13 +265,15 @@ impl RegisterDpnsNameScreen {
             .map(|(_, contest_fund)| *contest_fund)
     }
 
-    fn admission_reserve(&self) -> u64 {
+    fn admission_reserve(&self, needs_vote: bool) -> u64 {
         self.app_context
             .dpns_contract()
             .document_type_for_name("domain")
             .map(|domain| {
                 username_name_admission_reserve_credits(
                     domain,
+                    self.label(),
+                    needs_vote,
                     self.app_context.sdk_platform_version(),
                 )
             })
@@ -342,7 +344,7 @@ impl RegisterDpnsNameScreen {
             } else {
                 0
             },
-            admission_reserve: self.admission_reserve(),
+            admission_reserve: self.admission_reserve(availability.needs_vote()),
         })
     }
 
@@ -1350,14 +1352,78 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn confirm_requires_the_non_contested_reserve_to_enable_pay() {
+        use dash_sdk::dpp::identity::accessors::IdentitySettersV0;
+        use egui_kittest::kittest::Queryable as _;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::wired_test_app_context(dir.path()).await;
+        crate::context::test_support::set_sdk_protocol_version(&ctx, 15);
+        let status = ctx.connection_status();
+        status.set_dapi_status(1, 1);
+        status.set_spv_status(crate::model::spv_status::SpvStatus::Running);
+        status.set_spv_connected_peers(1);
+        status.refresh_state();
+        assert_eq!(status.overall_state(), OverallConnectionState::Synced);
+        let label = "alice-123";
+        let charge = ctx
+            .fee_estimator()
+            .estimate_username_registration(label.len(), false);
+        // The contested reserve is 112,000,000 credits. Registration without a vote
+        // also reserves the competitor hashes, bringing its budget to 122,100,000.
+        for (extra, enabled) in [(112_000_000, false), (122_100_000, true)] {
+            let mut identity = crate::context::test_support::user_identity_with_signing_key(
+                [1 + u8::from(enabled); 32].into(),
+                ctx.network,
+                true,
+            );
+            identity.identity.set_balance(charge + extra);
+            ctx.insert_local_qualified_identity(&identity, &None)
+                .unwrap();
+            ctx.set_selected_identity(Some(identity.identity.id()));
+            let mut screen = RegisterDpnsNameScreen::new(&ctx, RegisterDpnsNameSource::Identities);
+            screen.type_label_for_test(label);
+            let _ = screen.flush_debounce_for_test();
+            screen.display_task_result(BackendTaskSuccessResult::UsernameAvailability {
+                label: label.to_owned(),
+                availability: UsernameAvailability::Available,
+                contest_fund: 0,
+            });
+            screen.open_confirm_for_test();
+            let mut harness = crate::test_support::harness_builder_with_app_fonts()
+                .with_size(egui::vec2(1280.0, 900.0))
+                .build_ui_state(
+                    |ui, screen: &mut RegisterDpnsNameScreen| {
+                        screen.ui(ui);
+                    },
+                    screen,
+                );
+            harness.run();
+            assert_eq!(
+                harness.state().payment_review().unwrap().required_balance(),
+                charge + 122_100_000
+            );
+            assert_eq!(harness.query_by_label("Top up").is_some(), !enabled);
+            harness.get_by_label_contains("and get @alice-123").click();
+            harness.run();
+            assert_eq!(
+                harness.state().step == Step::Submitting,
+                enabled,
+                "balance above the charge: {extra}"
+            );
+        }
+    }
+
     /// A DPNS contract that picks the first preorder of a name makes the
-    /// network hold 0.001 DASH beyond the fees before it accepts the name, so
+    /// network hold a reserve beyond the fees before it accepts the name, so
     /// the confirm step asks for that much more than it charges.
     #[test]
     fn confirm_requires_the_name_admission_reserve_beyond_the_charge() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = crate::context::test_support::test_app_context(dir.path());
-        for (version, reserve) in [(14, 0), (15, 100_000_000)] {
+        // Protocol 15: the scan budget, the lookup query allowance and the
+        // competitors' hashes of a 9-character name.
+        for (version, reserve) in [(14, 0), (15, 122_100_000)] {
             let pv = dash_sdk::dpp::version::PlatformVersion::get(version).expect("version");
             ctx.sdk.store(Arc::new(
                 dash_sdk::SdkBuilder::new_mock()
@@ -1365,8 +1431,13 @@ mod tests {
                     .build()
                     .expect("mock sdk"),
             ));
-            let screen = RegisterDpnsNameScreen::new(&ctx, RegisterDpnsNameSource::Identities);
-            assert_eq!(screen.admission_reserve(), reserve, "protocol {version}");
+            let mut screen = RegisterDpnsNameScreen::new(&ctx, RegisterDpnsNameSource::Identities);
+            screen.name_input = "alice-123".to_owned();
+            assert_eq!(
+                screen.admission_reserve(false),
+                reserve,
+                "protocol {version}"
+            );
             let review = RegistrationReview {
                 label: "alice-123".to_owned(),
                 identity_id: dash_sdk::platform::Identifier::from([7; 32]),
@@ -1374,7 +1445,7 @@ mod tests {
                 needs_vote: false,
                 registration_fee: 90_000_000,
                 contest_fee: 0,
-                admission_reserve: screen.admission_reserve(),
+                admission_reserve: screen.admission_reserve(false),
             };
             assert_eq!(review.total(), 90_000_000, "protocol {version}");
             assert_eq!(

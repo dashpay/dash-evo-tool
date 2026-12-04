@@ -104,7 +104,7 @@ fn secret_input_notes(
     }
     if !roles.is_empty() {
         notes.push(
-            "A private key given on the command line is refused. Only one secret can read standard input."
+            "A private key given on the command line is refused. Only one input option can read standard input."
                 .to_owned(),
         );
     }

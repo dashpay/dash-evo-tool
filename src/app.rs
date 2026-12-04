@@ -2033,12 +2033,14 @@ impl AppState {
 
     /// Supplies the originating network's completion timestamp to the scheduler.
     fn record_dpns_refresh_completion(&mut self, network: Network) {
-        let completed_at = self
-            .network_contexts
-            .get(&network)
-            .and_then(|context| context.dpns_contests_refreshed_at_ms());
-        self.dpns_background
-            .refresh_completed(network, completed_at, unix_time_ms());
+        if let Some(context) = self.network_contexts.get(&network) {
+            self.dpns_background.refresh_completed(
+                network,
+                context.dpns_contests_refreshed_at_ms(),
+                context.dpns_refresh_dispatched_at_ms(),
+                unix_time_ms(),
+            );
+        }
     }
 
     /// Promote at most one queued passphrase request before overlay handling.
@@ -2603,12 +2605,15 @@ impl App for AppState {
         ) {
             active_context.recompute_dpns_vote_attention();
         }
+        let now_ms = unix_time_ms();
         if let Some(task) = self.dpns_background.refresh_task(
             network,
             voting_available && active_context.dpns_vote_attention().voting_nodes > 0,
             active_context.dpns_contests_refreshed_at_ms(),
-            unix_time_ms(),
+            active_context.dpns_refresh_dispatched_at_ms(),
+            now_ms,
         ) {
+            active_context.mark_dpns_refresh_dispatched(now_ms);
             self.handle_backend_task_with_context(
                 BackendTask::ContestedResourceTask(task),
                 BackendTaskContext::DpnsBackgroundRefresh { network },

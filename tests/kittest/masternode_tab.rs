@@ -1851,12 +1851,44 @@ fn contest_notifications_do_not_refresh_a_screen_without_contest_data() {
     });
 }
 
-/// Enter through the real left navigation with no contests cached and Nodes selected.
-#[test]
-fn contest_arrival_on_nodes_dispatches_one_silent_refresh() {
+fn silent_contest_refreshes(harness: &App) -> usize {
     use dash_evo_tool::backend_task::BackendTask;
     use dash_evo_tool::backend_task::contested_names::ContestedResourceTask;
 
+    harness
+        .state()
+        .test_captured_dispatches()
+        .iter()
+        .filter(|(task, context)| {
+            if matches!(
+                task,
+                BackendTask::ContestedResourceTask(
+                    ContestedResourceTask::RefreshContestsInBackground
+                )
+            ) {
+                assert!(matches!(
+                    context,
+                    BackendTaskContext::DpnsBackgroundRefresh { .. }
+                ));
+                true
+            } else {
+                false
+            }
+        })
+        .count()
+}
+
+#[test]
+fn contest_arrival_on_nodes_dispatches_one_silent_refresh() {
+    check_nodes_arrival(false);
+}
+
+#[test]
+fn contest_arrival_on_nodes_reuses_the_periodic_refresh() {
+    check_nodes_arrival(true);
+}
+
+fn check_nodes_arrival(periodic_refresh_due: bool) {
     with_isolated_data_dir(|| {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _guard = rt.enter();
@@ -1864,10 +1896,17 @@ fn contest_arrival_on_nodes_dispatches_one_silent_refresh() {
         let context = harness.state().current_app_context().clone();
         harness.state_mut().test_capture_dispatches();
         context.set_user_role(UserRole::Power);
-        seed_node_with_voter_key(&context, 0x98, "mn-arrival");
-        assert_eq!(context.recompute_dpns_vote_attention().voting_nodes, 1);
+        if periodic_refresh_due {
+            seed_node_with_voter_key(&context, 0x98, "mn-arrival");
+        }
+        let expected_before_entry = usize::from(periodic_refresh_due);
+        assert_eq!(
+            context.recompute_dpns_vote_attention().voting_nodes,
+            expected_before_entry
+        );
         assert_eq!(context.dpns_contests_refreshed_at_ms(), None);
         harness.run_steps(3);
+        assert_eq!(silent_contest_refreshes(&harness), expected_before_entry);
 
         for _ in 0..2 {
             harness
@@ -1875,31 +1914,7 @@ fn contest_arrival_on_nodes_dispatches_one_silent_refresh() {
                 .click();
             harness.run_steps(3);
             assert_eq!(masternodes_segment(&mut harness), MasternodesSegment::Nodes);
-            let refreshes: Vec<_> = harness
-                .state()
-                .test_captured_dispatches()
-                .iter()
-                .filter(|(task, _)| {
-                    matches!(
-                        task,
-                        BackendTask::ContestedResourceTask(
-                            ContestedResourceTask::RefreshContestsInBackground
-                        )
-                    )
-                })
-                .collect();
-            assert_eq!(
-                refreshes.len(),
-                1,
-                "arrival must refresh immediately, without duplicating an outstanding refresh"
-            );
-            assert!(
-                matches!(
-                    refreshes[0].1,
-                    BackendTaskContext::DpnsBackgroundRefresh { .. }
-                ),
-                "arrival failures must use the silent background result path"
-            );
+            assert_eq!(silent_contest_refreshes(&harness), 1);
             harness
                 .get_by_role_and_label(Role::Button, "Wallets")
                 .click();

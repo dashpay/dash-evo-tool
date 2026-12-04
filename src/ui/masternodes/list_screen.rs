@@ -743,7 +743,7 @@ impl ScreenLike for MasternodesScreen {
     }
 
     fn refresh_on_arrival(&mut self) {
-        self.contests_arrival_refresh = true;
+        self.contests_arrival_refresh |= self.segment == MasternodesSegment::Nodes;
         self.reload();
         self.reconcile_pending_load();
         if let MasternodesView::Detail(detail) = &mut self.view {
@@ -1127,10 +1127,17 @@ mod tests {
         harness.run_steps(3);
         assert_eq!(
             harness.state().1,
-            2,
-            "screen arrival must retain the base retry semantics"
+            1,
+            "returning from a pushed screen does not start a visible Votes refresh"
         );
+        ctx.set_masternodes_last_segment(MasternodesSegment::Votes)
+            .unwrap();
+        harness.state_mut().0.reset_to_root_view();
+        harness.state_mut().0.refresh_on_arrival();
+        harness.run_steps(3);
+        assert_eq!(harness.state().1, 2, "root navigation refreshes Votes");
         ctx.mark_dpns_contests_refreshed();
+        harness.state_mut().0.reset_to_root_view();
         harness.state_mut().0.refresh_on_arrival();
         harness.run_steps(3);
         assert_eq!(

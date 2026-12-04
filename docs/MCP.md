@@ -117,6 +117,8 @@ Set these in the app's `.env` file (see `.env.example`) or as environment variab
 
 ## Available tools
 
+The server rejects calls with unknown argument names, missing required arguments, or values of the wrong type before running the tool. Use `tool_describe` to look up the accepted arguments and their types.
+
 | Tool | Parameters | det-cli command | Description |
 |---|---|---|---|
 | `network_info` | — | `det-cli network-info` | Show active network and available configured networks |

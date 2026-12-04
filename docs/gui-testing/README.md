@@ -49,20 +49,24 @@ Bot accounts, forks, other labels and other PR actions do not run QA.
 Unrelated label events use separate concurrency groups and cannot displace a
 queued QA run.
 
-Label rehearsals use the newest published weekly; builds older than #1173 lack `--mnemonic-stdin`, so those rehearsals run unfunded and end NOTE.
-
-Only label a PR whose exact head has been reviewed and trusted: this path checks
-out the event's PR head SHA and executes its controller and skills with access
-to the maintainer's OAuth token during the agent step. It reviews the newest
-**published weekly pre-release** as NEW and selects the baseline automatically
-as described above. It is report-only: no sealing, finalization, release edits or
-publication; the burner may be funded and refunded normally. Every job reachable
-from the label path has read-only repository permissions. Its `prepare_pr` job
-reads only published assets. The mutually exclusive `prepare` job for weekly or
+Only label a PR whose exact head has been reviewed and trusted. The `prepare_pr`
+job runs `prepare.py` from that head to select and verify the zip and assemble
+the comparison data. It selects the newest **published weekly pre-release** as
+NEW and the baseline automatically. Builds older than #1173 lack
+`--mnemonic-stdin`, so those rehearsals run unfunded and end NOTE.
+The label run produces a report and may fund and refund the burner. Every job
+on this path has read-only repository permissions, and `prepare_pr` reads only
+published assets. The mutually exclusive `prepare` job for weekly or
 manual runs alone has `contents: write` to read draft assets; it never executes
 release binaries. Normal weekly runs reuse their build artifact.
 Once the workflow exists on the default branch, `workflow_dispatch` can override
 `tag`, `baseline` and `run_id`.
+
+For every entry point, `review` checks out `dashpay/dash-evo-tool` at
+`refs/heads/v1.0-dev` once. That checkout supplies the controller, prompt and
+skills, so hosted runs exercise changes to them after they reach `v1.0-dev`.
+The running workflow and the preparation code still need to be trusted. The
+tested binary and the agent run under the same user on the review runner.
 
 For stronger protection, an administrator may move
 `CLAUDE_CODE_OAUTH_TOKEN_LKLIMEK` into a protected GitHub Environment, remove the
@@ -136,7 +140,7 @@ is recorded while other reachable screens are still tested. An ambiguous payout 
 never retried; it requires a refund attempt and can leave the result incomplete.
 
 POST runs with `if: always()` after stopping the GUI. It validates testnet addresses,
-then observes only Insight's UTXO list. Sending requires exactly one output with
+then reads Insight's UTXO list. Sending requires exactly one output with
 the recorded faucet transaction ID, burner address, exact payout amount, a valid
 output index and at least one confirmation. An empty list or matching unconfirmed
 output is polled every 30 seconds for up to 12 minutes. If a funding timeout left
@@ -153,7 +157,12 @@ to the faucet. It receives the remaining 25-minute step budget minus 15 seconds
 for the final state write: about 12 minutes 45 seconds after a full observation
 window, allowing up to ten minutes for SPV sync. The existing 25-minute step and
 220-minute job limits are unchanged. The refund state is saved as `unknown`
-before sending, and nothing is retried after the send starts. This allowance
+before the single send. If the CLI exits unsuccessfully, POST checks the burner's
+history on Insight for up to two minutes within the remaining budget. It records
+a refund only when the payout and its spend are the only two transactions, the
+spend consumes exactly the observed output, and its sole output pays the saved
+faucet address the requested amount. The spend must have an InstantSend lock or
+a block confirmation. An inconclusive lookup leaves the refund unknown. The fee allowance
 covers the current one-input P2PKH builder at 1 duff/byte; the sub-dust remainder
 is miner fee. Unexpected inputs, fee/API drift, funds still unconfirmed after the
 window or an uncertain broadcast produce INCOMPLETE without speculative sends. Refunds depend on testnet/SPV and

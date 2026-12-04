@@ -27,6 +27,7 @@ use crate::mcp::server::DashMcpService;
 pub struct QueryWithdrawals;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct QueryWithdrawalsParams {
     /// Which withdrawals to query: "queued" (default) or "completed" (complete, expired, or failed).
     #[serde(default = "default_queued")]

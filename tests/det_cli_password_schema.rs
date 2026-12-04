@@ -171,6 +171,35 @@ async fn password_input_requires_the_connected_tools_schema() {
 }
 
 #[tokio::test]
+async fn cached_schema_refuses_a_mnemonic_before_opening_its_source() {
+    let (addr, events) = start_endpoint(false).await;
+    let isolated = tempfile::tempdir().unwrap();
+    let cache_dir = isolated.path().join("det-cli");
+    std::fs::create_dir(&cache_dir).unwrap();
+    let cached = json!({"version": env!("CARGO_PKG_VERSION"), "tools": [{
+        "name": "forbids_mnemonic",
+        "inputSchema": {"type": "object", "properties": {"mnemonic": false}}
+    }]});
+    std::fs::write(cache_dir.join("tools.json"), cached.to_string()).unwrap();
+
+    for flags in [
+        &["--mnemonic-stdin"][..],
+        &["--mnemonic-file", "unavailable-secret-source"][..],
+    ] {
+        let result = cli(&addr, isolated.path())
+            .arg("forbids-mnemonic")
+            .args(flags)
+            .output()
+            .await
+            .unwrap();
+        assert!(!result.status.success());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains("does not take a recovery phrase"), "{error}");
+        assert!(events.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn combined_secret_sources_use_the_same_live_tool_schema() {
     let (addr, events) = start_endpoint(false).await;
     let isolated = tempfile::tempdir().unwrap();

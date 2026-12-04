@@ -38,7 +38,7 @@ pub(super) fn print_tool_help(mcp_name: &str) -> bool {
 
                 println!();
                 println!("Parameters:");
-                for (name, label, pdesc) in param_entries(obj) {
+                for (name, label, pdesc) in param_entries(obj, cfg!(unix)) {
                     let req = if name.is_some_and(|name| required.contains(&name)) {
                         " (required)"
                     } else {
@@ -46,7 +46,7 @@ pub(super) fn print_tool_help(mcp_name: &str) -> bool {
                     };
                     println!("  {:<28} {}{}", label, pdesc, req);
                 }
-                for note in secret_input_notes(obj) {
+                for note in secret_input_notes(obj, cfg!(unix)) {
                     println!();
                     println!("{note}");
                 }
@@ -64,42 +64,63 @@ pub(super) fn print_tool_help(mcp_name: &str) -> bool {
 }
 
 /// How to supply each secret parameter a tool declares in `properties`.
-fn secret_input_notes(properties: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
+fn secret_input_notes(
+    properties: &serde_json::Map<String, serde_json::Value>,
+    supports_files: bool,
+) -> Vec<String> {
+    use super::{mnemonic, password, private_key};
+
+    let source_hint = |stdin: &str, file: &str| {
+        if supports_files {
+            format!("{stdin} or {file} <path>")
+        } else {
+            stdin.to_owned()
+        }
+    };
     let mut notes = Vec::new();
-    if properties.contains_key(super::mnemonic::MNEMONIC_PARAM) {
-        notes.push(
-            "Supply the recovery phrase with --mnemonic-stdin or --mnemonic-file <path>. A phrase \
-             given as mnemonic=... is visible to other users and saved in shell history."
-                .to_owned(),
-        );
+    if properties.contains_key(mnemonic::MNEMONIC_PARAM) {
+        let sources = source_hint(mnemonic::STDIN_FLAG, mnemonic::FILE_FLAG);
+        notes.push(format!(
+            "Supply the recovery phrase with {sources}. A phrase given as mnemonic=... is visible \
+             to other users and saved in shell history."
+        ));
     }
-    if properties.contains_key(super::password::PASSWORD_PARAM) {
-        notes.push(
-            "Supply the password with --password-stdin or --password-file <path>. A password \
-             given as password=... is refused."
-                .to_owned(),
-        );
+    if properties.contains_key(password::PASSWORD_PARAM) {
+        let sources = source_hint(password::STDIN_FLAG, password::FILE_FLAG);
+        notes.push(format!(
+            "Supply the password with {sources}. A password given as password=... is refused."
+        ));
     }
-    let roles: Vec<_> = super::private_key::KeyRole::ALL
+    let roles: Vec<_> = private_key::KeyRole::ALL
         .into_iter()
         .filter(|role| properties.contains_key(role.param()))
         .collect();
     for role in &roles {
-        notes.push(format!(
-            "Supply the {role} private key with {} or {} <path>.",
-            role.stdin_flag(),
-            role.file_flag()
-        ));
+        let sources = source_hint(role.stdin_flag(), role.file_flag());
+        notes.push(format!("Supply the {role} private key with {sources}."));
     }
     if !roles.is_empty() {
+        notes.push(
+            "A private key given on the command line is refused. Only one secret can read standard input."
+                .to_owned(),
+        );
+    }
+    if supports_files && roles.len() > 1 {
+        notes.push("Read additional keys from files.".to_owned());
+    }
+    if has_all_key_roles(properties) {
         notes.push(format!(
-            "A private key given on the command line is refused. Only one secret can be read \
-             from standard input; read the others from files, or pipe several keys with {}, \
-             one line each as owner=<key>, voting=<key> or payout=<key>.",
-            super::private_key::KEYS_STDIN_FLAG
+            "Pipe several keys with {}, one line each as owner=<key>, voting=<key> or payout=<key>.",
+            private_key::KEYS_STDIN_FLAG
         ));
     }
     notes
+}
+
+fn has_all_key_roles(properties: &serde_json::Map<String, serde_json::Value>) -> bool {
+    super::private_key::KeyRole::ALL
+        .into_iter()
+        .all(|role| schema_allows_parameter(properties.get(role.param())))
 }
 
 /// The preferred source flags for a secret parameter.
@@ -120,12 +141,14 @@ fn source_flags(param: &str) -> Option<(&'static str, &'static str)> {
 /// for a det-cli flag), the spelling to type, and the description.
 fn param_entries(
     properties: &serde_json::Map<String, serde_json::Value>,
+    supports_files: bool,
 ) -> Vec<(Option<&str>, String, &str)> {
     let mut entries: Vec<_> = properties
         .iter()
         .map(|(name, schema)| {
             let label = match source_flags(name) {
-                Some((stdin, file)) => format!("{stdin} | {file} <path>"),
+                Some((stdin, file)) if supports_files => format!("{stdin} | {file} <path>"),
+                Some((stdin, _)) => stdin.to_owned(),
                 None => name.replace('_', "-"),
             };
             let desc = schema
@@ -135,10 +158,7 @@ fn param_entries(
             (Some(name.as_str()), label, desc)
         })
         .collect();
-    if super::private_key::KeyRole::ALL
-        .into_iter()
-        .any(|role| properties.contains_key(role.param()))
-    {
+    if has_all_key_roles(properties) {
         entries.push((
             None,
             super::private_key::KEYS_STDIN_FLAG.to_owned(),
@@ -171,7 +191,7 @@ pub(super) fn tool_takes_param(mcp_name: &str, param: &str, in_process: bool) ->
     }
     let cache = load_cache().filter(|c| c.version == PKG_VERSION)?;
     let tool = cache.tools.iter().find(|t| *t.name == *mcp_name)?;
-    Some(property(tool, param).is_some())
+    Some(declares(tool, param))
 }
 
 fn property<'a>(tool: &'a Tool, param: &str) -> Option<&'a serde_json::Value> {
@@ -179,9 +199,13 @@ fn property<'a>(tool: &'a Tool, param: &str) -> Option<&'a serde_json::Value> {
 }
 
 pub(super) fn declares(tool: &Tool, param: &str) -> bool {
+    schema_allows_parameter(property(tool, param))
+}
+
+fn schema_allows_parameter(schema: Option<&serde_json::Value>) -> bool {
     // JSON schemas are objects or booleans. A false schema forbids every value.
     matches!(
-        property(tool, param),
+        schema,
         Some(serde_json::Value::Object(_) | serde_json::Value::Bool(true))
     )
 }
@@ -219,7 +243,7 @@ pub(super) fn print_help(tools: Option<&[Tool]>) {
                 if let Some(props) = tool.input_schema.get("properties")
                     && let Some(obj) = props.as_object()
                 {
-                    for (_, label, pdesc) in param_entries(obj) {
+                    for (_, label, pdesc) in param_entries(obj, cfg!(unix)) {
                         println!("    {:<28} {}", label, pdesc);
                     }
                 }
@@ -310,7 +334,7 @@ mod tests {
 
     /// The notes come from the tool's schema, as served live or read from
     /// the offline cache.
-    fn notes_for(mcp_name: &str) -> Vec<String> {
+    fn notes_for(mcp_name: &str, supports_files: bool) -> Vec<String> {
         let router = dash_evo_tool::mcp::server::DashMcpService::tool_router();
         let tool = router.get(mcp_name).expect("registered tool");
         let properties = tool
@@ -318,12 +342,12 @@ mod tests {
             .get("properties")
             .and_then(|props| props.as_object())
             .expect("schema properties");
-        secret_input_notes(properties)
+        secret_input_notes(properties, supports_files)
     }
 
     #[test]
     fn help_names_the_input_flags_of_every_secret_a_tool_takes() {
-        let notes = notes_for("masternode_identity_load").join("\n");
+        let notes = notes_for("masternode_identity_load", true).join("\n");
         for flag in [
             "--owner-private-key-stdin",
             "--owner-private-key-file",
@@ -336,14 +360,14 @@ mod tests {
         }
         assert!(!notes.contains("--password"), "{notes}");
 
-        let notes = notes_for("core_wallet_import").join("\n");
+        let notes = notes_for("core_wallet_import", true).join("\n");
         assert!(notes.contains("--mnemonic-stdin") && notes.contains("--mnemonic-file"));
         assert!(!notes.contains("private key"), "{notes}");
 
-        assert!(notes_for("core_wallets_list").is_empty());
+        assert!(notes_for("core_wallets_list", true).is_empty());
     }
 
-    fn labels_for(mcp_name: &str) -> Vec<String> {
+    fn labels_for(mcp_name: &str, supports_files: bool) -> Vec<String> {
         let router = dash_evo_tool::mcp::server::DashMcpService::tool_router();
         let tool = router.get(mcp_name).expect("registered tool");
         let properties = tool
@@ -351,7 +375,7 @@ mod tests {
             .get("properties")
             .and_then(|props| props.as_object())
             .expect("schema properties");
-        let mut labels: Vec<_> = param_entries(properties)
+        let mut labels: Vec<_> = param_entries(properties, supports_files)
             .into_iter()
             .map(|(_, label, _)| label)
             .collect();
@@ -360,9 +384,60 @@ mod tests {
     }
 
     #[test]
+    fn help_without_file_support_recommends_only_pipes() {
+        for (command, stdin) in [
+            ("masternode_identity_load", "--owner-private-key-stdin"),
+            ("core_wallet_import", "--mnemonic-stdin"),
+            ("app_storage_update", "--password-stdin"),
+        ] {
+            let labels = labels_for(command, false);
+            let notes = notes_for(command, false).join("\n");
+            assert!(labels.iter().any(|label| label == stdin), "{labels:?}");
+            assert!(notes.contains(stdin), "{notes}");
+            assert!(
+                !labels.iter().any(|label| label.contains("-file")),
+                "{labels:?}"
+            );
+            assert!(
+                !notes.contains("-file") && !notes.contains("from files"),
+                "{notes}"
+            );
+        }
+        let notes = notes_for("masternode_identity_load", false).join("\n");
+        assert!(notes.contains("--private-keys-stdin"), "{notes}");
+    }
+
+    #[test]
+    fn help_only_offers_bundled_stdin_for_all_key_roles() {
+        for properties in [
+            serde_json::json!({"owner_private_key": true}),
+            serde_json::json!({
+                "owner_private_key": true, "voting_private_key": {}, "payout_private_key": false
+            }),
+        ] {
+            let properties = properties.as_object().unwrap();
+            let labels = param_entries(properties, true);
+            assert!(
+                labels
+                    .iter()
+                    .any(|(_, label, _)| label.contains("--owner-private-key-stdin"))
+            );
+            assert!(
+                !labels
+                    .iter()
+                    .any(|(_, label, _)| label == "--private-keys-stdin"),
+                "{labels:?}"
+            );
+            let notes = secret_input_notes(properties, true).join("\n");
+            assert!(notes.contains("--owner-private-key-stdin"), "{notes}");
+            assert!(!notes.contains("--private-keys-stdin"), "{notes}");
+        }
+    }
+
+    #[test]
     fn help_lists_secret_sources_as_flags() {
         assert_eq!(
-            labels_for("masternode_identity_load"),
+            labels_for("masternode_identity_load", true),
             [
                 "--owner-private-key-stdin | --owner-private-key-file <path>",
                 "--payout-private-key-stdin | --payout-private-key-file <path>",
@@ -375,11 +450,11 @@ mod tests {
             ]
         );
         assert!(
-            labels_for("app_storage_update")
+            labels_for("app_storage_update", true)
                 .contains(&"--password-stdin | --password-file <path>".to_owned())
         );
         assert_eq!(
-            labels_for("core_wallet_import"),
+            labels_for("core_wallet_import", true),
             [
                 "--mnemonic-stdin | --mnemonic-file <path>",
                 "alias",

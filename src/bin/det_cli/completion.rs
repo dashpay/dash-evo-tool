@@ -28,11 +28,10 @@ fn bash_wrapper_script(cache_path: &std::path::Path) -> String {
     }
     for role in private_key::KeyRole::ALL {
         secret_arms.push_str(&format!(
-            "            {}) flags+=\" {} {}\"; keys=\" {}\" ;;\n",
+            "            {}) flags+=\" {} {}\"; if [[ \"$declared\" == true ]]; then ((key_count += 1)); fi ;;\n",
             role.param(),
             role.stdin_flag(),
             role.file_flag(),
-            private_key::KEYS_STDIN_FLAG
         ));
     }
     format!(
@@ -55,20 +54,28 @@ _det_cli_wrapper() {{
         if [[ "$cur" == *=* ]]; then
             return
         fi
-        local name params="" flags="" keys="" before=${{#COMPREPLY[@]}}
-        for name in $(jq -r --arg t "$mcp_name" '.tools[] | select(.name == $t) | .inputSchema.properties // {{}} | keys[]' "$cache" 2>/dev/null); do
+        local name declared params="" flags="" key_count=0 before=${{#COMPREPLY[@]}}
+        while IFS=$'\t' read -r name declared; do
             case "$name" in
 {secret_arms}                *) params+=" ${{name//_/-}}" ;;
             esac
-        done
+        done < <(jq -r --arg t "$mcp_name" '
+            first(.tools[] | select(.name == $t)) | .inputSchema.properties // {{}} | to_entries[]
+            | [.key, (.value == true or (.value | type == "object"))] | @tsv
+        ' "$cache" 2>/dev/null)
+        if (( key_count == {key_roles} )); then
+            flags+=" {keys_stdin}"
+        fi
         COMPREPLY+=( $(compgen -S '=' -W "$params" -- "$cur") )
         [ "${{#COMPREPLY[@]}}" -gt "$before" ] && compopt -o nospace
-        COMPREPLY+=( $(compgen -W "$flags$keys" -- "$cur") )
+        COMPREPLY+=( $(compgen -W "$flags" -- "$cur") )
     fi
 }}
 complete -F _det_cli_wrapper -o nosort -o bashdefault -o default det-cli
 "#,
-        cache = cache_path.display()
+        cache = cache_path.display(),
+        key_roles = private_key::KeyRole::ALL.len(),
+        keys_stdin = private_key::KEYS_STDIN_FLAG,
     )
 }
 
@@ -185,6 +192,37 @@ printf '%s
             return;
         };
         assert_eq!(offered, ["--standalone"]);
+    }
+
+    #[test]
+    fn completion_only_offers_bundled_stdin_for_all_key_roles() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = dir.path().join("tools.json");
+        for properties in [
+            serde_json::json!({"owner_private_key": true}),
+            serde_json::json!({
+                "owner_private_key": true, "voting_private_key": {}, "payout_private_key": false
+            }),
+        ] {
+            let tools = serde_json::json!({"tools": [{
+                "name": "partial_keys",
+                "inputSchema": {"properties": properties}
+            }]});
+            std::fs::write(&cache, tools.to_string()).expect("write cache");
+            let Some(offered) = complete(&cache, &["det-cli", "partial-keys", ""]) else {
+                return;
+            };
+            assert!(
+                offered
+                    .iter()
+                    .any(|flag| flag == "--owner-private-key-stdin"),
+                "{offered:?}"
+            );
+            assert!(
+                !offered.iter().any(|flag| flag == "--private-keys-stdin"),
+                "{offered:?}"
+            );
+        }
     }
 
     #[test]

@@ -5,20 +5,53 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+use axum::{
+    Json, Router,
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    routing::post,
+};
 use serde_json::{Value, json};
 use tokio::process::Command;
 
-async fn start_endpoint(expire_session: bool) -> (String, Arc<Mutex<Vec<String>>>) {
+const FIXTURE_SESSION: &str = "fixture-session";
+
+struct ObservedRequest {
+    method: String,
+    session: Option<String>,
+}
+
+fn observed_methods(events: &Mutex<Vec<ObservedRequest>>) -> Vec<String> {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request.method.clone())
+        .collect()
+}
+
+async fn start_endpoint(expire_session: bool) -> (String, Arc<Mutex<Vec<ObservedRequest>>>) {
     let events = Arc::new(Mutex::new(Vec::new()));
     let recorded = events.clone();
     let endpoint = Router::new().route(
         "/mcp",
-        post(move |Json(message): Json<Value>| {
+        post(move |headers: HeaderMap, Json(message): Json<Value>| {
             let events = recorded.clone();
             async move {
                 let method = message["method"].as_str().unwrap();
-                events.lock().unwrap().push(method.to_owned());
+                let session = headers
+                    .get("mcp-session-id")
+                    .and_then(|value| value.to_str().ok());
+                events.lock().unwrap().push(ObservedRequest {
+                    method: method.to_owned(),
+                    session: session.map(str::to_owned),
+                });
+                if expire_session
+                    && matches!(method, "tools/list" | "tools/call")
+                    && session != Some(FIXTURE_SESSION)
+                {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
                 let result = match method {
                     "initialize" => json!({
                         "protocolVersion": message["params"]["protocolVersion"],
@@ -48,7 +81,7 @@ async fn start_endpoint(expire_session: bool) -> (String, Arc<Mutex<Vec<String>>
                 };
                 let response = Json(json!({"jsonrpc": "2.0", "id": message["id"], "result": result}));
                 if expire_session && method == "initialize" {
-                    ([("mcp-session-id", "fixture-session")], response).into_response()
+                    ([("mcp-session-id", FIXTURE_SESSION)], response).into_response()
                 } else {
                     response.into_response()
                 }
@@ -131,7 +164,7 @@ async fn password_input_requires_the_connected_tools_schema() {
         assert!(!result.status.success());
         assert!(error.contains(expected), "{error}");
         assert_eq!(
-            *events.lock().unwrap(),
+            observed_methods(&events),
             ["initialize", "notifications/initialized", "tools/list"]
         );
     }
@@ -163,7 +196,7 @@ async fn combined_secret_sources_use_the_same_live_tool_schema() {
         String::from_utf8_lossy(&result.stderr)
     );
     assert_eq!(
-        *events.lock().unwrap(),
+        observed_methods(&events),
         [
             "initialize",
             "notifications/initialized",
@@ -187,7 +220,7 @@ async fn password_call_ends_when_its_verified_session_expires() {
         .unwrap();
     assert!(!result.status.success());
     assert_eq!(
-        *events.lock().unwrap(),
+        observed_methods(&events),
         [
             "initialize",
             "notifications/initialized",
@@ -195,6 +228,12 @@ async fn password_call_ends_when_its_verified_session_expires() {
             "tools/call"
         ]
     );
+
+    for request in events.lock().unwrap().iter() {
+        if matches!(request.method.as_str(), "tools/list" | "tools/call") {
+            assert_eq!(request.session.as_deref(), Some(FIXTURE_SESSION));
+        }
+    }
 
     events.lock().unwrap().clear();
     let ordinary_result = cli(&addr, isolated.path())
@@ -204,7 +243,7 @@ async fn password_call_ends_when_its_verified_session_expires() {
         .unwrap();
     assert!(!ordinary_result.status.success());
     assert_eq!(
-        *events.lock().unwrap(),
+        observed_methods(&events),
         [
             "initialize",
             "notifications/initialized",

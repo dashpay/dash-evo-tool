@@ -370,7 +370,7 @@ impl PurchaseTokenScreen {
                         amount,
                         total_agreed_price,
                     })),
-                    BackendTask::TokenTask(Box::new(TokenTask::QueryMyTokenBalances)),
+                    BackendTask::TokenTask(Box::new(TokenTask::RefreshBalancesAfterOperation)),
                 ],
                 BackendTasksExecutionMode::Sequential,
             ),

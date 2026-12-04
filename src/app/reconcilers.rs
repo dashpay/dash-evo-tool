@@ -707,8 +707,11 @@ impl ConnectionBanner {
         }
         self.protocol_error_version = old_version;
         let connection_status = app_context.connection_status();
-        self.quorum_startup_error
-            .clear_if(connection_status.masternodes_ready());
+        self.quorum_startup_error.clear_if(
+            app_context
+                .wallet_backend()
+                .is_ok_and(|backend| backend.quorum_keys_ready()),
+        );
         if self
             .wallet_search_refusal
             .as_ref()
@@ -2667,10 +2670,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn connection_banner_clears_quorum_startup_error_when_masternodes_become_ready() {
+    #[tokio::test]
+    async fn connection_banner_clears_quorum_startup_error_when_masternodes_become_ready() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let app_context = test_app_context(tmp.path());
+        let app_context = crate::context::test_support::wired_test_app_context(tmp.path()).await;
         let message = "The network is still syncing. Please wait a moment and try again.";
         let mut reconciler = ConnectionBanner::new();
         let mut harness = Harness::builder()
@@ -2685,6 +2688,13 @@ mod tests {
         assert!(harness.query_by_label(message).is_some());
 
         app_context.connection_status().set_masternodes_ready(true);
+        reconciler.update(&harness.ctx, &app_context, false, false);
+        harness.run();
+        assert!(harness.query_by_label(message).is_some());
+        app_context
+            .wallet_backend()
+            .unwrap()
+            .mark_quorum_keys_ready_for_test();
         reconciler.update(&harness.ctx, &app_context, false, false);
         harness.run();
         assert!(

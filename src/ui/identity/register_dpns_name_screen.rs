@@ -1355,7 +1355,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn confirm_requires_the_non_contested_reserve_to_enable_pay() {
         use dash_sdk::dpp::identity::accessors::IdentitySettersV0;
-        use egui_kittest::kittest::{NodeT as _, Queryable as _};
+        use egui_kittest::kittest::Queryable as _;
         let dir = tempfile::tempdir().unwrap();
         let ctx = crate::context::test_support::wired_test_app_context(dir.path()).await;
         crate::context::test_support::set_sdk_protocol_version(&ctx, 15);
@@ -1395,13 +1395,18 @@ mod tests {
                     screen,
                 );
             harness.run();
-            let pay = harness.get_by_label_contains("and get @alice-123");
             assert_eq!(
-                !pay.accesskit_node().is_disabled(),
+                harness.state().payment_review().unwrap().required_balance(),
+                charge + 122_100_000
+            );
+            assert_eq!(harness.query_by_label("Top up").is_some(), !enabled);
+            harness.get_by_label_contains("and get @alice-123").click();
+            harness.run();
+            assert_eq!(
+                harness.state().step == Step::Submitting,
                 enabled,
                 "balance above the charge: {extra}"
             );
-            assert_eq!(harness.query_by_label("Top up").is_some(), !enabled);
         }
     }
 

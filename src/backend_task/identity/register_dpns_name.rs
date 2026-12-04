@@ -859,7 +859,10 @@ mod tests {
         );
         let id = identity.identity.id();
         ctx.update_local_qualified_identity(&identity).unwrap();
-        let mut sdk = Sdk::new_mock();
+        let mut sdk = dash_sdk::SdkBuilder::new_mock()
+            .with_version(ctx.sdk_platform_version())
+            .build()
+            .unwrap();
         expect_domain_lookup(&mut sdk, &ctx, "alice-123", false).await;
         expect_live_balance(
             &mut sdk,
@@ -968,7 +971,10 @@ mod tests {
         let id = identity.identity.id();
         ctx.update_local_qualified_identity(&identity).unwrap();
         // No identity expectation: a read-back would fail.
-        let mut sdk = Sdk::new_mock();
+        let mut sdk = dash_sdk::SdkBuilder::new_mock()
+            .with_version(ctx.sdk_platform_version())
+            .build()
+            .unwrap();
         expect_domain_lookup(&mut sdk, &ctx, "alice-123", false).await;
         expect_live_balance(
             &mut sdk,

@@ -39,7 +39,11 @@ fn bash_wrapper_script(cache_path: &std::path::Path) -> String {
         r#"
 # Wrap clap's completion with dynamic tool/parameter completion from cache
 _det_cli_wrapper() {{
-    _det-cli "$@"
+    if [[ "$COMP_CWORD" -ge 2 && "${{COMP_WORDS[COMP_CWORD-1]}}" == --*-file ]]; then
+        COMPREPLY=()
+        return 0
+    fi
+    _det__cli "$@"
     local cache="{cache}"
     [ -f "$cache" ] || return
     if [ "$COMP_CWORD" -eq 1 ]; then
@@ -48,7 +52,7 @@ _det_cli_wrapper() {{
         local tool_name="${{COMP_WORDS[1]}}"
         local mcp_name=$(echo "$tool_name" | tr '-' '_')
         local cur="${{COMP_WORDS[COMP_CWORD]}}"
-        if [[ "$cur" == *=* || "${{COMP_WORDS[COMP_CWORD-1]}}" == --*-file ]]; then
+        if [[ "$cur" == *=* ]]; then
             return
         fi
         local name params="" flags="" keys="" before=${{#COMPREPLY[@]}}
@@ -120,10 +124,24 @@ mod tests {
             return None;
         }
         let quoted: Vec<String> = words.iter().map(|word| format!("'{word}'")).collect();
-        // Stubs: clap's own completion and compopt, which only runs inside
-        // real completion.
+        let mut generated = Vec::new();
+        clap_complete::generate(
+            clap_complete::Shell::Bash,
+            &mut super::super::Cli::command(),
+            "det-cli",
+            &mut generated,
+        );
         let script = format!(
-            "_det-cli() {{ COMPREPLY=(); }}\ncompopt() {{ :; }}\n{}\nCOMP_WORDS=({})\nCOMP_CWORD={}\n_det_cli_wrapper\nprintf '%s\\n' \"${{COMPREPLY[@]}}\"\n",
+            r#"compopt() {{ :; }}
+{}
+{}
+COMP_WORDS=({})
+COMP_CWORD={}
+_det_cli_wrapper "${{COMP_WORDS[0]}}" "${{COMP_WORDS[COMP_CWORD]}}" "${{COMP_WORDS[COMP_CWORD-1]}}"
+printf '%s
+' "${{COMPREPLY[@]}}"
+"#,
+            String::from_utf8(generated).expect("generated Bash completion"),
             bash_wrapper_script(cache),
             quoted.join(" "),
             words.len() - 1
@@ -133,6 +151,7 @@ mod tests {
             .output()
             .expect("run bash");
         assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
         Some(
             String::from_utf8(output.stdout)
                 .expect("UTF-8 completions")
@@ -156,6 +175,16 @@ mod tests {
         )
         .expect("write cache");
         path
+    }
+
+    #[test]
+    fn completion_keeps_builtin_options_when_the_cache_is_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let Some(offered) = complete(&dir.path().join("missing.json"), &["det-cli", "--sta"])
+        else {
+            return;
+        };
+        assert_eq!(offered, ["--standalone"]);
     }
 
     #[test]

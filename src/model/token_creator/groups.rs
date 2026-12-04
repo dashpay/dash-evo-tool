@@ -5,6 +5,9 @@ use super::{DraftError, DraftIssue, Section};
 use dash_sdk::dpp::data_contract::group::{Group, v0::GroupV0};
 use dash_sdk::dpp::version::PlatformVersion;
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
+
+const VALID_POWER: RangeInclusive<u32> = 1..=u16::MAX as u32;
 
 /// One weighted group member, including incomplete text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +61,7 @@ impl GroupDraft {
                 .weight
                 .parse::<u32>()
                 .map_err(|_| error(DraftIssue::GroupPower))?;
-            if power == 0 || power > u32::from(u16::MAX) {
+            if !VALID_POWER.contains(&power) {
                 return Err(error(DraftIssue::GroupPower));
             }
             if members.insert(identity, power).is_some() {
@@ -66,7 +69,7 @@ impl GroupDraft {
             }
             total += u64::from(power);
         }
-        if required_power == 0 || required_power > u32::from(u16::MAX) {
+        if !VALID_POWER.contains(&required_power) {
             return Err(error(DraftIssue::GroupPower));
         }
         if total < u64::from(required_power) {
@@ -99,27 +102,39 @@ impl GroupDraft {
 
     /// Says N-of-M only when equal nonzero weights make that statement correct.
     pub fn power_summary(&self) -> String {
-        let Ok(required) = self.threshold.parse::<u64>() else {
+        let Ok(required) = self.threshold.parse::<u32>() else {
             return "Enter the required approval power.".into();
         };
         let Some(weights) = self
             .members
             .iter()
-            .map(|member| member.weight.parse::<u64>().ok())
+            .map(|member| member.weight.parse::<u32>().ok())
             .collect::<Option<Vec<_>>>()
         else {
             return "Enter each member's approval power.".into();
         };
+        if !VALID_POWER.contains(&required)
+            || weights.iter().any(|power| !VALID_POWER.contains(power))
+        {
+            return DraftIssue::GroupPower.to_string();
+        }
         let Some(available) = weights
             .iter()
-            .try_fold(0u64, |total, weight| total.checked_add(*weight))
+            .try_fold(0u64, |total, weight| total.checked_add(u64::from(*weight)))
         else {
-            return "Enter approval power from 1 to 65,535.".into();
+            return DraftIssue::GroupPower.to_string();
         };
+        if u64::from(required) > available {
+            return DraftIssue::UnreachableGroup {
+                required,
+                available,
+            }
+            .to_string();
+        }
         if let Some(weight) = weights
             .first()
             .copied()
-            .filter(|weight| *weight > 0 && weights.iter().all(|other| other == weight))
+            .filter(|weight| weights.iter().all(|other| other == weight))
         {
             let count = required.div_ceil(weight);
             format!(
@@ -159,6 +174,34 @@ mod tests {
             group.parse(PlatformVersion::latest()).unwrap_err().issue,
             DraftIssue::UnreachableGroup { .. }
         ));
+    }
+
+    #[test]
+    fn approval_summary_reports_only_reachable_member_counts() {
+        let mut group = GroupDraft::new(0);
+        assert!(
+            group
+                .power_summary()
+                .starts_with("2 of 2 members must approve")
+        );
+        group.threshold = "3".into();
+        assert_eq!(
+            group.power_summary(),
+            DraftIssue::UnreachableGroup {
+                required: 3,
+                available: 2
+            }
+            .to_string()
+        );
+
+        for power in ["0", "65536"] {
+            group.threshold = power.into();
+            assert_eq!(group.power_summary(), DraftIssue::GroupPower.to_string());
+            group.threshold = "2".into();
+            group.members[0].weight = power.into();
+            assert_eq!(group.power_summary(), DraftIssue::GroupPower.to_string());
+            group.members[0].weight = "1".into();
+        }
     }
 
     #[test]

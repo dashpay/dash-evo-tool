@@ -91,7 +91,7 @@ struct RegistrationReview {
     needs_vote: bool,
     registration_fee: u64,
     contest_fee: u64,
-    /// Held on the balance while the network checks the name; not charged.
+    /// Budget the balance must cover while the network checks the name.
     admission_reserve: u64,
 }
 
@@ -1350,6 +1350,59 @@ mod tests {
             None,
             "a quote is for its own name only"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn confirm_requires_the_non_contested_reserve_to_enable_pay() {
+        use dash_sdk::dpp::identity::accessors::IdentitySettersV0;
+        use egui_kittest::kittest::{NodeT as _, Queryable as _};
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::wired_test_app_context(dir.path()).await;
+        crate::context::test_support::set_sdk_protocol_version(&ctx, 15);
+        ctx.connection_status()
+            .set_overall_state(OverallConnectionState::Synced);
+        let label = "alice-123";
+        let charge = ctx
+            .fee_estimator()
+            .estimate_username_registration(label.len(), false);
+        // The contested reserve is 112,000,000 credits. Registration without a vote
+        // also reserves the competitor hashes, bringing its budget to 122,100,000.
+        for (extra, enabled) in [(112_000_000, false), (122_100_000, true)] {
+            let mut identity = crate::context::test_support::user_identity_with_signing_key(
+                [1 + u8::from(enabled); 32].into(),
+                ctx.network,
+                true,
+            );
+            identity.identity.set_balance(charge + extra);
+            ctx.insert_local_qualified_identity(&identity, &None)
+                .unwrap();
+            ctx.set_selected_identity(Some(identity.identity.id()));
+            let mut screen = RegisterDpnsNameScreen::new(&ctx, RegisterDpnsNameSource::Identities);
+            screen.type_label_for_test(label);
+            let _ = screen.flush_debounce_for_test();
+            screen.display_task_result(BackendTaskSuccessResult::UsernameAvailability {
+                label: label.to_owned(),
+                availability: UsernameAvailability::Available,
+                contest_fund: 0,
+            });
+            screen.open_confirm_for_test();
+            let mut harness = crate::test_support::harness_builder_with_app_fonts()
+                .with_size(egui::vec2(1280.0, 900.0))
+                .build_ui_state(
+                    |ui, screen: &mut RegisterDpnsNameScreen| {
+                        screen.ui(ui);
+                    },
+                    screen,
+                );
+            harness.run();
+            let pay = harness.get_by_label_contains("and get @alice-123");
+            assert_eq!(
+                !pay.accesskit_node().is_disabled(),
+                enabled,
+                "balance above the charge: {extra}"
+            );
+            assert_eq!(harness.query_by_label("Top up").is_some(), !enabled);
+        }
     }
 
     /// A DPNS contract that picks the first preorder of a name makes the

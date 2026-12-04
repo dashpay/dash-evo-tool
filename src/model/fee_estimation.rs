@@ -897,8 +897,8 @@ pub fn contest_fee_credits(platform_version: &PlatformVersion) -> Credits {
 }
 
 /// Balance an identity must hold, beyond the fee, for Platform to admit the
-/// name document of a username registration of `label`, in credits. Never
-/// charged.
+/// name document of a username registration of `label`, in credits. The final fee includes the
+/// cost of the checks actually performed.
 ///
 /// Before admitting a document, Platform holds the signer to the most the
 /// checks of its lookups may bill in a block (Drive's check tx reservations

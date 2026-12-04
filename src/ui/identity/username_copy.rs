@@ -353,7 +353,7 @@ pub fn pay_label(name: &str, total_credits: u64, needs_vote: bool) -> String {
 pub fn admission_reserve_line(reserve_credits: u64) -> String {
     let reserve = format_credits_as_dash(reserve_credits);
     format!(
-        "The balance must also hold {reserve} while the network checks the name. This amount is not charged."
+        "The balance must also hold {reserve} while the network checks the name. The final fee includes the actual checks without adding the reserve as a separate fee."
     )
 }
 
@@ -480,6 +480,12 @@ mod tests {
         for word in FORBIDDEN {
             assert!(!text.contains(word), "{text:?} uses {word:?}");
         }
+    }
+
+    #[test]
+    fn reserve_copy_distinguishes_the_required_balance_from_actual_costs() {
+        let line = admission_reserve_line(122_100_000);
+        assert!(line.contains("separate fee") && line.contains("actual"));
     }
 
     #[test]

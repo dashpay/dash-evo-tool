@@ -406,6 +406,8 @@ struct Inner {
     #[cfg(test)]
     registration_attempts: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
+    node_import_fixture: std::sync::Mutex<Option<(bool, dash_sdk::platform::Identifier, bool)>>,
+    #[cfg(test)]
     registration_test_barrier: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
     registration_test_pause: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
@@ -526,6 +528,7 @@ struct Inner {
     /// Guards [`WalletBackend::start`] so chain sync spawns exactly once.
     /// See [`StartLatch`].
     start_latch: StartLatch,
+    token_refresh_stopped: AtomicBool,
     /// Quorum-readiness gate for the Platform/identity sync coordinators.
     /// Shared with the `EventBridge`: `start` arms it, the bridge fires it when
     /// the masternode list reaches `Synced`. See [`CoordinatorGate`].
@@ -770,6 +773,8 @@ impl WalletBackend {
                 #[cfg(test)]
                 registration_attempts: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
+                node_import_fixture: std::sync::Mutex::new(None),
+                #[cfg(test)]
                 registration_test_barrier: std::sync::Mutex::new(None),
                 #[cfg(test)]
                 registration_test_pause: std::sync::Mutex::new(None),
@@ -821,6 +826,7 @@ impl WalletBackend {
                 app_kv,
                 secret_access,
                 start_latch: StartLatch::default(),
+                token_refresh_stopped: AtomicBool::new(false),
                 coordinator_gate,
                 protocol_refresh: protocol_refresh::ProtocolRefresh::default(),
                 app_context: Arc::downgrade(ctx),
@@ -2262,6 +2268,9 @@ impl WalletBackend {
                         self.inner.start_latch.reset_if_current(&flight);
                         return Err(StartFlightError::Superseded);
                     }
+                    self.inner
+                        .token_refresh_stopped
+                        .store(false, Ordering::Release);
                     flight.begun.store(true, Ordering::SeqCst);
                     match self.start_once().await {
                         Ok(()) => Ok(()),
@@ -2419,6 +2428,9 @@ impl WalletBackend {
     /// `sync_now` pass will complete before the subsequent `quiesce()` returns.
     pub async fn shutdown(&self) {
         let _lifecycle = self.inner.start_latch.lifecycle.lock().await;
+        self.inner
+            .token_refresh_stopped
+            .store(true, Ordering::Release);
         self.inner.protocol_refresh.stop().await;
         // Stop the SPV run-loop first: joins/aborts the background task so the
         // transitive Arc<SqlitePersister> it holds is released before the
@@ -2477,6 +2489,9 @@ impl WalletBackend {
     /// generation and stand down.
     pub async fn stop_in_place(&self) {
         let _lifecycle = self.inner.start_latch.lifecycle.lock().await;
+        self.inner
+            .token_refresh_stopped
+            .store(true, Ordering::Release);
         self.inner.protocol_refresh.stop().await;
         // 1. Stop the SPV run loop first (producer), keeping the SpvRuntime.
         if let Err(e) = self.inner.pwm.spv().stop().await {
@@ -2906,8 +2921,57 @@ impl WalletBackend {
     pub async fn masternode_list_membership(
         &self,
     ) -> Option<std::collections::BTreeMap<dash_sdk::platform::Identifier, bool>> {
+        #[cfg(test)]
+        if let Some((_, id, evonode)) = *self.inner.node_import_fixture.lock().unwrap() {
+            return Some(std::collections::BTreeMap::from([(id, evonode)]));
+        }
         let summaries = self.inner.pwm.spv().masternode_list_summaries().await?;
         Some(membership_from_summaries(summaries))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_node_import_fixture(&self, ready: bool, id: dash_sdk::platform::Identifier) {
+        *self.inner.node_import_fixture.lock().unwrap() = Some((ready, id, true));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_node_import_type_fixture(
+        &self,
+        ready: bool,
+        id: dash_sdk::platform::Identifier,
+        evonode: bool,
+    ) {
+        *self.inner.node_import_fixture.lock().unwrap() = Some((ready, id, evonode));
+    }
+
+    /// Classify membership only across an unchanged, fully current SPV session.
+    pub(crate) async fn node_import_membership(
+        &self,
+        identity_id: dash_sdk::platform::Identifier,
+    ) -> NodeImportMembership {
+        #[cfg(test)]
+        if let Some((ready, id, evonode)) = *self.inner.node_import_fixture.lock().unwrap() {
+            return if !ready {
+                NodeImportMembership::Unknown
+            } else if id == identity_id {
+                NodeImportMembership::Confirmed(evonode)
+            } else {
+                NodeImportMembership::NotListed
+            };
+        }
+        let spv = self.inner.pwm.spv();
+        let session = spv.run_session();
+        let running = spv.is_running();
+        let before = node_import_tip(spv.sync_progress().await.as_ref());
+        let membership = self.masternode_list_membership().await;
+        let after = node_import_tip(spv.sync_progress().await.as_ref());
+        stable_node_import_membership(
+            (session, running, before),
+            (spv.run_session(), spv.is_running(), after),
+            membership
+                .as_ref()
+                .map(|list| list.get(&identity_id).copied()),
+        )
     }
 
     /// Whether chain sync has not yet reached the tip.
@@ -3547,6 +3611,27 @@ impl WalletBackend {
         self.refresh_token_balances().await;
     }
 
+    /// Observe the upstream slot and watch list in concurrency tests.
+    #[cfg(test)]
+    pub(crate) async fn token_sync_state_for_test(
+        &self,
+        identity: dash_sdk::platform::Identifier,
+    ) -> (bool, Vec<dash_sdk::platform::Identifier>) {
+        let sync = self.inner.pwm.identity_sync();
+        let tokens = sync
+            .state_for_identity(&identity)
+            .await
+            .map(|state| {
+                state
+                    .tokens
+                    .into_iter()
+                    .map(|token| token.token_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        (sync.is_syncing(), tokens)
+    }
+
     /// Force one immediate upstream token-balance sync pass, then republish
     /// DET's snapshot. Reports when upstream skipped the request because
     /// another pass already owns its single-flight slot.
@@ -3561,6 +3646,29 @@ impl WalletBackend {
             self.refresh_token_balances().await;
         }
         outcome
+    }
+
+    /// Wait for a fresh upstream pass before publishing the updated balance snapshot.
+    pub(crate) async fn sync_token_balances_after_in_flight(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> TokenBalanceSyncOutcome {
+        while tokio::time::Instant::now() < deadline
+            && !self.inner.token_refresh_stopped.load(Ordering::Acquire)
+        {
+            if self
+                .inner
+                .pwm
+                .identity_sync()
+                .sync_now_after_in_flight()
+                .await
+            {
+                self.refresh_token_balances().await;
+                return TokenBalanceSyncOutcome::Performed;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        TokenBalanceSyncOutcome::AlreadyInFlight
     }
 
     /// Republish the lock-free token-balance snapshot from the upstream
@@ -6192,5 +6300,94 @@ mod permanent_shielded_error_tests {
             platform_wallet::error::PlatformWalletError::ShieldedNoUnspentNotes,
         );
         assert!(error.to_string().contains("shield some credits"));
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum NodeImportMembership {
+    Confirmed(bool),
+    NotListed,
+    Unknown,
+}
+
+fn node_import_tip(progress: Option<&dash_sdk::dash_spv::SyncProgress>) -> Option<u32> {
+    use dash_sdk::dash_spv::SyncState;
+    let progress = progress?;
+    let headers = progress.headers().ok()?;
+    let nodes = progress.masternodes().ok()?;
+    (headers.state() == SyncState::Synced
+        && nodes.state() == SyncState::Synced
+        && nodes.current_height() >= nodes.block_header_tip_height()
+        && nodes.current_height() >= headers.tip_height())
+    .then_some(headers.tip_height().max(nodes.block_header_tip_height()))
+}
+
+#[cfg(test)]
+mod node_import_freshness_tests {
+    use super::*;
+    use dash_sdk::dash_spv::{BlockHeadersProgress, MasternodesProgress, SyncProgress, SyncState};
+
+    #[test]
+    fn node_import_requires_zero_list_lag() {
+        for lag in 0..=3 {
+            let mut headers = BlockHeadersProgress::default();
+            headers.set_state(SyncState::Synced);
+            headers.update_tip_height(100 + lag);
+            let mut nodes = MasternodesProgress::default();
+            nodes.set_state(SyncState::Synced);
+            nodes.update_block_header_tip_height(100 + lag);
+            nodes.update_current_height(100);
+            let mut progress = SyncProgress::default();
+            progress.update_headers(headers);
+            progress.update_masternodes(nodes);
+            assert_eq!(
+                node_import_tip(Some(&progress)),
+                (lag == 0).then_some(100),
+                "lag {lag}"
+            );
+        }
+        assert_eq!(node_import_tip(None), None);
+    }
+}
+
+fn stable_node_import_membership(
+    before: (u64, bool, Option<u32>),
+    after: (u64, bool, Option<u32>),
+    membership: Option<Option<bool>>,
+) -> NodeImportMembership {
+    if before != after || !before.1 || before.2.is_none() {
+        return NodeImportMembership::Unknown;
+    }
+    match membership {
+        Some(Some(evonode)) => NodeImportMembership::Confirmed(evonode),
+        Some(None) => NodeImportMembership::NotListed,
+        None => NodeImportMembership::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod node_import_session_tests {
+    use super::*;
+    #[test]
+    fn node_import_session_or_tip_change_is_unknown() {
+        for after in [
+            (2, true, Some(100)),
+            (1, true, Some(101)),
+            (1, false, Some(100)),
+            (1, true, None),
+        ] {
+            assert_eq!(
+                stable_node_import_membership((1, true, Some(100)), after, Some(Some(true))),
+                NodeImportMembership::Unknown
+            );
+        }
+        assert_eq!(
+            stable_node_import_membership(
+                (1, true, Some(100)),
+                (1, true, Some(100)),
+                Some(Some(true))
+            ),
+            NodeImportMembership::Confirmed(true)
+        );
     }
 }

@@ -640,6 +640,7 @@ As a user, I want to register a new identity on Dash Platform so that I can use 
 As a power user, I want to load an existing identity by its ID and owner private key so that I can manage an identity created elsewhere.
 
 - Enter identity ID and private key.
+- A node confirmed by the synced active-network masternode list cannot be imported as a personal identity. Power users can open Masternodes with its ID and detected type prefilled; other users receive instructions to enable Expert view in Settings. Unavailable or uncertain membership does not prevent personal imports.
 - Identity details are fetched and displayed.
 - Reachable from the Identities page at any time, including when identities are already loaded: the top-bar "Add" menu and the "Add a new identity" card both offer "Load an existing identity".
 
@@ -1266,8 +1267,15 @@ As a user, I want to send tokens to another identity so that someone else can ho
 
 As a developer, I want to create a new token contract with full configuration so that I can issue a custom token on Dash Platform.
 
-- Configure naming, supply, decimals, action rules, distribution, and groups.
-- Contract is registered via state transition.
+- Draft without an identity in seven sequential sections, with contextual help and the tutorial link.
+- Configure names and languages, exact token amounts and precision, all action performers and administrators, all recurring functions, absolute scheduled allocations, groups, history, search, and document types.
+- Compare all changes before applying a supply example or protocol template, cancel without changes, and undo an applied proposal, including unfinished date/time input.
+- Reject duplicate members, unreachable group power, duplicate recipient/time allocations, external document references, and duplicate JSON names without silently replacing input.
+- Prepare an immutable review bound to the current network, owner, signing key and exact contract ID, then acknowledge the irreversible choices separately before paying.
+- Inspect, copy or save the complete reviewed contract; show the protocol registration charge separately from additional processing and storage charges.
+- Sign the reviewed payload unchanged. A changed creation sequence or expired allocation returns to review before any broadcast.
+- Retain a public recovery record before sending. An unconfirmed or conflicting result blocks another paid attempt across navigation and restart; Check status only reads the network. A proven unsent request can be prepared and explicitly confirmed again.
+- Show final token and contract IDs from the accepted contract. A local cache or receipt-save failure does not turn confirmed creation into a failed payment.
 
 ### TOK-006: Mint tokens [Implemented]
 **Persona:** Jordan
@@ -1385,7 +1393,7 @@ As a user, I want to stop tracking a token balance for one of my identities so t
 As a token creator, I want every identity to be able to claim a fixed amount of my token exactly once, so that I can run a fair airdrop without a list of recipients.
 
 - The token creator offers a once-per-identity distribution with the amount each identity can claim.
-- The fee estimate includes the network's extra fee for this distribution.
+- The prepared registration charge includes the network's extra fee for this distribution.
 - The Claim screen and My Tokens show the distribution.
 - After a successful claim, the Claim screen notes that the identity may have already claimed and when; the note never blocks claiming and can be dismissed.
 - A second claim refused by the network is explained.
@@ -1395,7 +1403,7 @@ As a token creator, I want every identity to be able to claim a fixed amount of 
 
 As a token creator, I want to create a token that holders cannot send to other identities, so that it can work as a membership badge or a non-transferable credit.
 
-- The token creator offers "Holders can send this token to other identities" in the Advanced section of Advanced Options, on by default.
+- Supply & permissions offers "Allow ordinary transfers between holders", on by default.
 - The confirmation always states that holders cannot send the token when transfers are turned off.
 - For a token that cannot be transferred, My Tokens disables Send and says why; a balance still being checked is never called zero.
 - A transfer refused by the network is explained.
@@ -1505,6 +1513,19 @@ As a user, when a document action's token cost is optional, I want to choose not
 
 - A "Pay the token cost" option appears only when the token cost is optional.
 - Without it, the action carries no token payment and its network fee is paid from the identity's credits.
+
+---
+
+### DOC-012: View and claim a contract's fee pots [Implemented]
+**Persona:** Jordan
+
+As a contract owner or moderator, I want to see what my contract's document fees have collected and claim it, so that the fees reach my identity.
+
+- The Contracts screen offers "Fee Pots" on networks that support contract fees.
+- Both pots of a contract are shown with their balance and last payout (epoch, time, claimant).
+- Only an identity that receives a pot can claim it; the owner pot goes to the owner, the moderators pot to the whole moderation team.
+- A pot can be claimed once per epoch. The app shows the last payout's epoch but does not block a claim on it; a second claim in the same epoch is refused by the network, and the message says to try again once the next epoch starts.
+- After a claim, the pot and the claimant's new balance are shown.
 
 ## Developer and Power Tools (DEV)
 
@@ -1787,6 +1808,7 @@ As a masternode operator, I want to load my masternode or evonode identity headl
 
 - Identity is fetched by ProTxHash over the network and persisted locally.
 - Private keys are accepted as WIF or hex, never echoed back, and redacted in logs.
+- det-cli reads each key from standard input or an owner-only file (`--<role>-private-key-stdin` / `--<role>-private-key-file`), several keys per call, or all keys from one labeled pipe (`--private-keys-stdin`); a key given as a command-line argument is refused.
 - Output reports which keys loaded, the available withdrawal modes, and the registered payout address.
 - The 'network' parameter is required and must match the active network.
 
@@ -1886,6 +1908,8 @@ As a user whose app fails to start, I want a window that explains what happened 
 - The window says in plain language what happened and what to try. A known cause (for example, a data folder other accounts can change) gets its own message; any other cause gets a general one.
 - It suggests reporting the problem on the project's issue page if the user cannot solve it, shows that address so it can be copied, and can open it in the browser.
 - It shows the technical details, selectable and with a Copy details button, and where the log file is.
+- It can ask an AI assistant for help: Ask AI previews a prepared question about the problem, and Copy question copies the same question for any assistant. The question includes the message and technical details with the home folder, user name and anything that looks like a key removed (also recovery phrases and keys written as hex or byte lists; base64 detection requires at least 44 characters with both uppercase and lowercase letters), and is sent only when the user chooses to. Send reveals an inline privacy warning; Confirm opens the assistant, while Cancel returns to the prompt without sending. The question tells the assistant never to ask for the recovery phrase, keys or passwords and never to suggest deleting the app data folder.
+- Copy details copies the technical details with the home folder shown as `~`. Standalone user and home-folder names are removed only when at least three bytes long; shorter names are kept.
 - Quit closes the app.
 
 ## Identities Hub (IDH)

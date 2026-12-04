@@ -3,6 +3,7 @@ use crate::backend_task::error::TaskError;
 use crate::backend_task::identity::{IdentityInputToLoad, IdentityTask};
 use crate::backend_task::{BackendTask, BackendTaskSuccessResult};
 use crate::context::AppContext;
+use crate::context::feature_gate::FeatureGate;
 use crate::model::address::AddressKind;
 use crate::model::identity_discovery::{DiscoveryReadiness, validate_search_index};
 use crate::model::qualified_identity::IdentityType;
@@ -103,6 +104,7 @@ pub struct AddExistingIdentityScreen {
     pub identity_index_input: String,
     pub app_context: Arc<AppContext>,
     show_pop_up_info: Option<String>,
+    blocked_node: Option<(Identifier, IdentityType)>,
     mode: LoadIdentityMode,
     wallet_search_mode: WalletIdentitySearchMode,
     success_message: Option<String>,
@@ -179,6 +181,7 @@ impl AddExistingIdentityScreen {
             identity_index_input: String::new(),
             app_context: app_context.clone(),
             show_pop_up_info: None,
+            blocked_node: None,
             mode: LoadIdentityMode::IdentityId,
             wallet_search_mode: WalletIdentitySearchMode::SpecificIndex,
             success_message: None,
@@ -361,11 +364,11 @@ impl AddExistingIdentityScreen {
                     if self.show_advanced_options {
                         let response = crate::ui::helpers::info_icon_button(
                             ui,
-                            "Enter the Identity ID in Hex or Base58 format. For masternodes/evonodes, use the ProTxHash.",
+                            "Enter the Identity ID in Hex or Base58 format. Load masternodes and evonodes in Masternodes → Nodes instead.",
                         );
                         if response.clicked() {
                             self.show_pop_up_info = Some(
-                                "Enter the Identity ID in Hex or Base58 format. For masternodes/evonodes, use the ProTxHash."
+                                "Enter the Identity ID in Hex or Base58 format. Load masternodes and evonodes in Masternodes → Nodes instead."
                                     .to_string(),
                             );
                         }
@@ -900,6 +903,27 @@ impl AddExistingIdentityScreen {
 }
 
 impl ScreenLike for AddExistingIdentityScreen {
+    fn display_task_error(&mut self, error: &crate::backend_task::error::TaskError) -> bool {
+        if let crate::backend_task::error::TaskError::WalletSearchSkippedNodes { source, .. } =
+            error
+        {
+            let handled = self.display_task_error(source);
+            self.success_message = Some(error.to_string());
+            return handled;
+        }
+        if let crate::backend_task::error::TaskError::NodeRequiresMasternodeImport {
+            identity_id,
+            node_type,
+        } = error
+        {
+            self.refresh_banner.take_and_clear();
+            self.add_identity_status = AddIdentityStatus::Error;
+            self.blocked_node = Some((*identity_id, *node_type));
+            return true;
+        }
+        false
+    }
+
     fn display_message(&mut self, message: &str, message_type: MessageType) {
         // Error/success display is handled by the global MessageBanner.
         // Side-effects only: update status and progress tracking.
@@ -1023,7 +1047,27 @@ impl ScreenLike for AddExistingIdentityScreen {
                     });
                     ui.add_space(5.0);
                     ui.label("Load an identity that already exists on Dash Platform.");
+                    ui.add_space(crate::ui::theme::Spacing::SM);
+                    ui.label("To withdraw credits from a masternode or evonode, load it in Masternodes → Nodes with its payout or owner key.");
+                    if !FeatureGate::Masternodes.is_available(&self.app_context) {
+                        ui.label("To show Masternodes, select Expert view in Settings.");
+                    }
                     ui.add_space(15.0);
+
+                    if let Some((identity_id, node_type)) = self.blocked_node {
+                        if let Some(summary) = &self.success_message {
+                            ui.label(summary);
+                        }
+                        ui.label("This identity belongs to a masternode or evonode. Load it in Masternodes → Nodes with its payout or owner key.");
+                        if FeatureGate::Masternodes.is_available(&self.app_context) {
+                            if crate::ui::components::styled::StyledButton::new("Open Masternodes").show(ui).clicked() {
+                                inner_action = AppAction::OpenMasternodeImport { identity_id, node_type };
+                            }
+                        } else {
+                            ui.label("In Settings, select Expert view, then open Masternodes → Nodes to load this node.");
+                        }
+                        return;
+                    }
 
                     let mut mode_changed = false;
                     ui.horizontal(|ui| {
@@ -1109,8 +1153,8 @@ mod wallet_search_readiness_tests {
     use crate::context::test_support::test_app_context;
     use crate::model::secret::Secret;
     use crate::model::spv_status::SpvStatus;
+    use crate::test_support::harness_builder_with_app_fonts;
     use crate::utils::egui_mpsc::SenderAsync;
-    use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
 
     async fn locked_wallet_waits_for_readiness(status: SpvStatus, guidance: &str) {
@@ -1135,7 +1179,7 @@ mod wallet_search_readiness_tests {
         ctx.wallet_context()
             .insert_test_wallet(wallet.read_recover().seed_hash(), wallet.clone());
         let screen = AddExistingIdentityScreen::new(&ctx);
-        let mut harness = Harness::builder()
+        let mut harness = harness_builder_with_app_fonts()
             .with_size(egui::vec2(1200.0, 900.0))
             .build_ui_state(
                 |ui, screen: &mut AddExistingIdentityScreen| {
@@ -1251,11 +1295,11 @@ mod load_identity_mode_tests {
 mod wallet_picker_tests {
     use super::*;
     use crate::context::test_support::{bare_user_identity, test_app_context};
+    use crate::test_support::harness_builder_with_app_fonts;
     use crate::ui::components::message_banner::global_banner_texts;
     use crate::wallet_backend::DetKv;
     use crate::wallet_backend::kv_test_support::{FailingKv, InMemoryKv};
     use dash_sdk::dpp::identity::accessors::IdentitySettersV0;
-    use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
 
     const BALANCES_UNREADABLE: &str = "Could not read the balances of your identities, so the wallet totals here do not include them. Reopen this screen to try again.";
@@ -1275,7 +1319,7 @@ mod wallet_picker_tests {
 
     /// Render the screen and return what hovering the wallet picker shows.
     fn picker_breakdown(screen: &mut AddExistingIdentityScreen, closed_text: &str) -> Vec<String> {
-        let mut harness = Harness::builder()
+        let mut harness = harness_builder_with_app_fonts()
             .with_size(egui::vec2(1200.0, 900.0))
             .build_ui(|ui| {
                 screen.ui(ui);
@@ -1341,5 +1385,89 @@ mod wallet_picker_tests {
             ["Core", "Platform", "Shielded"],
             "an unreadable kind must not be shown as a zero balance"
         );
+    }
+}
+
+#[cfg(test)]
+mod node_import_handoff_tests {
+    use super::*;
+    use crate::backend_task::error::TaskError;
+    use crate::context::test_support::test_app_context;
+    use crate::model::user_role::UserRole;
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    #[test]
+    fn node_import_rolling_summary_reuses_blocked_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_app_context(dir.path());
+        let id = Identifier::from([42; 32]);
+        for stored in [0, 2] {
+            let mut screen = AddExistingIdentityScreen::new(&ctx);
+            let error = TaskError::WalletSearchSkippedNodes {
+                stored,
+                skipped: 3,
+                source: Box::new(TaskError::NodeRequiresMasternodeImport {
+                    identity_id: id,
+                    node_type: IdentityType::Evonode,
+                }),
+            };
+            assert!(screen.display_task_error(&error));
+            assert_eq!(screen.blocked_node, Some((id, IdentityType::Evonode)));
+            assert_eq!(screen.success_message, Some(error.to_string()));
+            assert!(matches!(
+                screen.add_identity_status,
+                AddIdentityStatus::Error
+            ));
+        }
+    }
+
+    #[test]
+    fn node_import_block_respects_role_and_hands_off_public_fields() {
+        for role in [UserRole::Everyday, UserRole::Power] {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = test_app_context(dir.path());
+            ctx.set_user_role(role);
+            let id = Identifier::from([42; 32]);
+            let mut screen = AddExistingIdentityScreen::new(&ctx);
+            assert!(
+                screen.display_task_error(&TaskError::NodeRequiresMasternodeImport {
+                    identity_id: id,
+                    node_type: IdentityType::Evonode,
+                })
+            );
+            let mut handoff = None;
+            let mut harness = Harness::builder()
+                .with_context_setup(|ctx| {
+                    ctx.set_fonts(crate::bundled::fonts().expect("bundled fonts load"));
+                })
+                .with_size(egui::vec2(1200.0, 900.0))
+                .build_ui(|ui| {
+                    if let AppAction::OpenMasternodeImport {
+                        identity_id,
+                        node_type,
+                    } = screen.ui(ui)
+                    {
+                        handoff = Some((identity_id, node_type));
+                    }
+                });
+            harness.run_steps(2);
+            assert!(
+                harness
+                    .query_by_label("Identity ID & private key")
+                    .is_none()
+            );
+            if role == UserRole::Power {
+                harness.get_by_label("Open Masternodes").click();
+                harness.run_steps(2);
+            } else {
+                assert!(harness.query_by_label("Open Masternodes").is_none());
+                harness.get_by_label("In Settings, select Expert view, then open Masternodes → Nodes to load this node.");
+            }
+            drop(harness);
+            assert_eq!(
+                handoff,
+                (role == UserRole::Power).then_some((id, IdentityType::Evonode))
+            );
+        }
     }
 }

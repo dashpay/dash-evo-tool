@@ -76,6 +76,8 @@ impl AppContext {
             }
         };
 
+        self.ensure_generic_identity_import(identity.id()).await?;
+
         let queried_public_key =
             queried_public_key.expect("queried public key should exist when identity is fetched");
         let queried_wallet_key_index = queried_wallet_key_index
@@ -245,16 +247,34 @@ impl AppContext {
             )
             .await?;
 
-        if summary.found == 0 {
-            return Err(TaskError::NoWalletIdentitiesFound {
-                max_index: seed_identity_index,
-            });
-        }
-
-        Ok(BackendTaskSuccessResult::IdentitiesLoaded {
-            count: summary.found,
-        })
+        wallet_search_result(summary, seed_identity_index)
     }
+}
+
+fn wallet_search_result(
+    summary: crate::model::identity_discovery::DiscoverySummary,
+    seed_identity_index: u32,
+) -> Result<BackendTaskSuccessResult, TaskError> {
+    if let Some((identity_id, node_type)) = summary.first_node {
+        return Err(TaskError::WalletSearchSkippedNodes {
+            stored: summary.stored,
+            skipped: summary.skipped_nodes,
+            source: Box::new(TaskError::NodeRequiresMasternodeImport {
+                identity_id,
+                node_type,
+            }),
+        });
+    }
+
+    if summary.found == 0 {
+        return Err(TaskError::NoWalletIdentitiesFound {
+            max_index: seed_identity_index,
+        });
+    }
+
+    Ok(BackendTaskSuccessResult::IdentitiesLoaded {
+        count: summary.stored,
+    })
 }
 
 /// Exclusive key-index bound of the load-from-wallet scan: the shared
@@ -265,4 +285,58 @@ pub(super) fn wallet_key_scan_bound(
     queried_wallet_key_index: u32,
 ) -> u32 {
     recovery_scan_bound(highest_identity_key_id.max(queried_wallet_key_index))
+}
+
+#[cfg(test)]
+mod rolling_node_import_tests {
+    use super::*;
+    use crate::model::{identity_discovery::DiscoverySummary, qualified_identity::IdentityType};
+    use dash_sdk::platform::Identifier;
+
+    #[test]
+    fn node_import_rolling_node_only_and_mixed_counts_and_handoff() {
+        let id = Identifier::from([42; 32]);
+        for stored in [0, 2] {
+            let result = wallet_search_result(
+                DiscoverySummary {
+                    found: stored + 3,
+                    stored,
+                    skipped_nodes: 3,
+                    first_node: Some((id, IdentityType::Evonode)),
+                },
+                0,
+            );
+            match result {
+                Err(TaskError::WalletSearchSkippedNodes {
+                    stored: actual,
+                    skipped,
+                    source,
+                }) => {
+                    assert_eq!(actual, stored);
+                    assert_eq!(skipped, 3);
+                    assert!(matches!(*source, TaskError::NodeRequiresMasternodeImport {
+                        identity_id, node_type: IdentityType::Evonode
+                    } if identity_id == id));
+                }
+                other => panic!("Expected node handoff, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn load_identity_rolling_reports_stored_count() {
+        let result = wallet_search_result(
+            DiscoverySummary {
+                found: 3,
+                stored: 1,
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            result,
+            BackendTaskSuccessResult::IdentitiesLoaded { count: 1 }
+        ));
+    }
 }

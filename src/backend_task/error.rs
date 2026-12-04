@@ -396,6 +396,44 @@ pub(crate) const USERNAME_AVAILABILITY_CHECK_FAILED: &str =
 /// App-level error envelope for backend tasks.
 #[derive(Debug, Error)]
 pub enum TaskError {
+    #[error("Loaded {stored} identities from your wallet. Skipped {skipped} node identities. Open Masternodes to load the first skipped node.")]
+    WalletSearchSkippedNodes {
+        stored: u32,
+        skipped: u32,
+        #[source]
+        source: Box<TaskError>,
+    },
+    #[error("This identity belongs to a masternode or evonode. Load it in Masternodes → Nodes with its payout or owner key.")]
+    NodeRequiresMasternodeImport {
+        identity_id: dash_sdk::platform::Identifier,
+        node_type: crate::model::qualified_identity::IdentityType,
+    },
+    #[error("The token creation check took too long. Check the connection and try checking again.")]
+    TokenCreatorReadTimeout { #[source] source: tokio::time::error::Elapsed },
+    #[error("The token draft needs a correction. Return to the indicated section and prepare it again.")]
+    InvalidTokenDraft { #[source] source: Box<crate::model::token_creator::DraftError> },
+    #[error("The creation details have changed. Prepare and review the token again before creating it.")]
+    TokenCreatorChanged,
+    #[error("The owner identity was not found on this network. Choose a different identity or refresh it and try again.")]
+    TokenCreatorOwnerNotFound,
+    #[error("This signing key is unavailable or no longer allowed. Unlock its wallet or choose a current authentication key.")]
+    TokenCreatorKeyUnavailable,
+    #[error("The owner has {available} credits and the registration charge alone is {required} credits. Add credits before creating the token.")]
+    TokenCreatorInsufficientCredits { available:u64,required:u64 },
+    #[error("A token creation is already running or awaiting confirmation. Check its status before starting another.")]
+    TokenCreatorBusy,
+    #[error("The previous token still needs a local save. Restore its local receipt before creating another token.")]
+    TokenCreatorRepairRequired { #[source] source: Box<TaskError> },
+    #[error("The token creation record could not be saved. Free space in the app's data folder and check the status before trying again.")]
+    TokenCreatorJournal { #[source] source: crate::wallet_backend::KvAdapterError },
+    #[error("The token creation could not be locked safely. Close other app instances and try again.")]
+    TokenCreatorLock { #[source] source: std::io::Error },
+    #[error("The creation request was not sent. Wait for a connection, then prepare and confirm the token again.")]
+    TokenCreatorNotSent { #[source] source: Box<dash_sdk::Error> },
+    #[error("Token creation is not yet confirmed for contract {contract_id}. Check its status before making another creation attempt.")]
+    TokenCreatorUnconfirmed { contract_id: dash_sdk::platform::Identifier, #[source] source: Box<dash_sdk::Error> },
+    #[error("Contract {contract_id} contains different settings from this review. Inspect the existing contract before preparing any new token.")]
+    TokenCreatorConflict { contract_id: dash_sdk::platform::Identifier },
     /// A verified network is older than DET's supported range.
     #[error("This network is running an older version that this app no longer supports. Wait for the network to upgrade, or choose another network in Settings.")]
     PlatformNetworkTooOld { verified_version: u32 },
@@ -3480,6 +3518,52 @@ pub enum TaskError {
     },
 
     // ──────────────────────────────────────────────────────────────────────────
+    // Contract fee pots (protocol version 14)
+    // ──────────────────────────────────────────────────────────────────────────
+    /// The claiming identity has no key allowed to sign a fee claim.
+    #[error(
+        "Claiming contract fees needs a critical authentication key that is not limited to a contract. Add such a key to this identity, then try again."
+    )]
+    NoFeeClaimSigningKey,
+
+    /// A fee claim was paid out on the network, but storing the claimant's
+    /// new balance on this device afterward failed. Reported as paid out
+    /// rather than as failed, so the user does not retry a claim already made.
+    #[error(
+        "The fees were paid out, but the identity's new balance could not be saved on this device. Refresh the identity to see its new balance."
+    )]
+    ContractFeesClaimedButBalanceNotSaved {
+        #[source]
+        source: Box<TaskError>,
+    },
+
+    /// The claiming identity is not a recipient of the pot.
+    #[error(
+        "Only the contract owner can claim the owner's fees, and only a moderator can claim the moderators' fees. Choose an identity that receives these fees, then try again."
+    )]
+    ContractFeeClaimNotAllowed {
+        #[source]
+        source_error: Box<SdkError>,
+    },
+
+    /// The pot was already paid out in the current epoch.
+    #[error(
+        "These fees were already claimed in the current epoch. Fees can be claimed once per epoch, so try again in the next one."
+    )]
+    ContractFeesAlreadyClaimedThisEpoch {
+        epoch_index: u16,
+        #[source]
+        source_error: Box<SdkError>,
+    },
+
+    /// The pot holds nothing to pay out.
+    #[error("There are no fees to claim yet. Try again after users have paid fees to this contract.")]
+    ContractFeesNothingToClaim {
+        #[source]
+        source_error: Box<SdkError>,
+    },
+
+    // ──────────────────────────────────────────────────────────────────────────
     // Contract authoring (protocol version 14)
     // ──────────────────────────────────────────────────────────────────────────
     /// A replace changed a property the document type declares immutable.
@@ -5757,6 +5841,27 @@ impl From<SdkError> for TaskError {
                                 increase_tolerance_percent: tolerance,
                                 source_error,
                             }
+                        }))
+                    }
+                    ConsensusError::StateError(StateError::ContractFeeClaimNotAllowedError(_)) => {
+                        Some(Box::new(|source_error| {
+                            TaskError::ContractFeeClaimNotAllowed { source_error }
+                        }))
+                    }
+                    ConsensusError::StateError(
+                        StateError::ContractFeesAlreadyClaimedThisEpochError(e),
+                    ) => {
+                        let epoch_index = e.epoch_index();
+                        Some(Box::new(move |source_error| {
+                            TaskError::ContractFeesAlreadyClaimedThisEpoch {
+                                epoch_index,
+                                source_error,
+                            }
+                        }))
+                    }
+                    ConsensusError::StateError(StateError::ContractFeesNothingToClaimError(_)) => {
+                        Some(Box::new(|source_error| {
+                            TaskError::ContractFeesNothingToClaim { source_error }
                         }))
                     }
                     ConsensusError::StateError(StateError::ContractUserBannedError(e)) => {
@@ -9010,10 +9115,10 @@ mod tests {
         );
     }
 
-    /// The protocol-version-14 refusals of signing keys, key limits and
-    /// contract and document authoring map to their own variants, keep the SDK
-    /// error as their source, and read as complete sentences free of protocol
-    /// jargon.
+    /// The protocol-version-14 refusals of signing keys, key limits, contract
+    /// fee claims and contract and document authoring map to their own
+    /// variants, keep the SDK error as their source, and read as complete
+    /// sentences free of protocol jargon.
     #[test]
     fn protocol_v14_consensus_errors_map_to_their_variants() {
         use dash_sdk::dpp::consensus::basic::contract_moderation::DocumentActionFeesWithoutModerationError;
@@ -9029,7 +9134,8 @@ mod tests {
             PublicKeyBudgetExhaustedError, PublicKeyExpiredError,
         };
         use dash_sdk::dpp::consensus::state::contract_moderation::{
-            ContractUserBannedError, ContractUserSuspendedError,
+            ContractFeeClaimNotAllowedError, ContractFeesAlreadyClaimedThisEpochError,
+            ContractFeesNothingToClaimError, ContractUserBannedError, ContractUserSuspendedError,
         };
         use dash_sdk::dpp::consensus::state::document::{
             document_action_fee_agreement_mismatch_error::DocumentActionFeeAgreementMismatchError,
@@ -9049,6 +9155,7 @@ mod tests {
         use dash_sdk::dpp::consensus::state::token::{
             GasFeesPaidByNotAllowedError, InconsistentGasFeesPaidByInBatchError,
         };
+        use dash_sdk::dpp::data_contract::document_type::action_fees::ContractFeePot;
         use dash_sdk::dpp::data_contract::document_type::action_fees::agreement::{
             AgreedFeeMultiplier, DocumentActionFeeAgreement,
         };
@@ -9250,6 +9357,37 @@ mod tests {
             ),
         ];
 
+        let fee_pot_cases: Vec<(ConsensusError, Expectation)> = vec![
+            (
+                ContractFeeClaimNotAllowedError::new(
+                    contract_id,
+                    ContractFeePot::Owner,
+                    Identifier::random(),
+                )
+                .into(),
+                |e| matches!(e, TaskError::ContractFeeClaimNotAllowed { .. }),
+            ),
+            (
+                ContractFeesAlreadyClaimedThisEpochError::new(
+                    contract_id,
+                    ContractFeePot::Owner,
+                    9,
+                )
+                .into(),
+                |e| {
+                    matches!(
+                        e,
+                        TaskError::ContractFeesAlreadyClaimedThisEpoch { epoch_index: 9, .. }
+                    )
+                },
+            ),
+            (
+                ContractFeesNothingToClaimError::new(contract_id, ContractFeePot::Moderators)
+                    .into(),
+                |e| matches!(e, TaskError::ContractFeesNothingToClaim { .. }),
+            ),
+        ];
+
         let key_limit_cases: Vec<(ConsensusError, Expectation)> = vec![
             (
                 IdentityPublicKeyAlreadyExpiredError::new(8, 1, 2).into(),
@@ -9287,7 +9425,11 @@ mod tests {
             }),
         ];
 
-        for (cause, expected) in cases.into_iter().chain(key_limit_cases) {
+        for (cause, expected) in cases
+            .into_iter()
+            .chain(fee_pot_cases)
+            .chain(key_limit_cases)
+        {
             let debug = format!("{cause:?}");
             let error = TaskError::from(broadcast_rejection(cause));
             assert!(expected(&error), "{debug} mapped to {error:?}");

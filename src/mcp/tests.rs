@@ -3,6 +3,66 @@
 use crate::mcp::error::McpToolError;
 use crate::mcp::resolve;
 
+#[test]
+fn tool_input_schemas_reject_unknown_fields() {
+    for tool in crate::mcp::server::DashMcpService::tool_router().list_all() {
+        assert_eq!(
+            tool.input_schema.get("additionalProperties"),
+            Some(&serde_json::Value::Bool(false)),
+            "{} must advertise a closed argument object",
+            tool.name,
+        );
+    }
+}
+
+#[cfg(feature = "cli")]
+#[tokio::test]
+async fn tool_input_dispatch_rejects_malformed_arguments_and_accepts_valid_ones() {
+    use crate::mcp::server::DashMcpService;
+    use rmcp::model::{CallToolRequestParams, ErrorCode};
+    use rmcp::{ServiceError, ServiceExt};
+    use serde_json::json;
+
+    let (client_io, server_io) = tokio::io::duplex(8192);
+    let server = DashMcpService::new_lazy();
+    let (client, server) = tokio::join!(().serve(client_io), server.serve(server_io));
+    let client = client.unwrap();
+    let _server = server.unwrap();
+    let describe = |arguments| {
+        CallToolRequestParams::new("tool_describe")
+            .with_arguments(serde_json::from_value(arguments).unwrap())
+    };
+
+    let valid = client
+        .call_tool(describe(json!({"name": "network_info"})))
+        .await
+        .unwrap();
+    assert_eq!(
+        valid.structured_content.unwrap()["tool"]["name"],
+        "network_info"
+    );
+
+    let missing = client
+        .call_tool(describe(json!({"name": "absent_tool"})))
+        .await
+        .unwrap_err();
+    assert!(matches!(missing, ServiceError::McpError(error)
+        if error.code == ErrorCode::INVALID_PARAMS && error.message.contains("absent_tool")));
+
+    for arguments in [
+        json!({"name": "network_info", "unexpected": "87413269"}),
+        json!({"name": 87413269}),
+    ] {
+        let rejected = client.call_tool(describe(arguments)).await.unwrap();
+        assert_eq!(rejected.is_error, Some(true));
+        assert!(
+            !serde_json::to_string(&rejected)
+                .unwrap()
+                .contains("87413269")
+        );
+    }
+}
+
 #[cfg(feature = "cli")]
 struct DataDirOverride {
     prior: Option<std::ffi::OsString>,

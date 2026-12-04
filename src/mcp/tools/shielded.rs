@@ -27,6 +27,7 @@ use crate::wallet_backend::WalletBackend;
 pub struct ShieldedShieldFromCore;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ShieldFromCoreParams {
     /// Wallet alias or 64-char hex seed hash
     pub wallet_id: String,
@@ -117,6 +118,7 @@ impl AsyncTool<DashMcpService> for ShieldedShieldFromCore {
 pub struct ShieldedShieldFromPlatform;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ShieldFromPlatformParams {
     /// Wallet alias or 64-char hex seed hash
     pub wallet_id: String,
@@ -263,6 +265,7 @@ fn shield_task_error(error: TaskError, amount_credits: u64) -> McpToolError {
 pub struct ShieldedTransferTool;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ShieldedTransferParams {
     /// Wallet alias or 64-char hex seed hash
     pub wallet_id: String,
@@ -357,6 +360,7 @@ impl AsyncTool<DashMcpService> for ShieldedTransferTool {
 pub struct ShieldedUnshield;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ShieldedUnshieldParams {
     /// Wallet alias or 64-char hex seed hash
     pub wallet_id: String,
@@ -452,6 +456,7 @@ impl AsyncTool<DashMcpService> for ShieldedUnshield {
 pub struct ShieldedWithdrawTool;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ShieldedWithdrawParams {
     /// Wallet alias or 64-char hex seed hash
     pub wallet_id: String,

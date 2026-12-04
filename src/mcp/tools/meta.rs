@@ -404,6 +404,7 @@ pub struct AppStorageUpdate;
 /// MCP error's `data` payload. It carries no `serde(default)`, so the schema
 /// holds no default value either.
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AppStorageUpdateParams {
     /// Password of the wallets that were password-protected in the previous
     /// version. It is tried on every such wallet, so they must all share it.

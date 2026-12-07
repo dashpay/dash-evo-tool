@@ -23,6 +23,8 @@ impl AppContext {
             .map_err(TaskError::from)?
             .ok_or(TaskError::IdentityNotFound)?;
 
+        self.ensure_generic_identity_import(identity_id).await?;
+
         // Fetch the identity
         let (identity, fetched) = match Identity::fetch_with_metadata(sdk, identity_id, None).await
         {
@@ -78,7 +80,11 @@ impl AppContext {
             BalanceProvenance::ObservedAt(fetched.height),
         )?;
 
-        Ok(BackendTaskSuccessResult::LoadedIdentity(qualified_identity))
+        // The save above already told the user about a warning.
+        Ok(BackendTaskSuccessResult::LoadedIdentity {
+            identity: qualified_identity,
+            warning: None,
+        })
     }
 }
 
@@ -91,6 +97,49 @@ mod tests {
     use dash_sdk::dpp::version::PlatformVersion;
     use dash_sdk::platform::{Document, Identifier};
     use dash_sdk::query_types::Documents;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn confirmed_node_name_import_persists_nothing() {
+        let staged = crate::context::test_staging::stage_identity_with_vaulted_keys(
+            crate::test_support::keys::secret_bytes(),
+            crate::test_support::keys::secret_bytes(),
+        )
+        .await;
+        let ctx = &staged.ctx;
+        let target = Identifier::from(std::array::from_fn::<_, 32, _>(|i| i as u8));
+        ctx.wallet_backend()
+            .unwrap()
+            .set_node_import_fixture(true, target);
+        let mut sdk = crate::context::test_support::mock_sdk_for(ctx);
+        let name = crate::context::test_support::dpns_name_document(
+            Identifier::from([0x5E; 32]),
+            "Alice",
+            Value::Bytes32(target.to_buffer()),
+        );
+        sdk.mock()
+            .expect_fetch_many::<Identifier, Document, _, Documents>(
+                ctx.dpns_domain_query("a11ce"),
+                Some(documents(name)),
+            )
+            .await
+            .unwrap();
+        let result = ctx
+            .load_identity_by_dpns_name(&sdk, "Alice".into(), None)
+            .await;
+        assert!(
+            matches!(result, Err(TaskError::NodeRequiresMasternodeImport { identity_id, .. }) if identity_id == target)
+        );
+        assert!(
+            !ctx.load_local_qualified_identities()
+                .unwrap()
+                .iter()
+                .any(|identity| identity.identity.id() == target)
+        );
+        ctx.wallet_backend()
+            .unwrap()
+            .set_node_import_fixture(false, target);
+        assert!(ctx.ensure_generic_identity_import(target).await.is_ok());
+    }
 
     fn documents(found: Document) -> Documents {
         Documents::from_iter([(found.id(), Some(found))])
@@ -139,7 +188,10 @@ mod tests {
             .await
             .expect("the identity loads");
 
-        let BackendTaskSuccessResult::LoadedIdentity(loaded) = loaded else {
+        let BackendTaskSuccessResult::LoadedIdentity {
+            identity: loaded, ..
+        } = loaded
+        else {
             panic!("expected a loaded identity, got {loaded:?}");
         };
         assert_eq!(loaded.identity.id(), target);

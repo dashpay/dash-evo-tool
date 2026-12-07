@@ -64,24 +64,61 @@ impl Drop for TokenBalanceRefreshGuard {
 }
 
 impl AppContext {
+    /// Refresh the newly cached token in the background without delaying the receipt.
+    pub(super) fn spawn_token_creation_balance_refresh(
+        self: &Arc<Self>,
+        sender: crate::utils::egui_mpsc::SenderAsync<TaskResult>,
+    ) {
+        let context = Arc::clone(self);
+        let shutdown = self.subtasks.cancellation_token.clone();
+        let refresh = async move {
+            // A refresh already running may have taken its watch sets before the token was cached.
+            let deadline = tokio::time::Instant::now() + TOKEN_BALANCE_REFRESH_MAX_LIFETIME;
+            let result = async {
+                context.ensure_token_balance_reads_allowed()?;
+                let guard = context
+                    .begin_token_balance_refresh_after(TOKEN_BALANCE_REFRESH_MAX_LIFETIME)
+                    .await?;
+                context.ensure_token_balance_reads_allowed()?;
+                let watch_sets = context.all_token_watch_sets()?;
+                context
+                    .run_token_balance_refresh(guard, watch_sets, sender, Some(deadline))
+                    .await
+            }
+            .await;
+            if let Err(error) = result {
+                tracing::debug!(?error, "Could not refresh balances after token creation");
+            }
+        };
+        let _ = self
+            .subtasks
+            .spawn_sync("token_creation_balance_refresh", async move {
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => {}
+                    () = refresh => {}
+                }
+            });
+    }
+
     pub async fn query_my_token_balances(
         self: &std::sync::Arc<Self>,
-        _sdk: &Sdk,
         sender: crate::utils::egui_mpsc::SenderAsync<TaskResult>,
     ) -> Result<BackendTaskSuccessResult, TaskError> {
         self.ensure_token_balance_reads_allowed()?;
-        let identities = self.load_local_qualified_identities()?;
+        let watch_sets = self.all_token_watch_sets()?;
+        let refresh_guard = self.begin_token_balance_refresh().await?;
+        self.run_token_balance_refresh(refresh_guard, watch_sets, sender, None)
+            .await
+    }
 
+    fn all_token_watch_sets(&self) -> Result<Vec<(Identifier, Vec<Identifier>)>, TaskError> {
+        let identities = self.load_local_qualified_identities()?;
         if identities.is_empty() {
             return Err(TaskError::NoIdentitiesFound);
         }
-
-        let identity_ids: Vec<Identifier> = identities.iter().map(|qi| qi.identity.id()).collect();
-        let watch_sets = self.token_watch_sets(identity_ids)?;
-
-        let refresh_guard = self.begin_token_balance_refresh().await?;
-        self.run_token_balance_refresh(refresh_guard, watch_sets, sender)
-            .await
+        let identity_ids = identities.iter().map(|qi| qi.identity.id()).collect();
+        self.token_watch_sets(identity_ids)
     }
 
     /// Track `pairs` again and refresh their identities' balances in one pass.
@@ -94,27 +131,36 @@ impl AppContext {
         pairs: Vec<IdentityTokenIdentifier>,
         sender: crate::utils::egui_mpsc::SenderAsync<TaskResult>,
     ) -> Result<BackendTaskSuccessResult, TaskError> {
-        let identity_ids: Vec<Identifier> = pairs
-            .iter()
-            .map(|pair| pair.identity_id)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        if identity_ids.is_empty() {
+        let Some((first, remaining)) = pairs.split_first() else {
             return Ok(BackendTaskSuccessResult::FetchedTokenBalances);
-        }
-        // Gate and guard come first: a refusal must leave the dismissals as they
-        // were, or the rows would reappear with no refresh to fill them.
+        };
+        // Refusing admission must leave every dismissal in place.
         self.ensure_token_balance_reads_allowed()?;
         let refresh_guard = self.begin_token_balance_refresh().await?;
-        for pair in &pairs {
-            self.clear_untracked_token_balance(*pair)?;
+        self.clear_untracked_token_balance(*first)?;
+
+        let result = async {
+            for pair in remaining {
+                self.clear_untracked_token_balance(*pair)?;
+            }
+            // Upstream replaces each identity's whole watch list.
+            let identity_ids = pairs
+                .iter()
+                .map(|pair| pair.identity_id)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let watch_sets = self.token_watch_sets(identity_ids)?;
+            self.run_token_balance_refresh(refresh_guard, watch_sets, sender.clone(), None)
+                .await
         }
-        // The upstream watch list is per-identity and replaced wholesale, so
-        // register each identity's whole watch set rather than single pairs.
-        let watch_sets = self.token_watch_sets(identity_ids)?;
-        self.run_token_balance_refresh(refresh_guard, watch_sets, sender)
-            .await
+        .await;
+        // A clear committed even if the remaining clears or the refresh failed.
+        if !refresh_published_balances(&result) {
+            self.notify_cache_changed(crate::backend_task::CacheDomain::Tokens, &sender)
+                .await;
+        }
+        result
     }
 
     /// Refresh `watch_sets` upstream under the refresh guard and the network
@@ -124,6 +170,7 @@ impl AppContext {
         refresh_guard: TokenBalanceRefreshGuard,
         watch_sets: Vec<(Identifier, Vec<Identifier>)>,
         sender: crate::utils::egui_mpsc::SenderAsync<TaskResult>,
+        wait_until: Option<tokio::time::Instant>,
     ) -> Result<BackendTaskSuccessResult, TaskError> {
         let context = Arc::clone(self);
         let refreshed = await_managed_network_request_with_timeout(
@@ -132,16 +179,15 @@ impl AppContext {
             NETWORK_REQUEST_TIMEOUT,
             async move {
                 let _refresh_guard = refresh_guard;
-                context.refresh_upstream_token_balances(watch_sets).await
+                context
+                    .refresh_upstream_token_balances(watch_sets, wait_until)
+                    .await
             },
             |source| TaskError::TokenBalanceRefreshTimeout { source },
         )
         .await?;
         // A partly read refresh published the identities it did read.
-        if matches!(
-            refreshed,
-            Ok(()) | Err(TaskError::TokenBalancesNotChecked { .. })
-        ) {
+        if refresh_published_balances(&refreshed) {
             self.notify_cache_changed(crate::backend_task::CacheDomain::Tokens, &sender)
                 .await;
         }
@@ -274,13 +320,26 @@ impl AppContext {
     async fn refresh_upstream_token_balances(
         &self,
         watch_sets: Vec<(Identifier, Vec<Identifier>)>,
+        wait_until: Option<tokio::time::Instant>,
     ) -> Result<(), TaskError> {
         let backend = self.wallet_backend()?;
-        backend
-            .sync_token_balances_now(watch_sets)
-            .await
-            .map_err(token_balance_sync_task_error)
+        let sync = backend.sync_token_balances_now(watch_sets, wait_until);
+        let result = if let Some(deadline) = wait_until {
+            tokio::time::timeout_at(deadline, sync)
+                .await
+                .map_err(|source| TaskError::TokenBalanceRefreshTimeout { source })?
+        } else {
+            sync.await
+        };
+        result.map_err(token_balance_sync_task_error)
     }
+}
+
+fn refresh_published_balances<T>(result: &Result<T, TaskError>) -> bool {
+    matches!(
+        result,
+        Ok(_) | Err(TaskError::TokenBalancesNotChecked { .. })
+    )
 }
 
 fn token_balance_sync_task_error(error: TokenBalanceSyncError) -> TaskError {
@@ -315,14 +374,18 @@ mod tests {
     struct Fixture {
         ctx: Arc<AppContext>,
         sender: SenderAsync<TaskResult>,
-        _rx: Receiver<TaskResult>,
+        rx: Receiver<TaskResult>,
         _dir: tempfile::TempDir,
     }
 
     async fn fixture() -> Fixture {
+        fixture_with_sdk(None).await
+    }
+
+    async fn fixture_with_sdk(sdk: Option<Sdk>) -> Fixture {
         let dir = tempfile::tempdir().expect("tempdir");
         let data_dir = dir.path().to_path_buf();
-        ensure_env_file(&data_dir);
+        ensure_env_file(&data_dir).expect("write .env");
         let db = Arc::new(create_database_at_path(&data_dir.join("data.db")).expect("db"));
         let app_kv = AppContext::open_app_kv(&data_dir).expect("app kv");
         let secret_store = AppContext::open_secret_store(&data_dir).expect("secret store");
@@ -339,6 +402,9 @@ mod tests {
         )
         .expect("offline testnet AppContext");
 
+        if let Some(sdk) = sdk {
+            ctx.sdk.store(Arc::new(sdk));
+        }
         let (tx, rx) = tokio::sync::mpsc::channel::<TaskResult>(32);
         let sender = SenderAsync::new(tx, ctx.egui_ctx().clone());
         ctx.ensure_wallet_backend(sender.clone())
@@ -348,7 +414,7 @@ mod tests {
         Fixture {
             ctx,
             sender,
-            _rx: rx,
+            rx,
             _dir: dir,
         }
     }
@@ -391,6 +457,165 @@ mod tests {
             identity_id,
             token_id,
         }
+    }
+
+    async fn wait_for_creator(f: &Fixture) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while f.ctx.subtasks.is_active("token_creation_balance_refresh") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("creator refresh finishes");
+    }
+
+    fn counted_identity(
+        f: &Fixture,
+        identity: Identifier,
+    ) -> Arc<crate::wallet_backend::kv_test_support::FailingKv> {
+        let store = Arc::new(crate::wallet_backend::kv_test_support::FailingKv::default());
+        f.ctx
+            .set_det_kv_override_for_test(crate::wallet_backend::DetKv::from_store(store.clone()));
+        let owner = crate::context::test_support::bare_user_identity(identity, f.ctx.network);
+        f.ctx
+            .insert_local_qualified_identity(&owner, &None)
+            .unwrap();
+        store
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn creation_balance_refresh_stops_after_disconnect_and_shutdown() {
+        for shutdown in [false, true] {
+            let f = fixture().await;
+            let backend = f.ctx.wallet_backend().unwrap();
+            backend.mark_quorum_keys_ready_for_test();
+            if shutdown {
+                backend.shutdown().await;
+            } else {
+                backend.stop_in_place().await;
+            }
+            let store = counted_identity(&f, ident(10));
+            let reads_before = store.read_count();
+            f.ctx.spawn_token_creation_balance_refresh(f.sender.clone());
+            tokio::time::timeout(Duration::from_secs(1), wait_for_creator(&f))
+                .await
+                .expect("closed backend must not retry");
+            assert_eq!(store.read_count(), reads_before);
+        }
+    }
+
+    #[tokio::test]
+    async fn creation_balance_refresh_installs_watch_lists_once_while_upstream_is_busy() {
+        use dash_sdk::dpp::balances::credits::TokenAmount;
+        use dash_sdk::platform::tokens::identity_token_balances::{
+            IdentityTokenBalances, IdentityTokenBalancesQuery,
+        };
+        let identity = ident(10);
+        let old = ident(1);
+        let new = ident(2);
+        let mut sdk = dash_sdk::SdkBuilder::new_mock()
+            .with_version(dash_sdk::dpp::version::PlatformVersion::latest())
+            .build()
+            .unwrap();
+        for token_ids in [vec![old], vec![old, new]] {
+            sdk.mock()
+                .expect_fetch_many::<Identifier, TokenAmount, _, IdentityTokenBalances>(
+                    IdentityTokenBalancesQuery {
+                        identity_id: identity,
+                        token_ids: token_ids.clone(),
+                    },
+                    Some(token_ids.into_iter().map(|id| (id, Some(1000))).collect()),
+                )
+                .await
+                .unwrap();
+        }
+        let f = fixture_with_sdk(Some(sdk.clone())).await;
+        let store = counted_identity(&f, identity);
+        register_token(&f.ctx, old, "Alpha");
+        let backend = f.ctx.wallet_backend().unwrap();
+        backend.mark_quorum_keys_ready_for_test();
+        let held_response = sdk.mock();
+        let running = backend.clone();
+        let first = tokio::spawn(async move {
+            running
+                .sync_token_balances_now(vec![(identity, vec![old])], None)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !backend.token_sync_state_for_test(identity).await.0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("upstream owns its slot");
+        register_token(&f.ctx, new, "Beta");
+        f.ctx.spawn_token_creation_balance_refresh(f.sender.clone());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !backend
+                .token_sync_state_for_test(identity)
+                .await
+                .1
+                .contains(&new)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("creator installs its new watch list");
+        let reads_after_install = store.read_count();
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let reads_while_busy = store.read_count();
+        drop(held_response);
+        first.await.unwrap().unwrap();
+        wait_for_creator(&f).await;
+        assert_eq!(
+            reads_while_busy, reads_after_install,
+            "waiting must not reload the identity roster"
+        );
+        assert_eq!(
+            f.ctx.identity_token_balances().unwrap()[&pair(identity, new)].balance,
+            1000,
+            "a fresh pass must read the new token after the old pass ends"
+        );
+    }
+
+    #[tokio::test]
+    async fn creation_balance_refresh_retries_local_admission_without_reloading() {
+        let f = fixture().await;
+        let store = counted_identity(&f, ident(10));
+        f.ctx
+            .wallet_backend()
+            .unwrap()
+            .mark_quorum_keys_ready_for_test();
+        let guard = f.ctx.begin_token_balance_refresh().await.unwrap();
+        let before = store.read_count();
+        f.ctx.spawn_token_creation_balance_refresh(f.sender.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(store.read_count(), before);
+        assert!(f.ctx.subtasks.is_active("token_creation_balance_refresh"));
+        drop(guard);
+        wait_for_creator(&f).await;
+        assert!(
+            store.read_count() > before,
+            "the retry must eventually load the roster"
+        );
+    }
+
+    #[tokio::test]
+    async fn creation_balance_refresh_cancels_while_waiting_for_local_admission() {
+        let f = fixture().await;
+        let store = counted_identity(&f, ident(10));
+        f.ctx
+            .wallet_backend()
+            .unwrap()
+            .mark_quorum_keys_ready_for_test();
+        let _guard = f.ctx.begin_token_balance_refresh().await.unwrap();
+        let before = store.read_count();
+        f.ctx.spawn_token_creation_balance_refresh(f.sender.clone());
+        tokio::task::yield_now().await;
+        f.ctx.subtasks.cancellation_token.cancel();
+        wait_for_creator(&f).await;
+        assert_eq!(store.read_count(), before);
     }
 
     /// A refresh that meets another one waits for it and then runs, so a
@@ -496,7 +721,7 @@ mod tests {
         let sdk = f.ctx.sdk();
 
         assert!(matches!(
-            f.ctx.query_my_token_balances(&sdk, f.sender.clone()).await,
+            f.ctx.query_my_token_balances(f.sender.clone()).await,
             Err(TaskError::MasternodeListSyncPending)
         ));
         assert!(matches!(
@@ -530,7 +755,7 @@ mod tests {
         backend.mark_started_for_test();
         f.ctx.connection_status().set_masternodes_ready(true);
         assert!(refused(
-            f.ctx.query_my_token_balances(&sdk, f.sender.clone()).await
+            f.ctx.query_my_token_balances(f.sender.clone()).await
         ));
         assert!(refused(
             f.ctx
@@ -538,15 +763,15 @@ mod tests {
                 .await
         ));
 
-        backend.mark_masternodes_ready_for_test();
+        backend.mark_quorum_keys_ready_for_test();
         assert!(matches!(
-            f.ctx.query_my_token_balances(&sdk, f.sender.clone()).await,
+            f.ctx.query_my_token_balances(f.sender.clone()).await,
             Err(TaskError::NoIdentitiesFound)
         ));
 
         backend.stop_in_place().await;
         assert!(matches!(
-            f.ctx.query_my_token_balances(&sdk, f.sender.clone()).await,
+            f.ctx.query_my_token_balances(f.sender.clone()).await,
             Err(TaskError::TokenBalanceRefreshDisconnected)
         ));
     }
@@ -556,20 +781,104 @@ mod tests {
     #[tokio::test]
     async fn a_refused_read_names_why_when_waiting_would_not_help() {
         let f = fixture().await;
-        let sdk = f.ctx.sdk();
         assert!(matches!(
-            f.ctx.query_my_token_balances(&sdk, f.sender.clone()).await,
+            f.ctx.query_my_token_balances(f.sender.clone()).await,
             Err(TaskError::TokenBalanceRefreshDisconnected)
         ));
 
         let dir = tempfile::tempdir().expect("tempdir");
         let unwired = crate::context::test_support::test_app_context(dir.path());
         assert!(matches!(
-            unwired
-                .query_my_token_balances(&unwired.sdk(), f.sender.clone())
-                .await,
+            unwired.query_my_token_balances(f.sender.clone()).await,
             Err(TaskError::WalletBackendNotYetWired)
         ));
+    }
+
+    #[tokio::test]
+    async fn retracking_notifies_after_a_partially_cleared_batch() {
+        use dash_sdk::dpp::platform_value::string_encoding::Encoding;
+        let mut f = fixture().await;
+        let identity = ident(10);
+        let store = counted_identity(&f, identity);
+        f.ctx
+            .wallet_backend()
+            .unwrap()
+            .mark_quorum_keys_ready_for_test();
+        let (first, second) = (pair(identity, ident(1)), pair(identity, ident(2)));
+        f.ctx.mark_token_balance_untracked(first).unwrap();
+        f.ctx.mark_token_balance_untracked(second).unwrap();
+        store.fail_next_deletes_containing(&second.token_id.to_string(Encoding::Base58), 1);
+
+        let outcome = f
+            .ctx
+            .track_token_balances_again(&f.ctx.sdk(), vec![first, second], f.sender.clone())
+            .await;
+        assert!(
+            matches!(outcome, Err(TaskError::TokenStorage { .. })),
+            "{outcome:?}"
+        );
+        assert_eq!(f.ctx.untracked_token_balances().unwrap(), [second].into());
+        assert_eq!(token_cache_updates(&mut f.rx), 1);
+    }
+
+    #[tokio::test]
+    async fn retracking_notifies_after_a_watch_set_read_fails() {
+        let mut f = fixture().await;
+        let identity = ident(10);
+        let store = counted_identity(&f, identity);
+        f.ctx
+            .wallet_backend()
+            .unwrap()
+            .mark_quorum_keys_ready_for_test();
+        let (token, _) = tokens(&f.ctx);
+        let dismissed = pair(identity, token);
+        f.ctx.mark_token_balance_untracked(dismissed).unwrap();
+        store.fail_all_reads(true);
+
+        let outcome = f
+            .ctx
+            .track_token_balances_again(&f.ctx.sdk(), vec![dismissed], f.sender.clone())
+            .await;
+        assert!(
+            matches!(outcome, Err(TaskError::TokenStorage { .. })),
+            "{outcome:?}"
+        );
+        assert!(f.ctx.untracked_token_balances().unwrap().is_empty());
+        assert_eq!(token_cache_updates(&mut f.rx), 1);
+    }
+
+    #[tokio::test]
+    async fn retracking_notifies_when_the_balance_refresh_cannot_start() {
+        let mut f = fixture().await;
+        f.ctx
+            .wallet_backend()
+            .unwrap()
+            .mark_quorum_keys_ready_for_test();
+        let hidden = pair(ident(10), ident(1));
+        f.ctx.mark_token_balance_untracked(hidden).unwrap();
+        f.ctx.subtasks.shutdown_async().await.unwrap();
+
+        let outcome = f
+            .ctx
+            .track_token_balances_again(&f.ctx.sdk(), vec![hidden], f.sender.clone())
+            .await;
+        assert!(
+            matches!(outcome, Err(TaskError::TaskManagerShuttingDown)),
+            "{outcome:?}"
+        );
+        assert!(f.ctx.untracked_token_balances().unwrap().is_empty());
+        assert_eq!(token_cache_updates(&mut f.rx), 1);
+    }
+
+    fn token_cache_updates(rx: &mut Receiver<TaskResult>) -> usize {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|result| {
+                matches!(
+                    result, TaskResult::CacheUpdated(update)
+                        if update.domain == crate::backend_task::CacheDomain::Tokens
+                )
+            })
+            .count()
     }
 
     /// A refresh that read some identities but not all still tells the
@@ -594,7 +903,7 @@ mod tests {
             .expect("wallet backend");
         let backend = ctx.wallet_backend().expect("wired wallet backend");
         backend.mark_started_for_test();
-        backend.mark_masternodes_ready_for_test();
+        backend.mark_quorum_keys_ready_for_test();
         let token = ident(2);
         register_token(&ctx, token, "Coffee");
 
@@ -606,15 +915,7 @@ mod tests {
             matches!(outcome, Err(TaskError::TokenBalancesNotChecked { .. })),
             "{outcome:?}"
         );
-        let mut notified = false;
-        while let Ok(result) = rx.try_recv() {
-            notified |= matches!(
-                result,
-                TaskResult::CacheUpdated(update)
-                    if update.domain == crate::backend_task::CacheDomain::Tokens
-            );
-        }
-        assert!(notified, "the token cache was notified");
+        assert_eq!(token_cache_updates(&mut rx), 1);
     }
 
     /// Upstream's own pass outlasting the wait is reported as slow, not as a

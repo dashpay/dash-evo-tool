@@ -32,7 +32,7 @@ Source of truth reviewed: `src/ui/identity/{hub_screen,tabs,identity_hub_tab_bar
 
 ## 1. Executive summary
 
-> **As built (TOK-021).** The hub offers no Send or Claim and the Tokens tab
+> **As built (TOK-022).** The hub offers no Send or Claim and the Tokens tab
 > has no count badge; row status lines say where to claim (Tokens › My
 > Tokens). Hub sending and claiming are follow-up work. The sections below
 > keep the original design; `implementation-checklist.md` records what shipped.
@@ -339,7 +339,7 @@ override (D3; checklist P0.2).
 8. Tests: unit (row sorting, status derivation, copy constants end with a
    period), kittest (tab renders rows from a seeded snapshot; empty; error
    banner keeps rows; Claim pushes `ClaimTokensScreen`).
-9. `docs/user-stories.md`: TOK-021 `[Gap]` → `[Implemented]`.
+9. `docs/user-stories.md`: TOK-022 `[Gap]` → `[Implemented]`.
 
 **Phase 2 (≈2 days).** Home Tokens card (shown iff any balance > 0 or a claim
 is pending, D5; Claim reachable from the card when exactly one claim is pending), Token detail page (Send/Claim,

@@ -66,8 +66,13 @@ impl TokenAmountInput {
                     return Err(error);
                 }
             }
-        } else {
-            self.parse(new)?;
+        } else if let Err(error) = self.parse(new) {
+            if new >= old || !matches!(error, AmountError::Precision { .. }) {
+                return Err(error);
+            }
+            let normalized = self.text.trim().trim_end_matches('0').trim_end_matches('.');
+            parse_amount(normalized, new)?;
+            self.text = normalized.to_owned();
         }
         Ok(())
     }
@@ -139,6 +144,9 @@ mod tests {
         assert_eq!(amount.text, "1000000");
         amount.change_units(false, 3).unwrap();
         assert_eq!(amount.text, "1000");
+        let mut exact = TokenAmountInput::tokens("1.20");
+        exact.change_precision(2, 1).unwrap();
+        assert_eq!(exact.text, "1.2");
         let mut fractional = TokenAmountInput::tokens("1.23");
         assert!(fractional.change_precision(2, 1).is_err());
         assert_eq!(fractional.text, "1.23");

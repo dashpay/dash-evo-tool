@@ -10,12 +10,13 @@
 use std::sync::Arc;
 
 use dash_sdk::dpp::dashcore::Network;
+use dash_sdk::dpp::dashcore::ecdsa::EcdsaSecretKey;
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
 use dash_sdk::dpp::key_wallet::bip32::{ChildNumber, DerivationPath, ExtendedPubKey};
-use dash_sdk::dpp::secp256k1::{PublicKey, SecretKey};
 use platform_wallet::error::PlatformWalletError;
 use platform_wallet::wallet::identity::crypto::auto_accept::auto_accept_derivation_path;
 use platform_wallet::{ContactCryptoProvider, ContactInfoOpened, ContactInfoSealed};
+use secp256k1::PublicKey;
 use zeroize::Zeroizing;
 
 use super::{SecretScope, WalletBackend};
@@ -109,11 +110,11 @@ impl ContactCryptoProvider for AutoAcceptKeyExport<'_> {
     async fn export_auto_accept_private_key(
         &self,
         path: &DerivationPath,
-    ) -> Result<SecretKey, PlatformWalletError> {
+    ) -> Result<EcdsaSecretKey, PlatformWalletError> {
         // Only `m/9'/coin'/16'/expiry'` of this network: the hardened leaf is
         // the expiry, and the whole path must be the one upstream builds for it.
         let expiry = match path.into_iter().last() {
-            Some(ChildNumber::Hardened { index }) => *index,
+            Some(ChildNumber::Hardened(index)) => index.get(),
             _ => return Err(not_auto_accept()),
         };
         if auto_accept_derivation_path(self.network, expiry)? != *path {
@@ -122,9 +123,7 @@ impl ContactCryptoProvider for AutoAcceptKeyExport<'_> {
         let extended = path
             .derive_priv_ecdsa_for_master_seed(self.seed, self.network)
             .map_err(|error| PlatformWalletError::KeyDerivation(error.to_string()))?;
-        let secret = Zeroizing::new(*extended.private_key.to_bytes());
-        SecretKey::from_secret_bytes(*secret)
-            .map_err(|error| PlatformWalletError::KeyDerivation(error.to_string()))
+        Ok(extended.private_key.clone())
     }
 
     async fn account_reference(
@@ -172,6 +171,7 @@ impl ContactCryptoProvider for AutoAcceptKeyExport<'_> {
 mod tests {
     use super::*;
     use crate::model::dashpay::ContactQr;
+    use dash_sdk::dpp::key_wallet::ChildIndex;
     use dash_sdk::dpp::key_wallet::wallet::Wallet;
     use dash_sdk::dpp::key_wallet::wallet::initialization::WalletAccountCreationOptions;
     use dash_sdk::platform::Identifier;
@@ -295,10 +295,10 @@ mod tests {
 
         let mainnet = auto_accept_derivation_path(Network::Mainnet, EXPIRY).expect("a path");
         let identity_key: DerivationPath = vec![
-            ChildNumber::from_hardened_idx(9).expect("valid"),
-            ChildNumber::from_hardened_idx(1).expect("valid"),
-            ChildNumber::from_hardened_idx(5).expect("valid"),
-            ChildNumber::from_hardened_idx(0).expect("valid"),
+            ChildNumber::Hardened(ChildIndex::new_const(9)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Hardened(ChildIndex::new_const(5)),
+            ChildNumber::Hardened(ChildIndex::ZERO),
         ]
         .into();
         let mut unhardened = auto_accept_derivation_path(NETWORK, EXPIRY)
@@ -307,7 +307,9 @@ mod tests {
             .copied()
             .collect::<Vec<_>>();
         unhardened.pop();
-        unhardened.push(ChildNumber::from_normal_idx(EXPIRY & 0x7FFF_FFFF).expect("valid"));
+        unhardened.push(ChildNumber::Normal(ChildIndex::new_const(
+            EXPIRY & 0x7FFF_FFFF,
+        )));
         for path in [mainnet, identity_key, DerivationPath::from(unhardened)] {
             assert!(
                 provider

@@ -12,7 +12,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import insight
 import fixture_refunds
-from det_session import session as refund_session
+from det_session import refund_calls, session as refund_session
 from atomic import atomic_write
 from logic import (
     isolated_env,
@@ -218,11 +218,18 @@ def refund():
     # Reserve two minutes for the final public reads, even if a write times out.
     write_deadline = deadline - 120
     try:
-        with refund_session(ROOT, write_deadline) as call:
-            complete = fixture_refunds.submit_refunds(state, call, save, write_deadline)
+        with refund_calls(ROOT, state["wallet_id"], write_deadline, refund_session) as (
+            call,
+            ready,
+        ):
+            complete = fixture_refunds.submit_refunds(
+                state, call, ready, save, write_deadline
+            )
     except fixture_refunds.ERRORS:
         pass
-    fixture_refunds.check_refunds(state, complete, save, deadline)
+    fixture_refunds.check_refunds(
+        state, complete, save, deadline, ROOT / "data/det-testnet.sqlite"
+    )
 
 
 if __name__ == "__main__":

@@ -2,11 +2,12 @@
 
 import copy
 import json
+import sqlite3
 import tempfile
 from datetime import datetime, timezone
 from decimal import Decimal
 import unittest
-from contextlib import nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -52,6 +53,8 @@ class FixtureRefundTests(unittest.TestCase):
 
     def det(self, tool, *, timeout, **args):
         self.assertGreater(timeout, 0)
+        if tool == "core-wallets-list":
+            return {"wallets": [{"seed_hash": "burner"}]}
         if tool == "core-balances-get":
             self.assertEqual(args, {"wallet_id": "burner"})
             return {"total_duffs": self.core}
@@ -206,7 +209,8 @@ class FixtureRefundTests(unittest.TestCase):
 
     def test_lost_write_reply_is_confirmed_only_by_the_final_read(self):
         def lost(key):
-            raise ConnectionError("lost reply")
+            if key == "core":
+                raise ConnectionError("lost reply")
 
         self.on_write = lost
         saved = self.run_post()
@@ -291,6 +295,162 @@ class FixtureRefundTests(unittest.TestCase):
                 self.assertEqual(record["status"], "sent" if expected else "unknown")
                 self.assertEqual(record.get("txid"), TX if expected else None)
                 self.assertEqual(saved["refund"], record["status"])
+
+    def test_transport_loss_rebinds_once_without_replaying_writes(self):
+        for failure, foreign in (
+            ("identity-list", None),
+            ("core-balances-get", None),
+            ("core", None),
+            (FIRST, None),
+            ("core", "wallet"),
+            ("core", "network"),
+        ):
+            with self.subTest(failure=failure, foreign=foreign):
+                events = []
+                opens = 0
+                self.writes.clear()
+                self.observed.clear()
+
+                @contextmanager
+                def open_session(*_):
+                    nonlocal opens
+                    opens += 1
+                    index = opens
+                    events.append((index, "open"))
+
+                    def call(tool, **params):
+                        events.append((index, tool))
+                        if tool == "core-wallets-list" and foreign == "network":
+                            raise RuntimeError("The active network is not Testnet")
+                        if tool == "core-wallets-list" and foreign == "wallet":
+                            return {"wallets": [{"seed_hash": "other"}]}
+                        result = self.det(tool, **params)
+                        if index == 1 and (
+                            tool == failure
+                            or (tool == "core-funds-send" and failure == "core")
+                            or params.get("identity_id") == failure
+                        ):
+                            raise ConnectionError("wire closed")
+                        return result
+
+                    try:
+                        yield call
+                    finally:
+                        events.append((index, "close"))
+
+                with patch.object(wallet, "refund_session", side_effect=open_session):
+                    saved = self.run_post()
+                self.assertEqual(opens, 2)
+                self.assertLess(events.index((1, "close")), events.index((2, "open")))
+                self.assertEqual(
+                    events[events.index((2, "open")) + 1], (2, "core-wallets-list")
+                )
+                self.assertEqual(
+                    self.writes, ["core"] if foreign else ["core", FIRST, SECOND]
+                )
+                if foreign:
+                    self.assertEqual(list(saved["refunds"]), ["core"])
+                    self.assertEqual(saved["refund"], "unknown")
+                if failure in ("identity-list", "core-balances-get"):
+                    self.assertEqual(saved["refund"], "sent")
+
+    def test_second_wire_loss_cannot_create_an_unattempted_refund(self):
+        def lose_reply(key):
+            raise ConnectionError("wire closed")
+
+        self.on_write = lose_reply
+        saved = self.run_post()
+        self.assertEqual(wallet.refund_session.call_count, 2)
+        self.assertEqual(self.writes, ["core", FIRST])
+        self.assertEqual(set(saved["refunds"]), {"core", FIRST})
+        self.assertEqual(self.observed, [FIRST])
+        self.assertEqual(saved["refund"], "unknown")
+
+    def test_two_output_evidence_requires_the_burner_change_script(self):
+        change = "yRxmN1L3FMfiDYHnnghP7bEr7tsqxAhyWe"
+        payout = "a" * 64
+        self.initial["txid"] = payout
+        self.entries = []
+        self.core = self.initial["payout_duffs"]
+
+        def lose_core_reply(_):
+            raise ConnectionError("wire closed")
+
+        self.on_write = lose_core_reply
+
+        def script(addr):
+            return "76a914" + b58check_decode(addr)[1:].hex() + "88ac"
+
+        def output(addr, duffs):
+            return {
+                "value": f"{Decimal(duffs).scaleb(-8):.8f}",
+                "scriptPubKey": {
+                    "addresses": [addr],
+                    "type": "pubkeyhash",
+                    "hex": script(addr),
+                },
+            }
+
+        paid = output(REFUND_ADDRESS, self.core - 75_000)
+        returned = output(change, 74_774)
+        vin = {"txid": payout, "vout": 1, "addr": ADDRESS, "valueSat": self.core}
+        replies = {
+            ADDRESS: {"addrStr": ADDRESS, "transactions": [payout, TX]},
+            payout: {
+                "txid": payout,
+                "confirmations": 1,
+                "vout": [{"n": 1, **output(ADDRESS, self.core)}],
+            },
+            TX: {"txid": TX, "confirmations": 1, "vin": [vin], "vout": []},
+        }
+        directory = self.path.parent / "data"
+        directory.mkdir()
+        with closing(sqlite3.connect(directory / "det-testnet.sqlite")) as db:
+            db.execute(
+                "CREATE TABLE core_address_pool(wallet_id BLOB, account_type TEXT, account_index INTEGER, pool_type INTEGER, script BLOB)"
+            )
+            for owner, pool, addr in [(b"burner", 0, ADDRESS), (b"foreign", 1, change)]:
+                db.execute(
+                    "INSERT INTO core_address_pool VALUES (?, 'standard_bip44', 0, ?, ?)",
+                    (owner, pool, bytes.fromhex(script(addr))),
+                )
+            db.commit()
+            for ownership, outputs, expected in [
+                (False, [paid, returned], "unknown"),
+                (True, [returned, paid], "sent"),
+                (True, [paid, returned, returned], "unknown"),
+                (
+                    True,
+                    [
+                        paid,
+                        {
+                            **returned,
+                            "scriptPubKey": {
+                                **returned["scriptPubKey"],
+                                "hex": script(ADDRESS),
+                            },
+                        },
+                    ],
+                    "unknown",
+                ),
+            ]:
+                with self.subTest(ownership=ownership, expected=expected):
+                    if ownership:
+                        db.execute(
+                            "UPDATE core_address_pool SET wallet_id=? WHERE pool_type=1",
+                            (b"burner",),
+                        )
+                        db.commit()
+                    self.writes.clear()
+                    replies[TX]["vout"] = outputs
+                    with patch.object(
+                        wallet.insight,
+                        "query",
+                        side_effect=lambda _, key, **kw: replies[key],
+                    ):
+                        saved = self.run_post()
+                    self.assertEqual(saved["refund"], expected)
+                    self.assertEqual(self.writes, ["core"])
 
     def test_excess_core_balance_still_allows_valid_identity_withdrawals(self):
         self.core = self.initial["payout_duffs"] + 1

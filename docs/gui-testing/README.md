@@ -154,7 +154,7 @@ flow needs its prerequisites. Core payments and identity transfers stay within
 this run. Registrations and network fees are consumed. Tokens and public
 documents have no tDASH redemption value.
 
-After the workflow stops the GUI, POST opens one Testnet `det-cli serve`
+After the workflow stops the GUI, POST opens a Testnet `det-cli serve`
 session. It reads the burner wallet's Core balance and makes at most one send to the saved faucet
 address. The balance must fit within the planned payout. POST reserves 75,000
 duffs (0.00075 tDASH) for fees, enough for the builder's 500 P2PKH inputs at
@@ -164,6 +164,10 @@ POST also lists the wallet bindings in DET. For each burner-owned identity it re
 balance from Testnet Platform Explorer. A balance within the payout cap can
 fund one withdrawal to the faucet, rounded down to whole duffs after reserving
 400 million credits for fees. Amounts below the withdrawal minimum are skipped.
+If the connection drops, POST closes the old server. It can start one replacement
+and verify the active Testnet wallet list includes the burner before continuing.
+It can repeat an interrupted balance or identity-list read and make first attempts
+for independent refunds.
 
 Immediately before each write the controller saves its arguments and marks
 the refund `unknown` in the run's wallet journal. Repeating POST cannot repeat
@@ -173,8 +177,10 @@ history. A confirmed or InstantSend-locked payment to the faucet, or a completed
 withdrawal matching the owner, address, amount and start time, is marked `sent`.
 If the Core reply is lost, the final pass checks the burner's history on Insight.
 It records a refund only when the recorded payout and its spend are the only two
-transactions, the spend consumes exactly the confirmed payout output, and its sole
-output pays the saved faucet address the requested amount. The spend must have an
+transactions, the spend consumes exactly the confirmed payout output, and exactly
+one output pays the saved faucet address the requested amount. A second output
+must match a change script in the same wallet as the provisioned burner address
+in the release's local Testnet database. The spend must have an
 InstantSend lock or a block confirmation. Missing or delayed evidence leaves that
 refund `unknown` and the run incomplete.
 These observations depend on the public indexes. If the faucet payment was

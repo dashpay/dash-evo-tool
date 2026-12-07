@@ -1,8 +1,10 @@
 """One write per Testnet refund, followed by one public observation per plan."""
 
 import re
+import sqlite3
 import subprocess
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -26,13 +28,14 @@ ERRORS = (
 )
 
 
-def submit_refunds(state, call, save, deadline):
+def submit_refunds(state, call, ready, save, deadline):
     wallet_id = state["wallet_id"]
     destination = state["refund_address"]
     payout = state["payout_duffs"]
     records = state["refunds"]
 
     def submit(key, tool, **params):
+        ready(deadline - time.monotonic())
         record = {
             "status": "unknown",
             "plan": {"wallet_id": wallet_id, **params},
@@ -120,7 +123,49 @@ def submit_refunds(state, call, save, deadline):
     return complete
 
 
-def observed_core_refund(state, plan, deadline):
+def burner_change(output, source, max_duffs, database):
+    """Match the second output to the change pool paired with the provisioned receive script."""
+    script = output["scriptPubKey"]
+    (recipient,) = script["addresses"]
+    if script["type"] != "pubkeyhash" or not re.fullmatch(
+        r"[0-9]{1,10}\.[0-9]{8}", output["value"]
+    ):
+        return False
+    value = Decimal(output["value"]).scaleb(8)
+    change_script = (
+        "76a914" + b58check_decode(insight.address(recipient))[1:].hex() + "88ac"
+    )
+    if not 0 < value <= max_duffs or script["hex"] != change_script:
+        return False
+    source_script = (
+        b"\x76\xa9\x14" + b58check_decode(insight.address(source))[1:] + b"\x88\xac"
+    )
+    try:
+        with closing(
+            sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)
+        ) as db:
+            return (
+                db.execute(
+                    """SELECT EXISTS (
+                       SELECT 1 FROM core_address_pool
+                       WHERE account_type = 'standard_bip44' AND account_index = 0
+                         AND pool_type = 1 AND script = ?
+                         AND wallet_id = (
+                           SELECT min(wallet_id) FROM core_address_pool
+                           WHERE account_type = 'standard_bip44' AND account_index = 0
+                             AND pool_type = 0 AND script = ?
+                           HAVING count(DISTINCT wallet_id) = 1
+                         )
+                   )""",
+                    (bytes.fromhex(change_script), source_script),
+                ).fetchone()[0]
+                == 1
+            )
+    except sqlite3.Error:
+        return False
+
+
+def observed_core_refund(state, plan, deadline, database):
     payout = state.get("txid")
     if not isinstance(payout, str) or not re.fullmatch(r"[a-f0-9]{64}", payout):
         return None
@@ -151,9 +196,20 @@ def observed_core_refund(state, plan, deadline):
         return None
     tx = insight.confirmed_transaction(refund, timeout())
     (vin,) = tx["vin"]
-    (vout,) = tx["vout"]
-    script = vout["scriptPubKey"]
     destination = plan["address"]
+    outputs = tx["vout"]
+    if not isinstance(outputs, list) or not 1 <= len(outputs) <= 2:
+        return None
+    (vout,) = (
+        row for row in outputs if row["scriptPubKey"]["addresses"] == [destination]
+    )
+    if len(outputs) == 2:
+        change = next(row for row in outputs if row is not vout)
+        if not burner_change(
+            change, source, state["payout_duffs"] - plan["amount_duffs"], database
+        ):
+            return None
+    script = vout["scriptPubKey"]
     if (
         vin["txid"] == payout
         and type(vin["vout"]) is int
@@ -193,11 +249,11 @@ def confirmed(key, record, timeout):
     )
 
 
-def check_refunds(state, complete, save, deadline):
+def check_refunds(state, complete, save, deadline, database):
     for key, record in state["refunds"].items():
         try:
             if key == "core" and "txid" not in record:
-                txid = observed_core_refund(state, record["plan"], deadline)
+                txid = observed_core_refund(state, record["plan"], deadline, database)
                 if txid:
                     record.update(status="sent", txid=txid)
                     continue

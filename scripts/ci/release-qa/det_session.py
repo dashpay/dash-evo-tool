@@ -3,7 +3,7 @@
 import asyncio
 import json
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 from logic import isolated_env
 
@@ -132,3 +132,45 @@ def session(root, deadline):
                     raise
             if code and usable:
                 raise RuntimeError("The fixture CLI did not exit cleanly")
+
+
+@contextmanager
+def refund_calls(root, wallet_id, deadline, open_session):
+    """After wire loss, permit one fresh burner-bound connection for independent requests."""
+    with ExitStack() as stack:
+        client = stack.enter_context(open_session(root, deadline))
+        replaced = False
+
+        def ready(timeout):
+            nonlocal client, replaced
+            if timeout <= 0 or time.monotonic() >= deadline:
+                raise TimeoutError("Fixture CLI deadline expired")
+            if client is not None:
+                return
+            if replaced:
+                raise ConnectionError("The replacement fixture CLI is unavailable")
+            replaced = True
+            fresh = stack.enter_context(open_session(root, deadline))
+            # core-wallets-list checks the explicit Testnet argument set by session().
+            wallets = fresh("core-wallets-list", timeout=min(timeout, 30))["wallets"]
+            if not any(row["seed_hash"] == wallet_id for row in wallets):
+                raise ValueError("The replacement fixture CLI cannot find the burner")
+            client = fresh
+
+        def call(tool, *, timeout, **args):
+            nonlocal client, replaced
+            while True:
+                ready(timeout)
+                try:
+                    return client(tool, timeout=min(timeout, 650), **args)
+                except ConnectionError:
+                    client = None
+                    try:
+                        stack.close()
+                    except Exception:
+                        replaced = True
+                        raise
+                    if replaced or tool not in ("core-balances-get", "identity-list"):
+                        raise
+
+        yield call, ready

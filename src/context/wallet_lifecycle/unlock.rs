@@ -75,6 +75,9 @@ impl AppContext {
         }
 
         let backend = self.wallet_backend()?;
+        // Verification can upgrade the seed's storage format. Keep Clear Database
+        // out until the unlock has finished publishing its session state.
+        let _admission = backend.try_admit_wallet_unlock()?;
         let secret = platform_wallet_storage::secrets::SecretString::new(passphrase);
         if let Err(error) = backend.secret_access().promote_hd_seed_with_passphrase(
             &seed_hash,

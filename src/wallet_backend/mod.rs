@@ -396,10 +396,9 @@ struct Inner {
     token_balances: Arc<TokenBalanceStore>,
     /// `WalletSeedHash` → upstream `WalletId`. See [`WalletId`].
     id_map: std::sync::RwLock<std::collections::BTreeMap<WalletSeedHash, WalletId>>,
-    /// Held shared by every DET shielded bind and payment, and every wallet
-    /// bootstrap, for its whole run, and exclusively by Clear Database from before the shielded reset until
-    /// every key and wallet is deleted. Upstream's own admission covers only
-    /// the reset, so a bind waiting behind it would otherwise resume mid-wipe.
+    /// Wallet unlocks, bootstraps, shielded binds and payments hold shared access.
+    /// Clear Database holds exclusive access from before the shielded reset
+    /// until it finishes deleting keys and wallets.
     shielded_lifecycle: tokio::sync::RwLock<()>,
     #[cfg(test)]
     shielded_bind_test_barrier: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
@@ -1441,6 +1440,16 @@ impl WalletBackend {
         self.inner.shielded_lifecycle.read().await
     }
 
+    /// Admit a password unlock without blocking the GUI thread during a clear.
+    pub(crate) fn try_admit_wallet_unlock(
+        &self,
+    ) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, TaskError> {
+        self.inner
+            .shielded_lifecycle
+            .try_read()
+            .map_err(|_| TaskError::WalletUnlockDuringClear)
+    }
+
     /// How many shielded operation admissions were requested, granted or not.
     #[cfg(test)]
     pub(crate) fn shielded_admission_requests(&self) -> usize {
@@ -1476,9 +1485,8 @@ impl WalletBackend {
         }
     }
 
-    /// Exclude every DET shielded bind and payment until the guard drops, or
-    /// refuse at once while one runs. Clear Database holds it across the whole
-    /// wipe; it never waits, so no operation queues behind a waiting Clear.
+    /// Admit Clear Database only when no wallet unlock, bootstrap, shielded
+    /// bind or payment holds shared access. The clear never queues.
     pub(crate) fn try_exclude_shielded_operations(
         &self,
     ) -> Result<tokio::sync::RwLockWriteGuard<'_, ()>, TaskError> {

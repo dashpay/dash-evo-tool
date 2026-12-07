@@ -52,13 +52,8 @@ impl WalletBackend {
             .ok_or(TaskError::ShieldedNotConfigured)
     }
 
-    /// Idempotently bind Orchard ZIP-32 keys for `seed_hash` to the shielded
-    /// coordinator.  A no-op when the wallet is already bound; one call needed
-    /// per wallet per process lifetime.
-    ///
-    /// `bootstrap_wallet_addresses_jit` binds through
-    /// [`Self::ensure_shielded_bound_admitted`] inside its secret session; this
-    /// entry point serves the MCP headless path.
+    /// Bind an already available test seed under the same admission as production.
+    #[cfg(test)]
     pub(crate) async fn ensure_shielded_bound(
         &self,
         seed_hash: &WalletSeedHash,
@@ -69,8 +64,8 @@ impl WalletBackend {
             .await
     }
 
-    /// [`Self::ensure_shielded_bound`] for a caller already holding a
-    /// shielded operation admission across a wider operation.
+    /// Idempotently bind Orchard ZIP-32 keys while the caller holds shared
+    /// admission across its secret session.
     pub(crate) async fn ensure_shielded_bound_admitted(
         &self,
         _admission: &tokio::sync::RwLockReadGuard<'_, ()>,
@@ -119,7 +114,7 @@ impl WalletBackend {
 
     /// Bind Orchard keys for `seed_hash` by resolving its HD seed just-in-time
     /// through the [`SecretAccess`](super::SecretAccess) chokepoint, then delegating to
-    /// [`Self::ensure_shielded_bound`].
+    /// [`Self::ensure_shielded_bound_admitted`].
     ///
     /// The headless sibling of the Phase-C-bind call in
     /// `bootstrap_wallet_addresses_jit`: an unprotected wallet resolves
@@ -132,13 +127,15 @@ impl WalletBackend {
         &self,
         seed_hash: &WalletSeedHash,
     ) -> Result<(), TaskError> {
+        let admission = self.shielded_operation_admission().await;
         let scope = Self::hd_scope(seed_hash);
         self.inner
             .secret_access
             .with_secret_session(&scope, async |session| {
                 let plaintext = session.plaintext();
                 let seed = plaintext.expose_hd_seed().ok_or(TaskError::WalletLocked)?;
-                self.ensure_shielded_bound(seed_hash, seed).await
+                self.ensure_shielded_bound_admitted(&admission, seed_hash, seed)
+                    .await
             })
             .await
     }

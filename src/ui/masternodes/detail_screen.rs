@@ -419,11 +419,7 @@ impl MasternodeDetailView {
     /// Refresh stored data while preserving prompts and recovery state.
     pub(crate) fn refresh_from_store(&mut self) {
         let node_id = self.identity.identity.id();
-        self.node_votes = self
-            .app_context
-            .dpns_node_votes(node_id)
-            .inspect_err(|error| tracing::debug!(?error, "Could not reload node votes"))
-            .ok();
+        self.refresh_votes_from_store();
         if let Ok(identities) = self.app_context.load_local_masternode_identities()
             && let Some(identity) = identities
                 .into_iter()
@@ -432,6 +428,14 @@ impl MasternodeDetailView {
             self.key_presence = identity.masternode_key_presence();
             self.identity = identity;
         }
+    }
+
+    pub(crate) fn refresh_votes_from_store(&mut self) {
+        self.node_votes = self
+            .app_context
+            .dpns_node_votes(self.identity.identity.id())
+            .inspect_err(|error| tracing::debug!(?error, "Could not reload node votes"))
+            .ok();
     }
 
     /// Re-check recovery on arrival because a pushed Key Info screen may have restored keys.

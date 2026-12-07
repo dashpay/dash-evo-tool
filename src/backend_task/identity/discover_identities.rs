@@ -133,6 +133,7 @@ impl AppContext {
         let mut highest_found = seed_window;
         let mut current_index = 0u32;
         let mut lookup_error: Option<TaskError> = None;
+        let mut store_error: Option<TaskError> = None;
         let mut unconfirmed_saves = false;
 
         while should_continue_scan(current_index, highest_found) {
@@ -257,6 +258,12 @@ impl AppContext {
                         identity_id = %identity_id,
                         "Discovered identity left unstored"
                     ),
+                    Err(TaskError::NodeRequiresMasternodeImport {
+                        identity_id,
+                        node_type,
+                    }) => {
+                        summary.record_skipped_node(settings.intent, identity_id, node_type);
+                    }
                     Err(TaskError::SecretPromptCancelled) => {
                         return Err(TaskError::WalletIdentityDiscoveryCancelled {
                             stored: summary.stored,
@@ -267,6 +274,7 @@ impl AppContext {
                         // A failed store may already have written the identity record.
                         unconfirmed_saves = true;
                         self.report_discovered_identity_store_failure(identity_id, &e);
+                        store_error.get_or_insert(e);
                     }
                 }
             }
@@ -293,7 +301,7 @@ impl AppContext {
         );
         self.clear_wallet_search_notice(&seed_hash);
 
-        Ok(summary)
+        finish_discovery(summary, intent, store_error)
     }
 
     /// Report a discovered identity that could not be stored. Most failures
@@ -376,6 +384,7 @@ impl AppContext {
         }
 
         let identity_id = identity.id();
+        self.ensure_generic_identity_import(identity_id).await?;
         let seed_hash = wallet.read()?.seed_hash();
 
         let mut qualified_identity = self
@@ -789,6 +798,88 @@ mod tests {
                 .expect("read back")
                 .is_none(),
             "the refused identity must stay off disk",
+        );
+    }
+}
+
+fn finish_discovery(
+    summary: crate::model::identity_discovery::DiscoverySummary,
+    intent: crate::model::identity_discovery::DiscoveryIntent,
+    store_error: Option<TaskError>,
+) -> Result<crate::model::identity_discovery::DiscoverySummary, TaskError> {
+    if intent == crate::model::identity_discovery::DiscoveryIntent::UserRequested
+        && summary.stored == 0
+        && summary.first_node.is_none()
+        && let Some(error) = store_error
+    {
+        return Err(error);
+    }
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod discovery_store_failure_tests {
+    use super::*;
+    use crate::model::identity_discovery::{DiscoveryIntent, DiscoverySummary};
+
+    #[test]
+    fn discovery_interactive_preserves_store_error() {
+        let result = finish_discovery(
+            DiscoverySummary {
+                found: 1,
+                ..Default::default()
+            },
+            DiscoveryIntent::UserRequested,
+            Some(TaskError::WalletKeyDerivationPathNotFound),
+        );
+        assert!(matches!(
+            result,
+            Err(TaskError::WalletKeyDerivationPathNotFound)
+        ));
+    }
+
+    #[test]
+    fn discovery_store_failure_preserves_handoff_and_partial_success() {
+        for summary in [
+            DiscoverySummary {
+                found: 2,
+                stored: 1,
+                ..Default::default()
+            },
+            DiscoverySummary {
+                found: 2,
+                skipped_nodes: 1,
+                first_node: Some((
+                    dash_sdk::platform::Identifier::from([42; 32]),
+                    crate::model::qualified_identity::IdentityType::Evonode,
+                )),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                finish_discovery(
+                    summary,
+                    DiscoveryIntent::UserRequested,
+                    Some(TaskError::WalletKeyDerivationPathNotFound)
+                )
+                .unwrap(),
+                summary
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_automatic_store_failure_remains_silent() {
+        assert!(
+            finish_discovery(
+                DiscoverySummary {
+                    found: 1,
+                    ..Default::default()
+                },
+                DiscoveryIntent::Automatic,
+                Some(TaskError::WalletKeyDerivationPathNotFound)
+            )
+            .is_ok()
         );
     }
 }

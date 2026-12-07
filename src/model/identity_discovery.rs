@@ -105,12 +105,67 @@ impl DiscoveryIntent {
 /// `found` is the number of indices that resolved to an on-chain identity;
 /// `stored` is how many of those were newly inserted or refreshed in the local
 /// database. Only a pass that searched every index it meant to reports one.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DiscoverySummary {
     /// Indices that resolved to an on-chain identity during this pass.
     pub found: u32,
     /// Identities newly stored or refreshed in the local database.
     pub stored: u32,
+    /// Confirmed nodes skipped by this scan.
+    pub skipped_nodes: u32,
+    /// First skipped node, retained for the interactive import handoff.
+    pub first_node: Option<(
+        dash_sdk::platform::Identifier,
+        crate::model::qualified_identity::IdentityType,
+    )>,
+}
+
+impl DiscoverySummary {
+    /// Keep interactive handoff information; background scans remain silent.
+    pub fn record_skipped_node(
+        &mut self,
+        intent: DiscoveryIntent,
+        identity_id: dash_sdk::platform::Identifier,
+        node_type: crate::model::qualified_identity::IdentityType,
+    ) {
+        if intent == DiscoveryIntent::UserRequested {
+            self.skipped_nodes += 1;
+            self.first_node.get_or_insert((identity_id, node_type));
+        }
+    }
+}
+
+#[cfg(test)]
+mod node_import_discovery_tests {
+    use super::*;
+    use crate::model::qualified_identity::IdentityType;
+    use dash_sdk::platform::Identifier;
+
+    #[test]
+    fn node_import_automatic_discovery_remains_silent() {
+        let mut summary = DiscoverySummary::default();
+        summary.record_skipped_node(
+            DiscoveryIntent::Automatic,
+            Identifier::from([42; 32]),
+            IdentityType::Evonode,
+        );
+        assert_eq!(summary, DiscoverySummary::default());
+    }
+
+    #[test]
+    fn node_import_interactive_discovery_keeps_first_node() {
+        let mut summary = DiscoverySummary::default();
+        let first = Identifier::from([42; 32]);
+        summary.record_skipped_node(DiscoveryIntent::UserRequested, first, IdentityType::Evonode);
+        summary.record_skipped_node(
+            DiscoveryIntent::UserRequested,
+            Identifier::from([43; 32]),
+            IdentityType::Masternode,
+        );
+        assert_eq!(summary.skipped_nodes, 2);
+        assert_eq!(summary.first_node, Some((first, IdentityType::Evonode)));
+        assert_eq!(summary.stored, 0);
+    }
 }
 
 /// Whether wallet identity discovery can run its proof-verified lookups now.

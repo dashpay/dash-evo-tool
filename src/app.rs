@@ -711,6 +711,11 @@ pub enum AppAction {
     /// Dismiss pushed screens and open all User identities, clearing the wallet filter.
     /// Shared forms opened from Masternodes instead return to its current detail.
     OpenIdentityPicker,
+    /// Open the gated node loader with a detected public identifier and node type.
+    OpenMasternodeImport {
+        identity_id: dash_sdk::platform::Identifier,
+        node_type: crate::model::qualified_identity::IdentityType,
+    },
     SwitchNetwork(Network),
     SetMainScreen(RootScreenType),
     SetMainScreenThenPopScreen(RootScreenType),
@@ -2028,12 +2033,14 @@ impl AppState {
 
     /// Supplies the originating network's completion timestamp to the scheduler.
     fn record_dpns_refresh_completion(&mut self, network: Network) {
-        let completed_at = self
-            .network_contexts
-            .get(&network)
-            .and_then(|context| context.dpns_contests_refreshed_at_ms());
-        self.dpns_background
-            .refresh_completed(network, completed_at, unix_time_ms());
+        if let Some(context) = self.network_contexts.get(&network) {
+            self.dpns_background.refresh_completed(
+                network,
+                context.dpns_contests_refreshed_at_ms(),
+                context.dpns_refresh_dispatched_at_ms(),
+                unix_time_ms(),
+            );
+        }
     }
 
     /// Promote at most one queued passphrase request before overlay handling.
@@ -2599,12 +2606,15 @@ impl App for AppState {
         ) {
             active_context.recompute_dpns_vote_attention();
         }
+        let now_ms = unix_time_ms();
         if let Some(task) = self.dpns_background.refresh_task(
             network,
             voting_available && active_context.dpns_vote_attention().voting_nodes > 0,
             active_context.dpns_contests_refreshed_at_ms(),
-            unix_time_ms(),
+            active_context.dpns_refresh_dispatched_at_ms(),
+            now_ms,
         ) {
+            active_context.mark_dpns_refresh_dispatched(now_ms);
             self.handle_backend_task_with_context(
                 BackendTask::ContestedResourceTask(task),
                 BackendTaskContext::DpnsBackgroundRefresh { network },
@@ -2830,6 +2840,18 @@ impl App for AppState {
                 | AppAction::BackendTasks(..)
                 | AppAction::BackendTasksWithContexts(..)) => {
                     self.dispatch_screen_task(owner, action)
+                }
+                AppAction::OpenMasternodeImport {
+                    identity_id,
+                    node_type,
+                } => {
+                    if FeatureGate::Masternodes.is_available(self.current_app_context()) {
+                        self.set_main_screen(RootScreenType::RootScreenMasternodes);
+                        self.screen_stack.clear();
+                        if let Some(screen) = self.masternodes_screen_mut() {
+                            screen.open_prefilled_load(identity_id, node_type);
+                        }
+                    }
                 }
                 AppAction::SetMainScreen(root_screen_type) => {
                     self.set_main_screen(root_screen_type);

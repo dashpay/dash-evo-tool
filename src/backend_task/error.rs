@@ -401,6 +401,18 @@ pub(crate) const USERNAME_AVAILABILITY_CHECK_FAILED: &str =
 /// App-level error envelope for backend tasks.
 #[derive(Debug, Error)]
 pub enum TaskError {
+    #[error("Loaded {stored} identities from your wallet. Skipped {skipped} node identities. Open Masternodes to load the first skipped node.")]
+    WalletSearchSkippedNodes {
+        stored: u32,
+        skipped: u32,
+        #[source]
+        source: Box<TaskError>,
+    },
+    #[error("This identity belongs to a masternode or evonode. Load it in Masternodes → Nodes with its payout or owner key.")]
+    NodeRequiresMasternodeImport {
+        identity_id: dash_sdk::platform::Identifier,
+        node_type: crate::model::qualified_identity::IdentityType,
+    },
     #[error("The token creation check took too long. Check the connection and try checking again.")]
     TokenCreatorReadTimeout { #[source] source: tokio::time::error::Elapsed },
     #[error("The token draft needs a correction. Return to the indicated section and prepare it again.")]
@@ -445,13 +457,18 @@ pub enum TaskError {
     )]
     WalletDataClearUnavailable,
 
+    #[error(
+        "Your wallet data is being cleared. Wait for it to finish, then try unlocking the wallet again."
+    )]
+    WalletUnlockDuringClear,
+
     /// Clearing saved wallet data was refused before anything was deleted: a
-    /// shielded bind, payment or sync pass was still running, and the shielded
-    /// data cannot be cleared under it. `source` is upstream's refusal, absent
+    /// wallet unlock, bootstrap, shielded bind, payment or sync was still
+    /// running. `source` is upstream's refusal, absent
     /// when DET's own operation gate refused. Clearing again once it has
     /// finished deletes everything.
     #[error(
-        "A shielded transaction, a shielded balance update or a wallet setup is still running, so nothing was cleared. Wait for it to finish, then clear your data again."
+        "A wallet setup, unlock, shielded transaction or shielded balance update is still running, so nothing was cleared. Wait for it to finish, then clear your data again."
     )]
     WalletDataClearShieldedBusy {
         #[source]
@@ -3539,6 +3556,52 @@ pub enum TaskError {
     },
 
     // ──────────────────────────────────────────────────────────────────────────
+    // Contract fee pots (protocol version 14)
+    // ──────────────────────────────────────────────────────────────────────────
+    /// The claiming identity has no key allowed to sign a fee claim.
+    #[error(
+        "Claiming contract fees needs a critical authentication key that is not limited to a contract. Add such a key to this identity, then try again."
+    )]
+    NoFeeClaimSigningKey,
+
+    /// A fee claim was paid out on the network, but storing the claimant's
+    /// new balance on this device afterward failed. Reported as paid out
+    /// rather than as failed, so the user does not retry a claim already made.
+    #[error(
+        "The fees were paid out, but the identity's new balance could not be saved on this device. Refresh the identity to see its new balance."
+    )]
+    ContractFeesClaimedButBalanceNotSaved {
+        #[source]
+        source: Box<TaskError>,
+    },
+
+    /// The claiming identity is not a recipient of the pot.
+    #[error(
+        "Only the contract owner can claim the owner's fees, and only a moderator can claim the moderators' fees. Choose an identity that receives these fees, then try again."
+    )]
+    ContractFeeClaimNotAllowed {
+        #[source]
+        source_error: Box<SdkError>,
+    },
+
+    /// The pot was already paid out in the current epoch.
+    #[error(
+        "These fees were already claimed in the current epoch. Fees can be claimed once per epoch, so try again in the next one."
+    )]
+    ContractFeesAlreadyClaimedThisEpoch {
+        epoch_index: u16,
+        #[source]
+        source_error: Box<SdkError>,
+    },
+
+    /// The pot holds nothing to pay out.
+    #[error("There are no fees to claim yet. Try again after users have paid fees to this contract.")]
+    ContractFeesNothingToClaim {
+        #[source]
+        source_error: Box<SdkError>,
+    },
+
+    // ──────────────────────────────────────────────────────────────────────────
     // Contract authoring (protocol version 14)
     // ──────────────────────────────────────────────────────────────────────────
     /// A replace changed a property the document type declares immutable.
@@ -5816,6 +5879,27 @@ impl From<SdkError> for TaskError {
                                 increase_tolerance_percent: tolerance,
                                 source_error,
                             }
+                        }))
+                    }
+                    ConsensusError::StateError(StateError::ContractFeeClaimNotAllowedError(_)) => {
+                        Some(Box::new(|source_error| {
+                            TaskError::ContractFeeClaimNotAllowed { source_error }
+                        }))
+                    }
+                    ConsensusError::StateError(
+                        StateError::ContractFeesAlreadyClaimedThisEpochError(e),
+                    ) => {
+                        let epoch_index = e.epoch_index();
+                        Some(Box::new(move |source_error| {
+                            TaskError::ContractFeesAlreadyClaimedThisEpoch {
+                                epoch_index,
+                                source_error,
+                            }
+                        }))
+                    }
+                    ConsensusError::StateError(StateError::ContractFeesNothingToClaimError(_)) => {
+                        Some(Box::new(|source_error| {
+                            TaskError::ContractFeesNothingToClaim { source_error }
                         }))
                     }
                     ConsensusError::StateError(StateError::ContractUserBannedError(e)) => {
@@ -9069,10 +9153,10 @@ mod tests {
         );
     }
 
-    /// The protocol-version-14 refusals of signing keys, key limits and
-    /// contract and document authoring map to their own variants, keep the SDK
-    /// error as their source, and read as complete sentences free of protocol
-    /// jargon.
+    /// The protocol-version-14 refusals of signing keys, key limits, contract
+    /// fee claims and contract and document authoring map to their own
+    /// variants, keep the SDK error as their source, and read as complete
+    /// sentences free of protocol jargon.
     #[test]
     fn protocol_v14_consensus_errors_map_to_their_variants() {
         use dash_sdk::dpp::consensus::basic::contract_moderation::DocumentActionFeesWithoutModerationError;
@@ -9088,7 +9172,8 @@ mod tests {
             PublicKeyBudgetExhaustedError, PublicKeyExpiredError,
         };
         use dash_sdk::dpp::consensus::state::contract_moderation::{
-            ContractUserBannedError, ContractUserSuspendedError,
+            ContractFeeClaimNotAllowedError, ContractFeesAlreadyClaimedThisEpochError,
+            ContractFeesNothingToClaimError, ContractUserBannedError, ContractUserSuspendedError,
         };
         use dash_sdk::dpp::consensus::state::document::{
             document_action_fee_agreement_mismatch_error::DocumentActionFeeAgreementMismatchError,
@@ -9108,6 +9193,7 @@ mod tests {
         use dash_sdk::dpp::consensus::state::token::{
             GasFeesPaidByNotAllowedError, InconsistentGasFeesPaidByInBatchError,
         };
+        use dash_sdk::dpp::data_contract::document_type::action_fees::ContractFeePot;
         use dash_sdk::dpp::data_contract::document_type::action_fees::agreement::{
             AgreedFeeMultiplier, DocumentActionFeeAgreement,
         };
@@ -9309,6 +9395,37 @@ mod tests {
             ),
         ];
 
+        let fee_pot_cases: Vec<(ConsensusError, Expectation)> = vec![
+            (
+                ContractFeeClaimNotAllowedError::new(
+                    contract_id,
+                    ContractFeePot::Owner,
+                    Identifier::random(),
+                )
+                .into(),
+                |e| matches!(e, TaskError::ContractFeeClaimNotAllowed { .. }),
+            ),
+            (
+                ContractFeesAlreadyClaimedThisEpochError::new(
+                    contract_id,
+                    ContractFeePot::Owner,
+                    9,
+                )
+                .into(),
+                |e| {
+                    matches!(
+                        e,
+                        TaskError::ContractFeesAlreadyClaimedThisEpoch { epoch_index: 9, .. }
+                    )
+                },
+            ),
+            (
+                ContractFeesNothingToClaimError::new(contract_id, ContractFeePot::Moderators)
+                    .into(),
+                |e| matches!(e, TaskError::ContractFeesNothingToClaim { .. }),
+            ),
+        ];
+
         let key_limit_cases: Vec<(ConsensusError, Expectation)> = vec![
             (
                 IdentityPublicKeyAlreadyExpiredError::new(8, 1, 2).into(),
@@ -9346,7 +9463,11 @@ mod tests {
             }),
         ];
 
-        for (cause, expected) in cases.into_iter().chain(key_limit_cases) {
+        for (cause, expected) in cases
+            .into_iter()
+            .chain(fee_pot_cases)
+            .chain(key_limit_cases)
+        {
             let debug = format!("{cause:?}");
             let error = TaskError::from(broadcast_rejection(cause));
             assert!(expected(&error), "{debug} mapped to {error:?}");

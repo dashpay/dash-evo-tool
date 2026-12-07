@@ -519,15 +519,16 @@ struct Inner {
     token_sync_admission: TokenSyncAdmission,
     /// `WalletSeedHash` → upstream `WalletId`. See [`WalletId`].
     id_map: std::sync::RwLock<std::collections::BTreeMap<WalletSeedHash, WalletId>>,
-    /// Held shared by every DET shielded bind and payment, and every wallet
-    /// bootstrap, for its whole run, and exclusively by Clear Database from before the shielded reset until
-    /// every key and wallet is deleted. Upstream's own admission covers only
-    /// the reset, so a bind waiting behind it would otherwise resume mid-wipe.
+    /// Wallet unlocks, bootstraps, shielded binds and payments hold shared access.
+    /// Clear Database holds exclusive access from before the shielded reset
+    /// until it finishes deleting keys and wallets.
     shielded_lifecycle: tokio::sync::RwLock<()>,
     #[cfg(test)]
     shielded_bind_test_barrier: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
     registration_attempts: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    node_import_fixture: std::sync::Mutex<Option<(bool, dash_sdk::platform::Identifier, bool)>>,
     #[cfg(test)]
     registration_test_barrier: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
@@ -893,6 +894,8 @@ impl WalletBackend {
                 shielded_bind_test_barrier: std::sync::Mutex::new(None),
                 #[cfg(test)]
                 registration_attempts: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                node_import_fixture: std::sync::Mutex::new(None),
                 #[cfg(test)]
                 registration_test_barrier: std::sync::Mutex::new(None),
                 #[cfg(test)]
@@ -1559,6 +1562,16 @@ impl WalletBackend {
         self.inner.shielded_lifecycle.read().await
     }
 
+    /// Admit a password unlock without blocking the GUI thread during a clear.
+    pub(crate) fn try_admit_wallet_unlock(
+        &self,
+    ) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, TaskError> {
+        self.inner
+            .shielded_lifecycle
+            .try_read()
+            .map_err(|_| TaskError::WalletUnlockDuringClear)
+    }
+
     /// How many shielded operation admissions were requested, granted or not.
     #[cfg(test)]
     pub(crate) fn shielded_admission_requests(&self) -> usize {
@@ -1594,9 +1607,8 @@ impl WalletBackend {
         }
     }
 
-    /// Exclude every DET shielded bind and payment until the guard drops, or
-    /// refuse at once while one runs. Clear Database holds it across the whole
-    /// wipe; it never waits, so no operation queues behind a waiting Clear.
+    /// Admit Clear Database only when no wallet unlock, bootstrap, shielded
+    /// bind or payment holds shared access. The clear never queues.
     pub(crate) fn try_exclude_shielded_operations(
         &self,
     ) -> Result<tokio::sync::RwLockWriteGuard<'_, ()>, TaskError> {
@@ -3075,8 +3087,57 @@ impl WalletBackend {
     pub async fn masternode_list_membership(
         &self,
     ) -> Option<std::collections::BTreeMap<dash_sdk::platform::Identifier, bool>> {
+        #[cfg(test)]
+        if let Some((_, id, evonode)) = *self.inner.node_import_fixture.lock().unwrap() {
+            return Some(std::collections::BTreeMap::from([(id, evonode)]));
+        }
         let summaries = self.inner.pwm.spv().masternode_list_summaries().await?;
         Some(membership_from_summaries(summaries))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_node_import_fixture(&self, ready: bool, id: dash_sdk::platform::Identifier) {
+        *self.inner.node_import_fixture.lock().unwrap() = Some((ready, id, true));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_node_import_type_fixture(
+        &self,
+        ready: bool,
+        id: dash_sdk::platform::Identifier,
+        evonode: bool,
+    ) {
+        *self.inner.node_import_fixture.lock().unwrap() = Some((ready, id, evonode));
+    }
+
+    /// Classify membership only across an unchanged, fully current SPV session.
+    pub(crate) async fn node_import_membership(
+        &self,
+        identity_id: dash_sdk::platform::Identifier,
+    ) -> NodeImportMembership {
+        #[cfg(test)]
+        if let Some((ready, id, evonode)) = *self.inner.node_import_fixture.lock().unwrap() {
+            return if !ready {
+                NodeImportMembership::Unknown
+            } else if id == identity_id {
+                NodeImportMembership::Confirmed(evonode)
+            } else {
+                NodeImportMembership::NotListed
+            };
+        }
+        let spv = self.inner.pwm.spv();
+        let session = spv.run_session();
+        let running = spv.is_running();
+        let before = node_import_tip(spv.sync_progress().await.as_ref());
+        let membership = self.masternode_list_membership().await;
+        let after = node_import_tip(spv.sync_progress().await.as_ref());
+        stable_node_import_membership(
+            (session, running, before),
+            (spv.run_session(), spv.is_running(), after),
+            membership
+                .as_ref()
+                .map(|list| list.get(&identity_id).copied()),
+        )
     }
 
     /// Whether chain sync has not yet reached the tip.
@@ -6633,5 +6694,94 @@ mod permanent_shielded_error_tests {
             platform_wallet::error::PlatformWalletError::ShieldedNoUnspentNotes,
         );
         assert!(error.to_string().contains("shield some credits"));
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum NodeImportMembership {
+    Confirmed(bool),
+    NotListed,
+    Unknown,
+}
+
+fn node_import_tip(progress: Option<&dash_sdk::dash_spv::SyncProgress>) -> Option<u32> {
+    use dash_sdk::dash_spv::SyncState;
+    let progress = progress?;
+    let headers = progress.headers().ok()?;
+    let nodes = progress.masternodes().ok()?;
+    (headers.state() == SyncState::Synced
+        && nodes.state() == SyncState::Synced
+        && nodes.current_height() >= nodes.block_header_tip_height()
+        && nodes.current_height() >= headers.tip_height())
+    .then_some(headers.tip_height().max(nodes.block_header_tip_height()))
+}
+
+#[cfg(test)]
+mod node_import_freshness_tests {
+    use super::*;
+    use dash_sdk::dash_spv::{BlockHeadersProgress, MasternodesProgress, SyncProgress, SyncState};
+
+    #[test]
+    fn node_import_requires_zero_list_lag() {
+        for lag in 0..=3 {
+            let mut headers = BlockHeadersProgress::default();
+            headers.set_state(SyncState::Synced);
+            headers.update_tip_height(100 + lag);
+            let mut nodes = MasternodesProgress::default();
+            nodes.set_state(SyncState::Synced);
+            nodes.update_block_header_tip_height(100 + lag);
+            nodes.update_current_height(100);
+            let mut progress = SyncProgress::default();
+            progress.update_headers(headers);
+            progress.update_masternodes(nodes);
+            assert_eq!(
+                node_import_tip(Some(&progress)),
+                (lag == 0).then_some(100),
+                "lag {lag}"
+            );
+        }
+        assert_eq!(node_import_tip(None), None);
+    }
+}
+
+fn stable_node_import_membership(
+    before: (u64, bool, Option<u32>),
+    after: (u64, bool, Option<u32>),
+    membership: Option<Option<bool>>,
+) -> NodeImportMembership {
+    if before != after || !before.1 || before.2.is_none() {
+        return NodeImportMembership::Unknown;
+    }
+    match membership {
+        Some(Some(evonode)) => NodeImportMembership::Confirmed(evonode),
+        Some(None) => NodeImportMembership::NotListed,
+        None => NodeImportMembership::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod node_import_session_tests {
+    use super::*;
+    #[test]
+    fn node_import_session_or_tip_change_is_unknown() {
+        for after in [
+            (2, true, Some(100)),
+            (1, true, Some(101)),
+            (1, false, Some(100)),
+            (1, true, None),
+        ] {
+            assert_eq!(
+                stable_node_import_membership((1, true, Some(100)), after, Some(Some(true))),
+                NodeImportMembership::Unknown
+            );
+        }
+        assert_eq!(
+            stable_node_import_membership(
+                (1, true, Some(100)),
+                (1, true, Some(100)),
+                Some(Some(true))
+            ),
+            NodeImportMembership::Confirmed(true)
+        );
     }
 }

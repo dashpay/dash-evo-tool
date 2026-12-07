@@ -422,6 +422,7 @@ pub struct TokensScreen {
     pending_operation_context: Option<BackendTaskContext>,
     // Contract Search
     pub selected_contract_id: Option<Identifier>,
+    contract_details_from_receipt: bool,
     selected_contract_description: Option<ContractDescriptionInfo>,
     selected_token_infos: Vec<TokenInfo>,
     search_results: Arc<Mutex<Vec<ContractDescriptionInfo>>>,
@@ -578,6 +579,7 @@ impl TokensScreen {
             token_pricing_data: IndexMap::new(),
             pricing_loading_state: IndexMap::new(),
             selected_contract_id: None,
+            contract_details_from_receipt: false,
             selected_contract_description: None,
             selected_token_infos: Vec::new(),
             contract_details_loading: false,
@@ -1178,15 +1180,20 @@ impl ScreenLike for TokensScreen {
                     .take(6)
                     .collect::<String>()
             );
+            let back = if self.contract_details_from_receipt {
+                ("Token Creator", AppAction::PopScreen)
+            } else {
+                (
+                    "Tokens",
+                    AppAction::Custom("Back to tokens from contract".to_string()),
+                )
+            };
 
             action |= add_top_panel(
                 ui,
                 &self.app_context,
                 vec![
-                    (
-                        "Tokens",
-                        AppAction::Custom("Back to tokens from contract".to_string()),
-                    ),
+                    back,
                     (&format!("Contract {contract_name}"), AppAction::None),
                 ],
                 right_buttons.clone(),

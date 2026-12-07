@@ -104,6 +104,7 @@ pub struct AddExistingIdentityScreen {
     pub identity_index_input: String,
     pub app_context: Arc<AppContext>,
     show_pop_up_info: Option<String>,
+    blocked_node: Option<(Identifier, IdentityType)>,
     mode: LoadIdentityMode,
     wallet_search_mode: WalletIdentitySearchMode,
     success_message: Option<String>,
@@ -180,6 +181,7 @@ impl AddExistingIdentityScreen {
             identity_index_input: String::new(),
             app_context: app_context.clone(),
             show_pop_up_info: None,
+            blocked_node: None,
             mode: LoadIdentityMode::IdentityId,
             wallet_search_mode: WalletIdentitySearchMode::SpecificIndex,
             success_message: None,
@@ -901,6 +903,27 @@ impl AddExistingIdentityScreen {
 }
 
 impl ScreenLike for AddExistingIdentityScreen {
+    fn display_task_error(&mut self, error: &crate::backend_task::error::TaskError) -> bool {
+        if let crate::backend_task::error::TaskError::WalletSearchSkippedNodes { source, .. } =
+            error
+        {
+            let handled = self.display_task_error(source);
+            self.success_message = Some(error.to_string());
+            return handled;
+        }
+        if let crate::backend_task::error::TaskError::NodeRequiresMasternodeImport {
+            identity_id,
+            node_type,
+        } = error
+        {
+            self.refresh_banner.take_and_clear();
+            self.add_identity_status = AddIdentityStatus::Error;
+            self.blocked_node = Some((*identity_id, *node_type));
+            return true;
+        }
+        false
+    }
+
     fn display_message(&mut self, message: &str, message_type: MessageType) {
         // Error/success display is handled by the global MessageBanner.
         // Side-effects only: update status and progress tracking.
@@ -1030,6 +1053,21 @@ impl ScreenLike for AddExistingIdentityScreen {
                         ui.label("To show Masternodes, select Expert view in Settings.");
                     }
                     ui.add_space(15.0);
+
+                    if let Some((identity_id, node_type)) = self.blocked_node {
+                        if let Some(summary) = &self.success_message {
+                            ui.label(summary);
+                        }
+                        ui.label("This identity belongs to a masternode or evonode. Load it in Masternodes → Nodes with its payout or owner key.");
+                        if FeatureGate::Masternodes.is_available(&self.app_context) {
+                            if crate::ui::components::styled::StyledButton::new("Open Masternodes").show(ui).clicked() {
+                                inner_action = AppAction::OpenMasternodeImport { identity_id, node_type };
+                            }
+                        } else {
+                            ui.label("In Settings, select Expert view, then open Masternodes → Nodes to load this node.");
+                        }
+                        return;
+                    }
 
                     let mut mode_changed = false;
                     ui.horizontal(|ui| {
@@ -1347,5 +1385,89 @@ mod wallet_picker_tests {
             ["Core", "Platform", "Shielded"],
             "an unreadable kind must not be shown as a zero balance"
         );
+    }
+}
+
+#[cfg(test)]
+mod node_import_handoff_tests {
+    use super::*;
+    use crate::backend_task::error::TaskError;
+    use crate::context::test_support::test_app_context;
+    use crate::model::user_role::UserRole;
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    #[test]
+    fn node_import_rolling_summary_reuses_blocked_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_app_context(dir.path());
+        let id = Identifier::from([42; 32]);
+        for stored in [0, 2] {
+            let mut screen = AddExistingIdentityScreen::new(&ctx);
+            let error = TaskError::WalletSearchSkippedNodes {
+                stored,
+                skipped: 3,
+                source: Box::new(TaskError::NodeRequiresMasternodeImport {
+                    identity_id: id,
+                    node_type: IdentityType::Evonode,
+                }),
+            };
+            assert!(screen.display_task_error(&error));
+            assert_eq!(screen.blocked_node, Some((id, IdentityType::Evonode)));
+            assert_eq!(screen.success_message, Some(error.to_string()));
+            assert!(matches!(
+                screen.add_identity_status,
+                AddIdentityStatus::Error
+            ));
+        }
+    }
+
+    #[test]
+    fn node_import_block_respects_role_and_hands_off_public_fields() {
+        for role in [UserRole::Everyday, UserRole::Power] {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = test_app_context(dir.path());
+            ctx.set_user_role(role);
+            let id = Identifier::from([42; 32]);
+            let mut screen = AddExistingIdentityScreen::new(&ctx);
+            assert!(
+                screen.display_task_error(&TaskError::NodeRequiresMasternodeImport {
+                    identity_id: id,
+                    node_type: IdentityType::Evonode,
+                })
+            );
+            let mut handoff = None;
+            let mut harness = Harness::builder()
+                .with_context_setup(|ctx| {
+                    ctx.set_fonts(crate::bundled::fonts().expect("bundled fonts load"));
+                })
+                .with_size(egui::vec2(1200.0, 900.0))
+                .build_ui(|ui| {
+                    if let AppAction::OpenMasternodeImport {
+                        identity_id,
+                        node_type,
+                    } = screen.ui(ui)
+                    {
+                        handoff = Some((identity_id, node_type));
+                    }
+                });
+            harness.run_steps(2);
+            assert!(
+                harness
+                    .query_by_label("Identity ID & private key")
+                    .is_none()
+            );
+            if role == UserRole::Power {
+                harness.get_by_label("Open Masternodes").click();
+                harness.run_steps(2);
+            } else {
+                assert!(harness.query_by_label("Open Masternodes").is_none());
+                harness.get_by_label("In Settings, select Expert view, then open Masternodes → Nodes to load this node.");
+            }
+            drop(harness);
+            assert_eq!(
+                handoff,
+                (role == UserRole::Power).then_some((id, IdentityType::Evonode))
+            );
+        }
     }
 }

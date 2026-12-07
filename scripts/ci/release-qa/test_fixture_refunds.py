@@ -1,5 +1,6 @@
 """One simulated POST, including its on-disk journal and public observations."""
 
+import copy
 import json
 import tempfile
 from datetime import datetime, timezone
@@ -9,6 +10,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
+from logic import b58check_decode
 from test_wallet import ADDRESS, REFUND_ADDRESS, wallet
 
 FIRST, SECOND = "1" * 32, "1" * 31 + "2"
@@ -212,6 +214,83 @@ class FixtureRefundTests(unittest.TestCase):
         self.assertEqual(saved["refunds"]["core"]["status"], "unknown")
         self.assertEqual(self.writes, ["core", FIRST, SECOND])
         self.assertEqual(self.observed, [FIRST, SECOND])
+
+    def test_lost_core_reply_requires_exact_chain_evidence_and_never_resends(self):
+        self.initial["txid"] = payout = "a" * 64
+        self.entries = []
+        self.core = self.initial["payout_duffs"]
+
+        def lose_reply(_):
+            raise ConnectionError("lost reply")
+
+        self.on_write = lose_reply
+        amount = self.core - wallet.fixture_refunds.CORE_FEE_RESERVE_DUFFS
+        payout_row = {
+            "n": 1,
+            "value": f"{Decimal(self.core).scaleb(-8):.8f}",
+            "scriptPubKey": {"type": "pubkeyhash", "addresses": [ADDRESS]},
+        }
+        vin = {"txid": payout, "vout": 1, "addr": ADDRESS, "valueSat": self.core}
+        script = {
+            "type": "pubkeyhash",
+            "addresses": [REFUND_ADDRESS],
+            "hex": f"76a914{b58check_decode(REFUND_ADDRESS)[1:].hex()}88ac",
+        }
+        vout = {"value": f"{Decimal(amount).scaleb(-8):.8f}", "scriptPubKey": script}
+        replies = {
+            ADDRESS: {"addrStr": ADDRESS, "transactions": [payout, TX]},
+            payout: {"txid": payout, "confirmations": 1, "vout": [payout_row]},
+            TX: {"txid": TX, "confirmations": 1, "vin": [vin], "vout": [vout]},
+        }
+        for key, changes, expected in (
+            (TX, {}, True),
+            (TX, {"confirmations": 0, "txlock": True}, True),
+            (TX, {"confirmations": False, "txlock": True}, False),
+            (TX, {"confirmations": 0}, False),
+            (TX, {"txid": payout}, False),
+            (TX, {"vin": [vin, vin]}, False),
+            (TX, {"vin": [{**vin, "txid": TX}]}, False),
+            (TX, {"vin": [{**vin, "vout": 0}]}, False),
+            (TX, {"vin": [{**vin, "vout": True}]}, False),
+            (TX, {"vin": [{**vin, "valueSat": self.core - 1}]}, False),
+            (TX, {"vin": [{**vin, "addr": REFUND_ADDRESS}]}, False),
+            (TX, {"vout": [vout, vout]}, False),
+            (TX, {"vout": [{**vout, "value": "0.001"}]}, False),
+            (TX, {"vout": [{**vout, "scriptPubKey": {**script, "hex": "00"}}]}, False),
+            (
+                TX,
+                {
+                    "vout": [
+                        {**vout, "scriptPubKey": {**script, "addresses": [ADDRESS]}}
+                    ]
+                },
+                False,
+            ),
+            (payout, {"confirmations": 0, "txlock": True}, False),
+            (payout, {"vout": [payout_row, payout_row]}, False),
+            (ADDRESS, {"addrStr": REFUND_ADDRESS}, False),
+            (ADDRESS, {"transactions": [payout]}, False),
+            (ADDRESS, {"transactions": [payout, TX, "c" * 64]}, False),
+        ):
+            with self.subTest(key=key, changes=changes):
+                evidence = copy.deepcopy(replies)
+                evidence[key].update(changes)
+                self.writes.clear()
+
+                def query(kind, value, *, timeout):
+                    self.assertGreater(timeout, 0)
+                    self.assertLessEqual(timeout, 5)
+                    self.assertEqual(self.writes, ["core"])
+                    self.assertEqual(kind, "addr" if value == ADDRESS else "tx")
+                    return evidence[value]
+
+                with patch.object(wallet.insight, "query", side_effect=query):
+                    saved = self.run_post()
+                self.assertEqual(self.writes, ["core"])
+                record = saved["refunds"]["core"]
+                self.assertEqual(record["status"], "sent" if expected else "unknown")
+                self.assertEqual(record.get("txid"), TX if expected else None)
+                self.assertEqual(saved["refund"], record["status"])
 
     def test_excess_core_balance_still_allows_valid_identity_withdrawals(self):
         self.core = self.initial["payout_duffs"] + 1

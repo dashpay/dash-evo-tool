@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 import insight
-from logic import b58decode
+from logic import b58check_decode, b58decode
 
 PLATFORM = "https://testnet.platform-explorer.pshenmic.dev/identity/"
 # key-wallet's normal fee is 1 duff/byte: up to 500 P2PKH inputs at 148 bytes
@@ -120,11 +120,60 @@ def submit_refunds(state, call, save, deadline):
     return complete
 
 
+def observed_core_refund(state, plan, deadline):
+    payout = state.get("txid")
+    if not isinstance(payout, str) or not re.fullmatch(r"[a-f0-9]{64}", payout):
+        return None
+
+    def timeout():
+        return min(5, deadline - time.monotonic())
+
+    source = state["address"]
+    history = insight.query("addr", source, timeout=timeout())
+    txids = history["transactions"]
+    if (
+        history["addrStr"] != source
+        or not isinstance(txids, list)
+        or len(txids) != 2
+        or payout not in txids
+    ):
+        return None
+    (refund,) = (txid for txid in txids if txid != payout)
+    if not re.fullmatch(r"[a-f0-9]{64}", refund):
+        return None
+    original = insight.confirmed_transaction(payout, timeout())
+    coin = insight.payout_output(original, source, state["payout_duffs"])
+    if (
+        not original["confirmations"]
+        or type(coin["n"]) is not int
+        or not 0 <= coin["n"] <= 0xFFFFFFFF
+    ):
+        return None
+    tx = insight.confirmed_transaction(refund, timeout())
+    (vin,) = tx["vin"]
+    (vout,) = tx["vout"]
+    script = vout["scriptPubKey"]
+    destination = plan["address"]
+    if (
+        vin["txid"] == payout
+        and type(vin["vout"]) is int
+        and vin["vout"] == coin["n"]
+        and vin["addr"] == source
+        and type(vin["valueSat"]) is int
+        and vin["valueSat"] == state["payout_duffs"]
+        and script["type"] == "pubkeyhash"
+        and script["addresses"] == [destination]
+        and script["hex"] == f"76a914{b58check_decode(destination)[1:].hex()}88ac"
+        and vout["value"] == f"{Decimal(plan['amount_duffs']).scaleb(-8):.8f}"
+        and time.monotonic() < deadline
+    ):
+        return refund
+    return None
+
+
 def confirmed(key, record, timeout):
     plan = record["plan"]
     if key == "core":
-        if "txid" not in record:
-            return False
         tx = insight.confirmed_transaction(record["txid"], timeout)
         amount = f"{Decimal(plan['amount_duffs']).scaleb(-8):.8f}"
         return any(
@@ -147,7 +196,12 @@ def confirmed(key, record, timeout):
 def check_refunds(state, complete, save, deadline):
     for key, record in state["refunds"].items():
         try:
-            if confirmed(key, record, min(5, deadline - time.monotonic())):
+            if key == "core" and "txid" not in record:
+                txid = observed_core_refund(state, record["plan"], deadline)
+                if txid:
+                    record.update(status="sent", txid=txid)
+                    continue
+            elif confirmed(key, record, min(5, deadline - time.monotonic())):
                 record["status"] = "sent"
                 continue
         except ERRORS:

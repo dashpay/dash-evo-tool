@@ -133,18 +133,7 @@ def provision():
 
 def payout_seen(state, timeout):
     tx = insight.confirmed_transaction(state["txid"], timeout)
-    payments = [
-        row
-        for row in tx["vout"]
-        if row["scriptPubKey"].get("addresses") == [state["address"]]
-    ]
-    if (
-        len(payments) != 1
-        or payments[0]["scriptPubKey"]["type"] != "pubkeyhash"
-        or payments[0]["value"] != f"{Decimal(state['payout_duffs']).scaleb(-8):.8f}"
-    ):
-        raise ValueError("The faucet payment does not match the requested payout")
-    return payments[0]
+    return insight.payout_output(tx, state["address"], state["payout_duffs"])
 
 
 def fund():

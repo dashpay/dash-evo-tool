@@ -49,20 +49,24 @@ Bot accounts, forks, other labels and other PR actions do not run QA.
 Unrelated label events use separate concurrency groups and cannot displace a
 queued QA run.
 
-Label rehearsals use the newest published weekly; builds older than #1173 lack `--mnemonic-stdin`, so those rehearsals run unfunded and end NOTE.
-
-Only label a PR whose exact head has been reviewed and trusted: this path checks
-out the event's PR head SHA and executes its controller and skills with access
-to the maintainer's OAuth token during the agent step. It reviews the newest
-**published weekly pre-release** as NEW and selects the baseline automatically
-as described above. It is report-only: no sealing, finalization, release edits or
-publication; the burner may be funded and refunded normally. Every job reachable
-from the label path has read-only repository permissions. Its `prepare_pr` job
-reads only published assets. The mutually exclusive `prepare` job for weekly or
+Only label a PR whose exact head has been reviewed and trusted. The `prepare_pr`
+job runs `prepare.py` from that head to select and verify the zip and assemble
+the comparison data. It selects the newest **published weekly pre-release** as
+NEW and the baseline automatically. Builds older than #1173 lack
+`--mnemonic-stdin`, so those rehearsals run unfunded and end NOTE.
+The label run produces a report and may fund and refund the burner. Every job
+on this path has read-only repository permissions, and `prepare_pr` reads only
+published assets. The mutually exclusive `prepare` job for weekly or
 manual runs alone has `contents: write` to read draft assets; it never executes
 release binaries. Normal weekly runs reuse their build artifact.
 Once the workflow exists on the default branch, `workflow_dispatch` can override
 `tag`, `baseline` and `run_id`.
+
+For every entry point, `review` checks out `dashpay/dash-evo-tool` at
+`refs/heads/v1.0-dev` once. That checkout supplies the controller, prompt and
+skills, so hosted runs exercise changes to them after they reach `v1.0-dev`.
+The running workflow and the preparation code still need to be trusted. The
+tested binary and the agent run under the same user on the review runner.
 
 For stronger protection, an administrator may move
 `CLAUDE_CODE_OAUTH_TOKEN_LKLIMEK` into a protected GitHub Environment, remove the
@@ -167,7 +171,12 @@ the write. One final read-only pass checks the Core transaction ID in Testnet
 Insight and each planned withdrawal in the owner's public Platform Explorer
 history. A confirmed or InstantSend-locked payment to the faucet, or a completed
 withdrawal matching the owner, address, amount and start time, is marked `sent`.
-Missing or delayed evidence leaves that refund `unknown` and the run incomplete.
+If the Core reply is lost, the final pass checks the burner's history on Insight.
+It records a refund only when the recorded payout and its spend are the only two
+transactions, the spend consumes exactly the confirmed payout output, and its sole
+output pays the saved faucet address the requested amount. The spend must have an
+InstantSend lock or a block confirmation. Missing or delayed evidence leaves that
+refund `unknown` and the run incomplete.
 These observations depend on the public indexes. If the faucet payment was
 unconfirmed during funding and POST finds an empty burner, it can still arrive
 later and the refund stays `unknown`. Transaction fees are spent. Unused fee

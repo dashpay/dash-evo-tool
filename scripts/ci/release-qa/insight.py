@@ -3,6 +3,7 @@
 import json
 import re
 import subprocess
+from decimal import Decimal
 
 from logic import b58check_decode
 
@@ -44,6 +45,19 @@ def confirmed_transaction(txid, timeout):
     ):
         raise ValueError("The Testnet transaction is not confirmed or locked")
     return tx
+
+
+def payout_output(tx, address, duffs):
+    payments = [
+        row for row in tx["vout"] if row["scriptPubKey"].get("addresses") == [address]
+    ]
+    if (
+        len(payments) != 1
+        or payments[0]["scriptPubKey"]["type"] != "pubkeyhash"
+        or payments[0]["value"] != f"{Decimal(duffs).scaleb(-8):.8f}"
+    ):
+        raise ValueError("The faucet payment does not match the requested payout")
+    return payments[0]
 
 
 def read_json(url, timeout):

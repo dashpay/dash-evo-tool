@@ -13,10 +13,11 @@ use dash_sdk::dpp::dashcore::hashes::sha256;
 use dash_sdk::dpp::{
     data_contract::{
         accessors::{v0::DataContractV0Getters, v1::DataContractV1Getters},
+        group::accessors::v0::GroupV0Getters,
         serialized_version::DataContractInSerializationFormat,
     },
     identity::{
-        Identity, PartialIdentity, Purpose, SecurityLevel,
+        Identity, PartialIdentity, Purpose, SecurityLevel, accessors::IdentityGettersV0,
         identity_public_key::accessors::v0::IdentityPublicKeyGettersV0, signer::Signer,
     },
     serialization::{PlatformSerializable, PlatformSerializableWithPlatformVersion},
@@ -32,6 +33,8 @@ use dash_sdk::dpp::{
 use dash_sdk::platform::transition::{
     broadcast::BroadcastStateTransition, put_settings::PutSettings,
 };
+use futures::{StreamExt, TryStreamExt, stream};
+use std::collections::BTreeSet;
 
 /// Backend-owned verdicts retained when persisting the receipt fails.
 #[derive(Debug, Default)]
@@ -85,6 +88,56 @@ async fn reserve_reviewed_nonce(
         return Err(TaskError::TokenCreatorChanged);
     }
     Ok(reserved)
+}
+
+async fn validate_creator_group_members(
+    sdk: &Sdk,
+    contract: &DataContract,
+    owner: &Identity,
+) -> Result<(), TaskError> {
+    use crate::model::token_creator::{DraftError, DraftIssue, Section};
+
+    let members: BTreeSet<_> = contract
+        .groups()
+        .values()
+        .flat_map(|group| group.members().keys().copied())
+        .collect();
+    // Platform checks the member's master-key tree. An identity without a
+    // master key does not qualify, even if getIdentity returns a record.
+    let has_master_key = |identity: &Identity| {
+        identity
+            .public_keys()
+            .values()
+            .any(|key| key.security_level() == SecurityLevel::MASTER)
+    };
+    let checks = stream::iter(members)
+        .map(|identity| async move {
+            let eligible = if identity == owner.id() {
+                has_master_key(owner)
+            } else {
+                Identity::fetch(sdk, identity)
+                    .await?
+                    .as_ref()
+                    .is_some_and(has_master_key)
+            };
+            if !eligible {
+                return Err(TaskError::InvalidTokenDraft {
+                    source: Box::new(DraftError::new(
+                        Section::Groups,
+                        "Group member identity",
+                        DraftIssue::GroupMemberNotFound { identity },
+                    )),
+                });
+            }
+            Ok::<_, TaskError>(())
+        })
+        .buffered(8);
+    await_network_request_with_timeout(
+        NETWORK_REQUEST_TIMEOUT,
+        checks.try_for_each(futures::future::ok),
+        |source| TaskError::TokenCreatorReadTimeout { source },
+    )
+    .await?
 }
 
 impl AppContext {
@@ -182,6 +235,7 @@ impl AppContext {
                 source: Box::new(source),
             }
         })?;
+        validate_creator_group_members(sdk, &contract, &identity.identity).await?;
         // The transition is built here, not by `PutContract`, so run its preflight.
         dash_sdk::platform::transition::put_contract::ensure_private_document_entries_fit(
             &contract, None,
@@ -1275,6 +1329,82 @@ mod tests {
             .with_version(PlatformVersion::latest())
             .build()
             .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn token_review_checks_group_members_on_platform() {
+        use crate::model::token_creator::{
+            DraftIssue, Section,
+            groups::{GroupDraft, MemberDraft},
+        };
+        use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeySettersV0;
+        use dash_sdk::dpp::platform_value::string_encoding::Encoding;
+        use dash_sdk::query_types::IdentityNonceFetcher;
+
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::wired_test_app_context(dir.path()).await;
+        let add_master_key = |identity: &mut Identity| {
+            let mut master = identity.get_public_key_by_id(1).unwrap().clone();
+            master.set_id(2);
+            master.set_security_level(SecurityLevel::MASTER);
+            identity.add_public_key(master);
+        };
+        let mut owner = owner_holding(&context, 43, |_| {});
+        add_master_key(&mut owner.identity);
+        let member = owner_holding(&context, 44, |_| {});
+        let mut regular_member = member.identity.clone();
+        add_master_key(&mut regular_member);
+        let owner_id = owner.identity.id();
+        let member_id = member.identity.id();
+        let mut group = GroupDraft::new(0);
+        group.members = [owner_id, member_id]
+            .map(|id| MemberDraft {
+                identity: id.to_string(Encoding::Base58),
+                weight: "1".into(),
+            })
+            .into();
+        let mut draft = TokenDraft::example(false);
+        draft.groups.push(group);
+        let key = owner.identity.get_public_key_by_id(1).unwrap().clone();
+
+        for (fetched, eligible) in [
+            (None, false),
+            (Some(member.identity.clone()), false),
+            (Some(regular_member), true),
+        ] {
+            let mut sdk = mock_sdk();
+            sdk.mock()
+                .expect_fetch::<Identity, _>(owner_id, Some(owner.identity.clone()))
+                .await
+                .unwrap();
+            sdk.mock()
+                .expect_fetch::<Identity, _>(member_id, fetched)
+                .await
+                .unwrap();
+            sdk.mock()
+                .expect_fetch::<IdentityNonceFetcher, _>(owner_id, Some(IdentityNonceFetcher(6)))
+                .await
+                .unwrap();
+            let result = context
+                .prepare_token_creation(&sdk, draft.clone(), owner_id, key.clone())
+                .await;
+            if eligible {
+                assert!(
+                    matches!(
+                        result,
+                        Ok(BackendTaskSuccessResult::TokenCreationPrepared(_))
+                    ),
+                    "{result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&result, Err(TaskError::InvalidTokenDraft { source })
+                    if source.section == Section::Groups
+                        && matches!(source.issue, DraftIssue::GroupMemberNotFound { identity } if identity == member_id)),
+                    "{result:?}"
+                );
+            }
+        }
     }
 
     /// `read_only` only stops the key record from changing; Platform lets such

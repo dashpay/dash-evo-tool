@@ -1696,18 +1696,12 @@ impl WalletSendScreen {
         };
         let dark_mode = ui.style().visuals.dark_mode;
         let explicit = self.uses_explicit_payment();
-        let preview = if explicit {
+        let preview = if explicit && !self.explicit_core_to_platform() {
             self.advanced_fee_estimate_credits()
                 .map(|fee| FeePreview::on_top(amount_credits, fee))
         } else {
             self.current_fee_preview()
         };
-        let preview = preview.map(|mut preview| {
-            if explicit && self.explicit_fee_reduces_output() {
-                preview = FeePreview::deducted_from_amount(amount_credits, preview.fee_credits);
-            }
-            preview
-        });
         let kind = kind_label(Self::source_kind(&source));
         Frame::group(ui.style())
             .fill(DashColors::surface(dark_mode))
@@ -1779,10 +1773,34 @@ impl WalletSendScreen {
                                 );
                             }
                             None => {
-                                row(ui, "Network fee", "Calculated when you send".into(), false);
+                                if let Some(key) = self.asset_lock_fee_key() {
+                                    if self.asset_lock_fee.is_failed(&key) {
+                                        row(ui, "Network fee", "Fee check failed".into(), false);
+                                        if ui.button("Retry fee check").clicked() {
+                                            self.asset_lock_fee.invalidate();
+                                        }
+                                    } else {
+                                        row(
+                                            ui,
+                                            "Network fee",
+                                            "Checking the Core transaction fee…".into(),
+                                            false,
+                                        );
+                                    }
+                                } else {
+                                    row(
+                                        ui,
+                                        "Network fee",
+                                        "Calculated when you send".into(),
+                                        false,
+                                    );
+                                }
                             }
                         }
                     });
+                if let Some(note) = self.core_funding_fee_note(preview) {
+                    ui.label(note);
+                }
                 if let Some(note) = self.route_note() {
                     ui.add_space(4.0);
                     status_line(ui, note);
@@ -1841,6 +1859,14 @@ impl WalletSendScreen {
         }
         if self.amount_problem().is_some() {
             return Some("Fix the highlighted field.");
+        }
+        if self
+            .selected_source
+            .as_ref()
+            .is_some_and(|source| Self::funds_asset_lock(source, self.destination_kind()))
+            && self.asset_lock_payment_preview().is_none()
+        {
+            return Some("Wait for the Core transaction fee before confirming.");
         }
         None
     }

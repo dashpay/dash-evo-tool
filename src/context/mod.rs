@@ -1936,17 +1936,6 @@ impl AppContext {
             .unwrap_or_default()
     }
 
-    /// Number of UTXOs in the wallet's display snapshot, in every account.
-    /// Sizes the Core fee a wallet deposit is asked to bring on top.
-    ///
-    /// DISPLAY-ONLY: like the other snapshot reads, this never drives coin
-    /// selection or a Max amount — those come from the backend builder.
-    pub fn snapshot_utxo_count(&self, seed_hash: &WalletSeedHash) -> usize {
-        self.wallet_backend()
-            .map(|wb| wb.utxo_count(seed_hash))
-            .unwrap_or(0)
-    }
-
     /// Fee, in duffs, shown for a pooled Core payment of `amount_duffs` to a
     /// `destination` script, never below what the build charges. `quote` is
     /// the quoted Max for the same destination and what it was proven

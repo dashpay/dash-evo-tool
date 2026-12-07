@@ -13,10 +13,9 @@ use crate::model::fee_estimation::{
     AddressAllocationResult, PlatformFeeEstimator, allocate_platform_addresses,
     allocate_platform_addresses_with_fee, allocate_platform_withdrawal, core_send_fee_at_max_duffs,
     core_several_outputs_max_duffs, estimate_address_funding_fee_from_transition,
-    estimate_asset_lock_core_fee_duffs, estimate_platform_fee,
-    estimate_withdrawal_fee_from_transition, format_credits_as_dash, format_duffs_as_dash,
-    identity_topup_min_funding_duffs, max_platform_inputs, max_spendable_credits,
-    shield_from_balance_fee_headroom,
+    estimate_platform_fee, estimate_withdrawal_fee_from_transition, format_credits_as_dash,
+    format_duffs_as_dash, identity_topup_min_funding_duffs, max_platform_inputs,
+    max_spendable_credits, shield_from_balance_fee_headroom,
 };
 use crate::model::qualified_identity::QualifiedIdentity;
 use crate::model::spend_limit::SpendLimitKind;
@@ -45,7 +44,9 @@ use crate::ui::state::own_receive_addresses::{OwnAddressKind, OwnReceiveAddresse
 use crate::ui::state::send_form::{
     FormLocks, FormStart, PayFrom, ReceiveInto, SendFormState, ToMode,
 };
-use crate::ui::state::{AssetLockBalanceCache, PendingRequest, SpendLimitCache};
+use crate::ui::state::{
+    AssetLockBalanceCache, AssetLockFeeCache, AssetLockFeeKey, PendingRequest, SpendLimitCache,
+};
 use crate::ui::theme::{ComponentStyles, DashColors};
 use crate::ui::wallets::shielded_tab::SHIELDED_FROM_CORE_WITHOUT_AMOUNT;
 use crate::ui::{
@@ -228,6 +229,7 @@ struct FeePreview {
 struct PendingSendConfirmation {
     dialog: ConfirmationDialog,
     action: Box<AppAction>,
+    asset_lock_fee: Option<(AssetLockFeeKey, u64)>,
 }
 
 impl FeePreview {
@@ -337,6 +339,7 @@ pub struct WalletSendScreen {
     send_banner: Option<BannerHandle>,
     send_confirmation: Option<PendingSendConfirmation>,
     asset_lock_balance: AssetLockBalanceCache,
+    asset_lock_fee: AssetLockFeeCache,
     /// Backend-quoted Max amounts for sends whose builder applies rules the
     /// screen cannot see.
     spend_limits: SpendLimitCache,
@@ -524,6 +527,7 @@ impl WalletSendScreen {
             send_banner: None,
             send_confirmation: None,
             asset_lock_balance: AssetLockBalanceCache::default(),
+            asset_lock_fee: AssetLockFeeCache::default(),
             spend_limits: SpendLimitCache::default(),
             flow: SendFlow::General,
             identity_flow: None,
@@ -728,6 +732,7 @@ impl WalletSendScreen {
         self.send_confirmation = None;
         self.unlock_then_send = false;
         self.asset_lock_balance.invalidate();
+        self.asset_lock_fee.invalidate();
         self.spend_limits.invalidate();
         if self.identity_flow.is_none() {
             MessageBanner::set_global(
@@ -764,6 +769,7 @@ impl WalletSendScreen {
         self.pending_send.clear();
         self.send_confirmation = None;
         self.asset_lock_balance.invalidate();
+        self.asset_lock_fee.invalidate();
         self.spend_limits.invalidate();
         self.refresh_bound_identity();
     }
@@ -838,14 +844,12 @@ impl WalletSendScreen {
         AddressKind::detect(address)
     }
 
-    /// Fees, in duffs, of shielding from the Core wallet: what the network
-    /// takes from the funding, and the Core transaction fee. `None` when they
-    /// cannot be read for the protocol version in use.
-    fn shield_from_core_fees_duffs(&self) -> Option<(u64, u64)> {
+    /// Platform fee included in the lock for a Core-to-shielded payment.
+    fn shield_from_core_platform_fee_duffs(&self) -> Option<u64> {
         let (_, platform_version) = self.app_context.shield_from_core_protocol_version();
         self.app_context
             .fee_estimator()
-            .estimate_shield_from_core_fees_duffs(platform_version)
+            .estimate_shield_from_core_platform_fee_duffs(platform_version)
             .ok()
     }
 
@@ -961,18 +965,6 @@ impl WalletSendScreen {
         } else {
             None
         }
-    }
-
-    /// How many coins a pooled Core send of the whole balance spends, from the
-    /// wallet's snapshot; with test balances, one per Core address.
-    fn core_send_input_count(&self) -> usize {
-        #[cfg(any(test, feature = "testing"))]
-        if let Some(balances) = &self.balances_override {
-            return balances.core_addresses.len();
-        }
-        self.selected_wallet_seed_hash.map_or(0, |seed_hash| {
-            self.app_context.snapshot_core_send_input_count(&seed_hash)
-        })
     }
 
     /// Get the Core wallet's display-only balance for labels and ordinary sends.
@@ -1728,16 +1720,11 @@ impl WalletSendScreen {
             .as_ref()
             .and_then(|v| v.as_platform().copied())
             .ok_or_else(|| "Invalid platform address".to_string())?;
-        let platform_fee_duffs = estimate_address_funding_fee_from_transition(
-            self.app_context.platform_version(),
-            &destination,
-        )
-        .div_ceil(CREDITS_PER_DUFF);
         let asset_lock_max = self.asset_lock_validation_ceiling(&seed_hash)?;
         if let Some(message) = asset_lock_amount_refusal(
             amount_duffs,
             asset_lock_max,
-            platform_fee_duffs,
+            0,
             self.wallet_funding_minimum_duffs(AddressKind::Platform),
         ) {
             return Err(message);
@@ -2123,10 +2110,10 @@ impl WalletSendScreen {
         }
 
         let (_, platform_version) = self.app_context.shield_from_core_protocol_version();
-        let (platform_fee_duffs, _) = self
+        let platform_fee_duffs = self
             .app_context
             .fee_estimator()
-            .estimate_shield_from_core_fees_duffs(platform_version)
+            .estimate_shield_from_core_platform_fee_duffs(platform_version)
             .map_err(|e| {
                 TaskError::AssetLockNetworkFeeUnavailable {
                     source_error: Box::new(SdkError::Protocol(*e)),
@@ -2742,10 +2729,100 @@ impl WalletSendScreen {
         self.render_destination_input_with_kinds(ui, &kinds);
     }
 
+    /// Amount the backend will put in the lock. A Platform fee paid on top
+    /// increases it, while a fee deducted from the recipient does not.
+    fn asset_lock_fee_key(&self) -> Option<AssetLockFeeKey> {
+        let source = self.selected_source.as_ref()?;
+        let destination = self.destination_kind()?;
+        if !Self::funds_asset_lock(source, Some(destination)) {
+            return None;
+        }
+        let amount = self.requested_credits()? / CREDITS_PER_DUFF;
+        if amount == 0 {
+            return None;
+        }
+        let reserve = match destination {
+            AddressKind::Shielded => self.shield_from_core_platform_fee_duffs()?,
+            AddressKind::Platform if self.funding_fee_on_top() => self
+                .app_context
+                .fee_estimator()
+                .estimate_address_funding_from_asset_lock_duffs(2),
+            _ => 0,
+        };
+        Some(AssetLockFeeKey::new(
+            &self.app_context,
+            self.selected_wallet_seed_hash?,
+            amount.checked_add(reserve)?,
+        ))
+    }
+
+    fn asset_lock_payment_preview(&self) -> Option<FeePreview> {
+        let key = self.asset_lock_fee_key()?;
+        let core_fee = self
+            .asset_lock_fee
+            .get(&key)?
+            .checked_mul(CREDITS_PER_DUFF)?;
+        let amount = self.requested_credits()? / CREDITS_PER_DUFF * CREDITS_PER_DUFF;
+        let platform_fee = match self.destination_kind()? {
+            AddressKind::Platform if self.funding_fee_on_top() => self
+                .app_context
+                .fee_estimator()
+                .estimate_address_funding_from_asset_lock_duffs(2)
+                .checked_mul(CREDITS_PER_DUFF)?,
+            AddressKind::Platform => estimate_address_funding_fee_from_transition(
+                self.app_context.platform_version(),
+                self.validated_destination.as_ref()?.as_platform()?,
+            ),
+            AddressKind::Shielded => self
+                .shield_from_core_platform_fee_duffs()?
+                .checked_mul(CREDITS_PER_DUFF)?,
+            AddressKind::Identity => self.app_context.fee_estimator().estimate_identity_topup(),
+            _ => return None,
+        };
+        if self.destination_kind() == Some(AddressKind::Shielded) || self.funding_fee_on_top() {
+            Some(FeePreview::on_top(
+                amount,
+                platform_fee.checked_add(core_fee)?,
+            ))
+        } else {
+            Some(FeePreview::deducted_with_core_fee_on_top(
+                amount,
+                platform_fee,
+                core_fee,
+            ))
+        }
+    }
+
+    /// The Core component paid on top, shown separately from the Platform fee.
+    fn core_funding_fee_note(&self, preview: Option<FeePreview>) -> Option<String> {
+        let fee = self.asset_lock_fee.get(&self.asset_lock_fee_key()?)?;
+        let platform_fee = preview?
+            .fee_credits
+            .checked_sub(fee.checked_mul(CREDITS_PER_DUFF)?)?;
+        Some(format!(
+            "The Core transaction fee paid on top is {core}. The estimated Platform fee is {platform}.",
+            core = format_duffs_as_dash(fee),
+            platform = format_credits_as_dash(platform_fee),
+        ))
+    }
+
+    fn require_asset_lock_fee(&self) -> Result<(), String> {
+        if let Some(source) = self.selected_source.as_ref()
+            && Self::funds_asset_lock(source, self.destination_kind())
+            && self.asset_lock_payment_preview().is_none()
+        {
+            return Err(
+                "The Core transaction fee is unavailable. Wait for the fee check or try again."
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
     /// Estimate the network fee and total for the current simple-mode
     /// selection (source + destination + amount), in credits.
     ///
-    /// All fee numbers come from `model::fee_estimation` — the same estimators
+    /// Platform fee estimates come from `model::fee_estimation` — the same estimators
     /// the amount field's "Max" reserve uses — so the preview and the reserve
     /// agree. Returns `None` for a combination whose fee cannot be estimated
     /// before send (identity top-ups and shielded spends, where the fee depends
@@ -2776,36 +2853,10 @@ impl WalletSendScreen {
                 let fee_credits = fee_duffs.saturating_mul(CREDITS_PER_DUFF);
                 Some(FeePreview::on_top(amount_credits, fee_credits))
             }
-            // Core → Platform: address-funding fee, deducted from the amount;
-            // the asset lock's Core fee, paid on top. That fee is estimated
-            // for every coin a whole-balance send spends, not the coins the
-            // build will pick, so the total is approximate.
-            (SourceSelection::CoreWallet, AddressKind::Platform) => {
-                let destination = self
-                    .validated_destination
-                    .as_ref()
-                    .and_then(|v| v.as_platform().copied())?;
-                let fee_credits = estimate_address_funding_fee_from_transition(
-                    self.app_context.platform_version(),
-                    &destination,
-                );
-                let core_fee_credits =
-                    estimate_asset_lock_core_fee_duffs(self.core_send_input_count())
-                        .saturating_mul(CREDITS_PER_DUFF);
-                Some(FeePreview::deducted_with_core_fee_on_top(
-                    amount_credits,
-                    fee_credits,
-                    core_fee_credits,
-                ))
-            }
-            // Core → Shielded: platform + L1 shield fees, paid on top.
-            (SourceSelection::CoreWallet, AddressKind::Shielded) => {
-                let (platform_fee_duffs, l1_tx_fee_duffs) = self.shield_from_core_fees_duffs()?;
-                let fee_credits = platform_fee_duffs
-                    .saturating_add(l1_tx_fee_duffs)
-                    .saturating_mul(CREDITS_PER_DUFF);
-                Some(FeePreview::on_top(amount_credits, fee_credits))
-            }
+            (
+                SourceSelection::CoreWallet,
+                AddressKind::Platform | AddressKind::Identity | AddressKind::Shielded,
+            ) => self.asset_lock_payment_preview(),
             // Platform → Platform: credit-transfer fee, paid on top.
             (SourceSelection::PlatformAddresses(addresses), AddressKind::Platform) => {
                 let destination = self
@@ -2853,7 +2904,7 @@ impl WalletSendScreen {
                 let fee_credits = self.identity_source_fee_reserve();
                 Some(FeePreview::on_top(amount_credits, fee_credits))
             }
-            // Identity → Shielded, Shielded → anything, Core → Identity: the fee
+            // Identity → Shielded, Shielded → anything: the fee
             // depends on inputs the backend selects at send time.
             _ => None,
         }
@@ -3000,12 +3051,12 @@ impl WalletSendScreen {
                         (&self.selected_source, self.destination_kind()),
                         (
                             Some(SourceSelection::CoreWallet),
-                            Some(AddressKind::Platform)
+                            Some(AddressKind::Platform | AddressKind::Identity)
                         )
                     );
                     summary.notes.push(if core_fee_on_top {
                         format!(
-                            "The Platform fee will be deducted from the output amount, so the recipient will receive {recipient_amount}. The Core transaction fee is paid on top of the amount."
+                            "The Platform fee will be deducted from the output amount, so the recipient will receive {recipient_amount}."
                         )
                     } else {
                         format!(
@@ -3022,6 +3073,9 @@ impl WalletSendScreen {
                     .rows
                     .push(("Total", "Calculated when you send".to_string()));
             }
+        }
+        if let Some(note) = self.core_funding_fee_note(fee_preview) {
+            summary.notes.push(note);
         }
         if let Some(note) = self.route_note() {
             summary.notes.push(note.to_string());
@@ -3140,6 +3194,12 @@ impl WalletSendScreen {
     /// The action is fixed here, so the confirmation shows exactly what will
     /// be sent even if Auto would choose differently later.
     pub(super) fn prepare_send(&mut self) -> Result<(AppAction, ConfirmationSummary), String> {
+        let payment = self.prepare_payment_and_summary()?;
+        self.require_asset_lock_fee()?;
+        Ok(payment)
+    }
+
+    fn prepare_payment_and_summary(&mut self) -> Result<(AppAction, ConfirmationSummary), String> {
         if let Some(refusal) = self.route.refusal {
             return Err(match refusal {
                 crate::model::send_route::RouteRefusal::ShieldedNotOwnPool => {
@@ -3421,19 +3481,24 @@ impl WalletSendScreen {
             .push(("Amount", format_credits_as_dash(total_credits)));
         let core_to_platform = self.explicit_core_to_platform();
         let reduces_output = self.explicit_fee_reduces_output();
-        match self.advanced_fee_estimate_credits() {
-            Some(fee) => {
-                summary
-                    .rows
-                    .push(("Fee", format!("≈ {fee}", fee = format_credits_as_dash(fee))));
-                let total = if reduces_output {
-                    total_credits
-                } else {
-                    total_credits.saturating_add(fee)
-                };
+        let preview = if core_to_platform {
+            self.asset_lock_payment_preview()
+        } else {
+            self.advanced_fee_estimate_credits()
+                .map(|fee| FeePreview::on_top(total_credits, fee))
+        };
+        match preview {
+            Some(preview) => {
+                summary.rows.push((
+                    "Fee",
+                    format!("≈ {fee}", fee = format_credits_as_dash(preview.fee_credits)),
+                ));
                 summary.rows.push((
                     "Total",
-                    format!("≈ {total}", total = format_credits_as_dash(total)),
+                    format!(
+                        "≈ {total}",
+                        total = format_credits_as_dash(preview.total_debit_credits)
+                    ),
                 ));
             }
             None => {
@@ -3454,6 +3519,9 @@ impl WalletSendScreen {
             summary.notes.push("Your Core balance pays the amount you entered, an extra amount held back for the Platform fee, and the Core fee.".to_string());
             summary.notes.push("The recipient receives the full amount, and whatever is left of the extra amount returns to your Platform balance.".to_string());
         }
+        if let Some(note) = self.core_funding_fee_note(preview) {
+            summary.notes.push(note);
+        }
         if let Some(note) = self.route_note() {
             summary.notes.push(note.to_string());
         }
@@ -3466,6 +3534,26 @@ impl WalletSendScreen {
     }
 
     fn open_send_confirmation(&mut self, action: AppAction, message: ConfirmationSummary) {
+        let asset_lock_fee = if self
+            .selected_source
+            .as_ref()
+            .is_some_and(|source| Self::funds_asset_lock(source, self.destination_kind()))
+        {
+            let quote = self
+                .asset_lock_fee_key()
+                .and_then(|key| self.asset_lock_fee.get(&key).map(|fee| (key, fee)));
+            if quote.is_none() {
+                MessageBanner::set_global(
+                    self.app_context.egui_ctx(),
+                    "Your wallet changed. Check the updated fee and confirm again.",
+                    MessageType::Warning,
+                );
+                return;
+            }
+            quote
+        } else {
+            None
+        };
         let title = match self.requested_credits() {
             Some(amount) => format!("Send {amount}?", amount = format_credits_as_dash(amount)),
             None => "Send this payment?".to_string(),
@@ -3478,6 +3566,7 @@ impl WalletSendScreen {
                 .danger_mode(true)
                 .blocks_input(true),
             action: Box::new(action),
+            asset_lock_fee,
         });
     }
 
@@ -3492,6 +3581,17 @@ impl WalletSendScreen {
                 let Some(pending) = self.send_confirmation.take() else {
                     return AppAction::None;
                 };
+                if let Some((key, fee)) = pending.asset_lock_fee
+                    && (self.asset_lock_fee_key().as_ref() != Some(&key)
+                        || self.asset_lock_fee.get(&key) != Some(fee))
+                {
+                    MessageBanner::set_global(
+                        ui.ctx(),
+                        "Your wallet changed. Check the updated fee and confirm again.",
+                        MessageType::Warning,
+                    );
+                    return AppAction::None;
+                }
                 self.confirm_send(ui.ctx(), *pending.action)
             }
             Some(ConfirmationStatus::Canceled) => {
@@ -4137,6 +4237,9 @@ impl WalletSendScreen {
         &mut self,
         result: &crate::backend_task::BackendTaskSuccessResult,
     ) -> bool {
+        if self.asset_lock_fee.store(result) {
+            return true;
+        }
         if let crate::backend_task::BackendTaskSuccessResult::AssetLockMaxAmount {
             seed_hash,
             snapshot_generation,
@@ -4410,6 +4513,7 @@ impl ScreenLike for WalletSendScreen {
         // Own receiving addresses stay: refetching one could change where an
         // open form pays. A new form or network fetches them again.
         self.asset_lock_balance.invalidate();
+        self.asset_lock_fee.invalidate();
         self.spend_limits.invalidate();
     }
 
@@ -4418,6 +4522,7 @@ impl ScreenLike for WalletSendScreen {
         self.address_input_snapshot_signature = None;
         self.identities_by_wallet = None;
         self.asset_lock_balance.invalidate();
+        self.asset_lock_fee.invalidate();
         self.spend_limits.invalidate();
     }
 
@@ -4433,6 +4538,10 @@ impl ScreenLike for WalletSendScreen {
     }
 
     fn display_backend_task_error(&mut self, context: &BackendTaskContext, error: &TaskError) {
+        if let Some((wallet, amount, id)) = context.asset_lock_fee_request() {
+            self.asset_lock_fee.fail(wallet, amount, id);
+            return;
+        }
         if self.awaits_send(context) {
             // The global banner says why; the form is handed back.
             self.pending_send.clear();
@@ -4475,7 +4584,9 @@ impl ScreenLike for WalletSendScreen {
         context: &BackendTaskContext,
         _error: &TaskError,
     ) -> bool {
-        context.asset_lock_max_amount_request().is_some() || context.spend_limit_request().is_some()
+        context.asset_lock_fee_request().is_some()
+            || context.asset_lock_max_amount_request().is_some()
+            || context.spend_limit_request().is_some()
     }
 }
 
@@ -5857,8 +5968,8 @@ mod tests {
         let seed_hash = screen
             .selected_wallet_seed_hash
             .expect("selected wallet seed hash");
-        let (platform_fee_duffs, _) = screen
-            .shield_from_core_fees_duffs()
+        let platform_fee_duffs = screen
+            .shield_from_core_platform_fee_duffs()
             .expect("shield fees for the test protocol version");
         assert!(BUILDER_MAX_DUFFS > platform_fee_duffs);
 
@@ -5980,17 +6091,9 @@ mod tests {
             .expect("Platform Max sets the amount")
             .dash_to_duffs()
             .expect("DASH amount");
-        let platform_fee_credits = estimate_address_funding_fee_from_transition(
-            harness.state().app_context.platform_version(),
-            &platform_destination,
-        );
         assert_eq!(
-            platform_max_duffs,
-            BUILDER_MAX_DUFFS
-                .saturating_mul(CREDITS_PER_DUFF)
-                .saturating_sub(platform_fee_credits)
-                / CREDITS_PER_DUFF,
-            "Platform Max must start from the builder ceiling before reserving its fee"
+            platform_max_duffs, BUILDER_MAX_DUFFS,
+            "the recipient pays the Platform fee out of the lock"
         );
         assert!(
             harness.state_mut().send_core_to_platform(seed_hash).is_ok(),
@@ -6677,7 +6780,7 @@ mod tests {
     /// Busy withholds only Max: an explicit asset-lock amount still reaches
     /// the backend, whose reservation-aware dry run and the build decide it.
     #[test]
-    fn an_explicit_asset_lock_amount_is_sent_while_another_transaction_is_in_progress() {
+    fn an_explicit_asset_lock_amount_waits_for_a_fee_before_confirmation_while_busy() {
         let (mut screen, _temp_dir) = send_screen();
         screen.selected_source = Some(SourceSelection::CoreWallet);
         screen.validated_destination = Some(ValidatedAddress::Shielded(String::new()));
@@ -6703,6 +6806,15 @@ mod tests {
             &TaskError::SpendInProgress,
         );
 
+        let unavailable = screen
+            .require_asset_lock_fee()
+            .expect_err("fee check pending");
+        assert_eq!(
+            screen.prepare_send().expect_err("no unpriced confirmation"),
+            unavailable
+        );
+        let key = screen.asset_lock_fee_key().expect("lock amount");
+        screen.asset_lock_fee.seed(key, 25_100);
         let action = screen.send_core_to_shielded(seed_hash);
 
         assert!(
@@ -7302,6 +7414,97 @@ mod tests {
     }
 
     #[test]
+    fn asset_lock_preview_waits_for_the_wallets_amount_quote() {
+        let (mut screen, _temp_dir) = send_screen();
+        let destination = PlatformAddress::try_from(testnet_core_address(8)).expect("destination");
+        screen.selected_source = Some(SourceSelection::CoreWallet);
+        screen.amount = Some(Amount::new_dash(1.0));
+        screen.validated_destination = Some(ValidatedAddress::Platform {
+            address: destination,
+            bech32m: destination.to_bech32m_string(Network::Testnet),
+        });
+        assert!(screen.current_fee_preview().is_none());
+    }
+
+    #[test]
+    fn asset_lock_fee_in_confirmation_matches_the_selected_amount_and_rejects_late_replies() {
+        let (mut screen, _temp_dir) = send_screen();
+        let seed_hash = screen.selected_wallet_seed_hash.expect("wallet");
+        screen.selected_source = Some(SourceSelection::CoreWallet);
+        screen.validated_destination = Some(ValidatedAddress::Shielded(String::new()));
+        screen.amount = Some(Amount::dash_from_duffs(3_000_000));
+        let platform_fee = screen
+            .shield_from_core_platform_fee_duffs()
+            .expect("shield fee");
+        let key = screen.asset_lock_fee_key().expect("asset lock");
+        let Some(BackendTask::WalletTask(WalletTask::GetAssetLockFee {
+            lock_amount_duffs,
+            request_id,
+            ..
+        })) = screen.asset_lock_fee.ensure_requested(Some(key.clone()))
+        else {
+            panic!("missing fee request")
+        };
+        assert_eq!(lock_amount_duffs, 3_000_000 + platform_fee);
+        let (_, observed_inputs, _) = screen.app_context.asset_lock_probe_snapshot(&seed_hash);
+        let reply = BackendTaskSuccessResult::AssetLockFee {
+            seed_hash,
+            lock_amount_duffs,
+            request_id,
+            observed_inputs,
+            fee_duffs: 25_000,
+        };
+        assert!(screen.asset_lock_fee.store(&reply));
+        let preview = screen.current_fee_preview().expect("fee");
+        assert_eq!(
+            preview.total_debit_credits,
+            (lock_amount_duffs + 25_000) * CREDITS_PER_DUFF
+        );
+        assert!(
+            screen
+                .simple_send_confirmation_message()
+                .to_string()
+                .contains(&format_credits_as_dash(preview.total_debit_credits))
+        );
+        screen.amount = Some(Amount::dash_from_duffs(3_000_001));
+        let next = screen.asset_lock_fee_key();
+        screen.asset_lock_fee.ensure_requested(next);
+        screen.asset_lock_fee.store(&reply);
+        assert!(screen.current_fee_preview().is_none());
+        assert!(screen.require_asset_lock_fee().is_err());
+    }
+
+    #[test]
+    fn confirming_after_the_asset_lock_fee_changes_requires_another_confirmation() {
+        let (mut screen, _temp_dir) = send_screen();
+        let seed_hash = core_source_with_ceiling(&mut screen, 10_000_000);
+        screen.amount = Some(Amount::dash_from_duffs(1_000_000));
+        screen.validated_destination = Some(platform_destination());
+        let target = screen
+            .send_core_to_platform(seed_hash)
+            .expect("valid payment");
+        let key = screen.asset_lock_fee_key().expect("lock amount");
+        screen.asset_lock_fee.seed(key.clone(), 25_000);
+        screen.open_send_confirmation(target, screen.simple_send_confirmation_message());
+        assert!(screen.send_confirmation.is_some());
+        screen.asset_lock_fee.seed(key, 25_001);
+        let mut harness = crate::test_support::harness_builder_with_app_fonts()
+            .with_size(egui::vec2(800.0, 600.0))
+            .build_ui_state(
+                |ui, screen: &mut WalletSendScreen| {
+                    assert!(matches!(
+                        screen.render_send_confirmation(ui),
+                        AppAction::None
+                    ));
+                },
+                screen,
+            );
+        click_confirm(&mut harness);
+        harness.step();
+        assert!(harness.state().send_confirmation.is_none());
+    }
+
+    #[test]
     fn simple_confirmation_reports_recipient_amount_when_fee_is_deducted() {
         let (mut screen, _temp_dir) = send_screen();
         let destination_address =
@@ -7314,6 +7517,9 @@ mod tests {
         });
         screen.amount = Some(Amount::new_dash(1.0));
 
+        screen
+            .asset_lock_fee
+            .seed(screen.asset_lock_fee_key().expect("lock amount"), 23_600);
         let preview = screen.current_fee_preview().expect("fee preview");
         let amount = format_credits_as_dash(screen.amount.as_ref().expect("amount").value());
         let recipient_amount = format_credits_as_dash(
@@ -7327,7 +7533,10 @@ mod tests {
         assert_eq!(
             screen.simple_send_confirmation_message().to_string(),
             format!(
-                "From: Unnamed wallet · Core\nTo: {short}\nAmount: {amount}\nFee: ≈ {estimated_fee}\nTotal: ≈ {total}\nThe Platform fee will be deducted from the output amount, so the recipient will receive {recipient_amount}. The Core transaction fee is paid on top of the amount.\nYour Dash is moved to Platform first, so this takes a little longer than a regular payment.\nCheck the recipient. Payments can't be undone.",
+                "From: Unnamed wallet · Core\nTo: {short}\nAmount: {amount}\nFee: ≈ {estimated_fee}\nTotal: ≈ {total}\nThe Platform fee will be deducted from the output amount, so the recipient will receive {recipient_amount}.\nThe Core transaction fee paid on top is {core_fee}. The estimated Platform fee is {platform_fee}.\nYour Dash is moved to Platform first, so this takes a little longer than a regular payment.\nCheck the recipient. Payments can't be undone.",
+                core_fee = format_duffs_as_dash(23_600),
+                platform_fee =
+                    format_credits_as_dash(preview.fee_credits - 23_600 * CREDITS_PER_DUFF),
                 short = destination
             )
         );
@@ -7339,7 +7548,7 @@ mod tests {
     #[test]
     fn core_to_platform_total_includes_the_core_fee_paid_on_top() {
         let (mut screen, _temp_dir) = send_screen();
-        // Three coins, so a fee sized for any other count is caught.
+        // The builder fee for this amount is independent of the number of displayed addresses.
         let coins: Vec<_> = (31..34)
             .map(|seed| (testnet_core_address(seed), 100_000_000))
             .collect();
@@ -7358,17 +7567,16 @@ mod tests {
         let amount = Amount::new_dash(1.0).value();
         screen.amount = Some(Amount::new_dash(1.0));
 
+        screen
+            .asset_lock_fee
+            .seed(screen.asset_lock_fee_key().expect("lock amount"), 25_000);
         let preview = screen.current_fee_preview().expect("fee preview");
 
         let platform_fee = estimate_address_funding_fee_from_transition(
             screen.app_context.platform_version(),
             &destination,
         );
-        let core_fee = estimate_asset_lock_core_fee_duffs(3) * CREDITS_PER_DUFF;
-        assert_ne!(
-            core_fee,
-            estimate_asset_lock_core_fee_duffs(1) * CREDITS_PER_DUFF
-        );
+        let core_fee = 25_000 * CREDITS_PER_DUFF;
         assert_eq!(preview.total_debit_credits, amount + core_fee);
         assert_eq!(preview.fee_credits, platform_fee + core_fee);
         assert_eq!(
@@ -8251,7 +8459,7 @@ mod tests {
     #[test]
     fn core_to_platform_dispatch_never_suggests_an_amount_the_network_refuses() {
         let (mut screen, _temp_dir) = send_screen();
-        let seed_hash = core_source_with_ceiling(&mut screen, 100_000);
+        let seed_hash = core_source_with_ceiling(&mut screen, 1_000);
         screen.validated_destination = Some(platform_destination());
         screen.amount = Some(Amount::dash_from_duffs(56_000));
 
@@ -8264,7 +8472,7 @@ mod tests {
     #[test]
     fn core_to_platform_max_offers_nothing_when_no_amount_covers_the_network_fee() {
         let (mut screen, _temp_dir) = send_screen();
-        core_source_with_ceiling(&mut screen, 100_000);
+        core_source_with_ceiling(&mut screen, 1_000);
         screen.validated_destination = Some(platform_destination());
 
         let (amount, notice) = press_max(screen);
@@ -8300,11 +8508,14 @@ mod tests {
         screen.amount = Some(Amount::dash_from_duffs(1_000_000));
         let network_fee_duffs = network_shield_from_core_fee_duffs(&screen);
 
+        screen
+            .asset_lock_fee
+            .seed(screen.asset_lock_fee_key().expect("lock"), 27_800);
         let preview = screen.current_fee_preview().expect("a fee preview");
 
         assert_eq!(
             preview.fee_credits,
-            (network_fee_duffs + 3_000) * CREDITS_PER_DUFF
+            (network_fee_duffs + 27_800) * CREDITS_PER_DUFF
         );
     }
 
@@ -8463,9 +8674,8 @@ mod tests {
         let app_fee = screen
             .app_context
             .fee_estimator()
-            .estimate_shield_from_core_fees_duffs(screen.app_context.platform_version())
-            .expect("app fee")
-            .0;
+            .estimate_shield_from_core_platform_fee_duffs(screen.app_context.platform_version())
+            .expect("app fee");
         assert_ne!(app_fee, BACKEND_FEE_DUFFS, "SDK fees must differ");
         let seed_hash = core_source_with_ceiling(&mut screen, CEILING_DUFFS);
         screen.validated_destination = Some(ValidatedAddress::Shielded(String::new()));
@@ -10294,6 +10504,12 @@ mod tests {
         harness.state_mut().typed_destination =
             Some(ValidatedAddress::Shielded(testnet_shielded_address(7)));
         harness.run();
+        let key = harness
+            .state()
+            .asset_lock_fee_key()
+            .expect("valid shielding amount");
+        harness.state_mut().asset_lock_fee.seed(key, 25_100);
+        harness.run();
         assert!(
             harness.query_by_label_contains(REFUSAL).is_none(),
             "the wallet's own private address needs no refusal"
@@ -10328,6 +10544,30 @@ mod tests {
         let destination = platform_destination();
         let estimator = screen.app_context.fee_estimator();
 
+        screen.selected_source = Some(SourceSelection::CoreWallet);
+        screen.validated_destination = Some(destination.clone());
+        screen.amount = Some(Amount::dash_from_duffs(1_000_000));
+        let lock = screen
+            .asset_lock_fee_key()
+            .expect("funding with Platform fee on top");
+        let Some(BackendTask::WalletTask(WalletTask::GetAssetLockFee {
+            lock_amount_duffs, ..
+        })) = screen.asset_lock_fee.ensure_requested(Some(lock.clone()))
+        else {
+            panic!("missing fee request")
+        };
+        assert_eq!(
+            lock_amount_duffs,
+            1_000_000 + estimator.estimate_address_funding_from_asset_lock_duffs(2)
+        );
+        screen.asset_lock_fee.seed(lock, 24_800);
+        assert_eq!(
+            screen
+                .asset_lock_payment_preview()
+                .expect("fee quote")
+                .total_debit_credits,
+            (lock_amount_duffs + 24_800) * CREDITS_PER_DUFF
+        );
         let limits = screen.amount_limits_for(&SourceSelection::CoreWallet, Some(&destination));
         let added_duffs = estimator.estimate_address_funding_from_asset_lock_duffs(2);
         assert_eq!(
@@ -10346,17 +10586,7 @@ mod tests {
             .form
             .choose_fee_strategy(PlatformFeeStrategy::ReduceFirstOutput);
         let limits = screen.amount_limits_for(&SourceSelection::CoreWallet, Some(&destination));
-        let ValidatedAddress::Platform { address, .. } = destination else {
-            unreachable!("a Platform destination");
-        };
-        let reserved = estimate_address_funding_fee_from_transition(
-            screen.app_context.platform_version(),
-            &address,
-        );
-        assert_eq!(
-            limits.max_credits,
-            Some(CEILING_DUFFS * CREDITS_PER_DUFF - reserved)
-        );
+        assert_eq!(limits.max_credits, Some(CEILING_DUFFS * CREDITS_PER_DUFF));
         assert_eq!(
             limits.min_credits,
             Some(estimator.address_funding_min_amount_duffs(true) * CREDITS_PER_DUFF)

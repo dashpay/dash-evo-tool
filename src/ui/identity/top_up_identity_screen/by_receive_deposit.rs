@@ -48,8 +48,7 @@ impl TopUpIdentityScreen {
 
         // The QR URI encodes the amount at 4 decimals; show that same rounded-up
         // figure in the hint so the two never disagree or understate the minimum.
-        // One more payment is still to come.
-        let minimum_credits = self.deposit_minimum_credits(1);
+        let minimum_credits = self.deposit_minimum_credits();
         let minimum_dash = round_up_dash_4dp(Amount::dash_from_credits(minimum_credits).to_f64());
         let minimum_amount = format!("{minimum_dash:.4} DASH");
         let dash_uri = format!("dash:{address}?amount={minimum_dash:.4}");
@@ -103,22 +102,8 @@ impl TopUpIdentityScreen {
         }
     }
 
-    /// The smallest deposit, in credits, that leaves a top-up the network
-    /// accepts once the payments the wallet holds, and `incoming` more, are
-    /// spent to make it.
-    fn deposit_minimum_credits(&self, incoming: usize) -> u64 {
-        let held = self
-            .wallet
-            .as_ref()
-            .and_then(|wallet| wallet.read().ok().map(|wallet| wallet.seed_hash()))
-            .map_or(0, |seed_hash| {
-                self.app_context.snapshot_utxo_count(&seed_hash)
-            });
-        required_deposit_credits(
-            self.minimum_top_up_duffs(),
-            self.top_up_reserve_duffs(),
-            held + incoming,
-        )
+    pub(super) fn deposit_minimum_credits(&self) -> u64 {
+        required_deposit_credits(self.minimum_top_up_duffs(), self.top_up_reserve_duffs())
     }
 
     fn reconcile_funding_deposit(&mut self) {
@@ -145,7 +130,7 @@ impl TopUpIdentityScreen {
     /// Move between the deposit request and the form according to what the
     /// form can offer from the funds at the deposit address.
     pub(super) fn settle_deposit_step(&mut self) {
-        let minimum_credits = self.deposit_minimum_credits(0);
+        let minimum_credits = self.deposit_minimum_credits();
         // A check that covered only part of the wallet may understate what it
         // can send; its "nothing to offer" keeps the form, which offers Retry.
         let may_understate = self
@@ -243,11 +228,12 @@ impl TopUpIdentityScreen {
             let has_valid_amount = self.funding_amount_exact.is_some_and(|d| d > 0);
 
             if has_valid_amount {
+                let fee_ready = self.show_funding_fees(ui, seed_hash);
                 let button = egui::Button::new(RichText::new("Add funds").color(Color32::WHITE))
                     .fill(DashColors::DASH_BLUE)
                     .frame(true)
                     .corner_radius(3.0);
-                if ui.add(button).clicked() {
+                if ui.add_enabled(fee_ready, button).clicked() {
                     action = self.top_up_identity_clicked(FundingMethod::ReceiveDeposit);
                 }
                 ui.add_space(10.0);

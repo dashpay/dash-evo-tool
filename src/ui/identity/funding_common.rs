@@ -197,19 +197,46 @@ pub fn required_wallet_credits(minimum_duffs: Option<u64>, reserve_duffs: u64) -
         .saturating_mul(CREDITS_PER_DUFF)
 }
 
-/// What a deposit must bring, in credits, to leave an amount covering the
-/// network fee once it is spent whole into a funding together with the
-/// wallet's other payments, `payments` in all: [`required_wallet_credits`]
-/// plus the Core transaction fee the funding builder takes out of what it
-/// spends.
-pub fn required_deposit_credits(
-    minimum_duffs: Option<u64>,
-    reserve_duffs: u64,
-    payments: usize,
-) -> u64 {
-    required_wallet_credits(minimum_duffs, reserve_duffs).saturating_add(
-        estimate_asset_lock_core_fee_duffs(payments).saturating_mul(CREDITS_PER_DUFF),
-    )
+/// A single incoming payment must fund the operation and its own Core fee.
+/// After it arrives the wallet's live builder determines what can be spent.
+pub fn required_deposit_credits(minimum_duffs: Option<u64>, reserve_duffs: u64) -> u64 {
+    required_wallet_credits(minimum_duffs, reserve_duffs)
+        .saturating_add(estimate_asset_lock_core_fee_duffs(1).saturating_mul(CREDITS_PER_DUFF))
+}
+
+/// The Platform fee comes out of the funding and the Core fee is paid on top.
+pub fn show_wallet_funding_fees(
+    ui: &mut Ui,
+    quotes: &mut crate::ui::state::AssetLockFeeCache,
+    key: &crate::ui::state::AssetLockFeeKey,
+    platform_fee_credits: u64,
+) -> bool {
+    if let Some(core_fee) = quotes.get(key) {
+        let platform_fee =
+            crate::model::fee_estimation::format_credits_as_dash(platform_fee_credits);
+        let total = format_duffs_as_dash(key.lock_amount_duffs().saturating_add(core_fee));
+        let core_fee = format_duffs_as_dash(core_fee);
+        ui.label(format!(
+            "Estimated Platform fee deducted from the funding amount: {platform_fee}."
+        ));
+        ui.label(format!(
+            "Core transaction fee paid from your wallet: {core_fee}."
+        ));
+        ui.label(format!("Total from your wallet: {total}."));
+        true
+    } else {
+        if quotes.is_failed(key) {
+            ui.label(
+                "The Core transaction fee could not be checked. Try again or lower the amount.",
+            );
+            if ui.button("Retry fee check").clicked() {
+                quotes.invalidate();
+            }
+        } else {
+            ui.label("Checking the Core transaction fee…");
+        }
+        false
+    }
 }
 
 /// Why `amount_duffs` cannot be sent, for network-fee reasons, from a wallet

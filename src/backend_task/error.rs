@@ -773,6 +773,9 @@ pub enum TaskError {
     )]
     SpendLimitTimedOut,
 
+    #[error("Checking the transaction fee took too long. Try again.")]
+    AssetLockFeeQuoteTimedOut,
+
     /// The wallet could not quote the largest amount an operation accepts.
     #[error("The wallet's available amount could not be checked. Wait a moment and try again.")]
     SpendLimitQueryFailed {

@@ -537,6 +537,12 @@ pub enum BackendTaskContext {
         snapshot_generation: u64,
         request_id: u64,
     },
+    /// Core miner fee for an exact asset-lock funding amount.
+    AssetLockFee {
+        seed_hash: WalletSeedHash,
+        lock_amount_duffs: u64,
+        request_id: u64,
+    },
     /// Spending-limit quote for one wallet and operation kind.
     SpendLimit {
         seed_hash: WalletSeedHash,
@@ -822,6 +828,17 @@ impl BackendTaskContext {
         }
     }
 
+    pub(crate) fn asset_lock_fee_request(&self) -> Option<(WalletSeedHash, u64, u64)> {
+        match self.operation() {
+            Self::AssetLockFee {
+                seed_hash,
+                lock_amount_duffs,
+                request_id,
+            } => Some((*seed_hash, *lock_amount_duffs, *request_id)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn spend_limit_request(
         &self,
     ) -> Option<(
@@ -1047,6 +1064,15 @@ impl From<&BackendTask> for BackendTaskContext {
                 snapshot_generation: *snapshot_generation,
                 request_id: *request_id,
             },
+            BackendTask::WalletTask(WalletTask::GetAssetLockFee {
+                seed_hash,
+                lock_amount_duffs,
+                request_id,
+            }) => Self::AssetLockFee {
+                seed_hash: *seed_hash,
+                lock_amount_duffs: *lock_amount_duffs,
+                request_id: *request_id,
+            },
             BackendTask::WalletTask(WalletTask::GetSpendLimit {
                 seed_hash,
                 kind,
@@ -1249,6 +1275,14 @@ pub enum BackendTaskSuccessResult {
         amount_duffs: u64,
         observed_inputs: crate::wallet_backend::AssetLockInputState,
         is_partial: bool,
+    },
+    /// Core miner fee for an exact asset-lock funding amount.
+    AssetLockFee {
+        seed_hash: WalletSeedHash,
+        lock_amount_duffs: u64,
+        request_id: u64,
+        fee_duffs: u64,
+        observed_inputs: crate::wallet_backend::AssetLockInputState,
     },
     /// The largest amount, in credits, the upstream builder for `kind`
     /// accepts from the wallet.
@@ -2128,6 +2162,22 @@ impl AppContext {
                     observed_inputs: quote.observed_inputs,
                     is_partial: quote.is_partial,
                 }),
+            WalletTask::GetAssetLockFee {
+                seed_hash,
+                lock_amount_duffs,
+                request_id,
+            } => backend
+                .asset_lock_fee_duffs(&seed_hash, lock_amount_duffs)
+                .await
+                .map(
+                    |(fee_duffs, observed_inputs)| BackendTaskSuccessResult::AssetLockFee {
+                        seed_hash,
+                        lock_amount_duffs,
+                        request_id,
+                        fee_duffs,
+                        observed_inputs,
+                    },
+                ),
             WalletTask::GetSpendLimit {
                 seed_hash,
                 kind,

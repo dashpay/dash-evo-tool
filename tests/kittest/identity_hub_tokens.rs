@@ -321,11 +321,57 @@ fn hide_zero_hides_only_fetched_zeros_and_is_remembered() {
 }
 
 #[test]
+fn revisiting_an_identity_with_no_watched_tokens_skips_the_full_refresh() {
+    with_isolated_data_dir(|| {
+        let (_runtime, context) = fresh_app_context();
+        let other = seed_signing_identity(&context, 0xA1);
+        let tokens = seed_three_tokens(&context, other);
+        let empty = seed_signing_identity(&context, 0xA2);
+        for token_id in tokens {
+            context
+                .mark_token_balance_untracked(IdentityTokenIdentifier {
+                    identity_id: empty,
+                    token_id,
+                })
+                .expect("dismiss only this identity's tokens");
+        }
+        let mut hub = mount_hub_on(&context, egui::vec2(1280.0, 900.0), IdentityHubTab::Home);
+        hub.state_mut().0.display_backend_task_result(
+            &BackendTaskContext::TokenBalanceRefresh,
+            dash_evo_tool::backend_task::BackendTaskSuccessResult::FetchedTokenBalances {
+                read_identities: vec![other],
+            },
+        );
+        for _ in 0..2 {
+            hub.state_mut().0.select_tab(IdentityHubTab::Tokens);
+            hub.run_steps(3);
+            assert!(hub.query_by_label(token_copy::DISMISSED_HEADING).is_some());
+            assert!(
+                balance_refreshes(&hub).is_empty(),
+                "the empty tab has no balances to refresh"
+            );
+            hub.state_mut().0.select_tab(IdentityHubTab::Home);
+            hub.run_steps(3);
+        }
+
+        seed_signing_identity(&context, 0xA3);
+        hub.state_mut().0.select_tab(IdentityHubTab::Tokens);
+        hub.run_steps(3);
+        assert_eq!(
+            balance_refreshes(&hub).len(),
+            1,
+            "the new identity has watched tokens"
+        );
+    });
+}
+
+#[test]
 fn an_empty_registry_offers_both_ways_to_add_a_token() {
     with_isolated_data_dir(|| {
         let (_runtime, app_context) = fresh_app_context();
         seed_signing_identity(&app_context, 0xA4);
         let mut hub = mount_tokens_tab(&app_context);
+        assert!(balance_refreshes(&hub).is_empty());
         assert!(hub.query_by_label(token_copy::EMPTY_HEADING).is_some());
         assert!(hub.query_by_label(token_copy::EMPTY_BODY).is_some());
         hub.state_mut().1.clear();
@@ -920,19 +966,20 @@ fn hub_token_regression_hidden_hub_retries_only_its_deferred_requests() {
             *routed_hub(&mut app) = IdentityHubScreen::new(&ctx);
             routed_hub(&mut app).select_tab(IdentityHubTab::Tokens);
             app.run_steps(4);
-            let arrival = routed_balance_refreshes(&app).pop().expect("arrival");
-            deliver_to_app(
-                &mut app,
-                TaskResult::Success {
-                    context: arrival,
-                    result: Box::new(BackendTaskSuccessResult::FetchedTokenBalances {
-                        read_identities: vec![identity],
-                    }),
-                },
-            );
             if track_again {
+                assert!(routed_balance_refreshes(&app).is_empty());
                 app.get_by_label(token_copy::TRACK_AGAIN_LABEL).click();
             } else {
+                let arrival = routed_balance_refreshes(&app).pop().expect("arrival");
+                deliver_to_app(
+                    &mut app,
+                    TaskResult::Success {
+                        context: arrival,
+                        result: Box::new(BackendTaskSuccessResult::FetchedTokenBalances {
+                            read_identities: vec![identity],
+                        }),
+                    },
+                );
                 app.get_by_label("More actions for Coffee").click();
                 app.run_steps(2);
                 app.get_by_label(token_copy::CHECK_NOW_LABEL).click();
@@ -960,9 +1007,17 @@ fn hub_token_regression_hidden_hub_retries_only_its_deferred_requests() {
             );
             assert!(app.query_by_label_contains(&message).is_none());
 
+            if !track_again {
+                // A dismissal on another screen leaves no visible rows. The
+                // deferred pair check still owes its refresh on return.
+                ctx.mark_token_balance_untracked(pair)
+                    .expect("dismiss the checked pair");
+            }
             let before = app.state().test_captured_dispatches().len();
             app.state_mut().selected_main_screen = RootScreenType::RootScreenIdentityHub;
+            routed_hub(&mut app).refresh_on_arrival();
             app.run_steps(3);
+            assert!(app.query_by_label(token_copy::DISMISSED_HEADING).is_some());
             let retry = app.state().test_captured_dispatches()[before..]
                 .iter()
                 .find_map(|(retry, context)| {
@@ -1054,29 +1109,20 @@ fn track_tokens_again_sends_one_request_this_tab_waits_on() {
         let mut hub = mount_tokens_tab(&app_context);
         assert!(hub.query_by_label(token_copy::DISMISSED_HEADING).is_some());
 
-        // The arrival refresh is still running: nothing else may ask the network.
+        assert!(balance_refreshes(&hub).is_empty());
+        hub.get_by_label(token_copy::REFRESH_LABEL).click();
+        hub.run_steps(2);
+        // An explicit full refresh still takes the shared slot.
         assert!(
             hub.get_by_label(token_copy::TRACK_AGAIN_LABEL)
                 .accesskit_node()
                 .is_disabled()
         );
-        let arrival = hub
-            .state()
-            .1
-            .iter()
-            .find_map(|action| match action {
-                AppAction::BackendTaskWithContext {
-                    task: BackendTask::TokenTask(task),
-                    context,
-                    ..
-                } if matches!(**task, TokenTask::QueryMyTokenBalances) => Some(context.clone()),
-                _ => None,
-            })
-            .expect("the arrival refresh");
+        let refresh = balance_refreshes(&hub).pop().expect("manual refresh");
         hub.state_mut().0.display_backend_task_result(
-            &arrival,
+            &refresh,
             dash_evo_tool::backend_task::BackendTaskSuccessResult::FetchedTokenBalances {
-                read_identities: vec![identity],
+                read_identities: vec![],
             },
         );
         hub.run_steps(2);

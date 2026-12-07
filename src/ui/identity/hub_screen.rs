@@ -1805,9 +1805,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn tokens_review_returning_to_the_tab_rechecks_its_age() {
-        let (_dir, context) = wired_test_context().await;
-        context.connection_status().set_masternodes_ready(true);
-        let owner = seed_user_identity(&context, 11);
+        let (_dir, context, owner, _) = completed_balance_refresh().await;
         context.set_selected_identity(Some(owner));
         let mut hub = IdentityHubScreen::new(&context);
         hub.select_tab(IdentityHubTab::Tokens);
@@ -1821,6 +1819,8 @@ mod tests {
         ));
         hub.select_tab(IdentityHubTab::Home);
         hub.select_tab(IdentityHubTab::Tokens);
+        hub.tokens_state
+            .rows(&context, &context.resolve_selected_identity().unwrap());
         assert!(matches!(
             hub.tokens_state.load_action(&context, 180_001),
             AppAction::BackendTaskWithContext { .. }
@@ -1832,9 +1832,7 @@ mod tests {
         use egui::accesskit::Role;
         use egui_kittest::kittest::Queryable;
 
-        let (_dir, context) = wired_test_context().await;
-        context.connection_status().set_masternodes_ready(true);
-        let owner = seed_user_identity(&context, 11);
+        let (_dir, context, owner, _) = completed_balance_refresh().await;
         context.set_selected_identity(Some(owner));
         let mut hub = IdentityHubScreen::new(&context);
         hub.select_tab(IdentityHubTab::Tokens);

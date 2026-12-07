@@ -601,10 +601,16 @@ impl IdentityTokensState {
     /// The arrival rule for this frame. A refresh owed after an in-flight
     /// refusal counts like an arrival.
     fn arrival(&self, now_ms: u64, synced: bool, refresh_running: bool) -> Arrival {
-        let refreshed_at_ms = self.last_refreshed_at_ms();
+        // A successful local read can prove there is nothing to refresh. A row
+        // removed optimistically by Stop tracking is still awaiting confirmation.
+        let known_empty = self.rows_read_at.is_some()
+            && self.row_load_error.is_none()
+            && self.rows.is_empty()
+            && !self.stop_tracking.is_pending();
         let wanted = self.retry_owed
             || self.track_again_owed.is_some()
-            || arrival_refresh_due(self.arriving, now_ms, refreshed_at_ms);
+            || (!known_empty
+                && arrival_refresh_due(self.arriving, now_ms, self.last_refreshed_at_ms()));
         if !wanted {
             return Arrival::NotDue;
         }
@@ -1682,6 +1688,7 @@ mod tests {
         let mut state = IdentityTokensState::default();
         assert!(state.rows(&context, &identity).is_empty());
         assert!(state.row_load_error().is_some());
+        assert_eq!(state.arrival(0, true, false), Arrival::Due);
     }
 
     /// A Stop tracking question about one identity's token never stays open

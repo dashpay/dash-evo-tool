@@ -24,10 +24,8 @@ impl AppContext {
             .wallet_backend()
             .map_err(|_| TaskError::WalletDataClearUnavailable)?;
 
-        // Exclude every DET shielded bind and payment for the whole wipe, or
-        // refuse at once while one runs: upstream's admission covers only the
-        // shielded reset, and a bind queued behind it would write the wallet's
-        // shielded state back while its keys are deleted.
+        // Exclude wallet unlocks, bootstraps, shielded binds and payments for
+        // the whole wipe. Upstream's admission covers only the shielded reset.
         let _shielded_exclusion = backend.try_exclude_shielded_operations()?;
         #[cfg(test)]
         backend.clear_test_pause_point().await;

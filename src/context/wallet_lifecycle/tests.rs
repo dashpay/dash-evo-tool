@@ -2693,6 +2693,85 @@ async fn clear_network_database_deletes_nothing_when_upstream_refuses_the_shield
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wallet_unlock_is_refused_while_clear_database_has_admission() {
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    // The form holds a closed wallet. Its vault is empty throughout the test.
+    let password = Secret::new(hex::encode(crate::test_support::keys::secret_bytes()));
+    let mut wallet = Wallet::new_from_seed(
+        crate::test_support::keys::seed(),
+        Network::Testnet,
+        None,
+        Some(&password),
+    )
+    .expect("construct wallet");
+    wallet.wallet_seed.close();
+    let seed_hash = wallet.seed_hash();
+    let wallet = Arc::new(RwLock::new(wallet));
+    let pause = backend.set_clear_test_pause();
+    let clear = {
+        let ctx = Arc::clone(&ctx);
+        tokio::spawn(async move { ctx.clear_network_database().await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("clear acquired admission");
+
+    let unlock = ctx.handle_wallet_unlocked(
+        &wallet,
+        password.expose_secret(),
+        WalletUnlockRetention::OperationOnly,
+    );
+    pause.wait().await;
+    clear.await.expect("clear task").expect("clear empty data");
+    assert!(matches!(unlock, Err(TaskError::WalletUnlockDuringClear)));
+    assert!(!wallet.read_recover().is_open());
+    assert!(
+        !backend
+            .wallet_seeds()
+            .contains(&seed_hash)
+            .expect("vault metadata")
+    );
+
+    let unlock = backend.try_admit_wallet_unlock().expect("clear finished");
+    assert!(matches!(
+        backend.try_exclude_shielded_operations(),
+        Err(TaskError::WalletDataClearShieldedBusy { .. })
+    ));
+    drop(unlock);
+    backend.shutdown().await;
+}
+
+#[cfg(any(feature = "mcp", feature = "cli"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headless_shielded_init_requests_admission_before_opening_a_session() {
+    use futures::FutureExt;
+
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let exclusion = backend
+        .try_exclude_shielded_operations()
+        .expect("idle backend");
+    let requests = backend.shielded_admission_requests();
+    let absent_wallet = [0; 32];
+    assert!(
+        backend
+            .ensure_shielded_bound_jit(&absent_wallet)
+            .now_or_never()
+            .is_none()
+    );
+    assert_eq!(backend.shielded_admission_requests(), requests + 1);
+    drop(exclusion);
+    backend.shutdown().await;
+}
+
 /// While Clear Database excludes shielded operations, every DET shielded
 /// payment must wait for admission instead of running alongside the wipe.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

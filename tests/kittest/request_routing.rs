@@ -859,6 +859,109 @@ fn switch_network(harness: &mut App) {
     }
 }
 
+fn confirmed_registration(
+    context: BackendTaskContext,
+    network: Network,
+    saved: bool,
+) -> TaskResult {
+    use dash_evo_tool::model::token_creator::TokenDraft;
+    use dash_evo_tool::model::token_creator::contract::canonical_contract;
+    use dash_evo_tool::model::token_creator::registration::{
+        RegistrationOutcome, RegistrationRecord, RegistrationStatus,
+    };
+    use dash_sdk::dpp::data_contract::accessors::{
+        v0::DataContractV0Getters, v1::DataContractV1Getters,
+    };
+    use dash_sdk::dpp::serialization::PlatformSerializableWithPlatformVersion;
+    use dash_sdk::dpp::version::PlatformVersion;
+
+    let version = PlatformVersion::latest();
+    let owner = Identifier::from([0x61; 32]);
+    let params = TokenDraft::example(false)
+        .parse(owner, network, version, 0)
+        .unwrap();
+    let contract = canonical_contract(owner, 7, params, version).unwrap();
+    TaskResult::Success {
+        context,
+        result: Box::new(BackendTaskSuccessResult::TokenCreationOutcome(Box::new(
+            RegistrationOutcome {
+                record: RegistrationRecord {
+                    attempt_id: [0x62; 32],
+                    network,
+                    owner,
+                    contract_id: contract.id(),
+                    token_id: contract.token_id(0).unwrap(),
+                    nonce: 7,
+                    key_id: 1,
+                    protocol_version: version.protocol_version,
+                    contract_bytes: contract
+                        .serialize_to_bytes_with_platform_version(version)
+                        .unwrap(),
+                    alias: "Fixture".into(),
+                    status: RegistrationStatus::Confirmed,
+                },
+                local_cache_saved: saved,
+                journal_saved: saved,
+            },
+        ))),
+    }
+}
+
+#[test]
+fn contract_breadcrumb_returns_to_the_same_token_receipt() {
+    in_app(|| {
+        let mut h = mount_app(RootScreenType::RootScreenTokenCreator);
+        h.set_size(egui::vec2(1280.0, 1100.0));
+        h.get_by_label("7  Review").click();
+        h.run_steps(3);
+        let network = h.state().current_app_context().network();
+        let dispatch = token_creator(&mut h).begin_token_registration_for_test();
+        h.state_mut().test_record_visible_dispatch(&dispatch);
+        let result = confirmed_registration(dispatch, network, false);
+        let TaskResult::Success {
+            result: outcome, ..
+        } = &result
+        else {
+            unreachable!()
+        };
+        let BackendTaskSuccessResult::TokenCreationOutcome(outcome) = outcome.as_ref() else {
+            unreachable!()
+        };
+        let receipt_id = format!("Contract ID: {}", outcome.record.contract_id);
+        deliver(&mut h, result);
+        h.get_by_label(&receipt_id);
+
+        h.get_by_label("Open contract").click();
+        h.run_steps(3);
+        assert_eq!(h.state().screen_stack.len(), 1);
+        // Select the button in the same row as the contract breadcrumb, even
+        // when the sidebar also offers a Token Creator destination.
+        let prefix = receipt_id
+            .trim_start_matches("Contract ID: ")
+            .chars()
+            .take(6)
+            .collect::<String>();
+        let contract = h.get_by_label(&format!("Contract {prefix}...")).rect();
+        let crumb = h
+            .get_all_by_label("Token Creator")
+            .filter(|node| {
+                node.rect().y_range().contains(contract.center().y)
+                    && node.rect().right() <= contract.left()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(crumb.len(), 1, "expected the Token Creator breadcrumb");
+        crumb[0].click();
+        h.run_steps(3);
+        assert!(h.state().screen_stack.is_empty());
+        assert_eq!(
+            h.state().selected_main_screen,
+            RootScreenType::RootScreenTokenCreator
+        );
+        h.get_by_label(&receipt_id);
+        h.get_by_label("Restore local receipt · no payment");
+    });
+}
+
 /// A token registration sent on one network whose outcome arrives after a
 /// switch, while the Token Creator registers another token on the new
 /// network, leaves that registration alone: a success neither completes it
@@ -867,51 +970,8 @@ fn switch_network(harness: &mut App) {
 /// sender.
 #[test]
 fn a_registration_result_from_the_previous_network_leaves_the_token_creator_alone() {
-    use dash_evo_tool::model::token_creator::TokenDraft;
-    use dash_evo_tool::model::token_creator::contract::canonical_contract;
-    use dash_evo_tool::model::token_creator::registration::{
-        RegistrationOutcome, RegistrationRecord, RegistrationStatus,
-    };
     use dash_evo_tool::ui::components::message_banner::MessageBanner;
     use dash_evo_tool::ui::tokens::tokens_screen::TokenCreatorStatus;
-    use dash_sdk::dpp::data_contract::accessors::{
-        v0::DataContractV0Getters, v1::DataContractV1Getters,
-    };
-    use dash_sdk::dpp::serialization::PlatformSerializableWithPlatformVersion;
-    use dash_sdk::dpp::version::PlatformVersion;
-
-    let confirmed = |context, network| {
-        let version = PlatformVersion::latest();
-        let owner = Identifier::from([0x61; 32]);
-        let params = TokenDraft::example(false)
-            .parse(owner, network, version, 0)
-            .unwrap();
-        let contract = canonical_contract(owner, 7, params, version).unwrap();
-        TaskResult::Success {
-            context,
-            result: Box::new(BackendTaskSuccessResult::TokenCreationOutcome(Box::new(
-                RegistrationOutcome {
-                    record: RegistrationRecord {
-                        attempt_id: [0x62; 32],
-                        network,
-                        owner,
-                        contract_id: contract.id(),
-                        token_id: contract.token_id(0).unwrap(),
-                        nonce: 7,
-                        key_id: 1,
-                        protocol_version: version.protocol_version,
-                        contract_bytes: contract
-                            .serialize_to_bytes_with_platform_version(version)
-                            .unwrap(),
-                        alias: "Fixture".into(),
-                        status: RegistrationStatus::Confirmed,
-                    },
-                    local_cache_saved: true,
-                    journal_saved: true,
-                },
-            ))),
-        }
-    };
 
     for fails in [false, true] {
         in_app(|| {
@@ -940,7 +1000,7 @@ fn a_registration_result_from_the_previous_network_leaves_the_token_creator_alon
                     error: TaskError::TaskManagerShuttingDown,
                 }
             } else {
-                confirmed(previous, previous_network)
+                confirmed_registration(previous, previous_network, true)
             };
             deliver(&mut harness, late);
 
@@ -965,11 +1025,17 @@ fn a_registration_result_from_the_previous_network_leaves_the_token_creator_alon
             let receipt_prompt = "Open Token Creator to view the saved receipt.";
             assert!(harness.query_by_label_contains(receipt_prompt).is_none());
 
-            deliver(&mut harness, confirmed(other_dispatch, current_network));
+            deliver(
+                &mut harness,
+                confirmed_registration(other_dispatch, current_network, true),
+            );
             assert!(token_creator(&mut harness).token_registration_pending_for_test());
 
             MessageBanner::clear_all_global(&ctx);
-            deliver(&mut harness, confirmed(current, current_network));
+            deliver(
+                &mut harness,
+                confirmed_registration(current, current_network, true),
+            );
             assert_eq!(
                 token_creator(&mut harness).token_creator_status_for_test(),
                 TokenCreatorStatus::Complete

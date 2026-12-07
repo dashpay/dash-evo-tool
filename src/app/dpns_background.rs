@@ -121,8 +121,7 @@ pub(super) struct DpnsBackground {
     deferred_since_ms: BTreeMap<Network, u64>,
     sweeps_in_progress: BTreeSet<Network>,
     unconfirmed_checks: BTreeMap<Network, UnconfirmedVoteChecks>,
-    refresh_dispatched_at_ms: BTreeMap<Network, u64>,
-    refresh_retry_at_ms: BTreeMap<Network, u64>,
+    refresh_retry_at_ms: BTreeMap<Network, (u64, u64)>,
     attention_recomputed_at: BTreeMap<Network, Instant>,
     recovery_last_attempt: BTreeMap<Network, Instant>,
 }
@@ -135,7 +134,6 @@ impl DpnsBackground {
             deferred_since_ms: BTreeMap::new(),
             sweeps_in_progress: BTreeSet::new(),
             unconfirmed_checks: BTreeMap::new(),
-            refresh_dispatched_at_ms: BTreeMap::new(),
             refresh_retry_at_ms: BTreeMap::new(),
             attention_recomputed_at: BTreeMap::new(),
             recovery_last_attempt: BTreeMap::new(),
@@ -237,6 +235,7 @@ impl DpnsBackground {
         network: Network,
         available: bool,
         completed_at_ms: Option<u64>,
+        dispatched_at_ms: Option<u64>,
         now_ms: u64,
     ) -> Option<ContestedResourceTask> {
         if !available {
@@ -245,17 +244,16 @@ impl DpnsBackground {
         let retry_due = self
             .refresh_retry_at_ms
             .get(&network)
-            .is_some_and(|at| now_ms >= *at);
+            .is_some_and(|(attempt, retry)| dispatched_at_ms == Some(*attempt) && now_ms >= *retry);
         if retry_due
             || background_refresh_due(
                 completed_at_ms,
-                self.refresh_dispatched_at_ms.get(&network).copied(),
+                dispatched_at_ms,
                 now_ms,
                 background_refresh_interval(network),
             )
         {
             self.refresh_retry_at_ms.remove(&network);
-            self.refresh_dispatched_at_ms.insert(network, now_ms);
             Some(ContestedResourceTask::RefreshContestsInBackground)
         } else {
             None
@@ -267,16 +265,17 @@ impl DpnsBackground {
         &mut self,
         network: Network,
         completed_at_ms: Option<u64>,
+        dispatched_at_ms: Option<u64>,
         now_ms: u64,
     ) {
-        let Some(dispatched_at) = self.refresh_dispatched_at_ms.get(&network).copied() else {
+        let Some(dispatched_at) = dispatched_at_ms else {
             return;
         };
         if background_refresh_incomplete(completed_at_ms, dispatched_at) {
             let delay = u64::try_from(background_refresh_retry_delay(network).as_millis())
                 .unwrap_or(u64::MAX);
             self.refresh_retry_at_ms
-                .insert(network, now_ms.saturating_add(delay));
+                .insert(network, (dispatched_at, now_ms.saturating_add(delay)));
         }
     }
 }
@@ -487,18 +486,18 @@ mod tests {
         let mut scheduler = DpnsBackground::new(Instant::now());
         assert!(
             scheduler
-                .refresh_task(Network::Testnet, false, None, 1)
+                .refresh_task(Network::Testnet, false, None, None, 1)
                 .is_none()
         );
         assert!(
             scheduler
-                .refresh_task(Network::Testnet, true, None, 1)
+                .refresh_task(Network::Testnet, true, None, None, 1)
                 .is_some()
         );
-        scheduler.refresh_completed(Network::Testnet, None, 2);
+        scheduler.refresh_completed(Network::Testnet, None, Some(1), 2);
         assert!(
             scheduler
-                .refresh_task(Network::Testnet, true, None, 2)
+                .refresh_task(Network::Testnet, true, None, Some(1), 2)
                 .is_none()
         );
         let retry_at =
@@ -506,17 +505,17 @@ mod tests {
                 .unwrap();
         assert!(
             scheduler
-                .refresh_task(Network::Testnet, false, None, retry_at)
+                .refresh_task(Network::Testnet, false, None, Some(1), retry_at)
                 .is_none()
         );
         assert!(
             scheduler
-                .refresh_task(Network::Mainnet, true, None, 3)
+                .refresh_task(Network::Mainnet, true, None, None, 3)
                 .is_some()
         );
         assert!(
             scheduler
-                .refresh_task(Network::Testnet, true, None, retry_at)
+                .refresh_task(Network::Testnet, true, None, Some(1), retry_at)
                 .is_some()
         );
     }

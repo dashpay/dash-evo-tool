@@ -253,6 +253,7 @@ pub struct AppContext {
     dpns_votes_name_request: std::sync::Mutex<Option<String>>,
     /// Unix ms of the last completed contest + vote-state refresh; 0 = never.
     dpns_contests_refreshed_at_ms: std::sync::atomic::AtomicU64,
+    dpns_refresh_dispatched_at_ms: std::sync::atomic::AtomicU64,
     /// Shared app-level k/v store at `<data_dir>/det-app.sqlite`.
     /// Cross-network, global-scoped slot used for `AppSettings` and other
     /// DET-owned application data that must outlive a single network's
@@ -451,6 +452,14 @@ impl std::fmt::Debug for SecretPromptSlot {
 }
 
 impl AppContext {
+    /// Build an isolated provider for a single contract fee payout.
+    pub(crate) fn fee_claim_provider(
+        &self,
+        contract_id: Identifier,
+    ) -> Result<SpvProvider, TaskError> {
+        Ok(self.spv_context_provider.read()?.for_fee_claim(contract_id))
+    }
+
     /// Shared wallet membership and committed metadata.
     pub fn wallet_context(&self) -> &Arc<WalletContext> {
         &self.wallet_context
@@ -627,6 +636,7 @@ impl AppContext {
             dpns_vote_attention: RwLock::new(Default::default()),
             masternode_list_membership: RwLock::new(None),
             dpns_contests_refreshed_at_ms: std::sync::atomic::AtomicU64::new(0),
+            dpns_refresh_dispatched_at_ms: std::sync::atomic::AtomicU64::new(0),
             dpns_vote_progress: RwLock::new(Arc::from(Vec::new())),
             dpns_vote_review_request: std::sync::Mutex::new(None),
             dpns_votes_name_request: std::sync::Mutex::new(None),

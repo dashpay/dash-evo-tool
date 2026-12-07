@@ -335,7 +335,7 @@ impl ClaimTokensScreen {
             signing_key,
             public_note: self.public_note.clone(),
         }));
-        let refresh = BackendTask::TokenTask(Box::new(TokenTask::QueryMyTokenBalances));
+        let refresh = BackendTask::TokenTask(Box::new(TokenTask::RefreshBalancesAfterOperation));
         let action =
             AppAction::BackendTasks(vec![claim, refresh], BackendTasksExecutionMode::Sequential);
         self.confirmation_dialog = Some(PendingClaim {

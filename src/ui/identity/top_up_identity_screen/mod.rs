@@ -3415,6 +3415,76 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_duff_deposit_shortfall_requests_a_relayable_payment_in_the_label_and_qr() {
+        use dash_sdk::dpp::dashcore::{PubkeyHash, ScriptHash, address::Payload};
+        use egui_kittest::{Harness, kittest::Queryable};
+        let (screen, p2pkh, _temp_dir) = deposit_screen(0x71);
+        let seed = screen
+            .wallet
+            .as_ref()
+            .expect("wallet")
+            .read()
+            .expect("wallet lock")
+            .seed_hash();
+        let target = crate::ui::identity::funding_common::required_wallet_credits(
+            screen.minimum_top_up_duffs(),
+            screen.top_up_reserve_duffs(),
+        ) / CREDITS_PER_DUFF;
+        let (sender, _receiver) = tokio::sync::mpsc::channel(16);
+        screen
+            .app_context
+            .ensure_wallet_backend(crate::utils::egui_mpsc::SenderAsync::new(
+                sender,
+                screen.app_context.egui_ctx().clone(),
+            ))
+            .await
+            .expect("offline wallet");
+        let backend = screen.app_context.wallet_backend().expect("wallet backend");
+        let other = Address::new(
+            Network::Testnet,
+            Payload::PubkeyHash(PubkeyHash::from_byte_array([0x72; 20])),
+        );
+        backend.set_asset_lock_deposit_for_test(seed, other, &[(2 * target, true)]);
+        let p2sh = Address::new(
+            Network::Testnet,
+            Payload::ScriptHash(ScriptHash::from_byte_array([0x73; 20])),
+        );
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1000.0, 800.0))
+            .build_ui_state(
+                |ui, screen: &mut TopUpIdentityScreen| {
+                    screen.render_ui_by_receive_deposit(ui, 1);
+                },
+                screen,
+            );
+        for (address, minimum) in [(p2pkh, "0.00000546"), (p2sh, "0.0000054")] {
+            harness.state_mut().funding_address = Some(address.clone());
+            backend.set_asset_lock_deposit_for_test(seed, address.clone(), &[(target - 1, true)]);
+            store_deposit_quote(harness.state_mut(), target - 1, 2 * target);
+            harness.run_steps(2);
+            let label = format!("additional payment of about {minimum} DASH");
+            assert!(harness.query_by_label_contains(&label).is_some(), "{label}");
+            let uri = format!("dash:{address}?amount={minimum}");
+            assert_eq!(
+                harness.state().qr_code.as_ref().expect("QR").cached_value(),
+                Some(uri.as_str())
+            );
+            backend.set_asset_lock_deposit_for_test(seed, address, &[(target, true)]);
+            store_deposit_quote(harness.state_mut(), target, 2 * target);
+            harness.run_steps(2);
+            assert_eq!(
+                harness.state().current_step(),
+                WalletFundedScreenStep::FundsReceived
+            );
+            assert!(
+                harness
+                    .query_by_label_contains("additional payment")
+                    .is_none()
+            );
+        }
+    }
+
     /// One transaction paying the deposit address twice reaches the awaited
     /// total, but spending two payments costs more than spending one, and what
     /// is left cannot cover the fee after the reserve. The form used to open

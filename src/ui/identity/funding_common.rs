@@ -5,6 +5,7 @@ use crate::model::asset_lock::{
     validate_asset_lock_minimum,
 };
 use crate::model::fee_estimation::{estimate_asset_lock_core_fee_duffs, format_duffs_as_dash};
+use crate::model::spend_limit::CoreDestinationScript;
 use crate::model::wallet::Wallet;
 use crate::ui::components::amount_input::AmountInput;
 use crate::ui::state::TrackedAssetLockCache;
@@ -264,7 +265,8 @@ impl DepositRequest {
                 };
                 let additional = address_shortfall.max(wallet_payment).min(single);
                 if additional > 0 {
-                    return Self::Additional(additional);
+                    let dust = CoreDestinationScript::of(address).dust_threshold_duffs();
+                    return Self::Additional(additional.max(dust));
                 }
             }
         }

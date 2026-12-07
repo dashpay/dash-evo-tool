@@ -3333,6 +3333,88 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn confirmed_split_deposit_shows_the_additional_payment_and_updates_the_qr() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let (screen, address, _temp_dir) = deposit_screen(0x6B);
+        let seed = screen
+            .wallet
+            .as_ref()
+            .expect("wallet")
+            .read()
+            .expect("wallet lock")
+            .seed_hash();
+        let (sender, _receiver) = tokio::sync::mpsc::channel(16);
+        screen
+            .app_context
+            .ensure_wallet_backend(crate::utils::egui_mpsc::SenderAsync::new(
+                sender,
+                screen.app_context.egui_ctx().clone(),
+            ))
+            .await
+            .expect("offline wallet");
+        let backend = screen.app_context.wallet_backend().expect("wallet backend");
+        let requested = screen.deposit_minimum_credits() / CREDITS_PER_DUFF;
+        let half = requested / 2;
+        backend.set_asset_lock_deposit_for_test(
+            seed,
+            address.clone(),
+            &[(half, false), (requested - half, false)],
+        );
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1000.0, 800.0))
+            .build_ui_state(
+                |ui, screen: &mut TopUpIdentityScreen| {
+                    screen.render_ui_by_receive_deposit(ui, 1);
+                },
+                screen,
+            );
+        harness.run_steps(2);
+        // Delivery alone cannot attest to confirmation or cover the second input's fee.
+        store_deposit_quote(harness.state_mut(), requested, 0);
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_label("Your deposit has arrived. Waiting for the network to confirm it.")
+                .is_some()
+        );
+        let original_qr = harness
+            .state()
+            .qr_code
+            .as_ref()
+            .expect("QR")
+            .cached_value()
+            .expect("deposit URI")
+            .to_owned();
+        backend.set_asset_lock_deposit_for_test(
+            seed,
+            address.clone(),
+            &[(half, true), (requested - half, true)],
+        );
+        store_deposit_quote(
+            harness.state_mut(),
+            requested,
+            requested - deposit_core_fee(2),
+        );
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_label_contains("additional payment of about 0.000296 DASH")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label_contains("Waiting for the network to confirm")
+                .is_none()
+        );
+        let adjusted_uri = format!("dash:{address}?amount=0.000296");
+        assert_ne!(original_qr, adjusted_uri);
+        assert_eq!(
+            harness.state().qr_code.as_ref().expect("QR").cached_value(),
+            Some(adjusted_uri.as_str())
+        );
+    }
+
     /// One transaction paying the deposit address twice reaches the awaited
     /// total, but spending two payments costs more than spending one, and what
     /// is left cannot cover the fee after the reserve. The form used to open
@@ -3402,7 +3484,7 @@ mod tests {
     /// When enough has arrived but cannot be used yet, the request must not
     /// ask for an amount that is already there.
     #[test]
-    fn deposit_request_says_when_the_deposit_awaits_confirmation() {
+    fn deposit_request_waits_for_a_wallet_observation_before_claiming_confirmation() {
         fn request_shows(screen: &mut TopUpIdentityScreen, text: &str) -> bool {
             use egui_kittest::{Harness, kittest::Queryable};
             let mut harness = Harness::builder()
@@ -3423,7 +3505,10 @@ mod tests {
         assert!(!request_shows(&mut screen, AWAITING_CONFIRMATION));
 
         screen.funding_address_balance_duffs = 1_000_000;
-        assert!(request_shows(&mut screen, AWAITING_CONFIRMATION));
+        assert!(request_shows(
+            &mut screen,
+            "Checking how much of this deposit your wallet can spend."
+        ));
         assert!(!request_shows(&mut screen, "Waiting for at least"));
     }
 

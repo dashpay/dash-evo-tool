@@ -1920,6 +1920,16 @@ impl AppContext {
             .unwrap_or_default()
     }
 
+    pub(crate) fn asset_lock_deposit_snapshot(
+        &self,
+        seed_hash: &WalletSeedHash,
+        address: &dash_sdk::dpp::dashcore::Address,
+    ) -> Option<crate::wallet_backend::AssetLockDepositSnapshot> {
+        self.wallet_backend()
+            .ok()
+            .map(|backend| backend.asset_lock_deposit_snapshot(seed_hash, address))
+    }
+
     /// The revision a Core send Max quote is made against; see
     /// [`crate::wallet_backend::WalletBackend::core_send_quote_revision`].
     pub fn core_send_quote_revision(&self, seed_hash: &WalletSeedHash) -> u64 {

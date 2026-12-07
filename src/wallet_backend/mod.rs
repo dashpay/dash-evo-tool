@@ -115,6 +115,7 @@ pub use kv::{DetKv, DetScope, KvAdapterError, SCHEMA_VERSION as KV_SCHEMA_VERSIO
 pub use loader::LoadedWallets;
 pub use payments::AssetLockMaxAmountQuote;
 pub use single_key::SingleKeyView;
+pub(crate) use snapshot::AssetLockDepositSnapshot;
 use snapshot::SnapshotStore;
 pub use snapshot::{
     AssetLockInputState, DetUtxo, DetWalletBalance, TransactionHistoryStatus, WalletSnapshot,

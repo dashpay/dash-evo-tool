@@ -30,9 +30,15 @@ impl AssetLockFeeKey {
 }
 
 enum FeeStatus {
-    Pending(Instant),
+    Pending,
     Ready(u64),
     Failed,
+}
+
+struct InFlight {
+    seed_hash: WalletSeedHash,
+    amount: u64,
+    since: Instant,
 }
 
 struct FeeRequest {
@@ -44,6 +50,7 @@ struct FeeRequest {
 #[derive(Default)]
 pub struct AssetLockFeeCache {
     current: Option<FeeRequest>,
+    in_flight: Option<InFlight>,
     request_id: u64,
 }
 
@@ -53,18 +60,20 @@ impl AssetLockFeeCache {
     }
 
     pub fn ensure_requested(&mut self, key: Option<AssetLockFeeKey>) -> Option<BackendTask> {
-        let Some(key) = key else {
-            self.invalidate();
-            return None;
-        };
-        if let Some(request) = &mut self.current
-            && request.key == key
-        {
-            if let FeeStatus::Pending(start) = request.status
-                && start.elapsed() >= Duration::from_secs(15)
-            {
+        if self.current.as_ref().map(|r| &r.key) != key.as_ref() {
+            self.current = None;
+        }
+        if let Some(flight) = &self.in_flight {
+            if flight.since.elapsed() < Duration::from_secs(15) {
+                return None;
+            }
+            self.in_flight = None;
+            if let Some(request) = &mut self.current {
                 request.status = FeeStatus::Failed;
             }
+        }
+        let key = key?;
+        if self.current.is_some() {
             return None;
         }
         let request_id = self.request_id.checked_add(1)?;
@@ -74,9 +83,14 @@ impl AssetLockFeeCache {
             lock_amount_duffs: key.lock_amount_duffs,
             request_id,
         };
+        self.in_flight = Some(InFlight {
+            seed_hash: key.seed_hash,
+            amount: key.lock_amount_duffs,
+            since: Instant::now(),
+        });
         self.current = Some(FeeRequest {
             key,
-            status: FeeStatus::Pending(Instant::now()),
+            status: FeeStatus::Pending,
         });
         Some(BackendTask::WalletTask(task))
     }
@@ -104,12 +118,14 @@ impl AssetLockFeeCache {
         amount: u64,
         id: u64,
     ) -> Option<&mut FeeRequest> {
-        self.current.as_mut().filter(|request| {
-            self.request_id == id
-                && request.key.seed_hash == seed_hash
-                && request.key.lock_amount_duffs == amount
-                && matches!(request.status, FeeStatus::Pending(_))
-        })
+        let flight = self.in_flight.as_ref()?;
+        if (self.request_id, flight.seed_hash, flight.amount) != (id, seed_hash, amount) {
+            return None;
+        }
+        self.in_flight = None;
+        self.current
+            .as_mut()
+            .filter(|request| matches!(request.status, FeeStatus::Pending))
     }
 
     pub fn store(&mut self, result: &BackendTaskSuccessResult) -> bool {
@@ -136,6 +152,7 @@ impl AssetLockFeeCache {
     #[cfg(test)]
     pub(crate) fn seed(&mut self, key: AssetLockFeeKey, fee_duffs: u64) {
         self.invalidate();
+        self.in_flight = None;
         self.ensure_requested(Some(key.clone()))
             .expect("quote requested");
         self.store(&BackendTaskSuccessResult::AssetLockFee {
@@ -151,5 +168,74 @@ impl AssetLockFeeCache {
         if let Some(request) = self.pending(seed_hash, amount, request_id) {
             request.status = FeeStatus::Failed;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_fee_check_releases_the_latest_amount_and_ignores_the_late_result() {
+        let key = AssetLockFeeKey {
+            seed_hash: [1; 32],
+            lock_amount_duffs: 10,
+            inputs: AssetLockInputState::default(),
+            revision: 1,
+        };
+        let next = AssetLockFeeKey {
+            lock_amount_duffs: 20,
+            ..key.clone()
+        };
+        let mut quotes = AssetLockFeeCache::default();
+        quotes
+            .ensure_requested(Some(key.clone()))
+            .expect("first fee task");
+        assert!(quotes.ensure_requested(Some(next.clone())).is_none());
+        quotes.in_flight.as_mut().expect("pending").since =
+            Instant::now() - Duration::from_secs(16);
+        quotes
+            .ensure_requested(Some(next.clone()))
+            .expect("replace timed-out request");
+        quotes.fail(key.seed_hash, key.lock_amount_duffs, 1);
+        assert!(quotes.ensure_requested(Some(next.clone())).is_none());
+        assert!(!quotes.is_failed(&next));
+        quotes.fail(next.seed_hash, next.lock_amount_duffs, 2);
+        assert!(quotes.is_failed(&next));
+    }
+
+    #[test]
+    fn fast_amount_edits_only_dispatch_the_latest_after_the_first_request_finishes() {
+        let key = |amount| AssetLockFeeKey {
+            seed_hash: [1; 32],
+            lock_amount_duffs: amount,
+            inputs: AssetLockInputState::default(),
+            revision: 1,
+        };
+        let mut quotes = AssetLockFeeCache::default();
+        let a = key(1);
+        let b = key(2);
+        let c = key(3);
+        assert!(quotes.ensure_requested(Some(a.clone())).is_some());
+        assert!(quotes.ensure_requested(Some(b)).is_none());
+        assert!(quotes.ensure_requested(Some(c.clone())).is_none());
+        quotes.store(&BackendTaskSuccessResult::AssetLockFee {
+            seed_hash: a.seed_hash,
+            lock_amount_duffs: 1,
+            request_id: 1,
+            fee_duffs: 25_100,
+            observed_inputs: a.inputs.clone(),
+        });
+        assert!(quotes.get(&a).is_none());
+        assert!(quotes.get(&c).is_none());
+        assert!(matches!(
+            quotes.ensure_requested(Some(c.clone())),
+            Some(BackendTask::WalletTask(WalletTask::GetAssetLockFee {
+                lock_amount_duffs: 3,
+                request_id: 2,
+                ..
+            }))
+        ));
+        assert!(quotes.ensure_requested(Some(c)).is_none());
     }
 }

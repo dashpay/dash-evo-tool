@@ -36,6 +36,11 @@ impl Default for QrCodeImage {
 }
 
 impl QrCodeImage {
+    #[cfg(test)]
+    pub(crate) fn cached_value(&self) -> Option<&str> {
+        self.cached.as_ref().map(|cached| cached.value.as_str())
+    }
+
     pub fn new() -> Self {
         Self {
             size: Some(DEFAULT_SIZE),

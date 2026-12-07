@@ -1,12 +1,8 @@
 use crate::app::AppAction;
-use crate::model::amount::Amount;
-use crate::ui::MessageType;
-use crate::ui::components::MessageBanner;
-use crate::ui::components::qr_code_image::QrCodeImage;
 use crate::ui::identity::add_new_identity_screen::AddNewIdentityScreen;
 use crate::ui::identity::funding_common::{
-    FundingMethod, WalletFundedScreenStep, required_deposit_credits, round_up_dash_4dp,
-    should_queue_funding_address, snapshot_deposit_outcome, spendable_covers_minimum,
+    DepositRequest, FundingMethod, WalletFundedScreenStep, required_deposit_credits,
+    should_queue_funding_address, snapshot_deposit_outcome,
 };
 use crate::ui::theme::DashColors;
 use crate::wallet_backend::poison::RwLockRecover;
@@ -51,60 +47,22 @@ impl AddNewIdentityScreen {
             return;
         };
 
-        // The QR URI encodes the amount at 4 decimals; show that same rounded-up
-        // figure in the hint so the two never disagree or understate the minimum.
-        let minimum_credits = self.deposit_minimum_credits();
-        let minimum_dash = round_up_dash_4dp(Amount::dash_from_credits(minimum_credits).to_f64());
-        let minimum_amount = format!("{minimum_dash:.4} DASH");
-        let dash_uri = format!("dash:{address}?amount={minimum_dash:.4}");
-
-        self.qr_code
-            .get_or_insert_with(|| {
-                QrCodeImage::new().with_fallback_text(
-                    "Could not create the deposit QR code. Copy the address below instead.",
-                )
-            })
-            .show(ui, &dash_uri);
-
-        ui.add_space(10.0);
-        ui.label(format!(
-            "Send at least {minimum_amount} to this address to fund your identity."
-        ));
-        ui.add_space(5.0);
-
-        let address_text = address.to_string();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&address_text).font(egui::FontId::monospace(12.0)));
-            if ui.button("Copy address").clicked() {
-                ui.ctx().copy_text(address_text.clone());
-                MessageBanner::set_global(
-                    ui.ctx(),
-                    "Address copied to clipboard.",
-                    MessageType::Success,
-                );
-            }
+        let seed = self
+            .selected_wallet
+            .as_ref()
+            .and_then(|wallet| wallet.read().ok().map(|wallet| wallet.seed_hash()));
+        DepositRequest::for_wallet(
+            &self.app_context,
+            seed,
+            &address,
+            &self.asset_lock_balance,
+            self.minimum_creation_duffs(),
+            self.creation_reserve_duffs(),
+            self.funding_address_balance_duffs,
+        )
+        .show(ui, &address, &mut self.qr_code, |amount| {
+            format!("Send at least {amount} to this address to fund your identity.")
         });
-
-        ui.add_space(8.0);
-        // Show only funds currently available at this address. Unrelated wallet
-        // funds must never read as progress toward this deposit.
-        let received = self.funding_address_balance_duffs;
-        if spendable_covers_minimum(received, minimum_credits) {
-            // Enough is here, yet the form has nothing to offer from it: the
-            // wallet cannot spend the deposit until the network confirms it.
-            ui.label("Your deposit has arrived. Waiting for the network to confirm it.");
-        } else if received > 0 {
-            ui.label(format!(
-                "This address has {received_amount} available. Waiting for at least \
-                 {minimum_amount}.",
-                received_amount = Amount::dash_from_duffs(received),
-            ));
-        } else {
-            ui.label(
-                "Waiting for your deposit to arrive. You can leave this open — your funds are \
-                 safe once they reach this address.",
-            );
-        }
     }
 
     fn reconcile_funding_deposit(&mut self) {

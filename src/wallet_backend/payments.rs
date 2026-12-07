@@ -788,7 +788,7 @@ impl WalletBackend {
         timeout: Duration,
     ) -> Result<AssetLockMaxAmountQuote, TaskError> {
         let spend_key = self.spend_quote_key(seed_hash)?;
-        self.with_asset_lock_pool(seed_hash, move |pool| {
+        self.with_asset_lock_pool(seed_hash, None, move |pool| {
             // Started here — not on the async side — so blocking-pool queueing
             // delay is not charged against the builder-work budget.
             let deadline = ProbeDeadline::after(timeout);
@@ -1042,7 +1042,7 @@ impl WalletBackend {
         amount_duffs: u64,
     ) -> Result<(), TaskError> {
         match self
-            .with_asset_lock_pool(seed_hash, move |pool| {
+            .with_asset_lock_pool(seed_hash, None, move |pool| {
                 dry_run_asset_lock_amount(pool, amount_duffs)
             })
             .await?
@@ -1060,11 +1060,15 @@ impl WalletBackend {
         lock_amount_duffs: u64,
     ) -> Result<(u64, AssetLockInputState), TaskError> {
         let spend_key = self.spend_quote_key(seed_hash)?;
-        self.with_asset_lock_pool(seed_hash, move |pool| {
+        let budget = ASSET_LOCK_PROBE_LOCK_HOLD_DEADLINE;
+        let deadline = ProbeDeadline::after(budget);
+        self.with_asset_lock_pool(seed_hash, Some(budget), move |pool| {
             let map_failure = |source| TaskError::AssetLockBalanceQueryFailed {
                 source: Box::new(source),
             };
-            let deadline = ProbeDeadline::after(ASSET_LOCK_PROBE_LOCK_HOLD_DEADLINE);
+            if deadline.expired() {
+                return Err(TaskError::AssetLockFeeQuoteTimedOut);
+            }
             let observed = asset_lock_final_input_state(pool, &deadline)
                 .map_err(map_failure)?
                 .ok_or(TaskError::AssetLockFeeQuoteTimedOut)?;
@@ -1080,12 +1084,19 @@ impl WalletBackend {
     async fn with_asset_lock_pool<T: Send + 'static>(
         &self,
         seed_hash: &WalletSeedHash,
+        lock_timeout: Option<Duration>,
         probe: impl FnOnce(&AssetLockFundingPool) -> T + Send + 'static,
     ) -> Result<T, TaskError> {
         let wallet = self.resolve_wallet(seed_hash).await?;
         let wallet_id = wallet.wallet_id();
         let max_inputs = self.asset_lock_input_cap();
-        let wallet_manager = Arc::clone(wallet.wallet_manager()).write_owned().await;
+        let acquire = Arc::clone(wallet.wallet_manager()).write_owned();
+        let wallet_manager = match lock_timeout {
+            Some(wait) => tokio::time::timeout(wait, acquire)
+                .await
+                .map_err(|_| TaskError::AssetLockFeeQuoteTimedOut)?,
+            None => acquire.await,
+        };
         let pool = {
             let (key_wallet, info) = wallet_manager
                 .get_wallet_and_info(&wallet_id)
@@ -3174,6 +3185,24 @@ mod tests {
             vec![bip32, bip44, coinjoin]
         );
         assert!(super::first_occurrences([]).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exact_asset_lock_fee_stops_waiting_for_a_busy_wallet() {
+        let (_dir, _ctx, backend, seed_hash, wallet) = backend_with_registered_wallet().await;
+        let read_guard = wallet.wallet_manager().read().await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            backend.asset_lock_fee_duffs(&seed_hash, 100_000),
+        )
+        .await
+        .expect("the fee request must finish before the form's timeout");
+        assert!(matches!(result, Err(TaskError::AssetLockFeeQuoteTimedOut)));
+        drop(read_guard);
+        assert!(
+            wallet.wallet_manager().try_write().is_ok(),
+            "a refused fee request must leave no queued build"
+        );
     }
 
     /// Give `account_type` one confirmed UTXO per value, at height 200.

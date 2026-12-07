@@ -2497,12 +2497,13 @@ pub enum TaskError {
     TokenBalanceRefreshTookTooLong,
 
     /// A token-balance refresh ran but could not read these identities'
-    /// balances, so their earlier balances stay on screen.
+    /// balances. The read identities have fresh results.
     #[error(
-        "Some token balances could not be checked, so earlier balances are shown. Check your connection, then refresh the balances."
+        "Some token balances could not be checked. Check your connection, then refresh the balances."
     )]
     TokenBalancesNotChecked {
         identities: Vec<dash_sdk::platform::Identifier>,
+        read_identities: Vec<dash_sdk::platform::Identifier>,
     },
 
     /// A balance read was refused before the masternode list finished

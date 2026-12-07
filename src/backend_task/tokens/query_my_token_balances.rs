@@ -390,9 +390,10 @@ fn token_balance_sync_task_error(error: TokenBalanceSyncError) -> TaskError {
         TokenBalanceSyncError::UpstreamPassStillRunning => {
             TaskError::TokenBalanceRefreshTookTooLong
         }
-        TokenBalanceSyncError::NotRead(identities) => {
-            TaskError::TokenBalancesNotChecked { identities }
-        }
+        TokenBalanceSyncError::NotRead { unread, read } => TaskError::TokenBalancesNotChecked {
+            identities: unread,
+            read_identities: read,
+        },
     }
 }
 
@@ -973,11 +974,28 @@ mod tests {
             directory.path(),
             Network::Regtest,
         );
-        // No expected query: every balance read fails.
-        let sdk = dash_sdk::SdkBuilder::new_mock()
+        use dash_sdk::dpp::balances::credits::TokenAmount;
+        use dash_sdk::platform::tokens::identity_token_balances::{
+            IdentityTokenBalances, IdentityTokenBalancesQuery,
+        };
+        let read = ident(1);
+        let unread = ident(3);
+        let token = ident(2);
+        // Only the first identity has a successful response.
+        let mut sdk = dash_sdk::SdkBuilder::new_mock()
             .with_network(Network::Regtest)
             .build()
             .expect("mock Platform SDK");
+        sdk.mock()
+            .expect_fetch_many::<Identifier, TokenAmount, _, IdentityTokenBalances>(
+                IdentityTokenBalancesQuery {
+                    identity_id: read,
+                    token_ids: vec![token],
+                },
+                Some([(token, Some(10))].into_iter().collect()),
+            )
+            .await
+            .expect("mock the successful identity read");
         ctx.sdk.store(Arc::new(sdk));
         let (tx, mut rx) = tokio::sync::mpsc::channel::<TaskResult>(64);
         let sender = SenderAsync::new(tx, ctx.egui_ctx().clone());
@@ -987,15 +1005,19 @@ mod tests {
         let backend = ctx.wallet_backend().expect("wired wallet backend");
         backend.mark_started_for_test();
         backend.mark_quorum_keys_ready_for_test();
-        let token = ident(2);
         register_token(&ctx, token, "Coffee");
 
         let outcome = ctx
-            .track_token_balances_again(&ctx.sdk(), vec![pair(ident(1), token)], sender)
+            .track_token_balances_again(
+                &ctx.sdk(),
+                vec![pair(read, token), pair(unread, token)],
+                sender,
+            )
             .await;
         backend.shutdown().await;
         assert!(
-            matches!(outcome, Err(TaskError::TokenBalancesNotChecked { .. })),
+            matches!(&outcome, Err(TaskError::TokenBalancesNotChecked { identities, read_identities })
+                if identities == &[unread] && read_identities == &[read]),
             "{outcome:?}"
         );
         assert_eq!(token_cache_updates(&mut rx), 1);

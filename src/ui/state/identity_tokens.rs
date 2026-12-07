@@ -252,13 +252,26 @@ pub fn arrival_refresh_due(arriving: bool, now_ms: u64, last_refreshed_at_ms: Op
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefreshFailure {
     message: String,
+    unread: Option<BTreeSet<Identifier>>,
 }
 
 impl RefreshFailure {
     fn from_error(error: &TaskError) -> Self {
         Self {
             message: error.to_string(),
+            unread: match error {
+                TaskError::TokenBalancesNotChecked { identities, .. } => {
+                    Some(identities.iter().copied().collect())
+                }
+                _ => None,
+            },
         }
+    }
+
+    fn affects(&self, identity: Option<Identifier>) -> bool {
+        self.unread
+            .as_ref()
+            .is_none_or(|unread| identity.is_some_and(|id| unread.contains(&id)))
     }
 
     pub fn message(&self) -> &str {
@@ -286,11 +299,8 @@ pub struct IdentityTokensState {
     row_load_error: Option<TaskError>,
     /// Outcomes of explicit checks; full refreshes use their timestamp instead.
     pair_check_results: BTreeMap<IdentityTokenIdentifier, PairCheckResult>,
-    /// The last full refresh failed, so every unknown balance could not be checked.
-    full_refresh_failed: bool,
-    /// The full refresh this tab waits on, with the identities stored on
-    /// this device when it was sent: the most it can cover.
-    refresh: PendingRequest<Vec<Identifier>>,
+    /// The full refresh that this tab dispatched.
+    refresh: PendingRequest,
     pair_checks: PendingRequests<IdentityTokenIdentifier>,
     stop_tracking: PendingRequests<IdentityTokenIdentifier>,
     track_again: PendingRequest<Vec<IdentityTokenIdentifier>>,
@@ -298,10 +308,8 @@ pub struct IdentityTokensState {
     track_again_owed: Option<Vec<IdentityTokenIdentifier>>,
     /// A check refused while a refresh ran; a refresh is owed once it ends.
     retry_owed: bool,
-    last_refreshed_at_ms: Option<u64>,
-    /// The identities the last successful full refresh covered; an identity
-    /// added later is not fresh by its time.
-    refresh_covers: BTreeSet<Identifier>,
+    /// Last completed balance read per identity, including partial passes.
+    refreshed_at: BTreeMap<Identifier, u64>,
     refresh_failure: Option<RefreshFailure>,
     arriving: bool,
     prefs: Option<IdentityTokensViewPrefs>,
@@ -338,11 +346,9 @@ impl IdentityTokensState {
             // offers "track again" anew.
             track_again_owed: None,
             retry_owed: self.retry_owed,
-            last_refreshed_at_ms: self.last_refreshed_at_ms,
-            refresh_covers: std::mem::take(&mut self.refresh_covers),
+            refreshed_at: std::mem::take(&mut self.refreshed_at),
             refresh_failure: self.refresh_failure.take(),
             failure_dismissed: self.failure_dismissed,
-            full_refresh_failed: self.full_refresh_failed,
             arriving: true,
             ..Self::default()
         };
@@ -472,7 +478,10 @@ impl IdentityTokensState {
     fn check_failed_for(&self, pair: IdentityTokenIdentifier) -> bool {
         match self.pair_check_results.get(&pair) {
             Some(result) => *result == PairCheckResult::Failed,
-            None => self.full_refresh_failed,
+            None => self
+                .refresh_failure
+                .as_ref()
+                .is_some_and(|failure| failure.affects(Some(pair.identity_id))),
         }
     }
 
@@ -514,11 +523,18 @@ impl IdentityTokensState {
             .and_then(|(_, identity)| self.refreshed_at_ms_for(identity))
     }
 
+    /// Whether the selected identity's last refresh failed, even after dismissal.
+    pub fn last_refresh_failed(&self) -> bool {
+        self.refresh_failure
+            .as_ref()
+            .is_some_and(|failure| failure.affects(self.owner.map(|(_, id)| id)))
+    }
+
     /// Why the last refresh failed, until the next success or dismissal.
     pub fn refresh_failure(&self) -> Option<&RefreshFailure> {
         self.refresh_failure
             .as_ref()
-            .filter(|_| !self.failure_dismissed)
+            .filter(|_| !self.failure_dismissed && self.last_refresh_failed())
     }
 
     /// This tab is waiting on a refresh it asked for.
@@ -568,7 +584,7 @@ impl IdentityTokensState {
     }
 
     /// A pair check or "track again" covering `pair` is outstanding.
-    fn pair_check_pending(&self, pair: &IdentityTokenIdentifier) -> bool {
+    pub(crate) fn pair_check_pending(&self, pair: &IdentityTokenIdentifier) -> bool {
         self.pair_checks.is_pending_for(pair)
             || self
                 .track_again
@@ -595,7 +611,11 @@ impl IdentityTokensState {
     /// so no read goes out while the connection stops either.
     pub fn can_read(app_context: &AppContext) -> bool {
         let status = app_context.connection_status();
-        status.masternodes_ready() && status.spv_status() != SpvStatus::Stopping
+        status.masternodes_ready()
+            && matches!(
+                status.spv_status(),
+                SpvStatus::Starting | SpvStatus::Syncing | SpvStatus::Running
+            )
     }
 
     /// The arrival rule for this frame. A refresh owed after an in-flight
@@ -632,13 +652,19 @@ impl IdentityTokensState {
                 AppAction::None
             }
             Arrival::Owed => AppAction::None,
-            Arrival::Due => {
-                self.arriving = false;
-                self.retry_owed = false;
-                match self.track_again_owed.take() {
-                    Some(pairs) => self.dispatch_track_again(pairs),
-                    None => self.refresh_action(app_context),
-                }
+            Arrival::Due => self.dispatch_due_arrival(app_context),
+        }
+    }
+
+    fn dispatch_due_arrival(&mut self, app_context: &AppContext) -> AppAction {
+        self.arriving = false;
+        self.retry_owed = false;
+        match self.track_again_owed.take() {
+            Some(pairs) => self.dispatch_track_again(pairs),
+            None => {
+                let action = self.refresh_action(app_context);
+                self.retry_owed = matches!(action, AppAction::None);
+                action
             }
         }
     }
@@ -651,29 +677,18 @@ impl IdentityTokensState {
             return AppAction::None;
         }
         self.failure_dismissed = false;
-        self.dispatch_refresh(Self::roster(app_context))
+        self.dispatch_refresh()
     }
 
-    fn dispatch_refresh(&mut self, covers: Vec<Identifier>) -> AppAction {
-        self.refresh.dispatch_with(
-            BackendTask::TokenTask(Box::new(TokenTask::QueryMyTokenBalances)),
-            covers,
-        )
-    }
-
-    /// The identities stored on this device, which a full refresh sent now
-    /// covers. Unreadable, it is empty: no identity counts as fresh.
-    fn roster(app_context: &AppContext) -> Vec<Identifier> {
-        app_context.local_identity_ids().unwrap_or_else(|error| {
-            tracing::warn!(error = ?error, "Could not list the identities a token refresh covers");
-            Vec::new()
-        })
+    fn dispatch_refresh(&mut self) -> AppAction {
+        self.refresh.dispatch(BackendTask::TokenTask(Box::new(
+            TokenTask::QueryMyTokenBalances,
+        )))
     }
 
     /// When a full refresh covering `identity_id` last succeeded.
     fn refreshed_at_ms_for(&self, identity_id: Identifier) -> Option<u64> {
-        self.last_refreshed_at_ms
-            .filter(|_| self.refresh_covers.contains(&identity_id))
+        self.refreshed_at.get(&identity_id).copied()
     }
 
     /// Check one pair's balance now; also tracks the pair again. Waits for the
@@ -684,7 +699,10 @@ impl IdentityTokensState {
         app_context: &AppContext,
         pair: IdentityTokenIdentifier,
     ) -> AppAction {
-        if !Self::can_read(app_context) || self.refreshing(app_context) {
+        if !Self::can_read(app_context)
+            || self.refreshing(app_context)
+            || self.pair_check_pending(&pair)
+        {
             return AppAction::None;
         }
         self.dispatch_pair_check(pair)
@@ -800,14 +818,11 @@ impl IdentityTokensState {
     /// Every balance of the identities in `covers` was fetched just now, by
     /// this tab or another screen; their failed pair checks are answered.
     fn note_full_refresh(&mut self, now_ms: u64, covers: Vec<Identifier>) {
-        self.last_refreshed_at_ms = Some(now_ms);
-        self.refresh_covers = covers.into_iter().collect();
-        let covered = &self.refresh_covers;
+        self.refreshed_at = covers.into_iter().map(|id| (id, now_ms)).collect();
         self.pair_check_results.retain(|pair, result| {
-            *result != PairCheckResult::Failed || !covered.contains(&pair.identity_id)
+            *result != PairCheckResult::Failed || !self.refreshed_at.contains_key(&pair.identity_id)
         });
         self.refresh_failure = None;
-        self.full_refresh_failed = false;
         self.retry_owed = false;
     }
 
@@ -839,21 +854,26 @@ impl IdentityTokensState {
             self.invalidate_rows();
             return;
         }
-        if let Some(covers) = self.refresh.settle(context) {
+        // Partial full-refresh results describe every identity read, even when
+        // another screen owns the request. Pair and re-tracking results do not.
+        let observed_partial = matches!(error, TaskError::TokenBalancesNotChecked { .. })
+            && matches!(
+                context.operation(),
+                BackendTaskContext::TokenBalanceRefresh
+                    | BackendTaskContext::TokenBalanceRefreshAfterOperation
+            );
+        if self.refresh.settle(context).is_some() || observed_partial {
             if in_progress {
                 self.retry_owed = true;
-            } else if let TaskError::TokenBalancesNotChecked { identities } = error
-                && self
-                    .owner
-                    .is_some_and(|(_, owner)| !identities.contains(&owner))
-            {
-                let read = covers
-                    .into_iter()
-                    .filter(|identity_id| !identities.contains(identity_id))
-                    .collect();
-                self.note_full_refresh(now_ms, read);
             } else {
                 self.note_full_refresh_failed(error);
+                if let TaskError::TokenBalancesNotChecked {
+                    read_identities, ..
+                } = error
+                {
+                    self.refreshed_at
+                        .extend(read_identities.iter().map(|id| (*id, now_ms)));
+                }
             }
             self.invalidate_rows();
             return;
@@ -883,7 +903,6 @@ impl IdentityTokensState {
         tracing::warn!(error = ?error, "The Identity Hub token balance refresh failed");
         self.refresh_failure = Some(RefreshFailure::from_error(error));
         self.failure_dismissed = false;
-        self.full_refresh_failed = true;
         // The failed refresh is the latest check of every pair; an earlier
         // pair outcome must not outrank it.
         self.pair_check_results.clear();
@@ -1053,7 +1072,7 @@ mod tests {
             state.row_status(&context, &token, false),
             RowStatus::NoBalanceFound
         );
-        let _ = state.dispatch_refresh(Vec::new());
+        let _ = state.dispatch_refresh();
         assert_eq!(
             state.row_status(&context, &token, false),
             RowStatus::Checking
@@ -1071,7 +1090,7 @@ mod tests {
         let rows = [row("T", None)];
         assert!(state.first_load_shown(&rows, true));
         state.balances_refreshed_elsewhere(1, everyone());
-        let _ = state.dispatch_refresh(Vec::new());
+        let _ = state.dispatch_refresh();
         assert!(!state.first_load_shown(&rows, true));
     }
 
@@ -1339,7 +1358,7 @@ mod tests {
     #[test]
     fn a_refresh_result_records_the_time() {
         let mut state = owned_state();
-        let context = dispatched(state.dispatch_refresh(everyone()));
+        let context = dispatched(state.dispatch_refresh());
         assert!(state.refresh_pending());
         assert!(!state.record_result(
             &BackendTaskContext::TokenBalanceRefresh,
@@ -1363,14 +1382,48 @@ mod tests {
     #[test]
     fn a_settled_task_is_no_longer_pending_whatever_it_returned() {
         let mut state = IdentityTokensState::default();
-        let context = dispatched(state.dispatch_refresh(Vec::new()));
+        let context = dispatched(state.dispatch_refresh());
         state.record_result(&context, &BackendTaskSuccessResult::SavedToken, 7);
         assert!(!state.refresh_pending());
         assert_eq!(state.last_refreshed_at_ms(), None);
 
-        let context = dispatched(state.dispatch_refresh(Vec::new()));
+        let context = dispatched(state.dispatch_refresh());
         state.record_error(&context, &TaskError::TokenBalanceRefreshInProgress, 0);
         assert!(!state.refresh_pending());
+    }
+
+    #[test]
+    fn arrival_refused_between_the_due_check_and_dispatch_stays_owed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::test_app_context(dir.path());
+        ctx.connection_status().set_spv_status(SpvStatus::Running);
+        ctx.connection_status().set_masternodes_ready(true);
+        let mut state = owned_state();
+        state.arrive();
+        assert_eq!(state.arrival(0, true, false), Arrival::Due);
+        ctx.active_token_balance_refresh.store(Some(Arc::new(
+            crate::backend_task::tokens::TokenBalanceRefreshScope::Pairs(
+                [row("T", None).pair()].into(),
+            ),
+        )));
+        assert!(matches!(state.dispatch_due_arrival(&ctx), AppAction::None));
+        ctx.active_token_balance_refresh.store(None);
+        assert!(matches!(
+            state.load_action(&ctx, 1),
+            AppAction::BackendTaskWithContext { .. }
+        ));
+    }
+
+    #[test]
+    fn an_incomplete_first_refresh_explains_the_retry_without_promising_cached_balances() {
+        let error = TaskError::TokenBalancesNotChecked {
+            identities: everyone(),
+            read_identities: vec![],
+        };
+        assert_eq!(
+            error.to_string(),
+            "Some token balances could not be checked. Check your connection, then refresh the balances."
+        );
     }
 
     #[test]
@@ -1397,7 +1450,7 @@ mod tests {
     fn a_failed_refresh_shows_the_error_text_inline() {
         let mut state = IdentityTokensState::default();
         let error = TaskError::TokenBalanceRefreshDisconnected;
-        let context = dispatched(state.dispatch_refresh(Vec::new()));
+        let context = dispatched(state.dispatch_refresh());
         state.record_error(&context, &error, 0);
         assert_eq!(
             state.refresh_failure().map(RefreshFailure::message),
@@ -1411,7 +1464,7 @@ mod tests {
     fn a_long_upstream_pass_fails_the_refresh_instead_of_retrying() {
         let mut state = IdentityTokensState::default();
         let error = TaskError::TokenBalanceRefreshTookTooLong;
-        let context = dispatched(state.dispatch_refresh(Vec::new()));
+        let context = dispatched(state.dispatch_refresh());
         assert!(!state.should_suppress_error(&context, &error));
         state.record_error(&context, &error, 0);
         assert!(!state.retry_owed);
@@ -1424,25 +1477,51 @@ mod tests {
     fn a_refresh_that_could_not_read_this_identity_fails() {
         let mut state = owned_state();
         let owner = state.owner.expect("owned").1;
-        let context = dispatched(state.dispatch_refresh(everyone()));
+        let context = dispatched(state.dispatch_refresh());
         let error = TaskError::TokenBalancesNotChecked {
             identities: vec![owner],
+            read_identities: vec![],
         };
         state.record_error(&context, &error, 5);
         assert_eq!(state.last_refreshed_at_ms(), None);
-        assert!(state.full_refresh_failed);
+        assert!(state.last_refresh_failed());
         assert!(state.refresh_failure().is_some());
     }
 
     /// Another identity's unread balances do not fail this identity's tab.
     #[test]
+    fn partial_checks_remain_with_the_read_and_unread_identities_after_a_switch() {
+        let mut state = owned_state();
+        let unread = state.owner.unwrap().1;
+        let read = Identifier::from([2; 32]);
+        state.balances_refreshed_elsewhere(1, vec![unread, read]);
+        let request = dispatched(state.dispatch_refresh());
+        let error = TaskError::TokenBalancesNotChecked {
+            identities: vec![unread],
+            read_identities: vec![read],
+        };
+        state.record_error(&request, &error, 5);
+        assert_eq!(state.last_refreshed_at_ms(), Some(1));
+        assert!(state.refresh_failure().is_some());
+        state.reset_for_identity_change();
+        state.owner = Some((Network::Testnet, read));
+        assert_eq!(state.last_refreshed_at_ms(), Some(5));
+        assert!(state.refresh_failure().is_none());
+        state.reset_for_identity_change();
+        state.owner = Some((Network::Testnet, unread));
+        assert_eq!(state.last_refreshed_at_ms(), Some(1));
+        assert!(state.refresh_failure().is_some());
+    }
+
+    #[test]
     fn a_refresh_that_read_this_identity_counts_though_others_failed() {
         let mut state = owned_state();
         let owner = state.owner.expect("owned").1;
         let other = Identifier::from([0xEE; 32]);
-        let context = dispatched(state.dispatch_refresh(vec![owner, other]));
+        let context = dispatched(state.dispatch_refresh());
         let error = TaskError::TokenBalancesNotChecked {
             identities: vec![other],
+            read_identities: vec![owner],
         };
         state.record_error(&context, &error, 5);
         assert_eq!(state.refreshed_at_ms_for(owner), Some(5));
@@ -1453,12 +1532,12 @@ mod tests {
     #[test]
     fn an_in_progress_refresh_is_not_a_failure_but_a_timeout_is() {
         let mut state = IdentityTokensState::default();
-        let context = dispatched(state.dispatch_refresh(Vec::new()));
+        let context = dispatched(state.dispatch_refresh());
         assert!(state.should_suppress_error(&context, &TaskError::TokenBalanceRefreshInProgress));
         state.record_error(&context, &TaskError::TokenBalanceRefreshInProgress, 0);
         assert_eq!(state.refresh_failure(), None);
 
-        let context = dispatched(state.dispatch_refresh(Vec::new()));
+        let context = dispatched(state.dispatch_refresh());
         let timeout = tokio::runtime::Runtime::new()
             .expect("runtime")
             .block_on(async {
@@ -1488,14 +1567,14 @@ mod tests {
             "a known balance ends the first load"
         );
 
-        let context = dispatched(state.dispatch_refresh(Vec::new()));
+        let context = dispatched(state.dispatch_refresh());
         state.record_error(&context, &TaskError::NoIdentitiesFound, 0);
         assert!(state.refresh_failure().is_some());
-        assert!(state.full_refresh_failed);
+        assert!(state.last_refresh_failed());
         assert!(!state.first_load_shown(&rows, true));
 
         state.balances_refreshed_elsewhere(5, everyone());
-        assert!(!state.full_refresh_failed);
+        assert!(!state.last_refresh_failed());
         assert_eq!(state.refresh_failure(), None);
     }
 
@@ -1562,9 +1641,9 @@ mod tests {
     fn a_successful_pair_check_clears_its_rows_full_refresh_failure() {
         let mut state = IdentityTokensState::default();
         let pair = row("T", None).pair();
-        let refresh = dispatched(state.dispatch_refresh(Vec::new()));
+        let refresh = dispatched(state.dispatch_refresh());
         state.record_error(&refresh, &TaskError::NoIdentitiesFound, 0);
-        assert!(state.full_refresh_failed);
+        assert!(state.last_refresh_failed());
         let check = dispatched(state.dispatch_pair_check(pair));
         state.record_result(
             &check,
@@ -1594,7 +1673,7 @@ mod tests {
             owner: Some((Network::Testnet, covered)),
             ..Default::default()
         };
-        let refresh = dispatched(state.dispatch_refresh(vec![covered]));
+        let refresh = dispatched(state.dispatch_refresh());
         state.record_result(
             &refresh,
             &BackendTaskSuccessResult::FetchedTokenBalances {
@@ -1638,7 +1717,7 @@ mod tests {
             1,
         );
         assert!(!state.check_failed_for(pair));
-        let refresh = dispatched(state.dispatch_refresh(everyone()));
+        let refresh = dispatched(state.dispatch_refresh());
         state.record_error(&refresh, &TaskError::NoIdentitiesFound, 0);
         assert!(state.check_failed_for(pair));
     }
@@ -1665,6 +1744,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // Unwired: the token store cannot be reached.
         let context = crate::context::test_support::test_app_context(dir.path());
+        context
+            .connection_status()
+            .set_spv_status(SpvStatus::Running);
         context.connection_status().set_masternodes_ready(true);
         let identity = crate::context::test_support::bare_user_identity(
             Identifier::from([1; 32]),
@@ -1722,7 +1804,7 @@ mod tests {
     #[test]
     fn a_refresh_error_after_an_identity_change_is_still_this_tabs() {
         let mut state = IdentityTokensState::default();
-        let context = dispatched(state.dispatch_refresh(Vec::new()));
+        let context = dispatched(state.dispatch_refresh());
         state.reset_for_identity_change();
         assert!(state.should_suppress_error(&context, &TaskError::TokenBalanceRefreshInProgress));
         state.record_error(&context, &TaskError::TokenBalanceRefreshInProgress, 0);
@@ -1800,7 +1882,7 @@ mod tests {
     fn a_refresh_refused_before_sync_is_sent_again_once_synced() {
         let mut state = IdentityTokensState::default();
         state.balances_refreshed_elsewhere(1_000, everyone());
-        let context = dispatched(state.dispatch_refresh(Vec::new()));
+        let context = dispatched(state.dispatch_refresh());
         assert!(state.should_suppress_error(&context, &TaskError::MasternodeListSyncPending));
         state.record_error(&context, &TaskError::MasternodeListSyncPending, 0);
         assert_eq!(state.refresh_failure(), None, "waiting is not a failure");
@@ -1842,7 +1924,7 @@ mod tests {
         let context = dispatched(state.dispatch_track_again(pairs.clone()));
         assert!(!state.should_suppress_error(&context, &TaskError::NoIdentitiesFound));
         state.record_error(&context, &TaskError::NoIdentitiesFound, 0);
-        assert!(!state.full_refresh_failed);
+        assert!(!state.last_refresh_failed());
         assert_eq!(state.refresh_failure(), None);
         assert!(
             pairs
@@ -1868,7 +1950,7 @@ mod tests {
         let context = dispatched(state.dispatch_track_again(pairs));
         state.record_error(&context, &TaskError::NoIdentitiesFound, 0);
         state.reset_for_identity_change();
-        assert!(!state.full_refresh_failed);
+        assert!(!state.last_refresh_failed());
         assert_eq!(state.refresh_failure(), None);
         assert!(
             state
@@ -1898,7 +1980,7 @@ mod tests {
                 "{error:?} must reach the banner"
             );
             state.record_error(&context, &error, 0);
-            assert!(!state.full_refresh_failed);
+            assert!(!state.last_refresh_failed());
             assert_eq!(state.refresh_failure(), None);
             assert!(
                 pairs.iter().all(

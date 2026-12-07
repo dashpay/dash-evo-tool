@@ -174,7 +174,7 @@ Everything the MVP reads already exists and is identity-keyed:
 | Token names | `model::token::token_display_name(name, token_id)` — `identity_name::clean_display_text` (controls, bidi directives and every invisible format character removed; ZWNJ/ZWJ kept), falling back to the short ID | on-chain names are untrusted |
 | Send | `TransferTokensScreen::new(IdentityTokenBalance, ctx)` | identity fixed by the balance record |
 | Claim | `ClaimTokensScreen::new(IdentityTokenBasicInfo, QualifiedContract, TokenConfiguration, ctx)` — the MN-009 pattern in `masternodes/detail_screen.rs` | contract missing → info banner + fallback |
-| Add | `ScreenType::AddTokenById`; `RootScreenType::RootScreenTokenSearch` | after import, `clear_untracked_token` re-tracks for all identities |
+| Add | `ScreenType::AddTokenById`; `RootScreenType::RootScreenTokenSearch` | Add by ID preserves dismissals; adding a search result to tracked tokens clears them for that token |
 | Post-action balance | `insert_token_identity_balance` applies the proof-derived balance to the snapshot immediately | row updates before the next upstream pass |
 | Receive | Home's Receive modal (`home::render_receive`) | one extra sentence |
 
@@ -232,12 +232,12 @@ Errors: non-transferable → Send disabled "This token cannot be sent to other i
 Flow: Add a token | Entry: header "Add a token ▾" or empty-state buttons
 Steps: Find by name -> Tokens › Search (root) -> add -> return to hub (Back) -> row appears "Checking balance…" -> refresh
        Add by ID -> AddTokenByIdScreen (pushed) -> import -> pop -> same
-Edge: token previously dismissed for this identity → import re-tracks it (existing behaviour)
+Edge: Add by ID preserves a prior dismissal. In My Tokens, select Check beside the identity to track the pair again.
 ```
 
 ```
 Flow: Stop tracking | Entry: ••• Stop tracking (row or detail)
-Steps: ConfirmationDialog "Stop tracking {token} for {identity}? You can add it again at any time." -> StopTrackingTokenBalance(pair) -> row leaves
+Steps: ConfirmationDialog "Stop tracking {token} for {identity}? To restore it in My Tokens, select Check beside this identity’s balance." -> StopTrackingTokenBalance(pair) -> row leaves
 Edge: last row → T2 right empty state with "Track tokens again" (TrackTokenBalancesAgain, one request)
 ```
 

@@ -642,7 +642,11 @@ impl ScreenLike for IdentityHubScreen {
         }
     }
 
-    fn observe_backend_error(&mut self, _context: &BackendTaskContext, error: &TaskError) {
+    fn observe_backend_error(&mut self, context: &BackendTaskContext, error: &TaskError) {
+        if matches!(error, TaskError::TokenBalancesNotChecked { .. }) {
+            self.tokens_state
+                .record_error(context, error, crate::utils::time::now_ms());
+        }
         self.handle_contact_request_error(error);
     }
     fn cached_data_changed(&mut self, update: crate::backend_task::CacheUpdate) {
@@ -1737,6 +1741,9 @@ mod tests {
             .wallet_backend()
             .unwrap()
             .mark_quorum_keys_ready_for_test();
+        context
+            .connection_status()
+            .set_spv_status(crate::model::spv_status::SpvStatus::Running);
         context.connection_status().set_masternodes_ready(true);
         assert_eq!(seed_user_identity(&context, 7), first);
         context
@@ -1772,6 +1779,33 @@ mod tests {
                 due
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tokens_review_external_partial_refresh_updates_only_its_full_read_coverage() {
+        let (_dir, context, read, _) = completed_balance_refresh().await;
+        let unread = seed_user_identity(&context, 10);
+        let mut hub = IdentityHubScreen::new(&context);
+        let partial = TaskError::TokenBalancesNotChecked {
+            identities: vec![unread],
+            read_identities: vec![read],
+        };
+        context.set_selected_identity(Some(read));
+        hub.tokens_state
+            .rows(&context, &context.resolve_selected_identity().unwrap());
+        hub.observe_backend_error(&BackendTaskContext::Other, &partial);
+        assert!(hub.tokens_state.last_refreshed_at_ms().is_none());
+        hub.observe_backend_error(
+            &BackendTaskContext::TokenBalanceRefreshAfterOperation,
+            &partial,
+        );
+        assert!(hub.tokens_state.last_refreshed_at_ms().is_some());
+        assert!(hub.tokens_state.refresh_failure().is_none());
+        context.set_selected_identity(Some(unread));
+        hub.tokens_state
+            .rows(&context, &context.resolve_selected_identity().unwrap());
+        assert!(hub.tokens_state.last_refreshed_at_ms().is_none());
+        assert!(hub.tokens_state.refresh_failure().is_some());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

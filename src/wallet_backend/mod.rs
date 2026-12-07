@@ -177,8 +177,11 @@ pub(crate) enum TokenBalanceSyncError {
     MasternodesNotReady,
     /// Upstream's own pass outlasted the wait for it.
     UpstreamPassStillRunning,
-    /// The pass ran but read none of these identities' balances.
-    NotRead(Vec<dash_sdk::platform::Identifier>),
+    /// The pass finished with a mix of read and unread watch sets.
+    NotRead {
+        unread: Vec<dash_sdk::platform::Identifier>,
+        read: Vec<dash_sdk::platform::Identifier>,
+    },
 }
 
 /// Whether DET's stops left upstream identity sync admitting passes: even
@@ -3860,7 +3863,10 @@ impl WalletBackend {
         if unread.is_empty() {
             Ok(requested.into_iter().collect())
         } else {
-            Err(TokenBalanceSyncError::NotRead(unread))
+            Err(TokenBalanceSyncError::NotRead {
+                unread,
+                read: requested.intersection(&refreshed).copied().collect(),
+            })
         }
     }
 

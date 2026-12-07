@@ -7,7 +7,7 @@
 <style>
 :root{
   --bg:#eceae4;--app:#f6f5f1;--surface:#fff;--border:#d6d3cb;--border-strong:#b9b5ab;
-  --text:#1d1f22;--text-2:#5b6068;--accent:#0a6cb8;--accent-h:#07528c;--accent-soft:#e7f1fa;--accent-soft-b:#b9d4ec;
+  --text:#1d1f22;--text-2:#5b6068;--accent:#0a6cb8;--on-accent:#ffffff;--accent-h:#07528c;--accent-soft:#e7f1fa;--accent-soft-b:#b9d4ec;
   --avatar-bg:#dfe7ef;--avatar-t:#0a4f86;--success:#1f7a4d;--success-soft:#e5f3ec;--success-b:#a8d5bd;
   --warn-bg:#fff4d6;--warn-b:#e0b44a;--warn-t:#6b4e00;--danger:#b3261e;--danger-b:#e3b3ae;--danger-soft:#fbeae8;
   --muted:#e4e1da;--hover:#f1efea;--row-hover:#f7f6f2;--row-sep:#eeece6;--tray:#fbfaf7;--track:#efede8;--skeleton:#e9e6df;
@@ -16,7 +16,7 @@
 }
 [data-theme="dark"]{
   --bg:#15171a;--app:#1b1e22;--surface:#22262b;--border:#343941;--border-strong:#4a515b;
-  --text:#e8e9ec;--text-2:#a0a6ae;--accent:#4ea3e8;--accent-h:#7cbbee;--accent-soft:#1c3550;--accent-soft-b:#2d5a85;
+  --text:#e8e9ec;--text-2:#a0a6ae;--accent:#4ea3e8;--on-accent:#121821;--accent-h:#7cbbee;--accent-soft:#1c3550;--accent-soft-b:#2d5a85;
   --avatar-bg:#243444;--avatar-t:#9fcbf0;--success:#5fcf8f;--success-soft:#193426;--success-b:#2b6b48;
   --warn-bg:#3a2f12;--warn-b:#8a6d1f;--warn-t:#f0d27a;--danger:#f08a84;--danger-b:#7a3a36;--danger-soft:#3a1f1d;
   --muted:#2d3238;--hover:#2a2f36;--row-hover:#272c32;--row-sep:#2e333a;--tray:#1f2327;--track:#2d3238;--skeleton:#2d3238;
@@ -83,7 +83,7 @@ h4{font-size:13.5px;margin:0 0 10px}
 .tabs a{display:flex;align-items:center;gap:6px;font-size:13.5px;color:var(--text-2);text-decoration:none;border-bottom:2px solid transparent}
 .tabs a.on{color:var(--text);font-weight:600;border-color:var(--accent)}
 .tabs a:hover{color:var(--text)}
-.tabs .cnt{background:var(--accent);color:#fff;border-radius:9px;font-size:10.5px;padding:0 6px;font-weight:600}
+.tabs .cnt{background:var(--accent);color:var(--on-accent);border-radius:9px;font-size:10.5px;padding:0 6px;font-weight:600}
 .content{padding:22px}
 .cols{display:flex;gap:22px}
 
@@ -91,7 +91,7 @@ h4{font-size:13.5px;margin:0 0 10px}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:38px;padding:0 16px;border-radius:8px;font:600 13px inherit;font-family:inherit;cursor:pointer;border:1px solid var(--border-strong);background:var(--surface);color:var(--text)}
 .btn:hover{background:var(--hover)}
 .btn:focus-visible,.kebab:focus-visible,input:focus-visible,.trow:focus-visible,.linkbtn:focus-visible,.toggle-sw:focus-visible,select:focus-visible{outline:3px solid var(--accent-soft-b);outline-offset:2px}
-.btn.pri{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.pri{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
 .btn.pri:hover{background:var(--accent-h)}
 .btn.sm{height:32px;padding:0 12px;font-size:12.5px}
 .btn.xs{height:28px;padding:0 10px;font-size:12px}
@@ -332,7 +332,7 @@ Masternodes ▸ node ▸ "Claim token rewards ›"   unchanged</pre></div>
               <button class="kebab" aria-label="More actions for Test Token">&bull;&bull;&bull;</button>
             </div>
           </div>
-          <p class="muted small" style="margin:12px 0 0">Balances are checked in the background. A token you don't see here can be added with <b>Add a token</b>.</p>
+          <p class="muted small" style="margin:12px 0 0">Balances are checked in the background. Select <b>Add a token</b> to find one by name or enter its ID.</p>
           <p class="muted small" style="margin:6px 0 0"><span class="anno">try it</span> Tick the checkbox: AirDrop Token (0 AIR, claimable) and Grid Token (0 GRT) hide; Test Token ("Checking balance…") stays.</p>
         </div>
       </div>
@@ -610,7 +610,7 @@ Masternodes ▸ node ▸ "Claim token rewards ›"   unchanged</pre></div>
       <tr><td>Error</td><td>This token's details aren't available yet. Refresh and try again.</td><td>contract missing when opening Claim (replaces "Token contract not found")</td></tr>
       <tr><td>Receive</td><td>A token you receive shows under Tokens once you add it.</td><td>+ "Add a token" link</td></tr>
       <tr><td>Menu</td><td>Check balance now &middot; Token details &middot; Copy token ID &middot; Stop tracking &middot; Manage in Tokens screen</td><td>last item (and its separator) only when this identity holds an admin permission on the token (D3); never role-gated</td></tr>
-      <tr><td>Confirm</td><td>Stop tracking {token} for {identity}? You can add it again at any time.</td><td>confirm "Stop tracking" / cancel</td></tr>
+      <tr><td>Confirm</td><td>Stop tracking {token} for {identity}? To restore it in My Tokens, select Check beside this identity’s balance.</td><td>confirm "Stop tracking" / cancel</td></tr>
       <tr><td>Send screen, breadcrumb + heading</td><td>Send {token}</td><td><code>TransferTokensScreen</code>, D2 (was "Transfer {token}" / "Transfer Tokens")</td></tr>
       <tr><td>Send screen, button</td><td>Send</td><td>primary button (was "Transfer")</td></tr>
       <tr><td>Send screen, confirm</td><td>Send {amount} to {recipient}?</td><td>dialog title "Send tokens?", buttons Send / Cancel (was "Confirm Transfer" / "Are you sure you want to transfer…")</td></tr>

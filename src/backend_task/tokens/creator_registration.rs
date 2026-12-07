@@ -1026,6 +1026,10 @@ mod tests {
     async fn token_creator_confirmed_status_starts_a_separate_balance_refresh() {
         let dir = tempfile::tempdir().unwrap();
         let context = crate::context::test_support::wired_test_app_context(dir.path()).await;
+        context
+            .wallet_backend()
+            .unwrap()
+            .mark_quorum_keys_ready_for_test();
         let (record, accepted) = fixture(&context);
         context
             .token_registration_journal()
@@ -1108,6 +1112,10 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let sender = crate::utils::egui_mpsc::SenderAsync::new(tx, context.egui_ctx().clone());
         context.ensure_wallet_backend(sender.clone()).await.unwrap();
+        context
+            .wallet_backend()
+            .unwrap()
+            .mark_quorum_keys_ready_for_test();
         let owner =
             crate::context::test_support::bare_user_identity(pair.identity_id, context.network);
         context

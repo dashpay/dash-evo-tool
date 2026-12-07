@@ -166,37 +166,159 @@ impl Drop for ProvisionOverlapGuard<'_> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TokenBalanceSyncOutcome {
-    Performed,
-    AlreadyInFlight,
+/// Why a requested token-balance sync ended without a fresh pass.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TokenBalanceSyncError {
+    /// Chain sync is not running or stopped during the call, so upstream may
+    /// have skipped the pass.
+    SyncStopped,
+    /// This backend's masternode list has not synced, so a proof-verifying
+    /// read would fail and get the queried node banned.
+    MasternodesNotReady,
+    /// Upstream's own pass outlasted the wait for it.
+    UpstreamPassStillRunning,
+    /// The pass ran but read none of these identities' balances.
+    NotRead(Vec<dash_sdk::platform::Identifier>),
 }
 
-async fn run_token_balance_sync_if_idle<IsSyncing, SyncNow, SyncFuture>(
+/// Whether DET's stops left upstream identity sync admitting passes: even
+/// means open, odd means a stop closed it. Every stop raises the value, so a
+/// refresh sees a stop that began and ended during its call. Callers hold the
+/// start/stop lifecycle lock.
+#[derive(Debug, Default)]
+pub(crate) struct TokenSyncAdmission {
+    state: AtomicU64,
+    /// Shutdown seals upstream identity sync for good.
+    sealed: AtomicBool,
+    /// A stop left identity sync draining: reopen once it has drained.
+    reopen_deferred: AtomicBool,
+}
+
+impl TokenSyncAdmission {
+    fn close(&self) {
+        self.reopen_deferred.store(false, Ordering::SeqCst);
+        self.state.fetch_or(1, Ordering::SeqCst);
+        self.state.fetch_add(2, Ordering::SeqCst);
+    }
+
+    fn seal(&self) {
+        self.sealed.store(true, Ordering::SeqCst);
+        self.close();
+    }
+
+    /// Call only after identity sync drained, which reopens upstream's gate
+    /// unless shutdown sealed it.
+    fn reopen(&self) {
+        if !self.sealed.load(Ordering::SeqCst) {
+            self.state.fetch_and(!1, Ordering::SeqCst);
+        }
+    }
+
+    fn current(&self) -> u64 {
+        self.state.load(Ordering::SeqCst)
+    }
+
+    fn defer_reopen(&self) {
+        self.reopen_deferred.store(true, Ordering::SeqCst);
+    }
+
+    /// Reopen after a stop whose identity sync drained only later. Callers
+    /// hold the start/stop lifecycle lock.
+    fn reopen_if_deferred(&self, drained: bool) {
+        if drained && self.reopen_deferred.swap(false, Ordering::SeqCst) {
+            self.reopen();
+        }
+    }
+}
+
+async fn read_token_snapshot_if_admitted<T>(
+    admission: &TokenSyncAdmission,
+    admitted: u64,
+    read: impl std::future::Future<Output = T>,
+) -> Result<T, TokenBalanceSyncError> {
+    let snapshot = read.await;
+    if admitted & 1 == 1 || admission.current() != admitted {
+        return Err(TokenBalanceSyncError::SyncStopped);
+    }
+    Ok(snapshot)
+}
+
+/// How often a refresh checks whether upstream's own pass has finished.
+const UPSTREAM_PASS_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How long a refresh waits for upstream's own pass; shorter than the
+/// request timeout, so an abandoned refresh stops polling on its own.
+const UPSTREAM_PASS_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Run one upstream token-balance pass (`sync_now`) that sees the current
+/// watch lists, first waiting out any pass upstream's own loop is running,
+/// unless a DET stop closes identity sync before or during the call. Waits at
+/// most `wait_limit`. Returns the `baseline` read right before the pass that ran.
+async fn run_token_balance_sync_if_idle<
+    IsSyncing,
+    Baseline,
+    BaselineFuture,
+    T,
+    SyncNow,
+    SyncFuture,
+    R,
+>(
     mut is_syncing: IsSyncing,
-    sync_now: SyncNow,
-) -> TokenBalanceSyncOutcome
+    mut baseline: Baseline,
+    mut sync_now: SyncNow,
+    pass_ran: impl Fn(&R) -> bool,
+    admission: &TokenSyncAdmission,
+    wait_limit: std::time::Duration,
+) -> Result<(T, R), TokenBalanceSyncError>
 where
     IsSyncing: FnMut() -> bool,
-    SyncNow: FnOnce() -> SyncFuture,
-    SyncFuture: std::future::Future,
+    Baseline: FnMut() -> BaselineFuture,
+    BaselineFuture: std::future::Future<Output = T>,
+    SyncNow: FnMut() -> SyncFuture,
+    SyncFuture: std::future::Future<Output = R>,
 {
-    // TODO: Upstream `IdentitySyncManager::sync_now()` should return a performed/skipped
-    // outcome or completion generation; before/after `is_syncing()` samples are racy.
-    if is_syncing() {
-        return TokenBalanceSyncOutcome::AlreadyInFlight;
+    let admitted = admission.current();
+    let stopped = || admission.current() != admitted;
+    if admitted & 1 == 1 {
+        return Err(TokenBalanceSyncError::SyncStopped);
     }
-    sync_now().await;
-    if is_syncing() {
-        TokenBalanceSyncOutcome::AlreadyInFlight
-    } else {
-        TokenBalanceSyncOutcome::Performed
+    let deadline = tokio::time::Instant::now() + wait_limit;
+    // A concurrent upstream pass may take the slot after the idle check.
+    // Retry while it is busy; admission also covers DET's stops.
+    loop {
+        while is_syncing() {
+            if stopped() {
+                return Err(TokenBalanceSyncError::SyncStopped);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(TokenBalanceSyncError::UpstreamPassStillRunning);
+            }
+            tokio::time::sleep(UPSTREAM_PASS_POLL).await;
+        }
+        if stopped() {
+            return Err(TokenBalanceSyncError::SyncStopped);
+        }
+        let read = baseline().await;
+        if stopped() {
+            return Err(TokenBalanceSyncError::SyncStopped);
+        }
+        let summary = sync_now().await;
+        if stopped() {
+            return Err(TokenBalanceSyncError::SyncStopped);
+        }
+        if pass_ran(&summary) {
+            return Ok((read, summary));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(TokenBalanceSyncError::UpstreamPassStillRunning);
+        }
+        tokio::time::sleep(UPSTREAM_PASS_POLL).await;
     }
 }
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use dash_async::{ShutdownReport, WorkerStatus};
 use dash_sdk::Sdk;
@@ -394,6 +516,7 @@ struct Inner {
     /// UI thread from the upstream `IdentitySyncManager` and read on the
     /// frame thread via [`Self::token_balances`]. See [`token_balance`].
     token_balances: Arc<TokenBalanceStore>,
+    token_sync_admission: TokenSyncAdmission,
     /// `WalletSeedHash` → upstream `WalletId`. See [`WalletId`].
     id_map: std::sync::RwLock<std::collections::BTreeMap<WalletSeedHash, WalletId>>,
     /// Wallet unlocks, bootstraps, shielded binds and payments hold shared access.
@@ -527,7 +650,6 @@ struct Inner {
     /// Guards [`WalletBackend::start`] so chain sync spawns exactly once.
     /// See [`StartLatch`].
     start_latch: StartLatch,
-    token_refresh_stopped: AtomicBool,
     /// Quorum-readiness gate for the Platform/identity sync coordinators.
     /// Shared with the `EventBridge`: `start` arms it, the bridge fires it when
     /// the masternode list reaches `Synced`. See [`CoordinatorGate`].
@@ -765,6 +887,7 @@ impl WalletBackend {
                 wallet_persister: persister,
                 snapshots,
                 token_balances: Arc::new(TokenBalanceStore::new()),
+                token_sync_admission: TokenSyncAdmission::default(),
                 id_map: std::sync::RwLock::new(std::collections::BTreeMap::new()),
                 shielded_lifecycle: tokio::sync::RwLock::new(()),
                 #[cfg(test)]
@@ -825,7 +948,6 @@ impl WalletBackend {
                 app_kv,
                 secret_access,
                 start_latch: StartLatch::default(),
-                token_refresh_stopped: AtomicBool::new(false),
                 coordinator_gate,
                 protocol_refresh: protocol_refresh::ProtocolRefresh::default(),
                 app_context: Arc::downgrade(ctx),
@@ -2276,9 +2398,6 @@ impl WalletBackend {
                         self.inner.start_latch.reset_if_current(&flight);
                         return Err(StartFlightError::Superseded);
                     }
-                    self.inner
-                        .token_refresh_stopped
-                        .store(false, Ordering::Release);
                     flight.begun.store(true, Ordering::SeqCst);
                     match self.start_once().await {
                         Ok(()) => Ok(()),
@@ -2436,9 +2555,8 @@ impl WalletBackend {
     /// `sync_now` pass will complete before the subsequent `quiesce()` returns.
     pub async fn shutdown(&self) {
         let _lifecycle = self.inner.start_latch.lifecycle.lock().await;
-        self.inner
-            .token_refresh_stopped
-            .store(true, Ordering::Release);
+        self.inner.coordinator_gate.disarm();
+        self.inner.token_sync_admission.seal();
         self.inner.protocol_refresh.stop().await;
         // Stop the SPV run-loop first: joins/aborts the background task so the
         // transitive Arc<SqlitePersister> it holds is released before the
@@ -2497,9 +2615,8 @@ impl WalletBackend {
     /// generation and stand down.
     pub async fn stop_in_place(&self) {
         let _lifecycle = self.inner.start_latch.lifecycle.lock().await;
-        self.inner
-            .token_refresh_stopped
-            .store(true, Ordering::Release);
+        self.inner.coordinator_gate.disarm();
+        self.inner.token_sync_admission.close();
         self.inner.protocol_refresh.stop().await;
         // 1. Stop the SPV run loop first (producer), keeping the SpvRuntime.
         if let Err(e) = self.inner.pwm.spv().stop().await {
@@ -2519,7 +2636,8 @@ impl WalletBackend {
                 "Platform address sync did not drain during disconnect; it stays inactive until a later stop drains it"
             );
         }
-        if !self.inner.pwm.identity_sync_arc().quiesce().await {
+        let identity_sync_drained = self.inner.pwm.identity_sync_arc().quiesce().await;
+        if !identity_sync_drained {
             tracing::warn!(
                 "Identity sync did not drain during disconnect; it stays inactive until a later stop drains it"
             );
@@ -2532,6 +2650,46 @@ impl WalletBackend {
         // 3. Re-arm the DET start gates for the next start() on this backend.
         self.inner.start_latch.reset();
         self.inner.coordinator_gate.reset();
+        // Reopen only now, so a refresh admitted from here on sees this
+        // backend as not started rather than reading mid-disconnect. A slow
+        // pass reopens it on the first read after it drains.
+        if identity_sync_drained {
+            self.inner.token_sync_admission.reopen();
+        } else {
+            self.inner.token_sync_admission.defer_reopen();
+        }
+    }
+
+    /// Whether this backend's own sync session takes a token balance read now:
+    /// no stop has closed token sync and its masternode list has synced. The
+    /// shared connection status can still report a previous session.
+    pub(crate) fn admit_token_balance_read(&self) -> Result<(), TokenBalanceSyncError> {
+        // No start or stop is running while the lifecycle lock is free.
+        if let Ok(_lifecycle) = self.inner.start_latch.lifecycle.try_lock() {
+            let drained = !self.inner.pwm.identity_sync().is_syncing();
+            self.inner.token_sync_admission.reopen_if_deferred(drained);
+        }
+        if self.inner.token_sync_admission.current() & 1 == 1 {
+            Err(TokenBalanceSyncError::SyncStopped)
+        } else if !self.inner.coordinator_gate.masternodes_ready() {
+            Err(if self.is_started() {
+                TokenBalanceSyncError::MasternodesNotReady
+            } else {
+                TokenBalanceSyncError::SyncStopped
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Mark chain sync as started, as [`Self::start`] does.
+    #[cfg(test)]
+    pub(crate) fn mark_started_for_test(&self) {
+        self.inner
+            .start_latch
+            .flight()
+            .begun
+            .store(true, Ordering::SeqCst);
     }
 
     /// Hold starts and stops pending, so tests can join multiple callers to
@@ -2608,7 +2766,7 @@ impl WalletBackend {
     }
 
     /// Per-`(identity, token)` balance view (T6 seam). Reads the lock-free
-    /// snapshot last published by [`Self::refresh_token_balances`] off the
+    /// snapshot published after a requested sync pass off the
     /// upstream `IdentitySyncManager`. Infallible, frame-safe. See
     /// [`token_balance`] for the syncing-vs-zero contract.
     pub fn token_balances(&self) -> UpstreamTokenBalances {
@@ -3565,7 +3723,7 @@ impl WalletBackend {
     /// `last_sync_unix` and per-token balances rather than resetting them to
     /// "syncing". Pass the full set of tokens DET tracks for the identity;
     /// passing an empty set clears the watch list.
-    pub async fn register_identity_tokens(
+    async fn register_identity_tokens(
         &self,
         identity_id: dash_sdk::platform::Identifier,
         token_ids: Vec<dash_sdk::platform::Identifier>,
@@ -3593,30 +3751,28 @@ impl WalletBackend {
     /// Reads the identity's current watched-token set, removes `token_id`, and
     /// replaces the set via `update_watched_tokens` — which preserves the
     /// remaining tokens' cached balances. A no-op if the identity isn't
-    /// registered or wasn't watching the token. Upstream `Identifier` types
-    /// stay inside this seam; callers pass and receive DET-side identifiers.
+    /// registered or wasn't watching the token. Remove the local pair even
+    /// when a transaction supplied a balance before watch registration.
     pub async fn unwatch_identity_token(
         &self,
         identity_id: dash_sdk::platform::Identifier,
         token_id: dash_sdk::platform::Identifier,
     ) {
         let identity_sync = self.inner.pwm.identity_sync();
-        let Some(state) = identity_sync.state_for_identity(&identity_id).await else {
-            return;
-        };
-        let remaining: Vec<dash_sdk::platform::Identifier> = state
-            .tokens
-            .iter()
-            .map(|info| info.token_id)
-            .filter(|t| *t != token_id)
-            .collect();
-        if remaining.len() == state.tokens.len() {
-            return;
+        if let Some(state) = identity_sync.state_for_identity(&identity_id).await {
+            let remaining: Vec<dash_sdk::platform::Identifier> = state
+                .tokens
+                .iter()
+                .map(|info| info.token_id)
+                .filter(|t| *t != token_id)
+                .collect();
+            if remaining.len() != state.tokens.len() {
+                identity_sync
+                    .update_watched_tokens(identity_id, remaining)
+                    .await;
+            }
         }
-        identity_sync
-            .update_watched_tokens(identity_id, remaining)
-            .await;
-        self.refresh_token_balances().await;
+        self.inner.token_balances.remove(identity_id, token_id);
     }
 
     /// Observe the upstream slot and watch list in concurrency tests.
@@ -3640,71 +3796,72 @@ impl WalletBackend {
         (sync.is_syncing(), tokens)
     }
 
-    /// Force one immediate upstream token-balance sync pass, then republish
-    /// DET's snapshot. Reports when upstream skipped the request because
-    /// another pass already owns its single-flight slot.
-    pub(crate) async fn sync_token_balances_now(&self) -> TokenBalanceSyncOutcome {
-        let identity_sync = self.inner.pwm.identity_sync();
-        let outcome = run_token_balance_sync_if_idle(
-            || identity_sync.is_syncing(),
-            || identity_sync.sync_now(),
-        )
-        .await;
-        if outcome == TokenBalanceSyncOutcome::Performed {
-            self.refresh_token_balances().await;
-        }
-        outcome
-    }
-
-    /// Wait for a fresh upstream pass before publishing the updated balance snapshot.
-    pub(crate) async fn sync_token_balances_after_in_flight(
+    /// Set the watch lists, run one upstream pass (after any pass upstream is
+    /// already running), and republish DET's snapshot. Fails instead of
+    /// reporting stale balances when a stop closes identity sync during the
+    /// call, and names the identities whose balances the pass did not read.
+    pub(crate) async fn sync_token_balances_now(
         &self,
-        deadline: tokio::time::Instant,
-    ) -> TokenBalanceSyncOutcome {
-        while tokio::time::Instant::now() < deadline
-            && !self.inner.token_refresh_stopped.load(Ordering::Acquire)
-        {
-            if self
-                .inner
-                .pwm
-                .identity_sync()
-                .sync_now_after_in_flight()
-                .await
-            {
-                self.refresh_token_balances().await;
-                return TokenBalanceSyncOutcome::Performed;
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        watch_sets: Vec<(
+            dash_sdk::platform::Identifier,
+            Vec<dash_sdk::platform::Identifier>,
+        )>,
+        wait_until: Option<tokio::time::Instant>,
+    ) -> Result<(), TokenBalanceSyncError> {
+        let store = &self.inner.token_balances;
+        let identity_sync = self.inner.pwm.identity_sync();
+        // Upstream reads only identities that watch a token.
+        let requested: std::collections::BTreeSet<_> = watch_sets
+            .iter()
+            .filter(|(_, token_ids)| !token_ids.is_empty())
+            .map(|(identity_id, _)| *identity_id)
+            .collect();
+        let admitted = self.inner.token_sync_admission.current();
+        let before = store.load();
+        let (_, synced) = store
+            .load_with(async {
+                for (identity_id, token_ids) in watch_sets {
+                    store.restore_tracking(identity_id, &token_ids, &before);
+                    self.register_identity_tokens(identity_id, token_ids).await;
+                }
+                // The baseline is read right before this refresh's own call,
+                // so a pass upstream ran first does not count as this one.
+                let wait_limit = match wait_until {
+                    Some(deadline) => deadline
+                        .checked_duration_since(tokio::time::Instant::now())
+                        .ok_or(TokenBalanceSyncError::UpstreamPassStillRunning)?,
+                    None => UPSTREAM_PASS_WAIT_LIMIT,
+                };
+                let (pre_pass, summary) = run_token_balance_sync_if_idle(
+                    || identity_sync.is_syncing(),
+                    || TokenBalanceStore::read_upstream(identity_sync),
+                    || identity_sync.sync_now(),
+                    platform_wallet::manager::identity_sync::IdentitySyncPassSummary::pass_ran,
+                    &self.inner.token_sync_admission,
+                    wait_limit,
+                )
+                .await?;
+                let incoming = read_token_snapshot_if_admitted(
+                    &self.inner.token_sync_admission,
+                    admitted,
+                    TokenBalanceStore::read_upstream(identity_sync),
+                )
+                .await?;
+                Ok((
+                    pre_pass,
+                    incoming,
+                    token_balance::refreshed_in_pass(&summary),
+                ))
+            })
+            .await;
+        let (pre_pass, incoming, refreshed) = synced?;
+        store.replace(incoming, &pre_pass, &before, &refreshed);
+        let unread: Vec<_> = requested.difference(&refreshed).copied().collect();
+        if unread.is_empty() {
+            Ok(())
+        } else {
+            Err(TokenBalanceSyncError::NotRead(unread))
         }
-        TokenBalanceSyncOutcome::AlreadyInFlight
-    }
-
-    /// Republish the lock-free token-balance snapshot from the upstream
-    /// `IdentitySyncManager`'s current state. Async — call from a backend
-    /// task, never the egui frame; the frame reads the published snapshot via
-    /// [`Self::token_balances`].
-    ///
-    /// Only identities that have completed at least one sync pass
-    /// (`last_sync_unix != 0`) contribute rows; an unsynced identity is
-    /// omitted so the UI renders it as "syncing", not a zero balance. Upstream
-    /// `IdentityTokenSyncState` / `IdentityTokenSyncInfo` / `TokenAmount` are
-    /// converted to DET types here so they never cross the seam.
-    pub async fn refresh_token_balances(&self) {
-        let all_state = self.inner.pwm.identity_sync().all_state().await;
-        let synced = all_state.into_values().filter_map(|state| {
-            if state.last_sync_unix == 0 {
-                return None;
-            }
-            let balances = state
-                .tokens
-                .into_iter()
-                .map(|info| (info.token_id, info.balance))
-                .collect::<std::collections::BTreeMap<_, _>>();
-            Some((state.identity_id, balances))
-        });
-        self.inner
-            .token_balances
-            .publish(TokenBalanceStore::snapshot_from(synced));
     }
 
     /// The [`SecretScope`] that addresses the HD seed for `seed_hash`.
@@ -5066,19 +5223,264 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn token_balance_sync_reports_an_already_running_upstream_pass() {
-        let sync_called = std::cell::Cell::new(false);
+    async fn token_snapshot_read_refuses_stop_during_read() {
+        let admission = TokenSyncAdmission::default();
+        let admitted = admission.current();
+        let result = read_token_snapshot_if_admitted(&admission, admitted, async {
+            admission.close();
+            admission.reopen();
+            42
+        })
+        .await;
+        assert_eq!(result, Err(TokenBalanceSyncError::SyncStopped));
+    }
 
+    /// A refresh that meets upstream's own pass, before or right after its
+    /// call, waits for that pass and then runs one that sees its watch lists.
+    #[tokio::test]
+    async fn token_balance_sync_waits_out_a_running_upstream_pass() {
+        let mut busy = [true, false].into_iter();
+        let sync_calls = std::cell::Cell::new(0);
         let outcome = run_token_balance_sync_if_idle(
-            || true,
+            || busy.next().unwrap_or(false),
+            || async {},
             || async {
-                sync_called.set(true);
+                sync_calls.set(sync_calls.get() + 1);
+                sync_calls.get() == 2
             },
+            |ran| *ran,
+            &TokenSyncAdmission::default(),
+            UPSTREAM_PASS_WAIT_LIMIT,
         )
         .await;
+        assert_eq!(outcome, Ok(((), true)));
+        assert_eq!(sync_calls.get(), 2);
+    }
 
-        assert_eq!(outcome, TokenBalanceSyncOutcome::AlreadyInFlight);
+    #[tokio::test]
+    async fn creator_refresh_retries_a_skipped_pass_even_when_upstream_looks_idle() {
+        let sync_calls = std::cell::Cell::new(0);
+        let outcome = run_token_balance_sync_if_idle(
+            || false,
+            || std::future::ready(sync_calls.get()),
+            || {
+                let calls = sync_calls.get() + 1;
+                sync_calls.set(calls);
+                std::future::ready(calls == 2)
+            },
+            |pass_ran| *pass_ran,
+            &TokenSyncAdmission::default(),
+            UPSTREAM_PASS_WAIT_LIMIT,
+        )
+        .await;
+        assert_eq!(outcome, Ok((1, true)));
+        assert_eq!(sync_calls.get(), 2);
+    }
+
+    /// A disconnect that closes upstream's gate during the call skips the
+    /// pass; the refresh must fail rather than publish old balances.
+    #[tokio::test]
+    async fn token_balance_sync_fails_when_a_disconnect_skips_the_pass() {
+        let admission = TokenSyncAdmission::default();
+        let outcome = run_token_balance_sync_if_idle(
+            || false,
+            || async {},
+            || {
+                admission.close();
+                admission.reopen();
+                std::future::ready(())
+            },
+            |_| true,
+            &admission,
+            UPSTREAM_PASS_WAIT_LIMIT,
+        )
+        .await;
+        assert_eq!(outcome, Err(TokenBalanceSyncError::SyncStopped));
+    }
+
+    /// A stop that left identity sync closed fails every later refresh.
+    #[tokio::test]
+    async fn token_balance_sync_fails_while_sync_is_stopped() {
+        let sync_called = std::cell::Cell::new(false);
+        let admission = TokenSyncAdmission::default();
+        admission.close();
+        let outcome = run_token_balance_sync_if_idle(
+            || false,
+            || async {},
+            || async { sync_called.set(true) },
+            |_| true,
+            &admission,
+            UPSTREAM_PASS_WAIT_LIMIT,
+        )
+        .await;
+        assert_eq!(outcome, Err(TokenBalanceSyncError::SyncStopped));
         assert!(!sync_called.get());
+    }
+
+    /// A disconnect during the wait for upstream's pass ends the refresh
+    /// before it runs a pass of its own.
+    #[tokio::test]
+    async fn the_wait_for_upstream_ends_when_a_stop_closes_token_sync() {
+        let admission = TokenSyncAdmission::default();
+        let polls = std::cell::Cell::new(0);
+        let pass_ran = std::cell::Cell::new(false);
+        let waited = run_token_balance_sync_if_idle(
+            || {
+                polls.set(polls.get() + 1);
+                if polls.get() == 3 {
+                    admission.close();
+                }
+                true
+            },
+            || async {},
+            || async { pass_ran.set(true) },
+            |_| true,
+            &admission,
+            UPSTREAM_PASS_WAIT_LIMIT,
+        );
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), waited)
+            .await
+            .expect("the wait ends");
+        assert_eq!(outcome, Err(TokenBalanceSyncError::SyncStopped));
+        assert!(!pass_ran.get());
+    }
+
+    /// A stop while the baseline is read
+    /// ends the refresh before upstream's pass runs.
+    #[tokio::test]
+    async fn a_stop_during_the_baseline_read_runs_no_pass() {
+        let admission = TokenSyncAdmission::default();
+        let sync_called = std::cell::Cell::new(false);
+        let outcome = run_token_balance_sync_if_idle(
+            || false,
+            || {
+                admission.close();
+                std::future::ready(())
+            },
+            || async { sync_called.set(true) },
+            |_| true,
+            &admission,
+            UPSTREAM_PASS_WAIT_LIMIT,
+        )
+        .await;
+        assert_eq!(outcome, Err(TokenBalanceSyncError::SyncStopped));
+        assert!(!sync_called.get());
+    }
+
+    /// The wait for upstream's pass has its own limit, so an abandoned
+    /// refresh stops polling.
+    #[tokio::test]
+    async fn the_wait_for_upstream_gives_up_at_its_limit() {
+        let admission = TokenSyncAdmission::default();
+        let waited = run_token_balance_sync_if_idle(
+            || true,
+            || async {},
+            || async {},
+            |_| true,
+            &admission,
+            std::time::Duration::from_millis(300),
+        );
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), waited)
+            .await
+            .expect("the wait ends");
+        assert_eq!(
+            outcome,
+            Err(TokenBalanceSyncError::UpstreamPassStillRunning)
+        );
+    }
+
+    /// A stop whose identity sync drained only later reopens token reads on
+    /// the first read after that, unless a later stop closed them again.
+    #[test]
+    fn a_deferred_reopen_waits_for_the_drain_and_yields_to_a_later_stop() {
+        let admission = TokenSyncAdmission::default();
+        admission.close();
+        admission.defer_reopen();
+        admission.reopen_if_deferred(false);
+        assert_eq!(admission.current() & 1, 1, "still draining");
+        admission.reopen_if_deferred(true);
+        assert_eq!(admission.current() & 1, 0, "drained");
+        admission.close();
+        admission.defer_reopen();
+        admission.close();
+        admission.reopen_if_deferred(true);
+        assert_eq!(admission.current() & 1, 1, "a later stop wins");
+    }
+
+    /// After a disconnect that did not drain, a reconnected session reads
+    /// token balances again once identity sync is idle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn token_reads_reopen_after_a_disconnect_that_did_not_drain() {
+        let directory = tempfile::tempdir().expect("app data directory");
+        let ctx = crate::context::test_support::test_app_context_for_network(
+            directory.path(),
+            Network::Regtest,
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        ctx.ensure_wallet_backend(SenderAsync::new(tx, ctx.egui_ctx().clone()))
+            .await
+            .expect("wallet backend");
+        let backend = ctx.wallet_backend().expect("wired wallet backend");
+        backend.inner.token_sync_admission.close();
+        backend.inner.token_sync_admission.defer_reopen();
+        backend.mark_started_for_test();
+        backend.mark_quorum_keys_ready_for_test();
+        let admitted = backend.admit_token_balance_read();
+        backend.shutdown().await;
+        assert_eq!(admitted, Ok(()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn manual_refresh_retries_when_upstream_skips_an_idle_pass() {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::wired_test_app_context(directory.path()).await;
+        let backend = ctx.wallet_backend().unwrap();
+        // A closed upstream gate deterministically returns the same skipped
+        // summary as losing the slot to a pass that finishes before we check.
+        assert!(backend.inner.pwm.shutdown().await.all_clean());
+        let sync = backend.inner.pwm.identity_sync();
+        assert!(!sync.sync_now().await.pass_ran());
+        assert!(!sync.is_syncing());
+        let refresh = backend.sync_token_balances_now(Vec::new(), None);
+        tokio::pin!(refresh);
+        let early = tokio::time::timeout(UPSTREAM_PASS_POLL * 2, &mut refresh).await;
+        assert!(
+            early.is_err(),
+            "a skipped pass completed the refresh: {early:?}"
+        );
+        backend.inner.token_sync_admission.close();
+        assert_eq!(refresh.await, Err(TokenBalanceSyncError::SyncStopped));
+    }
+
+    /// A drained disconnect reopens refreshes; after shutdown sealed upstream
+    /// identity sync, a later disconnect must not reopen them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stops_close_token_balance_refreshes_and_shutdown_keeps_them_closed() {
+        let directory = tempfile::tempdir().expect("app data directory");
+        let ctx = crate::context::test_support::test_app_context_for_network(
+            directory.path(),
+            Network::Regtest,
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        ctx.ensure_wallet_backend(SenderAsync::new(tx, ctx.egui_ctx().clone()))
+            .await
+            .expect("wallet backend");
+        let backend = ctx.wallet_backend().expect("wired wallet backend");
+        let refresh = || backend.sync_token_balances_now(Vec::new(), None);
+        let admission = &backend.inner.token_sync_admission;
+
+        let opened = admission.current();
+        backend.stop_in_place().await;
+        assert_eq!(admission.current(), opened + 2, "a drained stop reopens");
+        assert!(refresh().await.is_ok());
+
+        backend.shutdown().await;
+        assert_eq!(admission.current() & 1, 1, "shutdown closes");
+        backend.stop_in_place().await;
+        assert!(matches!(
+            refresh().await,
+            Err(TokenBalanceSyncError::SyncStopped)
+        ));
     }
 
     /// A completed start flight remains current, so repeated calls reuse its

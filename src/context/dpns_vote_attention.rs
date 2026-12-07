@@ -115,6 +115,19 @@ impl AppContext {
             .store(now_ms(), std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Share the dispatch time between the Nodes page and periodic refresh before the worker starts.
+    pub(crate) fn mark_dpns_refresh_dispatched(&self, at_ms: u64) {
+        self.dpns_refresh_dispatched_at_ms
+            .store(at_ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn dpns_refresh_dispatched_at_ms(&self) -> Option<u64> {
+        let at = self
+            .dpns_refresh_dispatched_at_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (at != 0).then_some(at)
+    }
+
     /// Whether a contest refresh pass is running or waiting for its turn.
     pub fn dpns_contest_refresh_running(&self) -> bool {
         self.dpns_contest_refresh_pass.try_lock().is_err()

@@ -1,10 +1,13 @@
 """Resolve release provenance and immutable GUI-review context before Claude runs."""
 
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
+import tomllib
 from pathlib import Path
 
 
@@ -58,6 +61,34 @@ def select_new_release(releases, explicit):
     return max(candidates, key=lambda r: r["published_at"])
 
 
+def verify_source_build(binary, source_sha, repo):
+    # Authenticate the manifest before trusting its checkout-to-archive binding.
+    manifest = binary.with_name("qa-source.json")
+    run(
+        "gh",
+        "attestation",
+        "verify",
+        str(manifest),
+        "-R",
+        repo,
+        "--signer-workflow",
+        repo + "/.github/workflows/release.yml",
+        "--signer-digest",
+        os.environ["GITHUB_SHA"],
+        "--source-digest",
+        os.environ["GITHUB_SHA"],
+        "--source-ref",
+        os.environ["GITHUB_REF"],
+    )
+    expected = {
+        "source_sha": source_sha,
+        "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        "run_id": os.environ["GITHUB_RUN_ID"],
+    }
+    if json.loads(manifest.read_text()) != expected:
+        raise ValueError("QA source manifest mismatch")
+
+
 def main():
     root = Path(os.environ["QA_ROOT"])
     root.mkdir(parents=True, exist_ok=False)
@@ -66,26 +97,39 @@ def main():
         run("gh", "api", f"repos/{repo}/releases", "--paginate", "--slurp")
     )
     releases = [r for page in releases for r in page]
-    new_release = select_new_release(releases, os.environ.get("NEW_TAG", ""))
-    new = tag(new_release["tag_name"])
+    new_ref = os.environ.get("NEW_REF", "")
+    new_release = (
+        {"tag_name": new_ref, "prerelease": True}
+        if new_ref
+        else select_new_release(releases, os.environ.get("NEW_TAG", ""))
+    )
+    new = new_ref or tag(new_release["tag_name"])
     if not new_release["prerelease"]:
         raise ValueError("Release QA requires a pre-release")
-    baseline = os.environ.get("BASELINE", "")
+    baseline = os.environ.get("BASELINE", "").removeprefix("refs/tags/")
     candidates = [
         r
         for r in releases
         if not r["draft"]
         and r["prerelease"]
         and r["tag_name"] != new
-        and r["created_at"] < new_release["created_at"]
+        and (new_ref or r["created_at"] < new_release["created_at"])
     ]
     candidates.sort(key=lambda r: r["published_at"], reverse=True)
-    run("git", "fetch", "origin", f"+refs/tags/{new}:refs/tags/{new}")
+    if not new_ref:
+        run("git", "fetch", "origin", f"+refs/tags/{new}:refs/tags/{new}")
     new_sha = run("git", "rev-parse", f"{new}^{{commit}}")
-    baseline, old_sha = select_baseline(candidates, baseline, new_sha)
+    old_sha = os.environ.get("BASELINE_SHA", "")
+    if not old_sha:
+        baseline, old_sha = select_baseline(candidates, baseline, new_sha)
+    else:
+        # Full history is needed even when the resolved commit exists only in a PR ref.
+        run("git", "fetch", "origin", "--", old_sha)
     staging = Path(os.environ["QA_DOWNLOAD"])
     staging.mkdir(parents=True, exist_ok=True)
     binary = staging / "dash-evo-tool-linux-x86_64.zip"
+    if new_ref and not binary.exists():
+        raise ValueError("Missing dispatched-ref build artifact")
     if not binary.exists():
         run(
             "gh",
@@ -99,19 +143,30 @@ def main():
             "-D",
             str(staging),
         )
-    run(
-        "gh",
-        "attestation",
-        "verify",
-        str(binary),
-        "-R",
-        repo,
-        "--signer-workflow",
-        repo + "/.github/workflows/release.yml",
-        "--source-digest",
-        new_sha,
-    )
+    if new_ref:
+        verify_source_build(binary, new_sha, repo)
+    else:
+        run(
+            "gh",
+            "attestation",
+            "verify",
+            str(binary),
+            "-R",
+            repo,
+            "--signer-workflow",
+            repo + "/.github/workflows/release.yml",
+            "--source-digest",
+            new_sha,
+        )
     shutil.copyfile(binary, root / binary.name)
+    if os.environ.get("BASELINE_SHA"):
+        # OLD is verified in staging; the runtime bundle contains only NEW.
+        verify_source_build(staging / "baseline" / binary.name, old_sha, repo)
+    new_version = (
+        tomllib.loads(run("git", "show", f"{new_sha}:Cargo.toml"))["package"]["version"]
+        if new_ref
+        else new.removeprefix("v")
+    )
     context = root / "context"
     context.mkdir(exist_ok=True)
     commits = run(
@@ -138,7 +193,10 @@ def main():
     (context / "inputs.json").write_text(
         json.dumps(
             {
-                "new_tag": new,
+                # Tag-only controllers use this field for the det-cli version check.
+                "new_tag": new_version if new_ref else new,
+                "new_ref": os.environ["GITHUB_REF"] if new_ref else "",
+                "new_version": new_version,
                 "new_sha": new_sha,
                 "baseline": baseline,
                 "baseline_sha": old_sha,
@@ -148,5 +206,36 @@ def main():
     )
 
 
+def resolve_builds():
+    baseline = os.environ.get("BASELINE", "")
+    if not baseline:
+        return
+    error = "Baseline must be a repository branch or release tag; PR refs and raw SHAs are not allowed"
+    if re.fullmatch(r"[0-9a-fA-F]{40}", baseline) or (
+        baseline.startswith("refs/")
+        and not baseline.startswith(("refs/heads/", "refs/tags/"))
+    ):
+        raise ValueError(error)
+    # Existing tags retain release validation and the ancestor requirement.
+    tag_ref = baseline.removeprefix("refs/tags/")
+    if tag_ref in run("git", "tag", "--list").splitlines():
+        return
+    if baseline.startswith("refs/tags/"):
+        raise ValueError(error)
+    branch_ref = "refs/heads/" + baseline.removeprefix("refs/heads/")
+    try:
+        run("git", "fetch", "origin", "--", branch_ref)
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(error) from exc
+    sha = run("git", "rev-parse", "--verify", "FETCH_HEAD^{commit}")
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ValueError("Invalid baseline commit")
+    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        output.write(f"baseline_sha={sha}\n")
+
+
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["resolve"]:
+        resolve_builds()
+    else:
+        main()

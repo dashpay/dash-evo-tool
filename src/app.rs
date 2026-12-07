@@ -2,6 +2,8 @@
 use crate::model::dpns_voting::{DpnsVoteOperation, DpnsVoteTargetStatus};
 #[cfg(test)]
 use crate::ui::dpns::copy::dpns_vote_feedback;
+#[cfg(all(test, feature = "testing"))]
+mod boot_failure_tests;
 mod reconcilers;
 mod shutdown;
 use shutdown::{ShutdownOutcome, ShutdownSession, shutdown_hard_deadline};
@@ -37,6 +39,7 @@ use crate::context::connection_status::ConnectionStatus;
 use crate::context::feature_gate::FeatureGate;
 use crate::context::migration_status::MigrationState;
 use crate::database::Database;
+use crate::model::identity_discovery::DiscoveryReadiness;
 use crate::model::settings::AppSettings;
 use crate::model::spv_status::SpvStatus;
 use crate::ui::components::passphrase_modal;
@@ -168,25 +171,40 @@ fn boot_auto_start_spv(
 pub(crate) const FALLBACK_ROOT_SCREEN: RootScreenType = RootScreenType::RootScreenIdentityHub;
 
 /// Set up `saved`, or else the first of `others` that `make` can build. When
-/// none can be, the error keeps why `saved` could not be set up.
+/// none can be, the error keeps why `saved` could not be set up, unless
+/// `saved` has no settings and another network's were rejected: then it keeps
+/// that rejection, the one the user can fix.
 fn first_available_network<T>(
     saved: Network,
     others: impl IntoIterator<Item = Network>,
     mut make: impl FnMut(Network) -> Result<T, crate::context::NetworkContextError>,
 ) -> Result<(Network, T), TaskError> {
+    use crate::context::NetworkContextError;
     let saved_error = match make(saved) {
         Ok(built) => return Ok((saved, built)),
         Err(error) => error,
     };
     tracing::warn!(network = ?saved, error = ?saved_error, "Could not set up the saved network; trying the others");
+    let mut rejected = None;
     for network in others {
         match make(network) {
             Ok(built) => return Ok((network, built)),
-            Err(error) => tracing::warn!(?network, ?error, "Could not set up network"),
+            Err(error) => {
+                tracing::warn!(?network, ?error, "Could not set up network");
+                if rejected.is_none()
+                    && matches!(error, NetworkContextError::InvalidSettings { .. })
+                {
+                    rejected = Some(error);
+                }
+            }
         }
     }
+    let source = match (saved_error, rejected) {
+        (NetworkContextError::NotConfigured { .. }, Some(rejected)) => rejected,
+        (saved_error, _) => saved_error,
+    };
     Err(TaskError::NoNetworkAvailable {
-        source: Box::new(saved_error),
+        source: Box::new(source),
     })
 }
 
@@ -592,6 +610,9 @@ pub struct AppState {
     /// network's storage is prepared, so wiring, the legacy drain and chain sync
     /// are one ordering instead of three racing tasks.
     boot: StoragePrepGate,
+    pub(crate) startup_outcome: crate::boot::StartupOutcome,
+    pub(crate) startup_supervised: bool,
+    pub(crate) startup_panic: Option<crate::boot::BootPanic>,
     /// Watches payments whose broadcast outcome came back unverified and
     /// replaces their banner once the network demonstrably takes them.
     pending_confirmation: PendingConfirmation,
@@ -603,6 +624,8 @@ pub struct AppState {
     shutdown_started: Option<std::time::Instant>,
     /// True once every managed shutdown stage reached a terminal outcome.
     shutdown_finished: bool,
+    #[cfg(test)]
+    boot_transition_hook: Option<fn(bool)>,
     /// Platform-level accessibility (AccessKit) activation reconciler.
     accessibility: AccessibilityActivator,
     /// Shared MCP context -- follows network switches via `ArcSwap`.
@@ -688,6 +711,11 @@ pub enum AppAction {
     /// Dismiss pushed screens and open all User identities, clearing the wallet filter.
     /// Shared forms opened from Masternodes instead return to its current detail.
     OpenIdentityPicker,
+    /// Open the gated node loader with a detected public identifier and node type.
+    OpenMasternodeImport {
+        identity_id: dash_sdk::platform::Identifier,
+        node_type: crate::model::qualified_identity::IdentityType,
+    },
     SwitchNetwork(Network),
     SetMainScreen(RootScreenType),
     SetMainScreenThenPopScreen(RootScreenType),
@@ -1191,9 +1219,14 @@ impl AppState {
             } else {
                 StoragePrepGate::preparing(chosen_network)
             },
+            startup_outcome: crate::boot::StartupOutcome::default(),
+            startup_supervised: false,
+            startup_panic: None,
             shutdown_receiver: None,
             shutdown_started: None,
             shutdown_finished: false,
+            #[cfg(test)]
+            boot_transition_hook: None,
             accessibility: AccessibilityActivator::new(accessibility_enforced),
             #[cfg(feature = "mcp")]
             mcp_app_context,
@@ -1493,6 +1526,13 @@ impl AppState {
         );
     }
 
+    fn needs_first_screens(&self) -> bool {
+        self.main_screens.len() == 1
+            && self
+                .main_screens
+                .contains_key(&RootScreenType::RootScreenNetworkChooser)
+    }
+
     /// Lift the storage-preparation gate: build the root screens against the
     /// now-hydrated context, settle the startup route, and start chain sync if
     /// the user opted in.
@@ -1502,13 +1542,13 @@ impl AppState {
     /// chain sync starts as a continuation of completed preparation rather than
     /// alongside it.
     fn finish_boot_phase(&mut self, start_spv: bool, arm_spv_block: bool) {
+        #[cfg(test)]
+        if let Some(hook) = self.boot_transition_hook {
+            hook(false);
+        }
         let active_context = self.current_app_context().clone();
         notify_legacy_scheduled_votes(&active_context);
-        let first_screen_build = self.main_screens.len() == 1
-            && self
-                .main_screens
-                .contains_key(&RootScreenType::RootScreenNetworkChooser);
-        if first_screen_build {
+        if self.needs_first_screens() {
             for (root, screen) in Self::build_main_screens(&active_context) {
                 self.main_screens.insert(root, screen);
             }
@@ -1531,6 +1571,10 @@ impl AppState {
             // Every root screen refreshes, not just the visible one, so screens the
             // user has not opened yet (e.g. DashPay Profile) already hold their data.
             for screen in self.main_screens.values_mut() {
+                #[cfg(test)]
+                if let Some(hook) = self.boot_transition_hook {
+                    hook(true);
+                }
                 screen.refresh_on_arrival();
             }
         }
@@ -1708,6 +1752,8 @@ impl AppState {
         if let Ok(backend) = self.current_app_context().wallet_backend() {
             backend.forget_all_secrets();
         }
+        // Its "cannot search yet" notices name wallets of the network being left.
+        self.current_app_context().clear_wallet_search_notices();
 
         self.chosen_network = network;
         self.network_selection_required = false;
@@ -1987,12 +2033,14 @@ impl AppState {
 
     /// Supplies the originating network's completion timestamp to the scheduler.
     fn record_dpns_refresh_completion(&mut self, network: Network) {
-        let completed_at = self
-            .network_contexts
-            .get(&network)
-            .and_then(|context| context.dpns_contests_refreshed_at_ms());
-        self.dpns_background
-            .refresh_completed(network, completed_at, unix_time_ms());
+        if let Some(context) = self.network_contexts.get(&network) {
+            self.dpns_background.refresh_completed(
+                network,
+                context.dpns_contests_refreshed_at_ms(),
+                context.dpns_refresh_dispatched_at_ms(),
+                unix_time_ms(),
+            );
+        }
     }
 
     /// Promote at most one queued passphrase request before overlay handling.
@@ -2079,7 +2127,7 @@ impl AppState {
         self.begin_shutdown().start()
     }
 
-    fn run_blocking_shutdown_fallback(&mut self) {
+    pub(crate) fn run_blocking_shutdown_fallback(&mut self) {
         self.begin_shutdown().run_blocking();
     }
 }
@@ -2211,6 +2259,7 @@ impl App for AppState {
             let owner_in_view = owner.is_some_and(|owner| owner == self.visible_owner());
             let feedback = Feedback {
                 ctx,
+                active_network: self.current_app_context().network,
                 contexts: &self.network_contexts,
                 delivery: ResultDelivery {
                     sender_in_view: owner_in_view,
@@ -2469,6 +2518,18 @@ impl App for AppState {
                             TaskError::MasternodeListNotReady { .. } => {
                                 self.connection_banner.track_quorum_startup_error(handle);
                             }
+                            TaskError::WalletIdentityDiscoveryNotReady => {
+                                self.connection_banner.track_wallet_search_refusal(
+                                    handle,
+                                    DiscoveryReadiness::Syncing,
+                                );
+                            }
+                            TaskError::WalletIdentityDiscoverySyncStopped => {
+                                self.connection_banner.track_wallet_search_refusal(
+                                    handle,
+                                    DiscoveryReadiness::SyncStopped,
+                                );
+                            }
                             TaskError::TransactionConfirmationUnknown {
                                 txid: Some(txid), ..
                             } => {
@@ -2544,12 +2605,15 @@ impl App for AppState {
         ) {
             active_context.recompute_dpns_vote_attention();
         }
+        let now_ms = unix_time_ms();
         if let Some(task) = self.dpns_background.refresh_task(
             network,
             voting_available && active_context.dpns_vote_attention().voting_nodes > 0,
             active_context.dpns_contests_refreshed_at_ms(),
-            unix_time_ms(),
+            active_context.dpns_refresh_dispatched_at_ms(),
+            now_ms,
         ) {
+            active_context.mark_dpns_refresh_dispatched(now_ms);
             self.handle_backend_task_with_context(
                 BackendTask::ContestedResourceTask(task),
                 BackendTaskContext::DpnsBackgroundRefresh { network },
@@ -2602,7 +2666,22 @@ impl App for AppState {
                 start_spv,
                 arm_spv_block,
                 ..
-            }) => self.finish_boot_phase(start_spv, arm_spv_block),
+            }) => {
+                if self.startup_supervised && self.needs_first_screens() {
+                    // BootApp handles captured failures during the first screen build. Later network
+                    // transitions and ordinary frames retain their panic behavior.
+                    if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            self.finish_boot_phase(start_spv, arm_spv_block);
+                        }))
+                    {
+                        self.startup_panic = Some(crate::boot::BootPanic::from_payload(&*payload));
+                        return;
+                    }
+                } else {
+                    self.finish_boot_phase(start_spv, arm_spv_block);
+                }
+            }
             Some(GateEvent::Retry(network)) => {
                 tracing::info!(?network, "User retried storage preparation");
                 let app_ctx = self.current_app_context().clone();
@@ -2760,6 +2839,18 @@ impl App for AppState {
                 | AppAction::BackendTasks(..)
                 | AppAction::BackendTasksWithContexts(..)) => {
                     self.dispatch_screen_task(owner, action)
+                }
+                AppAction::OpenMasternodeImport {
+                    identity_id,
+                    node_type,
+                } => {
+                    if FeatureGate::Masternodes.is_available(self.current_app_context()) {
+                        self.set_main_screen(RootScreenType::RootScreenMasternodes);
+                        self.screen_stack.clear();
+                        if let Some(screen) = self.masternodes_screen_mut() {
+                            screen.open_prefilled_load(identity_id, node_type);
+                        }
+                    }
                 }
                 AppAction::SetMainScreen(root_screen_type) => {
                     self.set_main_screen(root_screen_type);
@@ -3459,5 +3550,43 @@ mod network_choice_tests {
             }
         ));
         assert!(format!("{error:?}").contains("NoDapiAddresses"));
+    }
+
+    /// A saved network with no settings at all is not what stops startup when
+    /// another network has settings that were rejected: the details name that
+    /// network and its invalid setting instead.
+    #[test]
+    fn no_network_names_a_rejected_network_over_a_missing_saved_one() {
+        let rejected = crate::config::NetworkSettingError::InvalidNumber {
+            field: "core_rpc_port",
+            kind: std::num::IntErrorKind::InvalidDigit,
+        };
+        let error = first_available_network(
+            Network::Mainnet,
+            [Network::Testnet, Network::Devnet],
+            |network| {
+                Err::<(), _>(match network {
+                    Network::Testnet => NetworkContextError::InvalidSettings {
+                        network,
+                        source: rejected.clone(),
+                    },
+                    network => NetworkContextError::NotConfigured { network },
+                })
+            },
+        )
+        .expect_err("nothing can be set up");
+        let TaskError::NoNetworkAvailable { source } = &error else {
+            panic!("expected NoNetworkAvailable, got {error:?}");
+        };
+        assert!(
+            matches!(
+                **source,
+                NetworkContextError::InvalidSettings {
+                    network: Network::Testnet,
+                    ..
+                }
+            ),
+            "{source:?}"
+        );
     }
 }

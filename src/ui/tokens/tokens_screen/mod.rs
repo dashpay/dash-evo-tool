@@ -863,7 +863,7 @@ impl TokensScreen {
                     token_info.data_contract_id,
                 ]))),
                 BackendTask::TokenTask(Box::new(TokenTask::SaveTokenLocally(token_info))),
-                BackendTask::TokenTask(Box::new(TokenTask::RefreshBalancesAfterOperation)),
+                BackendTask::TokenTask(Box::new(TokenTask::QueryMyTokenBalances)),
             ],
             BackendTasksExecutionMode::Sequential,
         ))
@@ -1399,7 +1399,9 @@ impl ScreenLike for TokensScreen {
             }
             TokensSubscreen::SearchTokens => {
                 if msg_type == MessageType::Error {
-                    self.contract_search_status = ContractSearchStatus::Error;
+                    if self.contract_search_status == ContractSearchStatus::WaitingForResult {
+                        self.contract_search_status = ContractSearchStatus::Error;
+                    }
                     // Clear adding status on error
                     self.adding_token_start_time = None;
                     self.adding_token_name = None;
@@ -1636,6 +1638,46 @@ mod tests {
             screen.token_action_availability.get(&arrived),
             Some(&TokenActionAvailability::WalletNotOpen)
         );
+    }
+
+    #[test]
+    fn search_import_saves_the_token_before_an_explicit_balance_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::test_app_context(tmp.path());
+        let mut screen = TokensScreen::new(&ctx, TokensSubscreen::SearchTokens);
+        let token = TokenInfo {
+            token_id: Identifier::from([1; 32]),
+            data_contract_id: Identifier::from([2; 32]),
+            token_name: "Coffee".into(),
+            token_position: 0,
+            token_configuration: TokenConfiguration::V0(
+                TokenConfigurationV0::default_most_restrictive(),
+            ),
+            description: None,
+        };
+        let action = screen.add_token_to_tracked_tokens(token.clone()).unwrap();
+        let AppAction::BackendTasks(tasks, BackendTasksExecutionMode::Sequential) = action else {
+            panic!("expected sequential import tasks");
+        };
+        assert!(
+            matches!(tasks.as_slice(), [_, BackendTask::TokenTask(save), BackendTask::TokenTask(check)]
+            if matches!(save.as_ref(), TokenTask::SaveTokenLocally(saved) if saved == &token)
+                && matches!(check.as_ref(), TokenTask::QueryMyTokenBalances))
+        );
+    }
+
+    #[test]
+    fn search_import_balance_failure_preserves_completed_search() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::test_app_context(tmp.path());
+        let mut screen = TokensScreen::new(&ctx, TokensSubscreen::SearchTokens);
+        screen.contract_search_status = ContractSearchStatus::Complete;
+
+        let error = TaskError::TokenBalanceRefreshDisconnected;
+        screen.display_backend_task_error(&BackendTaskContext::TokenBalanceRefresh, &error);
+        screen.display_message(&error.to_string(), MessageType::Error);
+
+        assert!(screen.contract_search_status == ContractSearchStatus::Complete);
     }
 
     #[test]

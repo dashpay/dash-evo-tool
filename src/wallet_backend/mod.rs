@@ -266,7 +266,7 @@ async fn run_token_balance_sync_if_idle<
     mut is_syncing: IsSyncing,
     mut baseline: Baseline,
     mut sync_now: SyncNow,
-    mut accept_pass: impl FnMut(&R, bool) -> bool,
+    pass_ran: impl Fn(&R) -> bool,
     admission: &TokenSyncAdmission,
     wait_limit: std::time::Duration,
 ) -> Result<(T, R), TokenBalanceSyncError>
@@ -306,7 +306,7 @@ where
         if stopped() {
             return Err(TokenBalanceSyncError::SyncStopped);
         }
-        if accept_pass(&summary, is_syncing()) {
+        if pass_ran(&summary) {
             return Ok((read, summary));
         }
         if tokio::time::Instant::now() >= deadline {
@@ -3836,14 +3836,7 @@ impl WalletBackend {
                     || identity_sync.is_syncing(),
                     || TokenBalanceStore::read_upstream(identity_sync),
                     || identity_sync.sync_now(),
-                    |summary, upstream_busy| {
-                        if wait_until.is_some() {
-                            // The creator needs a pass that sees its newly cached token.
-                            summary.pass_ran()
-                        } else {
-                            !upstream_busy
-                        }
-                    },
+                    platform_wallet::manager::identity_sync::IdentitySyncPassSummary::pass_ran,
                     &self.inner.token_sync_admission,
                     wait_limit,
                 )
@@ -5246,20 +5239,21 @@ mod tests {
     /// call, waits for that pass and then runs one that sees its watch lists.
     #[tokio::test]
     async fn token_balance_sync_waits_out_a_running_upstream_pass() {
-        // `is_syncing` samples in order: busy, idle, then busy right after the
-        // first call (another pass took the slot), idle, idle after the second.
-        let busy = std::cell::RefCell::new(vec![true, false, true, false, false].into_iter());
+        let mut busy = [true, false].into_iter();
         let sync_calls = std::cell::Cell::new(0);
         let outcome = run_token_balance_sync_if_idle(
-            || busy.borrow_mut().next().unwrap_or(false),
+            || busy.next().unwrap_or(false),
             || async {},
-            || async { sync_calls.set(sync_calls.get() + 1) },
-            |_, upstream_busy| !upstream_busy,
+            || async {
+                sync_calls.set(sync_calls.get() + 1);
+                sync_calls.get() == 2
+            },
+            |ran| *ran,
             &TokenSyncAdmission::default(),
             UPSTREAM_PASS_WAIT_LIMIT,
         )
         .await;
-        assert_eq!(outcome, Ok(((), ())));
+        assert_eq!(outcome, Ok(((), true)));
         assert_eq!(sync_calls.get(), 2);
     }
 
@@ -5274,7 +5268,7 @@ mod tests {
                 sync_calls.set(calls);
                 std::future::ready(calls == 2)
             },
-            |pass_ran, _| *pass_ran,
+            |pass_ran| *pass_ran,
             &TokenSyncAdmission::default(),
             UPSTREAM_PASS_WAIT_LIMIT,
         )
@@ -5296,7 +5290,7 @@ mod tests {
                 admission.reopen();
                 std::future::ready(())
             },
-            |_, upstream_busy| !upstream_busy,
+            |_| true,
             &admission,
             UPSTREAM_PASS_WAIT_LIMIT,
         )
@@ -5314,7 +5308,7 @@ mod tests {
             || false,
             || async {},
             || async { sync_called.set(true) },
-            |_, upstream_busy| !upstream_busy,
+            |_| true,
             &admission,
             UPSTREAM_PASS_WAIT_LIMIT,
         )
@@ -5340,7 +5334,7 @@ mod tests {
             },
             || async {},
             || async { pass_ran.set(true) },
-            |_, upstream_busy| !upstream_busy,
+            |_| true,
             &admission,
             UPSTREAM_PASS_WAIT_LIMIT,
         );
@@ -5364,7 +5358,7 @@ mod tests {
                 std::future::ready(())
             },
             || async { sync_called.set(true) },
-            |_, upstream_busy| !upstream_busy,
+            |_| true,
             &admission,
             UPSTREAM_PASS_WAIT_LIMIT,
         )
@@ -5382,7 +5376,7 @@ mod tests {
             || true,
             || async {},
             || async {},
-            |_, upstream_busy| !upstream_busy,
+            |_| true,
             &admission,
             std::time::Duration::from_millis(300),
         );
@@ -5434,6 +5428,28 @@ mod tests {
         let admitted = backend.admit_token_balance_read();
         backend.shutdown().await;
         assert_eq!(admitted, Ok(()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn manual_refresh_retries_when_upstream_skips_an_idle_pass() {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::wired_test_app_context(directory.path()).await;
+        let backend = ctx.wallet_backend().unwrap();
+        // A closed upstream gate deterministically returns the same skipped
+        // summary as losing the slot to a pass that finishes before we check.
+        assert!(backend.inner.pwm.shutdown().await.all_clean());
+        let sync = backend.inner.pwm.identity_sync();
+        assert!(!sync.sync_now().await.pass_ran());
+        assert!(!sync.is_syncing());
+        let refresh = backend.sync_token_balances_now(Vec::new(), None);
+        tokio::pin!(refresh);
+        let early = tokio::time::timeout(UPSTREAM_PASS_POLL * 2, &mut refresh).await;
+        assert!(
+            early.is_err(),
+            "a skipped pass completed the refresh: {early:?}"
+        );
+        backend.inner.token_sync_admission.close();
+        assert_eq!(refresh.await, Err(TokenBalanceSyncError::SyncStopped));
     }
 
     /// A drained disconnect reopens refreshes; after shutdown sealed upstream

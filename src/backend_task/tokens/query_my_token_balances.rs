@@ -131,27 +131,36 @@ impl AppContext {
         pairs: Vec<IdentityTokenIdentifier>,
         sender: crate::utils::egui_mpsc::SenderAsync<TaskResult>,
     ) -> Result<BackendTaskSuccessResult, TaskError> {
-        let identity_ids: Vec<Identifier> = pairs
-            .iter()
-            .map(|pair| pair.identity_id)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        if identity_ids.is_empty() {
+        let Some((first, remaining)) = pairs.split_first() else {
             return Ok(BackendTaskSuccessResult::FetchedTokenBalances);
-        }
-        // Gate and guard come first: a refusal must leave the dismissals as they
-        // were, or the rows would reappear with no refresh to fill them.
+        };
+        // Refusing admission must leave every dismissal in place.
         self.ensure_token_balance_reads_allowed()?;
         let refresh_guard = self.begin_token_balance_refresh().await?;
-        for pair in &pairs {
-            self.clear_untracked_token_balance(*pair)?;
+        self.clear_untracked_token_balance(*first)?;
+
+        let result = async {
+            for pair in remaining {
+                self.clear_untracked_token_balance(*pair)?;
+            }
+            // Upstream replaces each identity's whole watch list.
+            let identity_ids = pairs
+                .iter()
+                .map(|pair| pair.identity_id)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let watch_sets = self.token_watch_sets(identity_ids)?;
+            self.run_token_balance_refresh(refresh_guard, watch_sets, sender.clone(), None)
+                .await
         }
-        // The upstream watch list is per-identity and replaced wholesale, so
-        // register each identity's whole watch set rather than single pairs.
-        let watch_sets = self.token_watch_sets(identity_ids)?;
-        self.run_token_balance_refresh(refresh_guard, watch_sets, sender, None)
-            .await
+        .await;
+        // A clear committed even if the remaining clears or the refresh failed.
+        if !refresh_published_balances(&result) {
+            self.notify_cache_changed(crate::backend_task::CacheDomain::Tokens, &sender)
+                .await;
+        }
+        result
     }
 
     /// Refresh `watch_sets` upstream under the refresh guard and the network
@@ -178,10 +187,7 @@ impl AppContext {
         )
         .await?;
         // A partly read refresh published the identities it did read.
-        if matches!(
-            refreshed,
-            Ok(()) | Err(TaskError::TokenBalancesNotChecked { .. })
-        ) {
+        if refresh_published_balances(&refreshed) {
             self.notify_cache_changed(crate::backend_task::CacheDomain::Tokens, &sender)
                 .await;
         }
@@ -329,6 +335,13 @@ impl AppContext {
     }
 }
 
+fn refresh_published_balances<T>(result: &Result<T, TaskError>) -> bool {
+    matches!(
+        result,
+        Ok(_) | Err(TaskError::TokenBalancesNotChecked { .. })
+    )
+}
+
 fn token_balance_sync_task_error(error: TokenBalanceSyncError) -> TaskError {
     match error {
         TokenBalanceSyncError::SyncStopped => TaskError::TokenBalanceRefreshDisconnected,
@@ -361,7 +374,7 @@ mod tests {
     struct Fixture {
         ctx: Arc<AppContext>,
         sender: SenderAsync<TaskResult>,
-        _rx: Receiver<TaskResult>,
+        rx: Receiver<TaskResult>,
         _dir: tempfile::TempDir,
     }
 
@@ -401,7 +414,7 @@ mod tests {
         Fixture {
             ctx,
             sender,
-            _rx: rx,
+            rx,
             _dir: dir,
         }
     }
@@ -781,6 +794,93 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn retracking_notifies_after_a_partially_cleared_batch() {
+        use dash_sdk::dpp::platform_value::string_encoding::Encoding;
+        let mut f = fixture().await;
+        let identity = ident(10);
+        let store = counted_identity(&f, identity);
+        f.ctx
+            .wallet_backend()
+            .unwrap()
+            .mark_quorum_keys_ready_for_test();
+        let (first, second) = (pair(identity, ident(1)), pair(identity, ident(2)));
+        f.ctx.mark_token_balance_untracked(first).unwrap();
+        f.ctx.mark_token_balance_untracked(second).unwrap();
+        store.fail_next_deletes_containing(&second.token_id.to_string(Encoding::Base58), 1);
+
+        let outcome = f
+            .ctx
+            .track_token_balances_again(&f.ctx.sdk(), vec![first, second], f.sender.clone())
+            .await;
+        assert!(
+            matches!(outcome, Err(TaskError::TokenStorage { .. })),
+            "{outcome:?}"
+        );
+        assert_eq!(f.ctx.untracked_token_balances().unwrap(), [second].into());
+        assert_eq!(token_cache_updates(&mut f.rx), 1);
+    }
+
+    #[tokio::test]
+    async fn retracking_notifies_after_a_watch_set_read_fails() {
+        let mut f = fixture().await;
+        let identity = ident(10);
+        let store = counted_identity(&f, identity);
+        f.ctx
+            .wallet_backend()
+            .unwrap()
+            .mark_quorum_keys_ready_for_test();
+        let (token, _) = tokens(&f.ctx);
+        let dismissed = pair(identity, token);
+        f.ctx.mark_token_balance_untracked(dismissed).unwrap();
+        store.fail_all_reads(true);
+
+        let outcome = f
+            .ctx
+            .track_token_balances_again(&f.ctx.sdk(), vec![dismissed], f.sender.clone())
+            .await;
+        assert!(
+            matches!(outcome, Err(TaskError::TokenStorage { .. })),
+            "{outcome:?}"
+        );
+        assert!(f.ctx.untracked_token_balances().unwrap().is_empty());
+        assert_eq!(token_cache_updates(&mut f.rx), 1);
+    }
+
+    #[tokio::test]
+    async fn retracking_notifies_when_the_balance_refresh_cannot_start() {
+        let mut f = fixture().await;
+        f.ctx
+            .wallet_backend()
+            .unwrap()
+            .mark_quorum_keys_ready_for_test();
+        let hidden = pair(ident(10), ident(1));
+        f.ctx.mark_token_balance_untracked(hidden).unwrap();
+        f.ctx.subtasks.shutdown_async().await.unwrap();
+
+        let outcome = f
+            .ctx
+            .track_token_balances_again(&f.ctx.sdk(), vec![hidden], f.sender.clone())
+            .await;
+        assert!(
+            matches!(outcome, Err(TaskError::TaskManagerShuttingDown)),
+            "{outcome:?}"
+        );
+        assert!(f.ctx.untracked_token_balances().unwrap().is_empty());
+        assert_eq!(token_cache_updates(&mut f.rx), 1);
+    }
+
+    fn token_cache_updates(rx: &mut Receiver<TaskResult>) -> usize {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|result| {
+                matches!(
+                    result, TaskResult::CacheUpdated(update)
+                        if update.domain == crate::backend_task::CacheDomain::Tokens
+                )
+            })
+            .count()
+    }
+
     /// A refresh that read some identities but not all still tells the
     /// screens to re-read the balances it published.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -815,15 +915,7 @@ mod tests {
             matches!(outcome, Err(TaskError::TokenBalancesNotChecked { .. })),
             "{outcome:?}"
         );
-        let mut notified = false;
-        while let Ok(result) = rx.try_recv() {
-            notified |= matches!(
-                result,
-                TaskResult::CacheUpdated(update)
-                    if update.domain == crate::backend_task::CacheDomain::Tokens
-            );
-        }
-        assert!(notified, "the token cache was notified");
+        assert_eq!(token_cache_updates(&mut rx), 1);
     }
 
     /// Upstream's own pass outlasting the wait is reported as slow, not as a

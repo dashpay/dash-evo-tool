@@ -559,7 +559,9 @@ mod tests {
 
             // A background balance refresh must not disturb a completed import.
             let mut screen = screen_with(&ctx, AddTokenStatus::Complete);
-            screen.display_task_result(BackendTaskSuccessResult::FetchedTokenBalances);
+            screen.display_task_result(BackendTaskSuccessResult::FetchedTokenBalances {
+                read_identities: vec![],
+            });
             assert_eq!(screen.status, AddTokenStatus::Complete);
         });
     }

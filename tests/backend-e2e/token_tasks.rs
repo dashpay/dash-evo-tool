@@ -107,7 +107,10 @@ async fn tc_046_query_my_token_balances() {
     .expect("TC-046: QueryMyTokenBalances failed");
 
     assert!(
-        matches!(result, BackendTaskSuccessResult::FetchedTokenBalances),
+        matches!(
+            result,
+            BackendTaskSuccessResult::FetchedTokenBalances { .. }
+        ),
         "TC-046: expected FetchedTokenBalances, got: {:?}",
         result
     );
@@ -157,7 +160,10 @@ async fn tc_047_track_token_balances_again() {
         .await
         .expect("TC-047: TrackTokenBalancesAgain failed");
     assert!(
-        matches!(result, BackendTaskSuccessResult::FetchedTokenBalances),
+        matches!(
+            result,
+            BackendTaskSuccessResult::FetchedTokenBalances { .. }
+        ),
         "TC-047: expected FetchedTokenBalances, got: {:?}",
         result
     );

@@ -51,6 +51,7 @@ mod mint_tokens;
 mod pause_tokens;
 mod purchase_tokens;
 mod query_my_token_balances;
+pub(crate) use query_my_token_balances::TokenBalanceRefreshScope;
 mod query_token_non_claimed_perpetual_distribution_rewards;
 mod query_token_pricing;
 mod query_tokens;

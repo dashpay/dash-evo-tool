@@ -459,7 +459,9 @@ fn reward_information_shows_when_a_refresh_finds_no_balance() {
         let arrival = balance_refreshes(&hub).pop().expect("arrival refresh");
         hub.state_mut().0.display_backend_task_result(
             &arrival,
-            dash_evo_tool::backend_task::BackendTaskSuccessResult::FetchedTokenBalances,
+            dash_evo_tool::backend_task::BackendTaskSuccessResult::FetchedTokenBalances {
+                read_identities: vec![identity],
+            },
         );
         hub.run_steps(2);
 
@@ -635,7 +637,9 @@ fn check_balance_now_says_why_it_waits_for_a_running_refresh() {
 
         hub.state_mut().0.display_backend_task_result(
             &arrival,
-            dash_evo_tool::backend_task::BackendTaskSuccessResult::FetchedTokenBalances,
+            dash_evo_tool::backend_task::BackendTaskSuccessResult::FetchedTokenBalances {
+                read_identities: vec![identity],
+            },
         );
         hub.run_steps(2);
         hub.state_mut().1.clear();
@@ -814,7 +818,9 @@ fn return_to_the_hub_after_my_tokens_ran(
         dash_evo_tool::app::TaskResult::Success {
             context,
             result: Box::new(
-                dash_evo_tool::backend_task::BackendTaskSuccessResult::FetchedTokenBalances,
+                dash_evo_tool::backend_task::BackendTaskSuccessResult::FetchedTokenBalances {
+                    read_identities: vec![identity],
+                },
             ),
         },
     );
@@ -919,7 +925,9 @@ fn hub_token_regression_hidden_hub_retries_only_its_deferred_requests() {
                 &mut app,
                 TaskResult::Success {
                     context: arrival,
-                    result: Box::new(BackendTaskSuccessResult::FetchedTokenBalances),
+                    result: Box::new(BackendTaskSuccessResult::FetchedTokenBalances {
+                        read_identities: vec![identity],
+                    }),
                 },
             );
             if track_again {
@@ -1067,7 +1075,9 @@ fn track_tokens_again_sends_one_request_this_tab_waits_on() {
             .expect("the arrival refresh");
         hub.state_mut().0.display_backend_task_result(
             &arrival,
-            dash_evo_tool::backend_task::BackendTaskSuccessResult::FetchedTokenBalances,
+            dash_evo_tool::backend_task::BackendTaskSuccessResult::FetchedTokenBalances {
+                read_identities: vec![identity],
+            },
         );
         hub.run_steps(2);
         hub.state_mut().1.clear();
@@ -1120,7 +1130,7 @@ fn the_receive_link_opens_receive_with_the_tokens_hint() {
 fn absent_balance_after_success_shows_no_balance_found_and_no_send() {
     with_isolated_data_dir(|| {
         let (_runtime, app_context) = fresh_app_context();
-        seed_signing_identity(&app_context, 0xA1);
+        let identity = seed_signing_identity(&app_context, 0xA1);
         seed_contract(
             &app_context,
             0xC1,
@@ -1132,7 +1142,9 @@ fn absent_balance_after_success_shows_no_balance_found_and_no_send() {
         let arrival = balance_refreshes(&hub).pop().expect("arrival refresh");
         hub.state_mut().0.display_backend_task_result(
             &arrival,
-            dash_evo_tool::backend_task::BackendTaskSuccessResult::FetchedTokenBalances,
+            dash_evo_tool::backend_task::BackendTaskSuccessResult::FetchedTokenBalances {
+                read_identities: vec![identity],
+            },
         );
         hub.run_steps(2);
         assert!(hub.query_by_label("No balance found.").is_some());
@@ -1161,13 +1173,15 @@ fn pair_check_context(hub: &HubHarness) -> BackendTaskContext {
 }
 
 /// Settle the arrival refresh, then check `name`'s balance from its row menu.
-fn check_row_now(hub: &mut HubHarness, name: &str) -> BackendTaskContext {
+fn check_row_now(hub: &mut HubHarness, identity: Identifier, name: &str) -> BackendTaskContext {
     let arrival = balance_refreshes(hub)
         .pop()
         .expect("the arrival refresh is running");
     hub.state_mut().0.display_backend_task_result(
         &arrival,
-        dash_evo_tool::backend_task::BackendTaskSuccessResult::FetchedTokenBalances,
+        dash_evo_tool::backend_task::BackendTaskSuccessResult::FetchedTokenBalances {
+            read_identities: vec![identity],
+        },
     );
     hub.run_steps(2);
     hub.state_mut().1.clear();
@@ -1188,7 +1202,7 @@ fn a_pair_check_failure_on_a_visible_row_reaches_the_banner_but_a_refusal_does_n
         let identity = seed_signing_identity(&app_context, 0xE8);
         seed_three_tokens(&app_context, identity);
         let mut hub = mount_tokens_tab(&app_context);
-        let check = check_row_now(&mut hub, "Tester");
+        let check = check_row_now(&mut hub, identity, "Tester");
         let error = TaskError::NoIdentitiesFound;
         hub.state_mut().0.display_backend_task_error(&check, &error);
         assert!(

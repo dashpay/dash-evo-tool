@@ -115,7 +115,7 @@ fn completes_pending_operation(
     }
 
     match result {
-        BackendTaskSuccessResult::FetchedTokenBalances => {
+        BackendTaskSuccessResult::FetchedTokenBalances { .. } => {
             *result_context.operation() == BackendTaskContext::TokenBalanceRefresh
         }
         BackendTaskSuccessResult::TokenEstimatedNonClaimedPerpetualDistributionAmountWithExplanation(
@@ -1500,7 +1500,7 @@ impl ScreenLike for TokensScreen {
                     &self.token_pricing_data,
                 );
             }
-            BackendTaskSuccessResult::FetchedTokenBalances => {
+            BackendTaskSuccessResult::FetchedTokenBalances { .. } => {
                 if completes_pending {
                     self.refreshing_status = RefreshingStatus::NotRefreshing;
                     self.pending_operation_context = None;
@@ -1569,7 +1569,9 @@ mod tests {
     #[test]
     fn token_balance_success_requires_the_refresh_task_context() {
         let pending = BackendTaskContext::TokenBalanceRefresh;
-        let result = BackendTaskSuccessResult::FetchedTokenBalances;
+        let result = BackendTaskSuccessResult::FetchedTokenBalances {
+            read_identities: vec![],
+        };
 
         assert!(completes_pending_operation(
             Some(&pending),

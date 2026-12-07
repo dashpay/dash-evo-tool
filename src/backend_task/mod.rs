@@ -1365,7 +1365,9 @@ pub enum BackendTaskSuccessResult {
     /// The config item that was updated, the fee, and whether the update took
     /// effect or was recorded as a group proposal.
     UpdatedTokenConfig(String, FeeResult, crate::model::token::ConfigUpdateOutcome),
-    FetchedTokenBalances,
+    FetchedTokenBalances {
+        read_identities: Vec<Identifier>,
+    },
     SavedToken,
 
     // Identity operation results (replacing string messages)

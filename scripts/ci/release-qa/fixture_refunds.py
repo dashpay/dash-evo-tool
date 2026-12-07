@@ -81,8 +81,8 @@ def submit_refunds(state, call, ready, save, deadline):
                 address=destination,
                 amount_duffs=amount,
             )
-        elif not funded_gui:
-            complete = False  # The faucet payment could still arrive after POST.
+        if not funded_gui and (balance < payout or "core" not in records):
+            complete = False  # A partial return cannot account for the pending payout.
     except ERRORS:
         complete = False
 

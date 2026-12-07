@@ -184,8 +184,9 @@ in the release's local Testnet database. The spend must have an
 InstantSend lock or a block confirmation. Missing or delayed evidence leaves that
 refund `unknown` and the run incomplete.
 These observations depend on the public indexes. If the faucet payment was
-unconfirmed during funding and POST finds an empty burner, it can still arrive
-later and the refund stays `unknown`. Transaction fees are spent. Unused fee
+unconfirmed during funding and POST sees less than the planned payout, the
+payout could still arrive later. The run stays incomplete even when the faucet
+has received a partial return. Transaction fees are spent. Unused fee
 reserves, small balances and funds in other pools may remain in the disposable
 profile. No wallet database or key material is uploaded.
 

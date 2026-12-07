@@ -185,8 +185,18 @@ class FixtureRefundTests(unittest.TestCase):
         self.assertEqual(self.run_post()["refund"], "unknown")
         self.assertEqual(self.writes, [])
 
+    def test_unready_funding_with_a_partial_core_return_stays_incomplete(self):
+        self.initial["fixture_ready"] = False
+        self.core = self.initial["payout_duffs"] - 1
+        saved = self.run_post()
+        self.assertEqual(self.writes, ["core"])
+        self.assertEqual(self.observed, ["core"])
+        self.assertEqual(saved["refunds"]["core"]["status"], "sent")
+        self.assertEqual(saved["refund"], "unknown")
+
     def test_early_funding_with_available_core_still_returns_once(self):
         self.initial["fixture_ready"] = False
+        self.core = self.initial["payout_duffs"]
         self.entries = []
         self.assertEqual(self.run_post()["refund"], "sent")
         self.assertEqual(self.writes, ["core"])
@@ -478,6 +488,7 @@ class FixtureRefundTests(unittest.TestCase):
 
     def test_write_deadline_leaves_time_for_the_final_observation(self):
         self.initial["fixture_ready"] = False
+        self.core = self.initial["payout_duffs"]
         with patch.object(wallet.time, "monotonic", return_value=100) as clock:
 
             def consume_write_budget(_):

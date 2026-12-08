@@ -15,35 +15,11 @@ impl DomainFeedback for ContractsFeedback {
         result: &BackendTaskSuccessResult,
     ) -> Vec<CacheUpdate> {
         if let BackendTaskSuccessResult::RegisteredContract {
-            save_warning,
-            earlier_version,
+            save_warning: Some(warning),
             ..
         } = result
         {
-            match (save_warning, earlier_version) {
-                (Some(warning), true) => {
-                    let contract_id = warning.contract_id;
-                    let banner = MessageBanner::set_global(
-                        feedback.ctx,
-                        format!(
-                            "Your contract was registered from your earlier attempt, so your latest changes are not in it, and it could not be saved on this device. To apply your changes, first open Contracts, choose Load Contracts and enter contract ID {contract_id}. Then choose Update Contract."
-                        ),
-                        MessageType::Warning,
-                    );
-                    banner.with_details(warning);
-                    banner.disable_auto_dismiss();
-                }
-                (Some(warning), false) => show_contract_save_warning(feedback.ctx, warning),
-                (None, true) => {
-                    MessageBanner::set_global(
-                        feedback.ctx,
-                        "Your contract was registered from your earlier attempt, so your latest changes are not in it. To apply them, open Contracts and choose Update Contract.",
-                        MessageType::Info,
-                    )
-                    .disable_auto_dismiss();
-                }
-                (None, false) => {}
-            }
+            show_contract_save_warning(feedback.ctx, warning);
         }
         if feedback.delivery.sender_gone
             && matches!(result, BackendTaskSuccessResult::ContractFeesClaimed { .. })
@@ -99,7 +75,6 @@ mod tests {
             &BackendTaskSuccessResult::RegisteredContract {
                 fee_result: FeeResult::estimated_only(1),
                 save_warning: None,
-                earlier_version: false,
             },
         );
         assert!(global_banner_texts(&ctx).is_empty());
@@ -113,7 +88,6 @@ mod tests {
                     contract_id,
                     source: std::sync::Arc::new(TaskError::WalletBackendNotYetWired),
                 }),
-                earlier_version: false,
             },
         );
         let texts = global_banner_texts(&ctx);
@@ -124,51 +98,5 @@ mod tests {
         );
         assert!(texts[0].contains("Load Contracts"), "{texts:?}");
         assert!(texts[0].contains(&format!("{contract_id}")), "{texts:?}");
-    }
-
-    /// A registration Platform holds as an earlier attempt sent it says so,
-    /// with how to apply the latest changes.
-    #[test]
-    fn an_earlier_version_registered_is_reported() {
-        let ctx = egui::Context::default();
-        react(
-            &ctx,
-            &BackendTaskSuccessResult::RegisteredContract {
-                fee_result: FeeResult::estimated_only(1),
-                save_warning: None,
-                earlier_version: true,
-            },
-        );
-        let texts = global_banner_texts(&ctx);
-        assert_eq!(texts.len(), 1, "{texts:?}");
-        assert!(texts[0].contains("earlier attempt"), "{texts:?}");
-        assert!(texts[0].contains("Update Contract"), "{texts:?}");
-    }
-
-    /// An earlier version that could not be saved here gets one banner with
-    /// the steps in order: load it by its ID, then update it.
-    #[test]
-    fn an_earlier_unsaved_version_gets_one_ordered_instruction() {
-        let ctx = egui::Context::default();
-        let contract_id = dash_sdk::platform::Identifier::from([0x42; 32]);
-        react(
-            &ctx,
-            &BackendTaskSuccessResult::RegisteredContract {
-                fee_result: FeeResult::estimated_only(1),
-                save_warning: Some(ContractSaveWarning {
-                    contract_id,
-                    source: std::sync::Arc::new(TaskError::WalletBackendNotYetWired),
-                }),
-                earlier_version: true,
-            },
-        );
-        let texts = global_banner_texts(&ctx);
-        assert_eq!(texts.len(), 1, "{texts:?}");
-        let text = &texts[0];
-        assert!(text.contains("earlier attempt"), "{text}");
-        assert!(text.contains(&format!("{contract_id}")), "{text}");
-        let load = text.find("Load Contracts").expect("says to load it");
-        let update = text.find("Update Contract").expect("says to update it");
-        assert!(load < update, "{text}");
     }
 }

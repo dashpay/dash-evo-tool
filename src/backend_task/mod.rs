@@ -1499,9 +1499,6 @@ pub enum BackendTaskSuccessResult {
         /// Set when Platform confirmed the registration but this device could
         /// not save the contract.
         save_warning: Option<error::ContractSaveWarning>,
-        /// Platform holds the contract as an earlier attempt sent it, not as
-        /// the user last submitted it.
-        earlier_version: bool,
     },
     RegisteredTokenContract,
     TokenCreationPrepared(Box<crate::model::token_creator::registration::PreparedRegistration>),

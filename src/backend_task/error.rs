@@ -2645,7 +2645,7 @@ pub enum TaskError {
         "The app could not confirm your contract registration from identity {identity_id} under contract ID {contract_id}. Check again later: open Contracts, choose Load Contracts and enter that contract ID on {}. If the contract is not there, register it again.",
         crate::ui::theme::network_label(*network)
     )]
-    ContractRegistrationIdentityChanged {
+    ContractRegistrationNonceUsedWithoutContract {
         contract_id: dash_sdk::platform::Identifier,
         identity_id: dash_sdk::platform::Identifier,
         network: Network,
@@ -2666,9 +2666,10 @@ pub enum TaskError {
     },
 
     /// A contract registration's place was taken by an earlier registration
-    /// from this identity in this app, of a different contract; that one was
-    /// completed and kept under its own name. The next registration gets a
-    /// new place.
+    /// from this identity in this app of a different contract, unrelated or
+    /// an earlier version of this one; that one was completed and kept under
+    /// its own alias. This contract was not registered; the next registration
+    /// gets a new place.
     #[error("{}", contract_replaced_by_earlier_message(*contract_id, unsaved.as_ref()))]
     ContractRegistrationReplacedByEarlier {
         contract_id: dash_sdk::platform::Identifier,
@@ -2687,7 +2688,7 @@ pub enum TaskError {
     /// Platform refused a registration's identity nonce, and no earlier
     /// attempt of this registration is known to have executed with it.
     #[error(
-        "The network refused this registration because this identity was used for other changes in the meantime. Nothing was registered. Try again."
+        "The network refused this registration before it ran. Nothing was registered. Try again."
     )]
     RegistrationNonceRefused {
         #[source]
@@ -4890,16 +4891,16 @@ impl TaskError {
 
     /// A sent registration's outcome keeps its own message, whatever the
     /// network state: one that may have run, or found changed since its
-    /// creation, or sent while its identity changed, names the contract ID to
-    /// check before registering again; one another registration preempted
-    /// says to register again.
+    /// creation, or whose nonce was used without its contract, names the
+    /// contract ID to check before registering again; one another
+    /// registration preempted says to register again.
     fn is_registration_outcome(&self) -> bool {
         matches!(
             self,
             Self::ContractRegistrationUnconfirmed { .. }
                 | Self::ContractRegistrationPreempted { .. }
                 | Self::ContractRegistrationModifiedSince { .. }
-                | Self::ContractRegistrationIdentityChanged { .. }
+                | Self::ContractRegistrationNonceUsedWithoutContract { .. }
         )
     }
 
@@ -6356,17 +6357,18 @@ fn sdk_error_is_dapi_reachability_failure(error: &SdkError) -> bool {
 }
 
 /// User-facing text for [`TaskError::ContractRegistrationReplacedByEarlier`]:
-/// when the earlier registration could not be saved here, how to add it.
+/// this contract was not registered, which one was, and how to go on,
+/// including how to add the earlier one when it could not be saved here.
 fn contract_replaced_by_earlier_message(
     contract_id: dash_sdk::platform::Identifier,
     unsaved: Option<&ContractSaveWarning>,
 ) -> String {
     match unsaved {
         None => format!(
-            "Your earlier contract registration from this identity was completed instead of this contract. It has contract ID {contract_id}. Register this contract again."
+            "This contract was not registered. Your earlier contract registration from this identity was completed instead, under contract ID {contract_id}. If this contract is a new version of that one, open Contracts and choose Update Contract. Otherwise, register this contract again."
         ),
-        Some(ContractSaveWarning { contract_id, .. }) => format!(
-            "Your earlier contract registration from this identity was completed instead of this contract, but it could not be saved on this device. To add it here, open Contracts, choose Load Contracts and enter contract ID {contract_id}. Register this contract again."
+        Some(_) => format!(
+            "This contract was not registered. Your earlier contract registration from this identity was completed instead, under contract ID {contract_id}, but it could not be saved on this device. To add it here, open Contracts, choose Load Contracts and enter that contract ID. If this contract is a new version of that one, then choose Update Contract. Otherwise, register this contract again."
         ),
     }
 }
@@ -7126,7 +7128,7 @@ mod tests {
     fn a_registration_with_a_consumed_nonce_says_how_to_check_it() {
         let contract_id = Identifier::from([0x42; 32]);
         let identity_id = Identifier::from([0x21; 32]);
-        let contract = TaskError::ContractRegistrationIdentityChanged {
+        let contract = TaskError::ContractRegistrationNonceUsedWithoutContract {
             contract_id,
             identity_id,
             network: Network::Testnet,
@@ -7142,6 +7144,19 @@ mod tests {
         );
         assert!(message.contains(&contract_id.to_string(Encoding::Base58)));
         assert!(message.contains(&identity_id.to_string(Encoding::Base58)));
+    }
+
+    /// A refused nonce says what happened and what to do, without naming a
+    /// cause the app cannot know.
+    #[test]
+    fn a_refused_registration_nonce_names_no_cause() {
+        let error = TaskError::RegistrationNonceRefused {
+            source_error: Box::new(SdkError::Generic("nonce too far in future".to_string())),
+        };
+        assert_eq!(
+            error.to_string(),
+            "The network refused this registration before it ran. Nothing was registered. Try again."
+        );
     }
 
     /// Each enrolment path names the credential the user is editing, while a

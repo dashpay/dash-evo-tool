@@ -68,10 +68,10 @@ struct SentAttempt {
 
 /// Whose registration a contract found under the assigned ID is.
 enum FoundRegistration {
-    /// The current request's, as sent now or, if `earlier_version`, as an
-    /// earlier attempt of the same request sent it.
-    ThisRequest { earlier_version: bool },
-    /// An earlier attempt of another request: a different name.
+    /// The current request's contract, as sent now.
+    ThisRequest,
+    /// A different contract an earlier attempt from this app sent under the
+    /// same nonce: an unrelated one or an earlier version of this one.
     EarlierRequest { alias: Option<String> },
     /// No attempt from this app: registered elsewhere with the same nonce.
     Elsewhere,
@@ -233,7 +233,7 @@ impl AppContext {
             Ok(contract) => {
                 self.settle_pending_contract_registration(owner_id, pending);
                 return Ok(self
-                    .finish_confirmed_registration(&contract, alias, fee_result, false)
+                    .finish_confirmed_registration(&contract, alias, fee_result)
                     .await);
             }
             Err(error) => error,
@@ -275,13 +275,8 @@ impl AppContext {
                         self.whose_registration(owner_id, &registered, &attempt, platform_version);
                     self.settle_pending_contract_registration(owner_id, pending);
                     return match found {
-                        FoundRegistration::ThisRequest { earlier_version } => Ok(self
-                            .finish_confirmed_registration(
-                                &registered,
-                                alias,
-                                fee_result,
-                                earlier_version,
-                            )
+                        FoundRegistration::ThisRequest => Ok(self
+                            .finish_confirmed_registration(&registered, alias, fee_result)
                             .await),
                         FoundRegistration::EarlierRequest { alias } => {
                             let saved = self
@@ -323,7 +318,7 @@ impl AppContext {
                             consumed_by_height,
                         })) if read_height >= consumed_by_height => {
                             self.settle_pending_contract_registration(owner_id, pending);
-                            return Err(TaskError::ContractRegistrationIdentityChanged {
+                            return Err(TaskError::ContractRegistrationNonceUsedWithoutContract {
                                 contract_id,
                                 identity_id: owner_id,
                                 network: self.network(),
@@ -379,14 +374,11 @@ impl AppContext {
     /// Saves a contract Platform confirmed and reports the registration as
     /// done. The fee is already paid, so a save that keeps failing becomes a
     /// warning on the success, never an error inviting a second registration.
-    /// `earlier_version`: the contract is an earlier attempt's, not the one
-    /// last submitted.
     async fn finish_confirmed_registration(
         &self,
         contract: &DataContract,
         alias: Option<&str>,
         fee_result: FeeResult,
-        earlier_version: bool,
     ) -> BackendTaskSuccessResult {
         let saved = self.save_registered_contract(contract, alias).await;
         let save_warning = saved.err().map(|source| {
@@ -403,7 +395,6 @@ impl AppContext {
         BackendTaskSuccessResult::RegisteredContract {
             fee_result,
             save_warning,
-            earlier_version,
         }
     }
 
@@ -456,8 +447,9 @@ impl AppContext {
     }
 
     /// Whose registration `registered`, found under `owner`'s assigned ID, is:
-    /// the current request's (`current`), an earlier request's sent from
-    /// here under the same nonce, or one registered elsewhere.
+    /// the current request's (`current`), an earlier one sent from here under
+    /// the same nonce, or one registered elsewhere. Only the contract tells
+    /// them apart: an alias, often empty, does not identify a request.
     fn whose_registration(
         &self,
         owner: Identifier,
@@ -466,29 +458,20 @@ impl AppContext {
         platform_version: &PlatformVersion,
     ) -> FoundRegistration {
         if is_submitted_contract(&current.contract, registered, platform_version) {
-            return FoundRegistration::ThisRequest {
-                earlier_version: false,
-            };
+            return FoundRegistration::ThisRequest;
         }
-        let registrations = self.pending_registrations();
-        let matching: Vec<&SentAttempt> = registrations
+        self.pending_registrations()
             .get(&owner)
-            .map(|attempts| attempts.sent.as_slice())
-            .unwrap_or_default()
-            .iter()
-            .filter(|sent| is_submitted_contract(&sent.contract, registered, platform_version))
-            .collect();
-        if matching.iter().any(|sent| sent.alias == current.alias) {
-            return FoundRegistration::ThisRequest {
-                earlier_version: true,
-            };
-        }
-        match matching.first() {
-            Some(sent) => FoundRegistration::EarlierRequest {
-                alias: sent.alias.clone(),
-            },
-            None => FoundRegistration::Elsewhere,
-        }
+            .and_then(|attempts| {
+                attempts.sent.iter().find(|sent| {
+                    is_submitted_contract(&sent.contract, registered, platform_version)
+                })
+            })
+            .map_or(FoundRegistration::Elsewhere, |sent| {
+                FoundRegistration::EarlierRequest {
+                    alias: sent.alias.clone(),
+                }
+            })
     }
 
     /// Marks `owner`'s registration as being sent until the returned guard
@@ -1046,7 +1029,7 @@ mod tests {
             assert!(
                 matches!(
                     &retry.outcome,
-                    Err(TaskError::ContractRegistrationIdentityChanged {
+                    Err(TaskError::ContractRegistrationNonceUsedWithoutContract {
                         contract_id,
                         identity_id,
                         network,
@@ -1099,7 +1082,7 @@ mod tests {
                 (&retry.outcome, keeps_reservation),
                 (Err(TaskError::ContractRegistrationUnconfirmed { .. }), true)
                     | (
-                        Err(TaskError::ContractRegistrationIdentityChanged { .. }),
+                        Err(TaskError::ContractRegistrationNonceUsedWithoutContract { .. }),
                         false
                     )
             ),
@@ -1439,10 +1422,18 @@ mod tests {
             "{error:?}"
         );
         let message = error.to_string();
-        assert!(message.contains("Load Contracts"), "{message}");
-        assert!(message.contains(&format!("{registered_id}")), "{message}");
         assert!(
-            message.contains("Register this contract again"),
+            message.starts_with("This contract was not registered."),
+            "{message}"
+        );
+        assert!(message.contains(&format!("{registered_id}")), "{message}");
+        let load = message.find("Load Contracts").expect("says to load it");
+        let update = message
+            .find("Update Contract")
+            .expect("says how to update it");
+        assert!(load < update, "{message}");
+        assert!(
+            message.contains("register this contract again"),
             "{message}"
         );
         assert_eq!(ctx.pending_contract_registration(&owner), None);
@@ -1595,10 +1586,7 @@ mod tests {
         assert!(
             matches!(
                 retry.outcome,
-                Ok(BackendTaskSuccessResult::RegisteredContract {
-                    earlier_version: false,
-                    ..
-                })
+                Ok(BackendTaskSuccessResult::RegisteredContract { .. })
             ),
             "{:?}",
             retry.outcome
@@ -1740,7 +1728,7 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(TaskError::ContractRegistrationIdentityChanged { .. })
+                Err(TaskError::ContractRegistrationNonceUsedWithoutContract { .. })
             ),
             "{result:?}"
         );
@@ -2118,8 +2106,7 @@ mod tests {
     }
 
     /// A registration found under its assigned ID after an unread result or a
-    /// proof error is confirmed, saved, and reported as done; found as it was
-    /// submitted, it is not an earlier version.
+    /// proof error is confirmed, saved, and reported as done.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_registration_found_after_an_unread_result_is_confirmed() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2132,7 +2119,6 @@ mod tests {
                 contract.outcome,
                 Ok(BackendTaskSuccessResult::RegisteredContract {
                     save_warning: None,
-                    earlier_version: false,
                     ..
                 })
             ),
@@ -2151,7 +2137,6 @@ mod tests {
                 after_proof_error.outcome,
                 Ok(BackendTaskSuccessResult::RegisteredContract {
                     save_warning: None,
-                    earlier_version: false,
                     ..
                 })
             ),
@@ -2160,34 +2145,68 @@ mod tests {
         );
     }
 
-    /// Found under the shared ID in a version an earlier attempt sent, the
-    /// registration is done, and the result says it is that earlier version;
-    /// the contract saved here is the one Platform holds.
+    /// A request that finds, under the shared ID, a contract an earlier
+    /// attempt from this app sent instead of its own was not registered,
+    /// whether that contract is unrelated or an earlier version of this one,
+    /// and whatever the aliases: the earlier contract is completed and saved,
+    /// the request is told its contract was not registered, under which ID
+    /// the earlier one was, and how to go on; nothing stays pending.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_registration_found_in_an_earlier_version_says_so() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let ctx = wired_test_app_context(dir.path()).await;
-        let mut earlier = as_created(&ctx.dashpay_contract());
-        earlier.set_owner_id(ctx.dpns_contract().owner_id());
+    async fn an_earlier_contract_found_instead_of_this_one_is_not_reported_as_registered() {
+        for alias in [None, Some("notes")] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ctx = wired_test_app_context(dir.path()).await;
+            let owner = ctx.dpns_contract().owner_id();
+            let mut earlier = as_created(&ctx.dashpay_contract());
+            earlier.set_owner_id(owner);
+            let current = as_created(&ctx.dpns_contract());
 
-        attempt_registering(&ctx, earlier.clone(), None, 5, Err(unread()), Ok(None)).await;
-        let done = attempt(&ctx, 6, Err(unread()), Some(earlier.clone())).await;
-        assert!(
-            matches!(
-                done.outcome,
-                Ok(BackendTaskSuccessResult::RegisteredContract {
-                    earlier_version: true,
-                    ..
-                })
-            ),
-            "{:?}",
-            done.outcome
-        );
-        assert!(
-            ctx.get_contract_by_id(&earlier.id())
+            attempt_registering(&ctx, earlier.clone(), alias, 5, Err(unread()), Ok(None)).await;
+            let retry = attempt_registering(
+                &ctx,
+                current,
+                alias,
+                6,
+                Err(nonce_refused(
+                    MergeIdentityNonceResult::NonceAlreadyPresentAtTip,
+                )),
+                Ok(Some(earlier.clone())),
+            )
+            .await;
+
+            assert_eq!(retry.sent_nonce, Some(5), "{alias:?}");
+            let error = retry
+                .outcome
+                .expect_err("the current contract was not registered");
+            assert!(
+                matches!(
+                    &error,
+                    TaskError::ContractRegistrationReplacedByEarlier { contract_id, unsaved: None }
+                        if *contract_id == assigned_id(&ctx, 5)
+                ),
+                "{alias:?}: {error:?}"
+            );
+            let message = error.to_string();
+            assert!(
+                message.starts_with("This contract was not registered."),
+                "{message}"
+            );
+            assert!(
+                message.contains(&format!("{}", assigned_id(&ctx, 5))),
+                "{message}"
+            );
+            assert!(message.contains("Update Contract"), "{message}");
+            assert!(
+                message.contains("register this contract again"),
+                "{message}"
+            );
+            assert_eq!(ctx.pending_contract_registration(&owner), None);
+            let saved = ctx
+                .get_contract_by_id(&earlier.id())
                 .expect("read saved contract")
-                .is_some()
-        );
+                .expect("the earlier contract is saved");
+            assert_eq!(saved.alias.as_deref(), alias, "saved under its own alias");
+        }
     }
 
     /// A contract found under the assigned ID that this app never sent there
@@ -2269,12 +2288,7 @@ mod tests {
         let contract = as_created(&ctx.dpns_contract());
 
         let result = ctx
-            .finish_confirmed_registration(
-                &contract,
-                Some("alias"),
-                FeeResult::estimated_only(7),
-                false,
-            )
+            .finish_confirmed_registration(&contract, Some("alias"), FeeResult::estimated_only(7))
             .await;
         let BackendTaskSuccessResult::RegisteredContract {
             fee_result,
@@ -2298,12 +2312,7 @@ mod tests {
         let contract = as_created(&ctx.dpns_contract());
 
         let result = ctx
-            .finish_confirmed_registration(
-                &contract,
-                Some("alias"),
-                FeeResult::estimated_only(7),
-                false,
-            )
+            .finish_confirmed_registration(&contract, Some("alias"), FeeResult::estimated_only(7))
             .await;
 
         assert!(

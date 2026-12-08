@@ -205,21 +205,16 @@ impl RegisterDataContractScreen {
     }
 
     /// Dismisses the error bubble. A refusal leaves its contract ready to
-    /// send again; any other error leaves the form idle, unless the fields
-    /// hold JSON that does not parse, whose error is shown instead.
+    /// send again; a registration to check leaves the form as its fields
+    /// parse now; any other error leaves the form idle.
     fn dismiss_error(&mut self) {
-        self.broadcast_status =
-            match std::mem::replace(&mut self.broadcast_status, BroadcastStatus::Idle) {
-                BroadcastStatus::Refused(_, contract) => BroadcastStatus::ValidContract(contract),
-                BroadcastStatus::NotRegistered(_) => {
-                    self.parse_contract();
-                    match std::mem::replace(&mut self.broadcast_status, BroadcastStatus::Idle) {
-                        parse_error @ BroadcastStatus::ParsingError(_) => parse_error,
-                        _ => BroadcastStatus::Idle,
-                    }
-                }
-                _ => BroadcastStatus::Idle,
-            };
+        match std::mem::replace(&mut self.broadcast_status, BroadcastStatus::Idle) {
+            BroadcastStatus::Refused(_, contract) => {
+                self.broadcast_status = BroadcastStatus::ValidContract(contract);
+            }
+            BroadcastStatus::NotRegistered(_) => self.parse_contract(),
+            _ => {}
+        }
     }
 
     /// Renders an error message at the top of the screen with a styled bubble
@@ -437,7 +432,7 @@ impl ScreenLike for RegisterDataContractScreen {
         let refused_before_it_ran = match error {
             TaskError::ContractRegistrationUnconfirmed { .. }
             | TaskError::ContractRegistrationModifiedSince { .. }
-            | TaskError::ContractRegistrationIdentityChanged { .. } => false,
+            | TaskError::ContractRegistrationNonceUsedWithoutContract { .. } => false,
             TaskError::ContractRegistrationInProgress
             | TaskError::RegistrationNonceRefused { .. }
             | TaskError::ContractRegistrationPreempted { .. }
@@ -759,8 +754,8 @@ mod tests {
     /// After a definite refusal the contract the fields show can be sent
     /// again with an explicit click, next to the refusal, even when the JSON
     /// was edited while the refused one was being sent; an unconfirmed
-    /// registration, or one found changed since its creation, keeps only its
-    /// guidance to check the contract ID.
+    /// registration, or one found changed since its creation, shows only its
+    /// guidance to check the contract ID until that is dismissed.
     #[test]
     fn a_refused_registration_can_be_registered_again() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -834,7 +829,7 @@ mod tests {
                 contract_id,
                 source_error: source(),
             },
-            TaskError::ContractRegistrationIdentityChanged {
+            TaskError::ContractRegistrationNonceUsedWithoutContract {
                 contract_id,
                 identity_id: contract_id,
                 network: dash_sdk::dpp::dashcore::Network::Testnet,
@@ -845,13 +840,43 @@ mod tests {
             assert!(screen.display_task_error(&to_check), "{to_check:?}");
             assert_eq!(screen.error_bubble_text(), Some(to_check.to_string()));
             assert!(screen.registrable_contract().is_none(), "{to_check:?}");
+        }
+    }
+
+    /// Dismissing the guidance for a registration to check leaves the
+    /// contract the fields hold ready to send, not a claim that nothing was
+    /// parsed.
+    #[test]
+    fn dismissing_a_registration_to_check_keeps_the_contract_ready() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let app_context = crate::context::test_support::test_app_context(tmp.path());
+        let mut screen = RegisterDataContractScreen::new(&app_context);
+        let contract_id = dash_sdk::platform::Identifier::from([0x42; 32]);
+        let source = || Box::new(dash_sdk::Error::Generic("unread".to_string()));
+        screen.contract_json_input = contract_json(&app_context, &app_context.dashpay_contract());
+
+        for to_check in [
+            TaskError::ContractRegistrationUnconfirmed {
+                contract_id,
+                source_error: source(),
+            },
+            TaskError::ContractRegistrationModifiedSince {
+                contract_id,
+                source_error: source(),
+            },
+        ] {
+            screen.parse_contract();
+            screen.broadcast_status = BroadcastStatus::Broadcasting;
+            assert!(screen.display_task_error(&to_check), "{to_check:?}");
             screen.dismiss_error();
+            assert!(screen.error_bubble_text().is_none(), "{to_check:?}");
             assert!(
-                matches!(screen.broadcast_status, BroadcastStatus::Idle),
-                "{to_check:?}: dismissing leaves nothing to send"
+                matches!(screen.broadcast_status, BroadcastStatus::ValidContract(_)),
+                "{to_check:?}: the parsed contract is shown again"
             );
         }
     }
+
     #[test]
     fn interop_manual_contract_key_change_updates_the_unlock_wallet() {
         let dir = tempfile::tempdir().unwrap();

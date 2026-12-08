@@ -1698,6 +1698,54 @@ fn a_pending_check_disables_check_now_on_the_detail_page() {
     });
 }
 
+/// A click on a disabled control inside a row (a greyed Try again) opens
+/// nothing: it must not fall through to the row and open the detail page.
+#[test]
+fn clicking_a_disabled_try_again_keeps_the_token_list() {
+    with_isolated_data_dir(|| {
+        let (runtime, app_context) = fresh_app_context();
+        let identity = seed_signing_identity(&app_context, 0xD7);
+        seed_three_tokens(&app_context, identity);
+        let mut hub = mount_tokens_tab(&app_context);
+        let arrival = balance_refreshes(&hub)
+            .pop()
+            .expect("the arrival refresh is running");
+        hub.state_mut().0.display_backend_task_error(
+            &arrival,
+            &TaskError::TokenBalanceRefreshTimeout {
+                source: elapsed_timeout(&runtime),
+            },
+        );
+        hub.run_steps(2);
+        hub.get_by_label(token_copy::REFRESH_LABEL).click();
+        hub.run_steps(2);
+        let retry = hub
+            .query_all_by_label(token_copy::TRY_AGAIN_LABEL)
+            .last()
+            .expect("the row's retry");
+        assert!(
+            retry.accesskit_node().is_disabled(),
+            "precondition: the retry waits for the running refresh"
+        );
+        retry.click();
+        hub.run_steps(3);
+        assert!(
+            hub.query_by_label(token_copy::BACK_LABEL).is_none(),
+            "a disabled control inside the row must not open the detail page"
+        );
+
+        hub.query_all_by_label(token_copy::STATUS_COULD_NOT_CHECK)
+            .last()
+            .expect("the row's status line")
+            .click();
+        hub.run_steps(3);
+        assert!(
+            hub.query_by_label(token_copy::BACK_LABEL).is_some(),
+            "plain text beside it still opens the detail page"
+        );
+    });
+}
+
 #[test]
 fn check_balance_now_on_the_detail_page_says_why_it_waits_for_a_running_refresh() {
     with_isolated_data_dir(|| {

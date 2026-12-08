@@ -497,10 +497,20 @@ fn render_row(
             });
         });
     });
-    if row_response.response.clicked() {
+    if row_response.response.clicked() && !pointer_on_disabled_control(ui.ctx()) {
         state.detail = Some(row.pair());
     }
     action
+}
+
+/// Whether the pointer is over a disabled control: egui lets a click on one
+/// fall through to the clickable row behind it.
+fn pointer_on_disabled_control(ctx: &egui::Context) -> bool {
+    let under_pointer = ctx.interaction_snapshot(|snapshot| snapshot.contains_pointer.clone());
+    under_pointer.into_iter().any(|id| {
+        ctx.read_response(id)
+            .is_some_and(|response| !response.enabled() && response.sense.senses_click())
+    })
 }
 
 fn render_balance_and_status(

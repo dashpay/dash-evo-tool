@@ -39,8 +39,9 @@ enum BroadcastStatus {
     Broadcasting,
     ProofError,
     BroadcastError(String),
-    /// The registration was refused before it ran, or the network has not
-    /// confirmed it; the message says what to do.
+    /// The registration was refused before it ran, an earlier contract was
+    /// registered instead, or the network has not confirmed it; the message
+    /// says what to do, and nothing is offered to send until it is dismissed.
     NotRegistered(String),
     /// The registration was refused before it ran; the contract can be sent
     /// again.
@@ -429,26 +430,26 @@ impl ScreenLike for RegisterDataContractScreen {
     }
 
     fn display_task_error(&mut self, error: &TaskError) -> bool {
-        let refused_before_it_ran = match error {
+        let offered_again = match error {
             TaskError::ContractRegistrationUnconfirmed { .. }
             | TaskError::ContractRegistrationModifiedSince { .. }
-            | TaskError::ContractRegistrationNonceUsedWithoutContract { .. } => false,
+            | TaskError::ContractRegistrationNonceUsedWithoutContract { .. }
+            | TaskError::ContractRegistrationReplacedByEarlier { .. } => false,
             TaskError::ContractRegistrationInProgress
             | TaskError::RegistrationNonceRefused { .. }
-            | TaskError::ContractRegistrationPreempted { .. }
-            | TaskError::ContractRegistrationReplacedByEarlier { .. } => true,
+            | TaskError::ContractRegistrationPreempted { .. } => true,
             _ => return false,
         };
         self.refresh_banner.take_and_clear();
         // Only a refused registration is offered again, as the fields show it
-        // now; one that may have run keeps its guidance to check the contract
-        // ID first.
-        if refused_before_it_ran {
+        // now; one that may have run, or whose earlier contract was registered
+        // instead, keeps its guidance until it is dismissed or the form edited.
+        if offered_again {
             self.parse_contract();
         }
         self.broadcast_status =
             match std::mem::replace(&mut self.broadcast_status, BroadcastStatus::Idle) {
-                BroadcastStatus::ValidContract(contract) if refused_before_it_ran => {
+                BroadcastStatus::ValidContract(contract) if offered_again => {
                     BroadcastStatus::Refused(error.to_string(), contract)
                 }
                 _ => BroadcastStatus::NotRegistered(error.to_string()),
@@ -775,10 +776,6 @@ mod tests {
                 contract_id,
                 source_error: source(),
             },
-            TaskError::ContractRegistrationReplacedByEarlier {
-                contract_id,
-                unsaved: None,
-            },
         ] {
             screen.contract_json_input = sent.clone();
             screen.parse_contract();
@@ -875,6 +872,49 @@ mod tests {
                 "{to_check:?}: the parsed contract is shown again"
             );
         }
+    }
+
+    /// An earlier registration completed instead of this one offers no
+    /// Register button next to its guidance, so a user who only edited the
+    /// form does not pay for a second contract with one click; dismissing
+    /// the guidance, or editing the form, offers it again.
+    #[test]
+    fn an_earlier_registration_found_instead_offers_register_only_after_dismiss() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let app_context = crate::context::test_support::test_app_context(tmp.path());
+        let mut screen = RegisterDataContractScreen::new(&app_context);
+        let replaced = TaskError::ContractRegistrationReplacedByEarlier {
+            contract_id: dash_sdk::platform::Identifier::from([0x42; 32]),
+            unsaved: None,
+        };
+        screen.contract_json_input = contract_json(&app_context, &app_context.dashpay_contract());
+
+        screen.parse_contract();
+        screen.broadcast_status = BroadcastStatus::Broadcasting;
+        assert!(screen.display_task_error(&replaced));
+        assert_eq!(screen.error_bubble_text(), Some(replaced.to_string()));
+        assert!(
+            screen.registrable_contract().is_none(),
+            "no Register button"
+        );
+        screen.dismiss_error();
+        assert!(screen.error_bubble_text().is_none());
+        assert!(
+            screen.registrable_contract().is_some(),
+            "offered after dismissing"
+        );
+
+        screen.broadcast_status = BroadcastStatus::Broadcasting;
+        assert!(screen.display_task_error(&replaced));
+        assert!(
+            screen.registrable_contract().is_none(),
+            "no Register button"
+        );
+        screen.parse_contract();
+        assert!(
+            screen.registrable_contract().is_some(),
+            "offered after an edit"
+        );
     }
 
     #[test]

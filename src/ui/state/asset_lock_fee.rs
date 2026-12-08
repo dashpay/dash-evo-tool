@@ -1,3 +1,4 @@
+use crate::backend_task::error::TaskError;
 use crate::backend_task::{BackendTask, BackendTaskSuccessResult, wallet::WalletTask};
 use crate::context::AppContext;
 use crate::model::wallet::WalletSeedHash;
@@ -33,6 +34,9 @@ enum FeeStatus {
     Pending,
     Ready(u64),
     Failed,
+    /// Refused while another transaction from the wallet is in progress.
+    /// Retrying cannot help; the key moves once that transaction ends.
+    Busy,
 }
 
 struct InFlight {
@@ -112,6 +116,12 @@ impl AssetLockFeeCache {
         })
     }
 
+    pub fn is_busy(&self, key: &AssetLockFeeKey) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|request| request.key == *key && matches!(request.status, FeeStatus::Busy))
+    }
+
     fn pending(
         &mut self,
         seed_hash: WalletSeedHash,
@@ -164,9 +174,19 @@ impl AssetLockFeeCache {
         });
     }
 
-    pub fn fail(&mut self, seed_hash: WalletSeedHash, amount: u64, request_id: u64) {
+    pub fn fail(
+        &mut self,
+        seed_hash: WalletSeedHash,
+        amount: u64,
+        request_id: u64,
+        error: &TaskError,
+    ) {
         if let Some(request) = self.pending(seed_hash, amount, request_id) {
-            request.status = FeeStatus::Failed;
+            request.status = if matches!(error, TaskError::SpendInProgress) {
+                FeeStatus::Busy
+            } else {
+                FeeStatus::Failed
+            };
         }
     }
 }
@@ -197,10 +217,20 @@ mod tests {
         quotes
             .ensure_requested(Some(next.clone()))
             .expect("replace timed-out request");
-        quotes.fail(key.seed_hash, key.lock_amount_duffs, 1);
+        quotes.fail(
+            key.seed_hash,
+            key.lock_amount_duffs,
+            1,
+            &TaskError::AssetLockFeeQuoteTimedOut,
+        );
         assert!(quotes.ensure_requested(Some(next.clone())).is_none());
         assert!(!quotes.is_failed(&next));
-        quotes.fail(next.seed_hash, next.lock_amount_duffs, 2);
+        quotes.fail(
+            next.seed_hash,
+            next.lock_amount_duffs,
+            2,
+            &TaskError::AssetLockFeeQuoteTimedOut,
+        );
         assert!(quotes.is_failed(&next));
     }
 
@@ -237,5 +267,50 @@ mod tests {
             }))
         ));
         assert!(quotes.ensure_requested(Some(c)).is_none());
+    }
+
+    /// A wallet busy with another transaction refuses the fee check. The
+    /// refusal is kept as the reason, not as a failure to retry, and the
+    /// same inputs are not asked again; once the transaction ends, the
+    /// inputs move and the fee is checked again.
+    #[test]
+    fn a_busy_wallet_keeps_its_reason_until_its_inputs_move() {
+        let key = AssetLockFeeKey {
+            seed_hash: [1; 32],
+            lock_amount_duffs: 10,
+            inputs: AssetLockInputState::default().with_spend_key(1),
+            revision: 1,
+        };
+        let mut quotes = AssetLockFeeCache::default();
+        quotes
+            .ensure_requested(Some(key.clone()))
+            .expect("first fee task");
+        quotes.fail(
+            key.seed_hash,
+            key.lock_amount_duffs,
+            1,
+            &TaskError::SpendInProgress,
+        );
+        assert!(quotes.is_busy(&key));
+        assert!(!quotes.is_failed(&key), "nothing to retry while busy");
+        assert!(quotes.get(&key).is_none());
+        assert!(quotes.ensure_requested(Some(key.clone())).is_none());
+
+        let after = AssetLockFeeKey {
+            inputs: AssetLockInputState::default().with_spend_key(2),
+            ..key
+        };
+        assert!(!quotes.is_busy(&after));
+        quotes
+            .ensure_requested(Some(after.clone()))
+            .expect("checked again once the transaction ends");
+        quotes.fail(
+            after.seed_hash,
+            after.lock_amount_duffs,
+            2,
+            &TaskError::AssetLockFeeQuoteTimedOut,
+        );
+        assert!(!quotes.is_busy(&after));
+        assert!(quotes.is_failed(&after), "other refusals stay retryable");
     }
 }

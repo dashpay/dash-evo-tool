@@ -261,6 +261,9 @@ pub struct AppContext {
     app_kv: Arc<DetKv>,
     #[cfg(test)]
     det_kv_override: Mutex<Option<DetKv>>,
+    /// TEST SEAM: the protocol version a shield from Core is sized at.
+    #[cfg(test)]
+    shield_from_core_version_override: Mutex<Option<&'static PlatformVersion>>,
     /// Shared encrypted HD-seed vault at `<data_dir>/secrets/det-secrets.pwsvault`.
     /// Opened once and handed to every per-network `AppContext` and to the
     /// `WalletBackend`, because the file backend takes an exclusive advisory
@@ -645,6 +648,8 @@ impl AppContext {
             app_kv,
             #[cfg(test)]
             det_kv_override: Mutex::new(None),
+            #[cfg(test)]
+            shield_from_core_version_override: Mutex::new(None),
             secret_store,
             subtasks,
             active_token_balance_refresh: ArcSwapOption::empty(),
@@ -769,6 +774,14 @@ impl AppContext {
             return Ok(kv);
         }
         Ok(self.wallet_backend()?.kv())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_shield_from_core_version_for_test(&self, version: &'static PlatformVersion) {
+        *self
+            .shield_from_core_version_override
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(version);
     }
 
     #[cfg(test)]
@@ -1522,6 +1535,14 @@ impl AppContext {
     /// app's own SDK once that has been rebuilt. Before the backend is wired
     /// nothing can be sent, and the app's own SDK stands in.
     pub(crate) fn shield_from_core_protocol_version(&self) -> (u32, &'static PlatformVersion) {
+        #[cfg(test)]
+        if let Some(version) = *self
+            .shield_from_core_version_override
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            return (version.protocol_version, version);
+        }
         let version_of = |sdk: &Sdk| (sdk.protocol_version_number(), sdk.version());
         match self.wallet_backend() {
             Ok(backend) => version_of(backend.sdk()),

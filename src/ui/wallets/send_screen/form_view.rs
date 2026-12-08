@@ -138,6 +138,10 @@ pub(super) enum AmountProblem {
 /// Why the private balance cannot pay yet (spec §3.1).
 const SHIELDED_BALANCE_UNVERIFIED: &str = "Your private balance is still being checked.";
 
+/// Why Core funds cannot pay into a private balance: the shielding fee cannot
+/// be read for the protocol version in use, so no fee check can start.
+pub(super) const SHIELD_FROM_CORE_FEE_UNAVAILABLE: &str = "The shielding fee cannot be checked in this version of the app, so Core funds cannot move into a private balance. Choose another balance in Pay from, or update the app to the latest version.";
+
 /// Short name of a balance kind (spec D-14).
 pub(super) fn kind_label(kind: PayFromKind) -> &'static str {
     match kind {
@@ -1774,7 +1778,14 @@ impl WalletSendScreen {
                             }
                             None => {
                                 if let Some(key) = self.asset_lock_fee_key() {
-                                    if self.asset_lock_fee.is_failed(&key) {
+                                    if self.asset_lock_fee.is_busy(&key) {
+                                        row(
+                                            ui,
+                                            "Network fee",
+                                            "Checked when the other transaction finishes".into(),
+                                            false,
+                                        );
+                                    } else if self.asset_lock_fee.is_failed(&key) {
                                         row(ui, "Network fee", "Fee check failed".into(), false);
                                         if ui.button("Retry fee check").clicked() {
                                             self.asset_lock_fee.invalidate();
@@ -1866,6 +1877,17 @@ impl WalletSendScreen {
             .is_some_and(|source| Self::funds_asset_lock(source, self.destination_kind()))
             && self.asset_lock_payment_preview().is_none()
         {
+            if self.destination_kind() == Some(AddressKind::Shielded)
+                && self.shield_from_core_platform_fee_duffs().is_none()
+            {
+                return Some(SHIELD_FROM_CORE_FEE_UNAVAILABLE);
+            }
+            if self
+                .asset_lock_fee_key()
+                .is_some_and(|key| self.asset_lock_fee.is_busy(&key))
+            {
+                return Some(crate::model::spend_limit::FEE_CHECK_WAITS_FOR_SPEND_MESSAGE);
+            }
             return Some("Wait for the Core transaction fee before confirming.");
         }
         None

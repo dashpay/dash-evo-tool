@@ -1502,6 +1502,15 @@ impl WalletBackend {
         }
     }
 
+    /// Open a reserving Core operation on `seed_hash` until the guard drops.
+    #[cfg(test)]
+    pub(crate) fn begin_core_spend_for_test(
+        &self,
+        seed_hash: &WalletSeedHash,
+    ) -> spend_activity::SpendGuard {
+        self.begin_core_spend(seed_hash)
+    }
+
     /// Make the registered wallet track `lock`, as if found on the chain.
     #[cfg(test)]
     pub(crate) async fn track_asset_lock_for_test(

@@ -989,8 +989,8 @@ impl WalletSendScreen {
     }
 
     /// The builder ceiling an explicit asset-lock amount is checked against:
-    /// `None` while another transaction from the wallet is in progress, when
-    /// only Max is withheld and the backend decides the amount.
+    /// `None` while another transaction from the wallet is in progress; the
+    /// payment then waits for the fee check and the backend decides the amount.
     fn asset_lock_validation_ceiling(
         &self,
         seed_hash: &WalletSeedHash,
@@ -4539,7 +4539,7 @@ impl ScreenLike for WalletSendScreen {
 
     fn display_backend_task_error(&mut self, context: &BackendTaskContext, error: &TaskError) {
         if let Some((wallet, amount, id)) = context.asset_lock_fee_request() {
-            self.asset_lock_fee.fail(wallet, amount, id);
+            self.asset_lock_fee.fail(wallet, amount, id, error);
             return;
         }
         if self.awaits_send(context) {
@@ -6777,10 +6777,12 @@ mod tests {
         );
     }
 
-    /// Busy withholds only Max: an explicit asset-lock amount still reaches
-    /// the backend, whose reservation-aware dry run and the build decide it.
+    /// While another transaction from the wallet is in progress, the wallet
+    /// refuses the Core fee check, so an asset-lock payment waits for that
+    /// transaction: the form says so instead of offering a retry or blaming
+    /// the amount, and nothing is confirmed without a fee.
     #[test]
-    fn an_explicit_asset_lock_amount_waits_for_a_fee_before_confirmation_while_busy() {
+    fn an_asset_lock_payment_waits_for_another_transaction_from_the_wallet() {
         let (mut screen, _temp_dir) = send_screen();
         screen.selected_source = Some(SourceSelection::CoreWallet);
         screen.validated_destination = Some(ValidatedAddress::Shielded(String::new()));
@@ -6788,46 +6790,110 @@ mod tests {
         let seed_hash = screen
             .selected_wallet_seed_hash
             .expect("selected wallet seed hash");
-        let Some(
-            task @ BackendTask::WalletTask(WalletTask::GetAssetLockMaxAmount {
-                snapshot_generation,
-                request_id,
-                ..
-            }),
-        ) = screen.request_asset_lock_max_amount()
+        let Some(BackendTask::WalletTask(WalletTask::GetAssetLockMaxAmount {
+            snapshot_generation,
+            request_id,
+            ..
+        })) = screen.request_asset_lock_max_amount()
         else {
             panic!("the asset-lock form must ask for the builder ceiling");
         };
-        let _ = task;
         screen.asset_lock_balance.mark_request_error(
             &seed_hash,
             snapshot_generation,
             request_id,
             &TaskError::SpendInProgress,
         );
-
-        let unavailable = screen
-            .require_asset_lock_fee()
-            .expect_err("fee check pending");
-        assert_eq!(
-            screen.prepare_send().expect_err("no unpriced confirmation"),
-            unavailable
+        let fee_check = screen
+            .asset_lock_fee
+            .ensure_requested(screen.asset_lock_fee_key())
+            .expect("the form must ask for the Core fee");
+        screen.display_backend_task_error(
+            &BackendTaskContext::for_dispatch_on(&fee_check, Network::Testnet),
+            &TaskError::SpendInProgress,
         );
-        let key = screen.asset_lock_fee_key().expect("lock amount");
-        screen.asset_lock_fee.seed(key, 25_100);
-        let action = screen.send_core_to_shielded(seed_hash);
+
+        assert_eq!(
+            screen.missing_step(),
+            Some(crate::model::spend_limit::FEE_CHECK_WAITS_FOR_SPEND_MESSAGE),
+            "Send must say to wait for the other transaction"
+        );
+        assert!(screen.prepare_send().is_err(), "no unpriced confirmation");
+        let mut harness = crate::test_support::harness_builder_with_app_fonts().build_ui_state(
+            |ui, screen: &mut WalletSendScreen| screen.render_summary(ui),
+            screen,
+        );
+        harness.run();
+        assert!(
+            harness
+                .query_by_label("Checked when the other transaction finishes")
+                .is_some()
+        );
+        assert!(
+            harness.query_by_label("Retry fee check").is_none(),
+            "retrying cannot help while the transaction is in progress"
+        );
+        assert!(harness.query_by_label("Fee check failed").is_none());
+    }
+
+    /// When the fee for shielding Core funds cannot be read for the protocol
+    /// version in use, no fee check can ever start. The form says why and
+    /// points to another balance instead of waiting for a fee forever.
+    #[test]
+    fn core_shielding_without_a_readable_fee_says_why_instead_of_waiting() {
+        use egui_kittest::kittest::NodeT;
+        let own = testnet_shielded_address(7);
+        let (mut screen, _dir) = send_screen_with_own_shielded_address(&own);
+        let mut unknown_fee_version = dash_sdk::dpp::version::PlatformVersion::latest().clone();
+        unknown_fee_version.dpp.methods.compute_minimum_shielded_fee = 99;
+        screen
+            .app_context
+            .set_shield_from_core_version_for_test(Box::leak(Box::new(unknown_fee_version)));
+        assert!(
+            screen.shield_from_core_platform_fee_duffs().is_none(),
+            "precondition: the shield fee cannot be read"
+        );
+        let seed_hash = screen
+            .selected_wallet_seed_hash
+            .expect("selected wallet seed hash");
+        screen.seed_asset_lock_max_amount_for_test(seed_hash, 200_000_000);
+        screen
+            .form
+            .choose_pay_from(PayFrom::Core, crate::model::send_route::PayFromKind::Core);
+        screen.typed_destination = Some(ValidatedAddress::Shielded(own));
+        let mut amount_input = WalletSendScreen::new_amount_input();
+        amount_input.set_value(Amount::new_dash(0.01));
+        screen.amount_input = Some(amount_input);
+        let mut harness = crate::test_support::harness_builder_with_app_fonts()
+            .with_size(egui::vec2(700.0, 900.0))
+            .build_ui_state(
+                |ui, screen: &mut WalletSendScreen| {
+                    let _ = screen.render_form(ui);
+                },
+                screen,
+            );
+        harness.run();
 
         assert!(
-            matches!(
-                action,
-                Ok(AppAction::BackendTask(BackendTask::ShieldedTask(
-                    crate::backend_task::shielded::ShieldedTask::ShieldFromAssetLock {
-                        amount_duffs: 50_000_000,
-                        ..
-                    }
-                )))
-            ),
-            "an explicit amount must reach the backend: {action:?}"
+            harness
+                .query_by_label(form_view::SHIELD_FROM_CORE_FEE_UNAVAILABLE)
+                .is_some(),
+            "the form must say why it cannot shield from Core: {:?}",
+            harness.state().missing_step()
+        );
+        assert!(
+            harness
+                .query_by_label("Wait for the Core transaction fee before confirming.")
+                .is_none(),
+            "no fee check can start, so the form must not ask to wait for one"
+        );
+        assert!(
+            !harness
+                .get_by_label("Send")
+                .accesskit_node()
+                .data()
+                .supports_action(egui::accesskit::Action::Click),
+            "Send stays off without a fee"
         );
     }
 

@@ -1159,9 +1159,10 @@ impl AddNewIdentityScreen {
                     return AppAction::None;
                 }
                 let seed_hash = selected_wallet.read_recover().seed_hash();
-                // Busy withholds only the wallet's Max; the backend decides
-                // the amount. A received deposit stays bounded by what its
-                // address holds, so other wallet funds are never drawn in.
+                // While the wallet is busy its Max is unknown and the button
+                // waits for the fee check; the backend decides the amount. A
+                // received deposit stays bounded by what its address holds,
+                // so other wallet funds are never drawn in.
                 let quoted_ceiling = self.current_validation_ceiling_duffs(funding_method);
                 let max_amount = quoted_ceiling.or_else(|| {
                     (funding_method == FundingMethod::ReceiveDeposit)
@@ -1408,7 +1409,7 @@ impl ScreenLike for AddNewIdentityScreen {
 
     fn display_backend_task_error(&mut self, context: &BackendTaskContext, error: &TaskError) {
         if let Some((wallet, amount, id)) = context.asset_lock_fee_request() {
-            self.asset_lock_fee.fail(wallet, amount, id);
+            self.asset_lock_fee.fail(wallet, amount, id, error);
             return;
         }
         if let Some((seed_hash, snapshot_generation, request_id)) =
@@ -2483,13 +2484,29 @@ mod funding_method_tests {
         );
     }
 
-    /// Busy withholds only Max: the form stays usable, an explicit amount is
-    /// dispatched for the backend to decide, and the network-fee minimum is
-    /// still checked locally.
-    #[test]
-    fn an_explicit_amount_is_dispatched_while_another_transaction_is_in_progress() {
+    /// While another transaction from the wallet is in progress, the wallet
+    /// refuses both the available amount and the Core fee. The amount stays
+    /// editable, the form says to wait instead of offering a retry or a lower
+    /// amount, and Create Identity stays off. Once the transaction ends, the
+    /// fee is checked again and Create Identity sends the registration.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn create_identity_waits_for_another_transaction_from_the_wallet() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        const CREATE: &str = "Create Identity";
         let (mut screen, seed_hash, _temp_dir) = wallet_balance_screen(0x67);
         *screen.funding_method.write_recover() = FundingMethod::UseWalletBalance;
+        let (sender, _receiver) = tokio::sync::mpsc::channel(16);
+        screen
+            .app_context
+            .ensure_wallet_backend(crate::utils::egui_mpsc::SenderAsync::new(
+                sender,
+                screen.app_context.egui_ctx().clone(),
+            ))
+            .await
+            .expect("offline wallet");
+        let backend = screen.app_context.wallet_backend().expect("wallet backend");
+        let other_transaction = backend.begin_core_spend_for_test(&seed_hash);
+
         let (generation, inputs, revision) =
             screen.app_context.asset_lock_probe_snapshot(&seed_hash);
         let request_id = asset_lock_request_id(
@@ -2503,38 +2520,114 @@ mod funding_method_tests {
             request_id,
             &TaskError::SpendInProgress,
         );
-        assert!(step_shows(
-            &mut screen,
-            wallet_step,
-            crate::model::spend_limit::SPEND_IN_PROGRESS_MESSAGE
-        ));
+
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1200.0, 900.0))
+            .build_ui_state(
+                |ui, (screen, action): &mut (AddNewIdentityScreen, AppAction)| {
+                    let rendered = wallet_step(screen, ui);
+                    if !matches!(rendered, AppAction::None) {
+                        *action = rendered;
+                    }
+                },
+                (screen, AppAction::None),
+            );
+        // The amount field starts empty; enter the amount once it is shown.
+        harness.run_steps(2);
+        let screen = &mut harness.state_mut().0;
+        set_funding_duffs(screen, ONE_KEY_FEE_DUFFS);
+        let fee_check = screen
+            .asset_lock_fee
+            .ensure_requested(screen.funding_fee_key(seed_hash))
+            .expect("the form must ask for the Core fee");
+        screen.display_backend_task_error(
+            &BackendTaskContext::for_dispatch_on(&fee_check, Network::Testnet),
+            &TaskError::SpendInProgress,
+        );
+        harness.run_steps(2);
+        let create_enabled = |harness: &egui_kittest::Harness<'_, _>| {
+            !harness.get_by_label(CREATE).accesskit_node().is_disabled()
+        };
         assert!(
-            step_shows(
-                &mut screen,
-                wallet_step,
-                "The network fee is taken from this amount"
-            ),
+            harness
+                .query_by_label(crate::model::spend_limit::SPEND_IN_PROGRESS_MESSAGE)
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label(crate::model::spend_limit::FEE_CHECK_WAITS_FOR_SPEND_MESSAGE)
+                .is_some(),
+            "the fee line must say to wait for the other transaction"
+        );
+        assert!(
+            harness
+                .query_by_label_contains("The network fee is taken from this amount")
+                .is_some(),
             "the amount field must stay usable"
         );
-
-        set_funding_duffs(&mut screen, ONE_KEY_FEE_DUFFS);
-        let action = screen.register_identity_clicked(FundingMethod::UseWalletBalance);
         assert!(
-            matches!(action, AppAction::BackendTask(_)),
-            "expected a dispatched registration, got {action:?}"
+            harness
+                .query_by_label_contains("could not be checked")
+                .is_none()
         );
-
-        set_funding_duffs(&mut screen, ONE_KEY_FEE_DUFFS - 1);
-        let action = screen.register_identity_clicked(FundingMethod::UseWalletBalance);
         assert!(
-            matches!(action, AppAction::None),
-            "an amount below the network fee is still refused, got {action:?}"
+            harness.query_by_label("Retry fee check").is_none(),
+            "retrying cannot help while the transaction is in progress"
+        );
+        assert!(!create_enabled(&harness), "no registration without a fee");
+        harness.get_by_label(CREATE).click();
+        harness.run_steps(2);
+        assert!(matches!(harness.state().1, AppAction::None));
+
+        drop(other_transaction);
+        let screen = &mut harness.state_mut().0;
+        let (generation, inputs, revision) =
+            screen.app_context.asset_lock_probe_snapshot(&seed_hash);
+        let request_id = asset_lock_request_id(screen.asset_lock_balance.ensure_requested(
+            seed_hash,
+            generation,
+            inputs.clone(),
+            revision,
+        ));
+        screen.asset_lock_balance.store(
+            seed_hash,
+            generation,
+            request_id,
+            10_000_000,
+            inputs.clone(),
+            false,
+        );
+        let Some(BackendTask::WalletTask(WalletTask::GetAssetLockFee {
+            lock_amount_duffs,
+            request_id,
+            ..
+        })) = screen
+            .asset_lock_fee
+            .ensure_requested(screen.funding_fee_key(seed_hash))
+        else {
+            panic!("the fee must be checked again once the transaction ends");
+        };
+        screen.display_task_result(BackendTaskSuccessResult::AssetLockFee {
+            seed_hash,
+            lock_amount_duffs,
+            request_id,
+            fee_duffs: 27_800,
+            observed_inputs: inputs,
+        });
+        harness.run_steps(2);
+        assert!(create_enabled(&harness), "the fee is known again");
+        harness.get_by_label(CREATE).click();
+        harness.run_steps(2);
+        assert!(
+            matches!(harness.state().1, AppAction::BackendTask(_)),
+            "expected a dispatched registration, got {:?}",
+            harness.state().1
         );
     }
 
-    /// Busy withholds only the wallet's Max, never the deposit's bound: a
-    /// registration funded from a received deposit is still capped at what
-    /// the deposit address holds, so other wallet funds are never drawn in.
+    /// A busy wallet has no Max, but the deposit's bound still holds: the
+    /// registration handler caps a deposit-funded amount at what the deposit
+    /// address holds, so other wallet funds are never drawn in.
     #[test]
     fn a_deposit_funded_amount_stays_capped_while_another_transaction_is_in_progress() {
         const DEPOSIT_DUFFS: u64 = 1_000_000;

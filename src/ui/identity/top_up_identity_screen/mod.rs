@@ -901,7 +901,8 @@ impl TopUpIdentityScreen {
                 let Ok(seed_hash) = selected_wallet.read().map(|wallet| wallet.seed_hash()) else {
                     return AppAction::None;
                 };
-                // Busy withholds only Max; the backend decides the amount.
+                // While the wallet is busy its Max is unknown and the button
+                // waits for the fee check; the backend decides the amount.
                 let max_amount = self.current_validation_ceiling_duffs(funding_method);
                 if max_amount.is_none() && !self.asset_lock_balance.is_busy(&seed_hash) {
                     MessageBanner::set_global(
@@ -1089,7 +1090,7 @@ impl ScreenLike for TopUpIdentityScreen {
 
     fn display_backend_task_error(&mut self, context: &BackendTaskContext, error: &TaskError) {
         if let Some((wallet, amount, id)) = context.asset_lock_fee_request() {
-            self.asset_lock_fee.fail(wallet, amount, id);
+            self.asset_lock_fee.fail(wallet, amount, id, error);
             return;
         }
         // Only the top-up's own failure releases the screen; an unrelated

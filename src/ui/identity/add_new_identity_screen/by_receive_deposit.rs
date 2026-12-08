@@ -162,7 +162,7 @@ impl AddNewIdentityScreen {
             let failed = self.asset_lock_balance.is_failed(&seed_hash);
             let loading = self.asset_lock_quote_is_loading(&seed_hash);
             if self.asset_lock_balance.is_busy(&seed_hash) {
-                // Only Max is withheld: the form stays usable for an explicit amount.
+                // The amount stays editable; the fee check below waits for that transaction.
                 ui.label(crate::model::spend_limit::SPEND_IN_PROGRESS_MESSAGE);
             } else if failed || loading {
                 ui.label(if failed {

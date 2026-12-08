@@ -377,7 +377,9 @@ pub fn show_wallet_funding_fees(
         ui.label(format!("Total from your wallet: {total}."));
         true
     } else {
-        if quotes.is_failed(key) {
+        if quotes.is_busy(key) {
+            ui.label(crate::model::spend_limit::FEE_CHECK_WAITS_FOR_SPEND_MESSAGE);
+        } else if quotes.is_failed(key) {
             ui.label(
                 "The Core transaction fee could not be checked. Try again or lower the amount.",
             );

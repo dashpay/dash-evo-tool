@@ -18,9 +18,17 @@ use dash_sdk::dpp::data_contract::associated_token::{
         TokenPreProgrammedDistribution, v0::TokenPreProgrammedDistributionV0,
     },
 };
+use dash_sdk::dpp::data_contract::group::Group;
 use dash_sdk::dpp::version::PlatformVersion;
 use dash_sdk::platform::Identifier;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Groups by contract position, and each draft position's contract position.
+type ParsedGroups = (BTreeMap<u16, Group>, BTreeMap<u16, u16>);
+
+/// Scheduled amounts by time and recipient; `None` is the owner when the
+/// owner is not known.
+type Schedule = BTreeMap<u64, BTreeMap<Option<Identifier>, u64>>;
 
 impl Recipient {
     /// Resolves owner and specific identities for an initial or scheduled allocation.
@@ -119,36 +127,9 @@ impl TokenDraft {
         let description = self.parse_description()?;
         let base_supply = self.parse_initial()?;
         let max_supply = self.parse_maximum(base_supply)?;
-        let mut groups = BTreeMap::new();
-        let mut remap = BTreeMap::new();
-        for (index, group) in self.groups.iter().enumerate() {
-            let position = u16::try_from(index).map_err(|_| {
-                DraftError::new(
-                    Section::Groups,
-                    DraftField::GroupPosition,
-                    DraftIssue::Unsigned,
-                )
-            })?;
-            groups.insert(position, group.parse(version)?);
-            if remap.insert(group.position, position).is_some() {
-                return Err(DraftError::new(
-                    Section::Groups,
-                    DraftField::GroupPosition,
-                    DraftIssue::DuplicateGroup,
-                ));
-            }
-        }
+        let (groups, remap) = self.parse_groups(version)?;
         let positions: BTreeSet<_> = remap.keys().copied().collect();
-        if self
-            .main_group
-            .is_some_and(|position| !positions.contains(&position))
-        {
-            return Err(DraftError::new(
-                Section::Groups,
-                DraftField::MainGroup,
-                DraftIssue::MissingGroup,
-            ));
-        }
+        self.check_main_group(&positions)?;
         let mut rules = self.permissions.parse(&positions, self.main_group)?;
         let remap_actor = |actor: &mut AuthorizedActionTakers| {
             if let AuthorizedActionTakers::Group(position) = actor
@@ -162,17 +143,26 @@ impl TokenDraft {
             remap_actor(&mut rule.authorized_to_make_change);
             remap_actor(&mut rule.admin_action_takers);
         }
-        let mut main_control_group_change_authorized = self
-            .permissions
-            .main_group_change
-            .parse(&positions, self.main_group)
-            .map_err(|issue| {
-                DraftError::new(Section::Groups, DraftField::MainGroupReplacement, issue)
-            })?;
+        let mut main_control_group_change_authorized = self.parse_main_group_change(&positions)?;
         remap_actor(&mut main_control_group_change_authorized);
         let destination = self.parse_mint_destination(owner)?;
         let perpetual_distribution = self.recurring.parse(self.decimals, network, version)?;
-        let pre_programmed_distribution = self.parse_schedule(owner, now_ms)?;
+        let pre_programmed_distribution =
+            self.parse_schedule(Some(owner), now_ms)?
+                .map(|distributions| {
+                    TokenPreProgrammedDistribution::V0(TokenPreProgrammedDistributionV0 {
+                        distributions: distributions
+                            .into_iter()
+                            .map(|(time, allocations)| {
+                                let allocations = allocations
+                                    .into_iter()
+                                    .map(|(recipient, amount)| (recipient.unwrap_or(owner), amount))
+                                    .collect();
+                                (time, allocations)
+                            })
+                            .collect(),
+                    })
+                });
         let once_amount = self.parse_once_amount()?;
         let distribution_rules = crate::model::token::distribution_rules_with_once_per_identity(
             TokenDistributionRulesV0 {
@@ -230,17 +220,19 @@ impl TokenDraft {
     }
 
     /// Checks one field with the same step [`Self::parse`] runs for it, so
-    /// both report the same problem. Fields only the complete check can judge
-    /// pass here. A placeholder owner stands in: no field rule depends on it.
+    /// both report the same problem. `None`: only the complete check can
+    /// judge the field. Without the `owner`, scheduled rows for the owner are
+    /// compared only with each other.
     pub fn check_field(
         &self,
         field: DraftField,
+        owner: Option<Identifier>,
         network: Network,
         version: &PlatformVersion,
         now_ms: u64,
-    ) -> Result<(), DraftError> {
-        let owner = Identifier::default();
-        match field {
+    ) -> Option<Result<(), DraftError>> {
+        let positions = || self.groups.iter().map(|group| group.position).collect();
+        Some(match field {
             DraftField::StartingPolicy => self.check_policy(),
             DraftField::DecimalPlaces => self.check_decimals(),
             DraftField::TokenNames => self.parse_names(version).map(drop),
@@ -249,14 +241,13 @@ impl TokenDraft {
             DraftField::MaximumSupply => self
                 .parse_maximum(self.parse_initial().unwrap_or_default())
                 .map(drop),
-            DraftField::DefaultMintRecipient => self.parse_mint_destination(owner).map(drop),
-            DraftField::Rule(_) => {
-                let positions: BTreeSet<_> =
-                    self.groups.iter().map(|group| group.position).collect();
-                self.permissions
-                    .parse(&positions, self.main_group)
-                    .map(drop)
-            }
+            DraftField::DefaultMintRecipient => self
+                .parse_mint_destination(owner.unwrap_or_default())
+                .map(drop),
+            DraftField::Rule(kind) => self
+                .permissions
+                .parse_rule(kind, &positions(), self.main_group)
+                .map(drop),
             DraftField::RecurringInterval
             | DraftField::RecurringFunction
             | DraftField::FunctionParameter(_)
@@ -270,12 +261,68 @@ impl TokenDraft {
             DraftField::AmountPerIdentity => self.parse_once_amount().map(drop),
             DraftField::SearchKeywords => self.parse_keywords().map(drop),
             DraftField::DocumentTypeJson => self.parse_documents().map(drop),
-            DraftField::Group | DraftField::GroupMembers => self
-                .groups
-                .iter()
-                .try_for_each(|group| group.parse(version).map(drop)),
-            _ => Ok(()),
+            DraftField::Groups
+            | DraftField::Group
+            | DraftField::GroupMembers
+            | DraftField::GroupPosition => self.parse_groups(version).map(drop),
+            DraftField::MainGroup | DraftField::MainGroupReplacement => {
+                let positions = positions();
+                self.check_main_group(&positions)
+                    .and_then(|()| self.parse_main_group_change(&positions).map(drop))
+            }
+            _ => return None,
+        })
+    }
+
+    /// The draft's groups by contract position, and each draft position's
+    /// contract position.
+    fn parse_groups(&self, version: &PlatformVersion) -> Result<ParsedGroups, DraftError> {
+        let mut groups = BTreeMap::new();
+        let mut remap = BTreeMap::new();
+        for (index, group) in self.groups.iter().enumerate() {
+            let position = u16::try_from(index).map_err(|_| {
+                DraftError::new(
+                    Section::Groups,
+                    DraftField::GroupPosition,
+                    DraftIssue::Unsigned,
+                )
+            })?;
+            groups.insert(position, group.parse(version)?);
+            if remap.insert(group.position, position).is_some() {
+                return Err(DraftError::new(
+                    Section::Groups,
+                    DraftField::GroupPosition,
+                    DraftIssue::DuplicateGroup,
+                ));
+            }
         }
+        Ok((groups, remap))
+    }
+
+    fn check_main_group(&self, positions: &BTreeSet<u16>) -> Result<(), DraftError> {
+        if self
+            .main_group
+            .is_some_and(|position| !positions.contains(&position))
+        {
+            return Err(DraftError::new(
+                Section::Groups,
+                DraftField::MainGroup,
+                DraftIssue::MissingGroup,
+            ));
+        }
+        Ok(())
+    }
+
+    fn parse_main_group_change(
+        &self,
+        positions: &BTreeSet<u16>,
+    ) -> Result<AuthorizedActionTakers, DraftError> {
+        self.permissions
+            .main_group_change
+            .parse(positions, self.main_group)
+            .map_err(|issue| {
+                DraftError::new(Section::Groups, DraftField::MainGroupReplacement, issue)
+            })
     }
 
     fn check_policy(&self) -> Result<(), DraftError> {
@@ -522,11 +569,12 @@ impl TokenDraft {
         ))
     }
 
+    /// The scheduled allocations by time and recipient.
     fn parse_schedule(
         &self,
-        owner: Identifier,
+        owner: Option<Identifier>,
         now_ms: u64,
-    ) -> Result<Option<TokenPreProgrammedDistribution>, DraftError> {
+    ) -> Result<Option<Schedule>, DraftError> {
         if !self.scheduled_enabled {
             return Ok(None);
         }
@@ -540,13 +588,20 @@ impl TokenDraft {
         if self.scheduled.is_empty() {
             return Err(error(DraftIssue::EmptySchedule));
         }
-        let mut distributions: BTreeMap<u64, BTreeMap<Identifier, u64>> = BTreeMap::new();
+        let mut distributions = Schedule::new();
         for allocation in &self.scheduled {
             let timestamp = allocation
                 .timestamp
                 .filter(|timestamp| *timestamp > now_ms)
                 .ok_or_else(|| error(DraftIssue::ScheduleTime))?;
-            let recipient = allocation.recipient.identity(owner).map_err(error)?;
+            let recipient = match (&allocation.recipient, owner) {
+                (Recipient::Owner | Recipient::None, None) => None,
+                (recipient, owner) => Some(
+                    recipient
+                        .identity(owner.unwrap_or_default())
+                        .map_err(error)?,
+                ),
+            };
             let amount = allocation
                 .amount
                 .parse(self.decimals)
@@ -572,9 +627,7 @@ impl TokenDraft {
                 return Err(error(DraftIssue::Allocation));
             }
         }
-        Ok(Some(TokenPreProgrammedDistribution::V0(
-            TokenPreProgrammedDistributionV0 { distributions },
-        )))
+        Ok(Some(distributions))
     }
 }
 
@@ -609,6 +662,22 @@ fn validate_document_references(value: &serde_json::Value) -> Result<(), DraftIs
 mod tests {
     use super::*;
     use dash_sdk::dpp::data_contract::associated_token::token_distribution_rules::accessors::v0::TokenDistributionRulesV0Getters;
+
+    fn field_check(
+        draft: &TokenDraft,
+        field: DraftField,
+        owner: Option<Identifier>,
+    ) -> Result<(), DraftError> {
+        draft
+            .check_field(
+                field,
+                owner,
+                Network::Testnet,
+                PlatformVersion::latest(),
+                1000,
+            )
+            .unwrap_or_else(|| panic!("{field} is checked on leaving"))
+    }
 
     fn parse(draft: &TokenDraft) -> Result<TokenContractParams, DraftError> {
         draft.parse(
@@ -894,9 +963,7 @@ mod tests {
         ];
         let valid = TokenDraft::example(false);
         for (field, break_field) in breaks {
-            let check = |draft: &TokenDraft| {
-                draft.check_field(field, Network::Testnet, PlatformVersion::latest(), 1000)
-            };
+            let check = |draft: &TokenDraft| field_check(draft, field, None);
             assert!(check(&valid).is_ok(), "{field}: the example is valid");
             let mut draft = valid.clone();
             break_field(&mut draft);
@@ -906,6 +973,100 @@ mod tests {
             assert_eq!(single.field, field, "{field}: field check");
             assert_eq!(single.section, full.section, "{field}");
             assert_eq!(single.to_string(), full.to_string(), "{field}");
+        }
+    }
+
+    /// Leaving the Groups or Main group step's inputs checks them with the
+    /// steps the full check runs.
+    #[test]
+    fn the_group_steps_check_on_leaving() {
+        type Break = fn(&mut TokenDraft);
+        let breaks: [(DraftField, Break); 3] = [
+            (DraftField::Groups, |d| {
+                d.groups
+                    .push(crate::model::token_creator::groups::GroupDraft::new(0))
+            }),
+            (DraftField::MainGroup, |d| d.main_group = Some(9)),
+            (DraftField::MainGroupReplacement, |d| {
+                d.permissions.main_group_change = ActorDraft::Group(9)
+            }),
+        ];
+        let valid = TokenDraft::example(false);
+        for (field, break_field) in breaks {
+            let check = |draft: &TokenDraft| field_check(draft, field, None);
+            assert!(check(&valid).is_ok(), "{field}: the example is valid");
+            let mut draft = valid.clone();
+            break_field(&mut draft);
+            let full = parse(&draft).unwrap_err();
+            let single = check(&draft).expect_err(field.label());
+            assert_eq!(single.field, full.field, "{field}");
+            assert_eq!(single.to_string(), full.to_string(), "{field}");
+        }
+    }
+
+    /// Leaving one rule reports only that rule's problem.
+    #[test]
+    fn a_rule_check_judges_only_that_rule() {
+        let mut draft = TokenDraft::example(false);
+        draft.permissions.get_mut(RuleKind::Mint).performer = ActorDraft::Group(9);
+        let check = |kind| field_check(&draft, DraftField::Rule(kind), None);
+        assert_eq!(
+            check(RuleKind::Mint).unwrap_err().field,
+            DraftField::Rule(RuleKind::Mint)
+        );
+        assert!(
+            check(RuleKind::Freeze).is_ok(),
+            "an untouched rule stays quiet"
+        );
+    }
+
+    /// Without the owner, an Owner row never counts as a duplicate of an
+    /// explicit identity: only the full check knows who the owner is.
+    #[test]
+    fn a_schedule_check_without_the_owner_does_not_guess_duplicates() {
+        use dash_sdk::dpp::platform_value::string_encoding::Encoding;
+        let mut draft = TokenDraft::example(false);
+        draft.scheduled_enabled = true;
+        for (id, recipient) in [
+            Recipient::Owner,
+            Recipient::Identity(Identifier::default().to_string(Encoding::Base58)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            draft.scheduled.push(ScheduleDraft {
+                id: id as u64,
+                timestamp: Some(4_000),
+                recipient,
+                amount: TokenAmountInput::tokens("1"),
+            });
+        }
+        assert!(parse(&draft).is_ok(), "the owner is another identity");
+        assert!(field_check(&draft, DraftField::ScheduledAllocation, None).is_ok());
+        let duplicate = field_check(
+            &draft,
+            DraftField::ScheduledAllocation,
+            Some(Identifier::default()),
+        )
+        .expect_err("a known owner duplicates its explicit row");
+        assert!(matches!(duplicate.issue, DraftIssue::DuplicateSchedule));
+    }
+
+    /// Fields only the complete check can judge are not checked on leaving.
+    #[test]
+    fn a_field_only_the_full_check_judges_is_not_checked_alone() {
+        let draft = TokenDraft::example(false);
+        for field in [
+            DraftField::GroupMemberIdentity,
+            DraftField::ContractSize,
+            DraftField::DocumentTypes,
+        ] {
+            assert!(
+                draft
+                    .check_field(field, None, Network::Testnet, PlatformVersion::latest(), 0)
+                    .is_none(),
+                "{field}"
+            );
         }
     }
 }

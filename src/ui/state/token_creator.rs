@@ -4,6 +4,7 @@ use crate::model::token_creator::rules::RuleKind;
 use crate::model::token_creator::{DraftError, DraftField, Section, TokenDraft};
 use crate::ui::components::local_schedule_input::LocalScheduleInput;
 use crate::ui::components::message_banner::BannerHandle;
+use dash_sdk::platform::Identifier;
 use std::collections::BTreeMap;
 
 /// Which authority rows are shown; hidden rules remain part of the draft.
@@ -46,7 +47,6 @@ pub struct CreatorWorkspace {
     pub recovery_loaded: bool,
     pub dismissed_receipt: Option<[u8; 32]>,
     pub acknowledged: bool,
-    pub error_section: Option<Section>,
     pub last_navigation: Option<(Section, u32)>,
     pub problems: DraftProblems,
 }
@@ -56,8 +56,12 @@ pub struct CreatorWorkspace {
 pub struct DraftProblems {
     /// Each field's current problem: its step and message.
     shown: BTreeMap<DraftField, (Section, String)>,
-    /// The draft the shown problems were checked against.
-    checked: Option<TokenDraft>,
+    /// The owner and draft the shown problems were checked against.
+    checked: Option<(Option<Identifier>, TokenDraft)>,
+    /// The steps marked at the end of the last frame.
+    marked: Vec<Section>,
+    /// A newly marked step whose tab should be scrolled into view.
+    pub reveal: Option<Section>,
     /// The field to scroll to and focus when it is next shown.
     pub arrive: Option<DraftField>,
     /// The field and input holding focus at the end of the last frame.
@@ -71,14 +75,33 @@ pub struct DraftProblems {
 }
 
 impl DraftProblems {
-    /// Shows a failed check's problem at its field, leads there and asks for
-    /// a banner saying `message`.
-    pub fn report(&mut self, error: &DraftError, draft: &TokenDraft, message: String) {
+    /// Shows a failed check's problem at its field and asks for a banner
+    /// saying `message`. `checked` is the owner and draft the check judged;
+    /// `lead` scrolls to the field and focuses it.
+    pub fn report(
+        &mut self,
+        error: &DraftError,
+        checked: (Option<Identifier>, TokenDraft),
+        message: String,
+        lead: bool,
+    ) {
         self.shown
             .insert(error.field, (error.section, error.to_string()));
-        self.checked = Some(draft.clone());
-        self.arrive = Some(error.field);
+        self.checked = Some(checked);
+        if lead {
+            self.arrive = Some(error.field);
+        }
         self.raise = Some((error.section, error.field, message));
+    }
+
+    /// Clears every problem after the complete check passed.
+    pub fn passed(&mut self) {
+        self.shown.clear();
+        self.arrive = None;
+        self.raise = None;
+        if let Some((_, banner)) = self.banner.take() {
+            banner.clear();
+        }
     }
 
     /// The problem shown for any of `fields`.
@@ -99,38 +122,65 @@ impl DraftProblems {
         self.focus_seen = Some((field, id));
     }
 
-    /// Checks a field whose input lost focus this frame, and re-checks every
-    /// shown problem once the draft changes, so a fixed field clears.
+    /// Checks a field whose input lost focus this frame, and re-checks the
+    /// shown problems once the owner or draft changes, so a fixed field
+    /// clears. `check` returns `None` for a field only the complete check can
+    /// judge: its problem stays until `section`, the step shown, is edited.
+    /// Returns whether the shown problems changed, so the next frame shows them.
     pub fn end_frame(
         &mut self,
+        owner: Option<Identifier>,
         draft: &TokenDraft,
-        check: impl Fn(DraftField) -> Result<(), DraftError>,
-    ) {
+        section: Section,
+        check: impl Fn(DraftField) -> Option<Result<(), DraftError>>,
+    ) -> bool {
         let left = self.focus.filter(|focus| Some(*focus) != self.focus_seen);
         self.focus = self.focus_seen.take();
+        let changed = self
+            .checked
+            .as_ref()
+            .is_none_or(|(checked_owner, checked)| *checked_owner != owner || checked != draft);
         let mut fields: Vec<DraftField> = left.map(|(field, _)| field).into_iter().collect();
-        if !self.shown.is_empty() && self.checked.as_ref() != Some(draft) {
+        if changed {
             fields.extend(self.shown.keys().copied());
         }
-        if fields.is_empty() {
-            return;
-        }
-        for field in fields {
-            self.shown.remove(&field);
-            if let Err(error) = check(field) {
-                self.shown
-                    .insert(error.field, (error.section, error.to_string()));
+        let previous = (!fields.is_empty()).then(|| self.shown.clone());
+        if !fields.is_empty() {
+            for field in fields {
+                match check(field) {
+                    Some(result) => {
+                        self.shown.remove(&field);
+                        if let Err(error) = result {
+                            self.shown
+                                .insert(error.field, (error.section, error.to_string()));
+                        }
+                    }
+                    None if self
+                        .shown
+                        .get(&field)
+                        .is_some_and(|(shown, _)| *shown == section) =>
+                    {
+                        self.shown.remove(&field);
+                    }
+                    None => {}
+                }
+            }
+            self.checked = Some((owner, draft.clone()));
+            if self
+                .banner
+                .as_ref()
+                .is_some_and(|(field, _)| !self.shown.contains_key(field))
+                && let Some((_, banner)) = self.banner.take()
+            {
+                banner.clear();
             }
         }
-        self.checked = Some(draft.clone());
-        if self
-            .banner
-            .as_ref()
-            .is_some_and(|(field, _)| !self.shown.contains_key(field))
-            && let Some((_, banner)) = self.banner.take()
-        {
-            banner.clear();
+        let marked: Vec<Section> = self.shown.values().map(|(shown, _)| *shown).collect();
+        if let Some(newly) = marked.iter().find(|section| !self.marked.contains(section)) {
+            self.reveal = Some(*newly);
         }
+        self.marked = marked;
+        previous.is_some_and(|previous| previous != self.shown)
     }
 }
 
@@ -256,5 +306,47 @@ mod tests {
         state.undo_proposal();
         assert_eq!(state.draft.scheduled[0].timestamp, Some(first));
         assert_eq!(state.schedule_inputs[&0].current_value(), Some(first));
+    }
+
+    /// A problem only the complete check can judge stays shown while the
+    /// user edits other steps, and goes once its step is edited or the
+    /// complete check passes.
+    #[test]
+    fn a_problem_only_the_full_check_judges_survives_unrelated_edits() {
+        use crate::model::token_creator::DraftIssue;
+        use dash_sdk::dpp::dashcore::Network;
+        use dash_sdk::dpp::version::PlatformVersion;
+        let mut draft = TokenDraft::example(false);
+        let mut problems = DraftProblems::default();
+        let error = DraftError::new(
+            Section::Groups,
+            DraftField::GroupMemberIdentity,
+            DraftIssue::GroupTooSmall,
+        );
+        let shown = |problems: &DraftProblems| {
+            problems
+                .problem(&[DraftField::GroupMemberIdentity])
+                .is_some()
+        };
+        let end_frame = |problems: &mut DraftProblems, draft: &TokenDraft, section| {
+            problems.end_frame(None, draft, section, |field| {
+                draft.check_field(field, None, Network::Testnet, PlatformVersion::latest(), 0)
+            })
+        };
+        problems.report(&error, (None, draft.clone()), error.to_string(), true);
+        draft.description = "Edited elsewhere".into();
+        end_frame(&mut problems, &draft, Section::Documents);
+        assert!(shown(&problems));
+        assert!(problems.marks(Section::Groups));
+
+        draft
+            .groups
+            .push(crate::model::token_creator::groups::GroupDraft::new(0));
+        end_frame(&mut problems, &draft, Section::Groups);
+        assert!(!shown(&problems), "editing its step clears it");
+
+        problems.report(&error, (None, draft.clone()), error.to_string(), true);
+        problems.passed();
+        assert!(!shown(&problems), "a passing check clears it");
     }
 }

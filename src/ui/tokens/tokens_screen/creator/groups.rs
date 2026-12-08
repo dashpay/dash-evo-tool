@@ -24,7 +24,6 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace, version: &Platform
                 DraftField::GroupPosition,
                 DraftField::GroupReferences,
             ],
-            false,
             |ui, state| groups(ui, state, version),
         );
         if ui.button("Add group").clicked()
@@ -41,7 +40,6 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace, version: &Platform
             ui,
             state,
             &[DraftField::MainGroup, DraftField::MainGroupReplacement],
-            true,
             main_group,
         );
         ui.label("Changing the main group also changes the members addressed by every Main group authority.");
@@ -79,7 +77,7 @@ fn groups(
                 if let Some(index) = member_remove { group.members.remove(index); }
                 if ui.button("Add member").clicked() { group.members.push(MemberDraft::default()); }
                 ui.strong(group.power_summary());
-                if let Err(error) = group.parse(version) { ui.colored_label(ui.visuals().error_fg_color,error.to_string()); }
+                if let Err(error) = group.parse(version) { live_error(ui, error); }
                 if references.is_empty() {
                     if ui.button("Delete group").clicked() { remove = Some(id); }
                 } else { ui.label(format!("Used by: {}. Change these references before deleting this group.",references.join(", "))); }

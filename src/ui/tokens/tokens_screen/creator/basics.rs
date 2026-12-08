@@ -7,7 +7,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
     card(ui, |ui| {
         heading(ui, "What are you creating?", "basics", &mut state.help);
         ui.label("Give people a recognizable name, then choose how the supply should work.");
-        field(ui, state, &[DraftField::TokenNames], true, names);
+        field(ui, state, &[DraftField::TokenNames], names);
         checkbox(
             ui,
             "Capitalize token names",
@@ -19,7 +19,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
     card(ui, |ui| {
         heading(ui, "Choose a supply policy", "policy", &mut state.help);
         ui.label("A starting point is a choice about power. Nothing is selected for you.");
-        field(ui, state, &[DraftField::StartingPolicy], true, policy);
+        field(ui, state, &[DraftField::StartingPolicy], policy);
         for (title, body, key) in [
             (
                 "Fixed supply",

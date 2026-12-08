@@ -358,7 +358,7 @@ impl BannerHandle {
     /// ```
     ///
     /// Returns `None` if the banner no longer exists.
-    pub fn with_typed_action<T: Any + Send + Sync>(
+    pub fn with_typed_action<T: Any + Clone + Send + Sync>(
         &self,
         label: impl fmt::Display,
         payload: T,

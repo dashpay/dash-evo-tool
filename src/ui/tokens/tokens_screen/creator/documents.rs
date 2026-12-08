@@ -49,7 +49,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
     card(ui, |ui| {
         heading(ui, "Search & documents", "documents", &mut state.help);
         ui.label("Help people recognize the token, and optionally define related document types.");
-        field(ui, state, &[DraftField::Description], true, |ui, state| {
+        field(ui, state, &[DraftField::Description], |ui, state| {
             Some(text(
                 ui,
                 "Description (optional)",
@@ -60,30 +60,22 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
         });
         ui.small("Explain the token's purpose in plain language. Use 3 to 100 UTF-8 bytes when provided.");
         ui.label("Names marked searchable in Basics are included automatically. Add other keywords separated by commas.");
-        field(
-            ui,
-            state,
-            &[DraftField::SearchKeywords],
-            false,
-            |ui, state| {
-                let input = text(
-                    ui,
-                    "Search keywords",
-                    "keywords",
-                    &mut state.draft.keywords,
-                    &mut state.help,
-                );
-                match state.draft.parse_keywords() {
-                    Ok(keywords) => {
-                        ui.label(format!("Search keywords: {}", keywords.join(", ")));
-                    }
-                    Err(error) => {
-                        ui.colored_label(ui.visuals().error_fg_color, error.to_string());
-                    }
+        field(ui, state, &[DraftField::SearchKeywords], |ui, state| {
+            let input = text(
+                ui,
+                "Search keywords",
+                "keywords",
+                &mut state.draft.keywords,
+                &mut state.help,
+            );
+            match state.draft.parse_keywords() {
+                Ok(keywords) => {
+                    ui.label(format!("Search keywords: {}", keywords.join(", ")));
                 }
-                Some(input)
-            },
-        );
+                Err(error) => live_error(ui, error),
+            }
+            Some(input)
+        });
         ui.small("Keywords affect registration cost. The actual contract estimate is calculated during preparation.");
     });
     card(ui, |ui| {
@@ -99,7 +91,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
             DraftField::DocumentTypes,
             DraftField::DocumentActionFees,
         ];
-        field(ui, state, &fields, false, |ui, state| {
+        field(ui, state, &fields, |ui, state| {
             let caption = ui.label("Document types · JSON");
             let input = ui
                 .add(
@@ -116,9 +108,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
                 Ok(None) => {
                     ui.label("No document types are included.");
                 }
-                Err(error) => {
-                    ui.colored_label(ui.visuals().error_fg_color, error.to_string());
-                }
+                Err(error) => live_error(ui, error),
             }
             Some(input)
         });

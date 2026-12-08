@@ -49,6 +49,7 @@ impl TokensScreen {
     pub(super) fn render_token_workspace(&mut self, context: &Context, ui: &mut Ui) -> AppAction {
         let mut action = AppAction::None;
         self.creator_workspace.draft.reconcile_policy();
+        context.data_mut(|data| data.remove::<Vec<String>>(egui::Id::unique(LIVE_ERRORS)));
         self.show_draft_problem_banner(context);
         if self
             .creator_workspace
@@ -87,6 +88,7 @@ impl TokensScreen {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    let mut reveal_marked = None;
                     for (index, section) in Section::ALL.into_iter().enumerate() {
                         let selected = self.creator_workspace.section == section;
                         let marked = self.creator_workspace.problems.marks(section);
@@ -118,6 +120,14 @@ impl TokensScreen {
                         if selected && reveal_selected {
                             response.scroll_to_me(Some(egui::Align::Center));
                         }
+                        if self.creator_workspace.problems.reveal == Some(section) {
+                            reveal_marked = Some(response);
+                        }
+                    }
+                    // A newly marked step wins over the selected one.
+                    if let Some(response) = reveal_marked {
+                        self.creator_workspace.problems.reveal = None;
+                        response.scroll_to_me(Some(egui::Align::Center));
                     }
                 });
             });
@@ -136,22 +146,8 @@ impl TokensScreen {
                 }
             });
         }
-        if let Some(notice) = &self.creator_workspace.notice
-            && (self.creator_workspace.error_section.is_none()
-                || self
-                    .creator_workspace
-                    .pending_draft
-                    .as_ref()
-                    .is_none_or(|(owner, checked)| self.is_current_creator_draft(*owner, checked)))
-        {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(notice);
-                if let Some(section) = self.creator_workspace.error_section
-                    && ui.link(format!("Go to {}", section.label())).clicked()
-                {
-                    self.creator_workspace.section = section;
-                }
-            });
+        if let Some(notice) = &self.creator_workspace.notice {
+            ui.label(notice);
         }
         let wide = ui.available_width() >= 760.0;
         if !wide {
@@ -247,10 +243,22 @@ impl TokensScreen {
             self.app_context.platform_version(),
         );
         let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        let owner = self
+            .selected_identity
+            .as_ref()
+            .map(|identity| identity.identity.id());
         let workspace = &mut self.creator_workspace;
-        workspace.problems.end_frame(&workspace.draft, |field| {
-            workspace.draft.check_field(field, network, version, now_ms)
-        });
+        let changed =
+            workspace
+                .problems
+                .end_frame(owner, &workspace.draft, workspace.section, |field| {
+                    workspace
+                        .draft
+                        .check_field(field, owner, network, version, now_ms)
+                });
+        if changed {
+            context.request_repaint();
+        }
         action
     }
 
@@ -352,14 +360,26 @@ fn text(
     response
 }
 
-/// The inputs of `fields`, framed and followed by their problem (`notice`;
-/// otherwise `content` shows it). Leaving one of the inputs checks it; a
-/// failed check scrolls here and focuses the input `content` returns.
+/// Where [`live_error`] records the errors the inputs show themselves.
+const LIVE_ERRORS: &str = "creator_live_errors";
+
+/// Shows an input's own error and records it, so its field does not repeat it.
+fn live_error(ui: &mut Ui, error: impl ToString) {
+    let text = error.to_string();
+    ui.colored_label(ui.visuals().error_fg_color, &text);
+    ui.data_mut(|data| {
+        data.get_temp_mut_or_default::<Vec<String>>(egui::Id::unique(LIVE_ERRORS))
+            .push(text)
+    });
+}
+
+/// The inputs of `fields`, framed and followed by their problem unless an
+/// input already shows it. Leaving one of the inputs checks it; a failed
+/// check scrolls here and focuses the input `content` returns.
 fn field(
     ui: &mut Ui,
     state: &mut CreatorWorkspace,
     fields: &[DraftField],
-    notice: bool,
     content: impl FnOnce(&mut Ui, &mut CreatorWorkspace) -> Option<egui::Response>,
 ) {
     let problem = state.problems.problem(fields).map(str::to_owned);
@@ -371,6 +391,8 @@ fn field(
     // An explicit scope keeps the inputs' ids, and so their focus, when a
     // banner above the creator appears or goes.
     let scope = ui.scope_id().with(("creator_field", fields[0].label()));
+    let live = egui::Id::unique(LIVE_ERRORS);
+    ui.data_mut(|data| data.remove::<Vec<String>>(live));
     let shown = ui
         .scope_builder(egui::UiBuilder::new().scope_id(scope), |ui| {
             egui::Frame::new()
@@ -380,7 +402,11 @@ fn field(
                 .show(ui, |ui| content(ui, state))
         })
         .inner;
-    if notice && let Some(problem) = &problem {
+    let repeated = problem.as_ref().is_some_and(|problem| {
+        ui.data_mut(|data| data.remove_temp::<Vec<String>>(live))
+            .is_some_and(|shown| shown.contains(problem))
+    });
+    if !repeated && let Some(problem) = &problem {
         InlineNotice::new(MessageType::Error, problem).show(ui);
         ui.add_space(8.0);
     }
@@ -448,7 +474,7 @@ fn amount(
                     )
                 });
             if let Err(error) = value.change_units(raw, decimals) {
-                ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+                live_error(ui, error);
             }
             input
         })
@@ -461,9 +487,7 @@ fn amount(
                     format_amount(raw, decimals)
                 ));
             }
-            Err(error) => {
-                ui.colored_label(ui.visuals().error_fg_color, error.to_string());
-            }
+            Err(error) => live_error(ui, error),
         }
     }
     ui.add_space(8.0);

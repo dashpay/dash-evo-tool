@@ -8,22 +8,16 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
     card(ui, |ui| {
         heading(ui, "Supply & permissions", "policy", &mut state.help);
         ui.label("Enter amounts in tokens or base units. Changing precision preserves the displayed token amount.");
-        field(
-            ui,
-            state,
-            &[DraftField::InitialSupply],
-            false,
-            |ui, state| {
-                Some(amount(
-                    ui,
-                    "Initial supply",
-                    "initial",
-                    &mut state.draft.initial,
-                    state.draft.decimals,
-                    &mut state.help,
-                ))
-            },
-        );
+        field(ui, state, &[DraftField::InitialSupply], |ui, state| {
+            Some(amount(
+                ui,
+                "Initial supply",
+                "initial",
+                &mut state.draft.initial,
+                state.draft.decimals,
+                &mut state.help,
+            ))
+        });
         checkbox(
             ui,
             "No maximum supply",
@@ -31,26 +25,20 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
             &mut state.draft.no_maximum,
             &mut state.help,
         );
-        field(
-            ui,
-            state,
-            &[DraftField::MaximumSupply],
-            false,
-            |ui, state| {
-                ui.add_enabled_ui(!state.draft.no_maximum, |ui| {
-                    amount(
-                        ui,
-                        "Maximum outstanding supply",
-                        "maximum",
-                        &mut state.draft.maximum,
-                        state.draft.decimals,
-                        &mut state.help,
-                    )
-                })
-                .inner
-                .into()
-            },
-        );
+        field(ui, state, &[DraftField::MaximumSupply], |ui, state| {
+            ui.add_enabled_ui(!state.draft.no_maximum, |ui| {
+                amount(
+                    ui,
+                    "Maximum outstanding supply",
+                    "maximum",
+                    &mut state.draft.maximum,
+                    state.draft.decimals,
+                    &mut state.help,
+                )
+            })
+            .inner
+            .into()
+        });
         ui.small("Burning tokens can free capacity for future mints; this is not a lifetime minting limit.");
         ui.horizontal(|ui| {
             let caption = label(ui, "Decimal places", "decimals", &mut state.help);
@@ -72,7 +60,6 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
             ui,
             state,
             &[DraftField::DefaultMintRecipient],
-            false,
             |ui, state| {
                 label(
                     ui,
@@ -162,7 +149,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
                 continue;
             }
             ui.separator();
-            field(ui, state, &[DraftField::Rule(kind)], true, |ui, state| {
+            field(ui, state, &[DraftField::Rule(kind)], |ui, state| {
                 let rule = state.draft.permissions.get(kind);
                 let edit = ui
                     .horizontal_wrapped(|ui| {
@@ -262,9 +249,7 @@ pub(super) fn actor(
                         "Valid ID format. Ownership and network existence are not asserted here.",
                     );
                 }
-                Err(error) => {
-                    ui.colored_label(ui.visuals().error_fg_color, error.to_string());
-                }
+                Err(error) => live_error(ui, error),
             }
         }
     }
@@ -311,9 +296,7 @@ pub(super) fn recipient(
             Ok(_) => {
                 ui.small("Valid ID format; network existence has not been checked.");
             }
-            Err(error) => {
-                ui.colored_label(ui.visuals().error_fg_color, error.to_string());
-            }
+            Err(error) => live_error(ui, error),
         }
     }
     Some(input)

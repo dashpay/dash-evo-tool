@@ -381,7 +381,6 @@ impl TokensScreen {
         self.creator_workspace.pending = Some(context.clone());
         self.creator_workspace.error = None;
         self.creator_workspace.notice = None;
-        self.creator_workspace.error_section = None;
         AppAction::BackendTaskWithContext { task, context }
     }
     pub(in crate::ui::tokens::tokens_screen) fn workspace_result(
@@ -399,6 +398,7 @@ impl TokensScreen {
                 {
                     self.creator_workspace.reviewed_draft = Some(draft);
                     self.creator_workspace.prepared = Some(*prepared.clone());
+                    self.creator_workspace.problems.passed();
                 } else {
                     self.creator_workspace.prepared = None;
                     self.creator_workspace.notice = Some("The draft or its owner changed during preparation. Check the settings again.".into());
@@ -424,16 +424,26 @@ impl TokensScreen {
         }
         self.creator_workspace.pending = None;
         self.creator_workspace.prepared = None;
-        self.creator_workspace.notice = Some(error.to_string());
-        self.creator_workspace.error_section = None;
         if let TaskError::InvalidTokenDraft { source } = error {
-            self.creator_workspace.notice = Some(format!("{}: {source}", source.field));
-            self.creator_workspace.error_section = Some(source.section);
-            self.creator_workspace.section = source.section;
-            let workspace = &mut self.creator_workspace;
-            workspace
+            // The banner and the field show the problem; only a check of the
+            // draft and owner still in place moves there.
+            let owner = self
+                .selected_identity
+                .as_ref()
+                .map(|identity| identity.identity.id());
+            let checked = self.creator_workspace.pending_draft.take().map_or_else(
+                || (owner, self.creator_workspace.draft.clone()),
+                |(owner, draft)| (Some(owner), draft),
+            );
+            let current = checked.0 == owner && checked.1 == self.creator_workspace.draft;
+            if current {
+                self.creator_workspace.section = source.section;
+            }
+            self.creator_workspace
                 .problems
-                .report(source, &workspace.draft, error.to_string());
+                .report(source, checked, error.to_string(), current);
+        } else {
+            self.creator_workspace.notice = Some(error.to_string());
         }
         // A creation Platform already confirmed stays shown; the journal may still lag it.
         let confirmed = self
@@ -852,7 +862,7 @@ mod tests {
         checked
             .parse(new_owner, context.network, context.platform_version(), 0)
             .unwrap();
-        let message = format!("{}: {source}", source.field);
+        let message = source.to_string();
         let (mut harness, _) = render_review(screen);
         harness.get_by_label("Check settings").click();
         harness.run_steps(2);
@@ -947,7 +957,7 @@ mod tests {
             panic!("expected immutable submission")
         };
         let source = validate_submission_time(&prepared.contract, 1000).unwrap_err();
-        let message = format!("{}: {source}", source.field);
+        let message = source.to_string();
         harness.state_mut().display_backend_task_error(
             submitted,
             &TaskError::InvalidTokenDraft {
@@ -964,8 +974,10 @@ mod tests {
             );
         harness.run();
         harness.get_by_label(&message);
-        harness.get_by_label("Go to Distribution").click();
-        harness.run_steps(2);
+        assert_eq!(
+            harness.state().creator_workspace.section,
+            Section::Distribution
+        );
         harness
             .get_by_label("Enable scheduled distributions")
             .click();
@@ -993,20 +1005,20 @@ mod tests {
                 0,
             )
             .unwrap_err();
-        let expected = format!("{}: {source}", source.field);
+        let expected = source.to_string();
         screen.workspace_error(
             &request,
             &TaskError::InvalidTokenDraft {
                 source: Box::new(source),
             },
         );
+        assert_eq!(screen.creator_workspace.section, Section::Supply);
         assert_eq!(
-            screen.creator_workspace.notice.as_deref(),
+            screen
+                .creator_workspace
+                .problems
+                .problem(&[crate::model::token_creator::DraftField::MaximumSupply]),
             Some(expected.as_str())
-        );
-        assert_eq!(
-            screen.creator_workspace.error_section,
-            Some(Section::Supply)
         );
     }
     #[test]

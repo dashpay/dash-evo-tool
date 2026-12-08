@@ -40,7 +40,7 @@ pub(super) fn show(
                     .iter()
                     .map(|parameter| DraftField::FunctionParameter(*parameter)),
             );
-            field(ui, state, &fields, false, |ui, state| {
+            field(ui, state, &fields, |ui, state| {
                 ui.push_id("recurring", |ui| {
                 let recurring = &mut state.draft.recurring;
                 label(ui,"Interval based on","intervalKind",&mut state.help);
@@ -55,7 +55,7 @@ pub(super) fn show(
                 }
                 label(ui,"Recurring recipient","recipient",&mut state.help);
                 supply::recipient(ui,&mut recurring.recipient,true,false,&mut state.help);
-                if recurring.recipient == Recipient::EvoNodes && recurring.interval_kind != IntervalKind::Epochs { ui.colored_label(ui.visuals().error_fg_color,"Choose Epochs for EvoNode participation allocations."); }
+                if recurring.recipient == Recipient::EvoNodes && recurring.interval_kind != IntervalKind::Epochs { live_error(ui, "Choose Epochs for EvoNode participation allocations."); }
                 label(ui,"Emission function","recurring",&mut state.help);
                 egui::ComboBox::from_label("Emission function").selected_text(recurring.function.label()).show_ui(ui, |ui| { for kind in FunctionKind::ALL { ui.selectable_value(&mut recurring.function,kind,kind.label()); } });
                 help(ui,&mut state.help,recurring.function.help_key());
@@ -99,10 +99,10 @@ pub(super) fn show(
                                 for row in rows { ui.label(row.index.to_string()); ui.label(row.amount.to_string()); ui.label(format_amount(row.amount,state.draft.decimals)); ui.label(format_amount(row.cumulative,state.draft.decimals)); ui.end_row(); }
                             });
                         }
-                        Err(error) => { ui.colored_label(ui.visuals().error_fg_color,error.to_string()); }
+                        Err(error) => live_error(ui, error),
                     }
-                } else { ui.colored_label(ui.visuals().error_fg_color,"Enter a whole registration reference within the supported range."); }
-                if let Err(error) = recurring.parse(state.draft.decimals,network,version) { ui.colored_label(ui.visuals().error_fg_color,error.to_string()); }
+                } else { live_error(ui, "Enter a whole registration reference within the supported range."); }
+                if let Err(error) = recurring.parse(state.draft.decimals,network,version) { live_error(ui, error); }
                 interval
             }).inner.into()
             });
@@ -141,7 +141,6 @@ pub(super) fn show(
                 ui,
                 state,
                 &[DraftField::ScheduledAllocation, DraftField::ScheduledAmount],
-                false,
                 scheduled,
             );
         } else {
@@ -162,22 +161,16 @@ pub(super) fn show(
         );
         ui.label("Each eligible identity can claim once. One person can control multiple identities. Available supply can limit claims; tokens do not transfer automatically.");
         if state.draft.once_enabled {
-            field(
-                ui,
-                state,
-                &[DraftField::AmountPerIdentity],
-                false,
-                |ui, state| {
-                    Some(amount(
-                        ui,
-                        "Amount per identity",
-                        "onceAmount",
-                        &mut state.draft.once_amount,
-                        state.draft.decimals,
-                        &mut state.help,
-                    ))
-                },
-            );
+            field(ui, state, &[DraftField::AmountPerIdentity], |ui, state| {
+                Some(amount(
+                    ui,
+                    "Amount per identity",
+                    "onceAmount",
+                    &mut state.draft.once_amount,
+                    state.draft.decimals,
+                    &mut state.help,
+                ))
+            });
         } else if !state.draft.once_amount.text.is_empty() {
             ui.small(format!(
                 "Off. Saved amount: {amount} {unit}.",

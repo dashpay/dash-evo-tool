@@ -14,6 +14,8 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
 const NAME_FORMAT: &str = "Use 3 to 25 UTF-8 bytes without spaces or control characters.";
+const NARROW: f32 = 600.0;
+const BELOW_INITIAL: &str = "Choose a maximum supply at least as large as the initial supply.";
 const BANNER: &str = "The Basics step needs a correction. Token names and languages: Use 3 to 25 UTF-8 bytes without spaces or control characters.";
 
 /// The creator with the global banners above it, as the app renders them.
@@ -38,6 +40,10 @@ fn creator(section: Section, width: f32) -> (Harness<'static, TokensScreen>, tem
 
 fn token_name<'a>(harness: &'a Harness<'static, TokensScreen>) -> egui_kittest::Node<'a> {
     harness.get_by_role_and_label(Role::TextInput, "Token name")
+}
+
+fn plural_name<'a>(harness: &'a Harness<'static, TokensScreen>) -> egui_kittest::Node<'a> {
+    harness.get_by_role_and_label(Role::TextInput, "Plural name")
 }
 
 fn set_token_name(harness: &mut Harness<'static, TokensScreen>, text: &str) {
@@ -99,9 +105,19 @@ fn leaving_a_token_name_with_a_space_shows_the_problem_at_the_field() {
     harness.get_by_label("1  Basics");
 }
 
+/// Whether the step's tab lies inside the visible part of the tab strip.
+fn tab_in_view(harness: &Harness<'static, TokensScreen>, label: &str, width: f32) -> bool {
+    let tab = harness.get_by_label(label).rect();
+    tab.left() >= 0.0 && tab.right() <= width
+}
+
 #[test]
 fn a_failed_check_names_the_step_and_leads_to_the_field() {
-    let (mut harness, _dir) = creator(Section::Review, 1000.0);
+    let (mut harness, _dir) = creator(Section::Review, NARROW);
+    assert!(
+        !tab_in_view(&harness, "1  Basics", NARROW),
+        "the strip overflows, so revealing the step is observable"
+    );
     fail_the_check(&mut harness);
 
     assert_eq!(harness.state().creator_workspace.section, Section::Basics);
@@ -112,13 +128,29 @@ fn a_failed_check_names_the_step_and_leads_to_the_field() {
         "{:?}",
         global_banner_texts(&harness.ctx)
     );
-    let tab = harness.get_by_label("1  Basics, needs a correction").rect();
     assert!(
-        tab.left() >= 0.0 && tab.right() <= 1000.0,
-        "the marked step is scrolled into view: {tab:?}"
+        tab_in_view(&harness, "1  Basics, needs a correction", NARROW),
+        "the marked step is scrolled into view"
     );
     assert!(token_name(&harness).is_focused());
     harness.get_by_label(NAME_FORMAT);
+    assert_eq!(
+        harness.query_all_by_label("Go to Basics").count(),
+        1,
+        "only the banner leads to the step"
+    );
+    assert!(
+        harness
+            .query_by_label(&format!("Token names and languages: {NAME_FORMAT}"))
+            .is_none(),
+        "the problem is not repeated above the editor"
+    );
+
+    // Arrival focuses the field once; the user can move on.
+    plural_name(&harness).focus();
+    harness.run();
+    assert!(plural_name(&harness).is_focused());
+    assert!(!token_name(&harness).is_focused());
 
     // The banner leads back from another step.
     harness.get_by_label_contains("Continue:").click();
@@ -140,4 +172,90 @@ fn a_failed_check_names_the_step_and_leads_to_the_field() {
         "the banner goes once the problem is fixed"
     );
     harness.get_by_label("1  Basics");
+}
+
+#[test]
+fn leaving_a_maximum_below_the_initial_supply_explains_it() {
+    let (mut harness, _dir) = creator(Section::Supply, 1260.0);
+    let decimals = {
+        let draft = &mut harness.state_mut().creator_workspace.draft;
+        draft.initial.text = "1000".into();
+        draft.no_maximum = false;
+        draft.decimals
+    };
+    harness.run();
+    const MAXIMUM: &str = "Maximum outstanding supply";
+    let set_maximum = |harness: &mut Harness<'static, TokensScreen>, text: &str| {
+        harness
+            .get_by_role_and_label(Role::TextInput, MAXIMUM)
+            .focus();
+        harness.run();
+        harness
+            .get_by_role_and_label(Role::TextInput, MAXIMUM)
+            .set_text_value_accesskit(text);
+        harness.run();
+        harness.key_press(egui::Key::Tab);
+        harness.run();
+    };
+
+    set_maximum(&mut harness, "1");
+    harness.get_by_label(BELOW_INITIAL);
+    harness.get_by_label("2  Supply & permissions, needs a correction");
+
+    // A problem the input already shows is not repeated.
+    set_maximum(&mut harness, "abc");
+    let unreadable = crate::model::token_creator::amount::TokenAmountInput {
+        text: "abc".into(),
+        ..Default::default()
+    }
+    .parse(decimals)
+    .expect_err("not an amount")
+    .to_string();
+    assert_eq!(harness.query_all_by_label(&unreadable).count(), 1);
+    assert!(harness.query_by_label(BELOW_INITIAL).is_none());
+}
+
+#[test]
+fn a_check_result_for_an_edited_draft_neither_moves_nor_takes_focus() {
+    let (mut harness, _dir) = creator(Section::Supply, 1260.0);
+    let screen = harness.state_mut();
+    let mut checked = screen.creator_workspace.draft.clone();
+    checked.names[0].singular = "Bad Name".into();
+    let network = screen.app_context.network;
+    let owner = Identifier::from([7; 32]);
+    let source = checked
+        .parse(owner, network, PlatformVersion::latest(), 0)
+        .expect_err("a token name with a space is invalid");
+    let request = BackendTaskContext::for_dispatch_on(&BackendTask::None, network);
+    screen.creator_workspace.pending = Some(request.clone());
+    screen.creator_workspace.pending_draft = Some((owner, checked));
+    screen.display_backend_task_error(
+        &request,
+        &TaskError::InvalidTokenDraft {
+            source: Box::new(source),
+        },
+    );
+    harness.run();
+
+    assert_eq!(harness.state().creator_workspace.section, Section::Supply);
+    assert!(harness.state().creator_workspace.problems.arrive.is_none());
+    assert!(
+        !global_banner_texts(&harness.ctx)
+            .iter()
+            .any(|text| text == BANNER),
+        "the edited draft no longer has the problem"
+    );
+    harness.get_by_label("1  Basics");
+}
+
+#[test]
+fn a_step_marked_on_leaving_stays_in_view_in_a_narrow_window() {
+    let (mut harness, _dir) = creator(Section::Basics, NARROW);
+    set_token_name(&mut harness, "Bad Name");
+    harness.state_mut().creator_workspace.section = Section::Review;
+    harness.run();
+    assert!(
+        tab_in_view(&harness, "1  Basics, needs a correction", NARROW),
+        "the newly marked step is scrolled into view"
+    );
 }

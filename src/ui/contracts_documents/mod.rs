@@ -6,6 +6,7 @@ use dash_sdk::dpp::platform_value::string_encoding::Encoding;
 use dash_sdk::platform::Identifier;
 
 pub mod add_contracts_screen;
+pub mod contract_fee_pots_screen;
 pub mod contracts_documents_screen;
 pub mod document_action_screen;
 pub mod group_actions_screen;

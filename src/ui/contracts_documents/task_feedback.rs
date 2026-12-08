@@ -45,6 +45,15 @@ impl DomainFeedback for ContractsFeedback {
                 (None, false) => {}
             }
         }
+        if feedback.delivery.sender_gone
+            && matches!(result, BackendTaskSuccessResult::ContractFeesClaimed { .. })
+        {
+            MessageBanner::set_global(
+                feedback.ctx,
+                "The fees were paid out.",
+                MessageType::Success,
+            );
+        }
         Vec::new()
     }
 }
@@ -69,6 +78,7 @@ mod tests {
         let contexts = std::collections::BTreeMap::new();
         let feedback = Feedback {
             ctx,
+            active_network: dash_sdk::dpp::dashcore::Network::Testnet,
             contexts: &contexts,
             delivery: ResultDelivery {
                 sender_in_view: true,

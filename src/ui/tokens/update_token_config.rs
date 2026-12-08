@@ -20,7 +20,7 @@ use crate::ui::components::styled::island_central_panel;
 use crate::ui::components::tokens_subscreen_chooser_panel::add_tokens_subscreen_chooser_panel;
 use crate::ui::components::top_panel::add_top_panel;
 use crate::ui::components::wallet_unlock_popup::{
-    WalletUnlockPopup, WalletUnlockResult, try_open_wallet_no_password, wallet_needs_unlock,
+    WalletUnlockPopup, WalletUnlockResult, show_wallet_lock_gate, wallet_needs_unlock,
 };
 use crate::ui::components::{MessageBanner, OptionBannerExt, ResultBannerExt};
 use crate::ui::helpers::{TransactionType, check_token_authorization, render_group_action_text};
@@ -77,6 +77,7 @@ pub struct UpdateTokenConfigScreen {
     group: Option<(GroupContractPosition, Group)>,
     is_unilateral_group_member: bool,
     pub group_action_id: Option<Identifier>,
+    pub proposal_group_position: Option<GroupContractPosition>,
 
     // Input state fields
     authorized_identity_input: Option<String>,
@@ -147,6 +148,7 @@ impl UpdateTokenConfigScreen {
             group,
             is_unilateral_group_member,
             group_action_id: None,
+            proposal_group_position: None,
             completed_fee_result: None,
             completed_outcome: None,
             refresh_banner: None,
@@ -751,6 +753,18 @@ impl UpdateTokenConfigScreen {
                 .clicked()
                 && !in_flight
             {
+                if self.group_action_id.is_some()
+                    && (self.group.is_none()
+                        || self.proposal_group_position
+                            != self.group.as_ref().map(|(position, _)| *position))
+                {
+                    super::set_error_banner(
+                        &self.app_context,
+                        super::token_action_screen::UNRESOLVED_PROPOSAL_GROUP,
+                    );
+                    return AppAction::None;
+                }
+
                 let group_info = if let Some(action_id) = self.group_action_id {
                     self.group.as_ref().map(|(pos, _)| {
                         GroupStateTransitionInfoStatus::GroupStateTransitionInfoOtherSigner(
@@ -1121,28 +1135,6 @@ impl ScreenLike for UpdateTokenConfigScreen {
                     }
                 }
                 {
-                    // Possibly handle locked wallet scenario (similar to TransferTokens)
-                    if let Some(wallet) = &self.selected_wallet {
-                        if !self.wallet_open_attempted {
-                            if let Err(e) = try_open_wallet_no_password(&self.app_context, wallet) {
-                                MessageBanner::set_global(ui.ctx(), &e, MessageType::Error)
-                                    .disable_auto_dismiss();
-                            }
-                            self.wallet_open_attempted = true;
-                        }
-                        if wallet_needs_unlock(wallet) {
-                            ui.add_space(10.0);
-                            ui.colored_label(
-                                egui::Color32::from_rgb(200, 150, 50),
-                                "Wallet is locked. Please unlock to continue.",
-                            );
-                            ui.add_space(8.0);
-                            if ui.button("Unlock Wallet").clicked() {
-                                self.wallet_unlock_popup.open();
-                            }
-                        }
-                    }
-
                     // Key selection (only in advanced mode)
                     if self.show_advanced_options {
                         ui.heading("1. Select the key to sign the transaction with");
@@ -1163,6 +1155,13 @@ impl ScreenLike for UpdateTokenConfigScreen {
                         ui.add_space(10.0);
                         ui.separator();
                     }
+                    show_wallet_lock_gate(
+                        ui,
+                        &self.app_context,
+                        self.selected_wallet.as_ref(),
+                        &mut self.wallet_open_attempted,
+                        &mut self.wallet_unlock_popup,
+                    );
                     ui.add_space(10.0);
 
                     crate::ui::identity::sync_signing_wallet(

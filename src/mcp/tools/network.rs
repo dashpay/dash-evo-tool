@@ -88,6 +88,7 @@ impl AsyncTool<DashMcpService> for NetworkTool {
 pub struct NetworkReinitSdk;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ReinitSdkParams {
     /// Target network. Required — must match the server's active network.
     pub network: String,
@@ -159,6 +160,7 @@ impl AsyncTool<DashMcpService> for NetworkReinitSdk {
 pub struct NetworkSwitch;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct NetworkSwitchParams {
     /// Target network (e.g. "mainnet", "testnet", "devnet", "local").
     pub network: String,

@@ -33,14 +33,14 @@ use crate::backend_task::error::TaskError;
 use crate::backend_task::tokens::TokenTask;
 use crate::context::AppContext;
 use crate::model::qualified_contract::QualifiedContract;
-use crate::model::qualified_identity::{QualifiedIdentity, SigningKeyStatus};
+use crate::model::qualified_identity::{IdentityType, QualifiedIdentity, SigningKeyStatus};
 use crate::model::wallet::Wallet;
 use crate::ui::theme::{ComponentStyles, DashColors, ResponseExt};
 use crate::ui::{MessageType, Screen, ScreenLike};
 use crate::ui::components::{BannerHandle, MessageBanner, OptionBannerExt};
 use crate::ui::components::top_panel::add_top_panel;
-use crate::ui::components::wallet_unlock_popup::{wallet_needs_unlock, try_open_wallet_no_password, WalletUnlockPopup, WalletUnlockResult};
-use crate::ui::identity::get_selected_wallet;
+use crate::ui::components::wallet_unlock_popup::{WalletUnlockPopup, WalletUnlockResult, show_wallet_lock_gate};
+use crate::ui::identity::{follow_signing_key_wallet, get_selected_wallet};
 use crate::ui::identity::keys::add_key_screen::AddKeyScreen;
 use crate::ui::identity::keys::key_info_screen::KeyInfoScreen;
 use super::tokens_screen::{IdentityTokenBasicInfo, IdentityTokenIdentifier};
@@ -121,11 +121,22 @@ impl ClaimTokensScreen {
         let rules = token_configuration.distribution_rules();
         let offered: Vec<TokenDistributionType> = [
             (
-                rules.perpetual_distribution().is_some(),
+                rules.perpetual_distribution().is_some_and(|dist| {
+                    identity.as_ref().is_some_and(|identity| {
+                        crate::model::token::identity_token::is_perpetual_distribution_recipient(
+                            Some(token_contract.contract.owner_id()),
+                            dist.distribution_recipient(),
+                            identity,
+                        )
+                    })
+                }),
                 TokenDistributionType::Perpetual,
             ),
             (
-                rules.pre_programmed_distribution().is_some(),
+                crate::model::token::identity_token::is_pre_programmed_recipient(
+                    &token_configuration,
+                    &identity_token_basic_info.identity_id,
+                ),
                 TokenDistributionType::PreProgrammed,
             ),
             (
@@ -183,16 +194,17 @@ impl ClaimTokensScreen {
                     self.token_contract.contract.owner_id() == identity.identity.id()
                 }
                 TokenDistributionRecipient::Identity(id) => identity.identity.id() == id,
-                TokenDistributionRecipient::EvonodesByParticipation => true,
+                TokenDistributionRecipient::EvonodesByParticipation => {
+                    identity.identity_type == IdentityType::Evonode
+                }
             }
         } else {
             false
         };
-        let show_pre_programmed = self
-            .token_configuration
-            .distribution_rules()
-            .pre_programmed_distribution()
-            .is_some();
+        let show_pre_programmed = crate::model::token::identity_token::is_pre_programmed_recipient(
+            &self.token_configuration,
+            &self.identity_token_basic_info.identity_id,
+        );
         let show_once_per_identity = once_per_identity_amount(&self.token_configuration).is_some();
         ui.horizontal(|ui| {
             let type_label = ui.label("Select Distribution Type:");
@@ -323,7 +335,7 @@ impl ClaimTokensScreen {
             signing_key,
             public_note: self.public_note.clone(),
         }));
-        let refresh = BackendTask::TokenTask(Box::new(TokenTask::QueryMyTokenBalances));
+        let refresh = BackendTask::TokenTask(Box::new(TokenTask::RefreshBalancesAfterOperation));
         let action =
             AppAction::BackendTasks(vec![claim, refresh], BackendTasksExecutionMode::Sequential);
         self.confirmation_dialog = Some(PendingClaim {
@@ -597,34 +609,6 @@ impl ScreenLike for ClaimTokensScreen {
                     )));
                 }
             } else {
-                // Possibly handle locked wallet scenario
-                if let Some(wallet) = &self.selected_wallet {
-                    if !self.wallet_open_attempted {
-                        if let Err(e) = try_open_wallet_no_password(&self.app_context, wallet) {
-                            let handle = MessageBanner::set_global(
-                                self.app_context.egui_ctx(),
-                                "Unable to open wallet. Please unlock it and try again.",
-                                MessageType::Error,
-                            );
-                            handle.with_details(e);
-                            handle.disable_auto_dismiss();
-                        }
-                        self.wallet_open_attempted = true;
-                    }
-                    if wallet_needs_unlock(wallet) {
-                        ui.add_space(10.0);
-                        ui.colored_label(
-                            egui::Color32::from_rgb(200, 150, 50),
-                            "Wallet is locked. Please unlock to continue.",
-                        );
-                        ui.add_space(8.0);
-                        if ui.button("Unlock Wallet").clicked() {
-                            self.wallet_unlock_popup.open();
-                        }
-                        return;
-                    }
-                }
-
                 // Header with Advanced Options checkbox
                 ui.horizontal(|ui| {
                     ui.heading("Claim Tokens");
@@ -651,7 +635,22 @@ impl ScreenLike for ClaimTokensScreen {
                         &mut self.selected_wallet,
                         &mut self.wallet_open_attempted,
                     );
+                    follow_signing_key_wallet(
+                        identity,
+                        self.selected_key.as_ref(),
+                        &mut self.selected_wallet,
+                        &mut self.wallet_open_attempted,
+                    );
                     ui.add_space(10.0);
+                }
+                if show_wallet_lock_gate(
+                    ui,
+                    &self.app_context,
+                    self.selected_wallet.as_ref(),
+                    &mut self.wallet_open_attempted,
+                    &mut self.wallet_unlock_popup,
+                ) {
+                    return;
                 }
 
                 self.render_token_distribution_type_selector(ui);
@@ -965,6 +964,32 @@ mod tests {
             vec![2; 33],
         ));
         (screen, dir)
+    }
+
+    #[test]
+    fn claim_form_preselects_once_when_schedule_pays_another_identity() {
+        use dash_sdk::dpp::data_contract::associated_token::token_configuration::accessors::v0::TokenConfigurationV0Setters;
+        use dash_sdk::dpp::data_contract::associated_token::token_pre_programmed_distribution::{
+            TokenPreProgrammedDistribution, v0::TokenPreProgrammedDistributionV0,
+        };
+        let mut config = once_per_identity_token(10);
+        let TokenDistributionRules::V1(mut rules) = config.distribution_rules().clone() else {
+            panic!("once rules");
+        };
+        rules.pre_programmed_distribution = Some(TokenPreProgrammedDistribution::V0(
+            TokenPreProgrammedDistributionV0 {
+                distributions: std::collections::BTreeMap::from([(
+                    1000,
+                    std::collections::BTreeMap::from([(Identifier::new([99; 32]), 500)]),
+                )]),
+            },
+        ));
+        config.set_distribution_rules(TokenDistributionRules::V1(rules));
+        let (screen, _dir) = screen_for(config);
+        assert_eq!(
+            screen.distribution_type,
+            Some(TokenDistributionType::OncePerIdentity)
+        );
     }
 
     /// Regression: the confirmation asked only whether to "claim tokens for

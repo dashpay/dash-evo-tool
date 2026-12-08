@@ -26,7 +26,7 @@ pub struct MyNewTool;
 
 ### 3. Define parameter and output types
 
-- **Parameters**: Derive `Deserialize` + `schemars::JsonSchema`. Reuse shared types from `src/mcp/tools/mod.rs` (`WalletIdParams`, `NetworkParams`, `EmptyParams`) when they fit. Add `#[serde(default)]` on optional fields.
+- **Parameters**: Derive `Deserialize` + `schemars::JsonSchema` and add `#[serde(deny_unknown_fields)]` to each parameter struct. This also advertises `additionalProperties: false` to clients. Reuse shared types from `src/mcp/tools/mod.rs` (`WalletIdParams`, `NetworkParams`, `EmptyParams`) when they fit. Add `#[serde(default)]` on optional fields.
 - **Output**: Derive `Serialize` + `schemars::JsonSchema`. Keep output flat and JSON-friendly — no nested enums, no `Arc`, no internal types. Use primitive types the client can consume directly.
 - **Schema quirk**: If a field is `serde_json::Value`, apply `#[schemars(transform)]` to emit `"type": "object"` instead of bare `true` (see `src/mcp/tools/meta.rs`).
 

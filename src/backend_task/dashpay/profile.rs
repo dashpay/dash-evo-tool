@@ -10,7 +10,7 @@ use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
 use dash_sdk::dpp::platform_value::{Value, string_encoding::Encoding};
 use dash_sdk::drive::query::{WhereClause, WhereOperator};
 use dash_sdk::platform::{Document, DocumentQuery, FetchMany, Identifier};
-use platform_wallet::ProfileUpdate;
+use platform_wallet::{ProfilePaymentAddressKind, ProfileUpdate};
 use std::sync::Arc;
 
 pub async fn load_profile(
@@ -56,6 +56,12 @@ pub async fn load_profile(
             .and_then(|v| v.as_text())
             .unwrap_or_default();
 
+        let payment_address = |kind: ProfilePaymentAddressKind| {
+            doc.get(kind.property_name())
+                .and_then(|value| value.as_bytes_slice().ok())
+                .map(<[u8]>::to_vec)
+        };
+
         // A completed save invalidates older profile reads.
         if app_context.record_identity_profile_name(identity_id, name_revision, Some(display_name))
         {
@@ -74,6 +80,9 @@ pub async fn load_profile(
                         .get("avatarFingerprint")
                         .and_then(|value| value.as_bytes_slice().ok())
                         .and_then(|bytes| bytes.try_into().ok()),
+                    core_payment_address: payment_address(ProfilePaymentAddressKind::Core),
+                    platform_payment_address: payment_address(ProfilePaymentAddressKind::Platform),
+                    shielded_address: payment_address(ProfilePaymentAddressKind::Shielded),
                 }),
             )
             .await;
@@ -112,6 +121,9 @@ struct BackendProfileFields {
     avatar_url: Option<String>,
     avatar_hash: Option<[u8; 32]>,
     avatar_fingerprint: Option<[u8; 8]>,
+    core_payment_address: Option<Vec<u8>>,
+    platform_payment_address: Option<Vec<u8>>,
+    shielded_address: Option<Vec<u8>>,
 }
 
 fn non_empty(s: &str) -> Option<String> {
@@ -122,6 +134,28 @@ fn non_empty(s: &str) -> Option<String> {
     }
 }
 
+/// The cache record of a fetched profile, normalized by upstream as its own
+/// profile reader does: it decides which avatar URL and payment-address bytes
+/// are kept. The raw form values in [`ProfileSnapshot`] are not affected.
+fn cached_profile(
+    f: BackendProfileFields,
+) -> Option<platform_wallet::wallet::identity::types::dashpay::profile::DashPayProfile> {
+    let profile = platform_wallet::normalize_persisted_profile(
+        platform_wallet::wallet::identity::types::dashpay::profile::DashPayProfile {
+            display_name: f.display_name,
+            public_message: f.bio.clone(),
+            bio: f.bio,
+            avatar_url: f.avatar_url,
+            avatar_hash: f.avatar_hash,
+            avatar_fingerprint: f.avatar_fingerprint,
+            core_payment_address: f.core_payment_address,
+            platform_payment_address: f.platform_payment_address,
+            shielded_address: f.shielded_address,
+        },
+    );
+    (profile != Default::default()).then_some(profile)
+}
+
 /// Cache a fetched profile; a mirror failure leaves the next refresh to retry.
 async fn mirror_profile_to_backend(
     app_context: &Arc<AppContext>,
@@ -129,7 +163,6 @@ async fn mirror_profile_to_backend(
     fields: Option<BackendProfileFields>,
 ) {
     use dash_sdk::dpp::platform_value::string_encoding::Encoding;
-    use platform_wallet::wallet::identity::types::dashpay::profile::DashPayProfile;
 
     let Ok(backend) = app_context.wallet_backend() else {
         // Pre-init / headless: nothing to mirror. View paths fall back to
@@ -137,15 +170,8 @@ async fn mirror_profile_to_backend(
         return;
     };
 
-    let has_profile = fields.is_some();
-    let profile = fields.map(|f| DashPayProfile {
-        display_name: f.display_name,
-        public_message: f.bio.clone(),
-        bio: f.bio,
-        avatar_url: f.avatar_url,
-        avatar_hash: f.avatar_hash,
-        avatar_fingerprint: f.avatar_fingerprint,
-    });
+    let profile = fields.and_then(cached_profile);
+    let has_profile = profile.is_some();
 
     if let Err(e) = backend.dashpay_set_profile(owner, profile).await {
         tracing::debug!(
@@ -249,6 +275,7 @@ fn profile_update_input(
         public_message: non_empty(bio.trim()),
         avatar_url: non_empty(avatar_url.trim()),
         avatar_bytes: None,
+        ..ProfileUpdate::default()
     })
 }
 
@@ -415,6 +442,19 @@ pub async fn search_profiles(
 mod tests {
     use super::*;
 
+    #[test]
+    fn profile_mirror_clears_normalized_empty_profile() {
+        let mut fields = fetched_fields("http://example.com/a.png");
+        fields.display_name = None;
+        fields.bio = None;
+        fields.avatar_hash = None;
+        fields.avatar_fingerprint = None;
+        fields.core_payment_address = None;
+        fields.platform_payment_address = None;
+        fields.shielded_address = None;
+        assert!(cached_profile(fields).is_none());
+    }
+
     /// A name found by prefix is listed under the identity its record points
     /// at, which after a transfer is not the document's owner.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -537,6 +577,111 @@ mod tests {
                 TaskError::DashPay(DashPayError::ProfileValidationFailed { .. })
             ),
             "unexpected error: {error:?}"
+        );
+    }
+
+    fn fetched_fields(avatar_url: &str) -> BackendProfileFields {
+        let shielded = platform_wallet::wallet::shielded::OrchardKeySet::from_seed(
+            &crate::test_support::keys::seed(),
+            dash_sdk::dpp::dashcore::Network::Testnet,
+            0,
+        )
+        .expect("ZIP-32 derivation from a valid test seed")
+        .address_at(0)
+        .to_raw_address_bytes();
+        let mut core = vec![0x00];
+        core.extend_from_slice(&crate::test_support::keys::secret_bytes()[..20]);
+        let mut platform = vec![0x01];
+        platform.extend_from_slice(&crate::test_support::keys::secret_bytes()[..20]);
+        BackendProfileFields {
+            display_name: Some("Alice".into()),
+            bio: Some("About me".into()),
+            avatar_url: non_empty(avatar_url),
+            avatar_hash: Some([7; 32]),
+            avatar_fingerprint: Some([3; 8]),
+            core_payment_address: Some(core),
+            platform_payment_address: Some(platform),
+            shielded_address: Some(shielded.to_vec()),
+        }
+    }
+
+    /// The mirror caches every valid payment address of a fetched profile.
+    #[test]
+    fn profile_mirror_keeps_valid_payment_addresses() {
+        let fields = fetched_fields("https://example.com/a.png");
+        let (core, platform, shielded) = (
+            fields.core_payment_address.clone(),
+            fields.platform_payment_address.clone(),
+            fields.shielded_address.clone(),
+        );
+        let cached = cached_profile(fields).expect("nonempty profile");
+        assert_eq!(cached.core_payment_address, core);
+        assert_eq!(cached.platform_payment_address, platform);
+        assert_eq!(cached.shielded_address, shielded);
+        assert_eq!(cached.display_name.as_deref(), Some("Alice"));
+        assert_eq!(cached.bio.as_deref(), Some("About me"));
+        assert_eq!(cached.public_message.as_deref(), Some("About me"));
+        assert_eq!(
+            cached.avatar_url.as_deref(),
+            Some("https://example.com/a.png")
+        );
+    }
+
+    /// A malformed payment address is dropped; its valid siblings are kept.
+    #[test]
+    fn profile_mirror_drops_only_the_malformed_address() {
+        for malformed in 0..3 {
+            let mut fields = fetched_fields("https://example.com/a.png");
+            let expected = (
+                fields.core_payment_address.clone(),
+                fields.platform_payment_address.clone(),
+                fields.shielded_address.clone(),
+            );
+            match malformed {
+                0 => fields.core_payment_address = Some(vec![0x02; 21]),
+                1 => fields.platform_payment_address = Some(vec![0x00; 20]),
+                _ => fields.shielded_address = Some(vec![0xFF; 43]),
+            }
+            let cached = cached_profile(fields).expect("nonempty profile");
+            let keep =
+                |index, value: Option<Vec<u8>>| (malformed != index).then_some(value).flatten();
+            assert_eq!(
+                cached.core_payment_address,
+                keep(0, expected.0),
+                "case {malformed}"
+            );
+            assert_eq!(
+                cached.platform_payment_address,
+                keep(1, expected.1),
+                "case {malformed}"
+            );
+            assert_eq!(
+                cached.shielded_address,
+                keep(2, expected.2),
+                "case {malformed}"
+            );
+        }
+    }
+
+    /// The mirror caches an avatar URL exactly as upstream's own profile reader
+    /// would: a non-HTTPS URL is dropped.
+    #[test]
+    fn profile_mirror_normalizes_the_avatar_url_like_upstream() {
+        for url in ["http://example.com/a.png", "https://example.com/a.png"] {
+            let cached = cached_profile(fetched_fields(url)).expect("nonempty profile");
+            let upstream = platform_wallet::normalize_persisted_profile(
+                platform_wallet::wallet::identity::types::dashpay::profile::DashPayProfile {
+                    avatar_url: Some(url.into()),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(cached.avatar_url, upstream.avatar_url, "{url}");
+        }
+        assert!(
+            cached_profile(fetched_fields("http://example.com/a.png"))
+                .expect("nonempty profile")
+                .avatar_url
+                .is_none()
         );
     }
 

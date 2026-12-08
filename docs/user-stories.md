@@ -337,6 +337,7 @@ As a user updating from any earlier version I still have installed, I want every
 - Identities loaded before the update are still present afterwards, keeping their alias, their keys, their wallet link and their registered DPNS name, without a manual reload or refresh.
 - The update completes on its own. A migration that cannot finish safely is a defect in the migration, not a situation the user is asked to repair by hand.
 - Starting the updated app a second time changes nothing further, and a user whose data was already current keeps an untouched database rather than a needlessly rewritten one.
+- Exception: wallet data from the `v1.0.0-weekly.20260901` and `v1.0.0-weekly.20260908` test builds must first be opened with `v1.0.0-weekly.20261117`, on every network whose data needs it, until each finishes syncing. The app says so at startup, before changing any data, and names that release with its download address and each network to open.
 - Currently a gap: each migration mechanism is unit-tested on synthetic data, but no automated check upgrades a data directory a *released* build actually wrote and confirms the result. The design for closing it is `docs/ai-design/2026-09-10-migration-matrix/design.md`; related implemented behaviour is covered by WAL-032, IDN-016 and IDN-020.
 
 ### WAL-034: Control how long upgrade backups are kept [Implemented]
@@ -427,11 +428,12 @@ As a user with a single-key wallet, I want to send Dash to multiple recipients i
 
 As a developer, I want to shield DASH directly from my Core wallet so that I can fund my shielded pool without intermediate steps.
 
-- Select Core Wallet source and enter a shielded address as destination. Core funds can only shield into your own private balance; sending to someone else's private address is refused with a message to choose Shielded Balance as the source (see SND-016). Your own address is also refused until the app knows it, and only the default private address counts as your own.
+- Pay from Core and choose My wallets › Shielded, or open Shield from the Shielded tab. The funds go to the same wallet's private balance; someone else's private address can be paid only from a private balance (see SND-016). Your own address is also refused until the app knows it, and only the default private address counts as your own.
 - System creates an asset lock, waits for proof, and shields the credits.
 - The amount entered is the amount shielded: the fee the network takes is paid on top, shown before sending, and reserved by Max. When the wallet cannot cover that fee, the form says so instead of offering an amount.
 - Progress banner shows multi-step operation status.
-- Available only on Platform protocol v12 or later when Expert view or Developer view is selected.
+- On a network confirmed to run a Platform protocol older than 14, shielding is refused before any funds are locked, with a message to wait for the upgrade or choose another network.
+- Available when Expert view or Developer view is selected (DET requires Platform protocol 14 or newer).
 
 ### SND-008: Top up identity from Send screen [Implemented]
 **Persona:** Priya, Jordan
@@ -450,7 +452,7 @@ As a developer, I want to shield credits from a Platform address into the shield
 
 - Select Platform Addresses as source and enter a shielded address as destination. Platform funds can only shield into your own private balance; sending to someone else's private address is refused with a message to choose Shielded Balance as the source (see SND-016). Your own address is also refused until the app knows it, and only your default private address counts as your own.
 - System auto-selects the highest-balance Platform address.
-- Available only on Platform protocol v12 or later when Expert view or Developer view is selected.
+- Available when Expert view or Developer view is selected (DET requires Platform protocol 14 or newer).
 
 ### SND-010: Withdraw from shielded pool to Core address [Implemented]
 **Persona:** Jordan
@@ -458,7 +460,7 @@ As a developer, I want to shield credits from a Platform address into the shield
 As a developer, I want to withdraw from the shielded pool directly to a Core address so that I can convert shielded credits back to spendable DASH.
 
 - Select Shielded Balance as source and enter a Core address as destination.
-- Available only on Platform protocol v12 or later when Expert view or Developer view is selected.
+- Available when Expert view or Developer view is selected (DET requires Platform protocol 14 or newer).
 
 ### SND-011: Transfer identity credits to another identity [Implemented]
 **Persona:** Priya, Jordan
@@ -503,7 +505,7 @@ As a developer, I want to move credits out of the shielded pool to one of my Pla
 - Select Shielded Balance as source and enter a Platform address as destination.
 - Reachable from the Shielded tab's "Unshield" button, which opens the unified Send screen preset for this flow.
 - The shielded balance decreases and the Platform address balance increases after the operation completes.
-- Available only on Platform protocol v12 or later when Expert view or Developer view is selected.
+- Available when Expert view or Developer view is selected (DET requires Platform protocol 14 or newer).
 
 ### SND-016: Send privately within the shielded pool [Implemented]
 **Persona:** Jordan
@@ -513,7 +515,7 @@ As a developer, I want to transfer credits privately from my shielded pool to an
 - Select Shielded Balance as source and enter a shielded address as destination.
 - Reachable from the Shielded tab's "Send (Private)" button, which opens the unified Send screen preset for this flow.
 - Spending is paused until the shielded balance is verified, and the button is disabled with a clear reason while verification is in progress.
-- Available only on Platform protocol v12 or later when Expert view or Developer view is selected.
+- Available when Expert view or Developer view is selected (DET requires Platform protocol 14 or newer).
 
 ### SND-017: "Max" is verified against what the wallet can actually build [Implemented]
 **Persona:** Alex, Priya, Jordan
@@ -538,7 +540,7 @@ As a user, I want a payment whose confirmation could not be verified to tell me 
 - Watches do not survive restarting the app or switching networks — the transaction history shows the payment's real status directly in both cases. A payment sent before a network switch is not watched on the network switched to, even when its unverified outcome only arrives afterwards.
 - While a payment is still unaccounted for, its message outlives other notifications crowding it out: only five show at once, and one pushed off the screen to make room comes back on its own. A message the user closes stays closed — what was lost is restored, what was dismissed is not.
 
-### SND-019: Let the app choose which balance pays [Gap]
+### SND-019: Let the app choose which balance pays [Implemented]
 **Persona:** Alex, Priya
 
 As a user, I want the Send screen to pick which of my balances pays for a payment, and tell me what it picked, so that I can pay someone without knowing the difference between Core and Platform.
@@ -550,7 +552,7 @@ As a user, I want the Send screen to pick which of my balances pays for a paymen
 - Changing Pay from never clears the recipient. A choice that cannot reach the recipient is disabled or explained inline, never refused after pressing Send.
 - Design: `docs/ai-design/2026-10-23-send-screen-redesign/`.
 
-### SND-020: Move funds between my own wallets and balances [Gap]
+### SND-020: Move funds between my own wallets and balances [Implemented]
 **Persona:** Alex, Priya
 
 As a user, I want to send to one of my own wallets, balances or identities by picking it, so that I never have to copy my own address.
@@ -561,7 +563,7 @@ As a user, I want to send to one of my own wallets, balances or identities by pi
 - Auto can be on only one side. Choosing it on one side fixes the other side to what its Auto had chosen, and says so.
 - The balance being paid from cannot also be chosen as the destination.
 
-### SND-021: One Summary of what a send costs [Gap]
+### SND-021: One Summary of what a send costs [Implemented]
 **Persona:** Alex, Priya
 
 As a user, I want a single summary of the route, fee and total before I press Send, so that I do not have to piece it together from several hints.
@@ -572,15 +574,16 @@ As a user, I want a single summary of the route, fee and total before I press Se
 - "Max" means "everything available" and stays that way until the amount is edited. With Auto, Max uses the balance that can send the most.
 - A locked wallet does not hide the form; Send asks for the password, then shows the confirmation.
 
-### SND-022: Choose exactly which addresses pay, or pay several recipients [Gap]
+### SND-022: Choose exactly which addresses pay, or pay several recipients [Implemented]
 **Persona:** Priya, Jordan
 
 As a power user, I want to pick the addresses a payment spends from, or pay several recipients at once, from the same Send form, so that I do not have to switch to a separate advanced screen.
 
-- In Expert or Developer view, Pay from offers Advanced: a checklist of Core or Platform addresses with balances. The amount still comes from the single Amount field.
+- In Expert or Developer view, Pay from offers Advanced: a checklist of Core or Platform addresses with balances. Each ticked address can take its own amount; with none entered, the payment is spread over the ticked addresses.
+- Ticked Platform addresses cannot pay into a private balance. The form says why and points to Auto or Platform, which can.
 - When Platform is involved, a collapsed "Fee options" row in the Summary offers the same four fee strategies as today (deduct from first/last input, reduce first/last output), with the same default.
 - "+ Add another recipient" under the recipient field turns it into address-and-amount rows. All recipients in one payment are the same kind.
-- Replaces the separate "Advanced Options" form and its per-address amounts.
+- Replaces the separate "Advanced Options" form; everything it could do stays available.
 
 ---
 
@@ -637,6 +640,7 @@ As a user, I want to register a new identity on Dash Platform so that I can use 
 As a power user, I want to load an existing identity by its ID and owner private key so that I can manage an identity created elsewhere.
 
 - Enter identity ID and private key.
+- A node confirmed by the synced active-network masternode list cannot be imported as a personal identity. Power users can open Masternodes with its ID and detected type prefilled; other users receive instructions to enable Expert view in Settings. Unavailable or uncertain membership does not prevent personal imports.
 - Identity details are fetched and displayed.
 - Reachable from the Identities page at any time, including when identities are already loaded: the top-bar "Add" menu and the "Add a new identity" card both offer "Load an existing identity".
 
@@ -795,9 +799,11 @@ As an everyday user, I can fund a new identity or a top-up by receiving a Dash d
 As a user, I want my wallet's identities to be found and loaded automatically once the app finishes connecting, so that I do not have to open the "Load Identity → By Wallet" screen and search manually.
 
 - After the network is ready, every unlocked wallet is searched automatically once per session.
+- A wallet import waits for its own network to finish connecting and keeps the chosen identity search depth, even if another network becomes ready first.
 - The search uses a rolling five-index lookahead, going deeper each time an identity is found, so identities at non-contiguous indices are discovered.
 - Already-loaded identities are refreshed with new keys and DPNS names.
 - Locked, password-protected wallets are skipped without prompting; they are searched after the user unlocks them.
+- While a wallet with no listed identity is locked, the Identities hub says so in a short hint and offers to unlock it; the hint disappears once no such wallet is locked.
 
 ### IDN-016: Identities and their keys preserved across an app upgrade [Implemented]
 **Persona:** Alex, Priya
@@ -851,6 +857,53 @@ As a user, I want to remove an identity from this device from the identity's own
 
 ---
 
+### IDN-022: Add a key with a spending limit or an expiry [Implemented]
+**Persona:** Priya, Jordan
+
+As a user handing a key to an app or a helper, I want to budget the credits that key can charge to my identity and set when it stops working, so that a leaked or forgotten key can do limited damage.
+
+- The budget covers credits charged to the identity, not the value of tokens the key can act on. The final processing fee can exceed the remaining budget.
+- The Add Key screen offers "Spending Limit" and "Expires After (days)" for authentication keys below the master level.
+- Authentication keys below MASTER can be limited to one contract or document type, together with a spending limit and expiry.
+- Spending limits and expiry are available before the network version is verified, like other features supported by the app's minimum Platform version.
+- A zero limit, zero days, or an expiry too far in the future is refused before anything is sent.
+- The Key Info screen shows the limit with how much is left of it, and the expiry date; an expired or used-up key is marked.
+- If the remaining budget cannot be read, the budget row asks the user to refresh; the passive read does not raise a global error banner.
+
+### IDN-023: Raise a key's spending limit or extend its expiry [Implemented]
+**Persona:** Priya, Jordan
+
+As a user whose limited key is running out, I want to add to its spending limit or extend its expiry so that I can keep using it without adding a new key.
+
+- The Key Info screen of a limited key offers "Raise Limits" with an amount to add and a number of days to extend by.
+- An expiry is extended from its current date, or from today when the key has already expired.
+- An expired key cannot be topped up on its own; the screen also asks to extend its expiry.
+- Before anything is sent, a confirmation shows the resulting total spending limit and expiry and the key that signs the change; exactly that is sent.
+- If the preflight read detects changed limits or an unusable reviewed signer, nothing is sent and the screen asks for a new review. The app never substitutes another amount or signer; a reviewed signer that remains eligible is kept.
+- Another device can change the key after preflight. The network then decides whether to accept the reviewed raise and can charge a fee even if it refuses it.
+- The change is signed by the identity's master key, or a critical key that has no limits and is not limited to a contract; without either on this device, the screen says which key to import.
+- After the change, the screen shows the key as the network stores it and its new remaining limit.
+
+### IDN-024: Signing avoids keys that cannot sign [Implemented]
+**Persona:** Alex, Priya
+
+As a user, I want the app to sign with a key that can actually sign the action, so that my actions are not refused because of an expired, used-up or out-of-scope key.
+
+- On supported Platform networks (protocol 14 and newer), automatic key choice skips disabled and expired keys, keys limited to other contracts or document types, and keys bound to a contract group.
+- Only keys this device holds the private key of are chosen; among those, one without limits is preferred over a limited one.
+- Creating or updating a contract (including registering a token contract) accepts a key with a spending limit or future expiry on verified protocol 14. On protocol 15, or before the network version is verified, both automatic and manual selection require a key without either restriction. Open forms follow newly verified network rules; the backend confirms them again before signing and sending.
+- Signing eligibility never hides imported identities, keys, contracts, documents, token prices or configuration. Disabled voting keys remain importable for history and key management but cannot cast votes.
+- For other actions where the user picks the key, limited and expired keys stay selectable, the key list marks them, and the key chooser shows a warning explaining the limit. Keys bound to another contract or document type are not offered.
+
+### IDN-025: Check wallet identity search readiness before unlocking [Implemented]
+**Persona:** Alex, Priya
+
+As a user, I want to know whether my wallet's identities can be searched before entering its password, so that I do not unlock it only to be told to wait.
+
+- In Load Existing Identity → From my wallet, a disconnected or still-syncing network shows guidance to connect and wait before offering wallet unlock or search.
+- When the network becomes ready, the guidance disappears and the locked wallet can be unlocked without reopening the form.
+- Both the default search and the advanced specific-index search still check readiness when submitted.
+
 ## DPNS (DPN)
 
 ### DPN-001: Register a username [Implemented]
@@ -860,8 +913,8 @@ As a user, I want to register a username for one of my identities so that others
 
 - Started from the identity (Profile ▸ Usernames ▸ Get another username, Home checklist, or header). No identity picker; the signing key is chosen automatically, and Power users can change it under Advanced.
 - When the identity cannot register from this device, the disabled button says why and what helps: add a key when the identity has no suitable key; restore keys in place when an earlier version of the app saved the key; use Restore from Previous Version in Settings when the app was updated but nothing is offered in place; otherwise enter the key under the identity's keys. When the key comes from a wallet that is not on this device, the button is disabled and says to import that wallet again; a wallet that is on this device but locked does not disable it.
-- Availability is checked live before paying: available · needs a community vote · others already asked (joinable until a shown time) · vote already full · taken · locked for good · request window closed · already requested by this identity · can't check. Only "available", "needs a community vote" and "others already asked" allow continuing. Contested and locked names are never reported as available. From protocol 14 a vote holding the most requests the network accepts is reported as full, and registering into it is refused before anything is paid.
-- Names that need a vote show a consent step: other people can ask during the join window (7 days on Mainnet, 45 minutes on Testnet), the vote lasts 14 days (90 minutes on Testnet) even without a rival, the community vote fee is never returned, and a lock vote means no one gets the name. The fee shown is the fund to join that vote now, read from the network: 0.2 DASH before protocol 14; from 14, 0.1 DASH, doubling once the vote holds 250 requests and again for every 50 more.
+- Availability is checked live before paying: available · needs a community vote · others already asked (joinable until a shown time) · vote already full · taken · locked for good · request window closed · already requested by this identity · can't check. Only "available", "needs a community vote" and "others already asked" allow continuing. Contested and locked names are never reported as available. A vote holding the most requests the network accepts is reported as full, and registering into it is refused before anything is paid.
+- Names that need a vote show a consent step: other people can ask during the join window (7 days on Mainnet, 45 minutes on Testnet), the vote lasts 14 days (90 minutes on Testnet) even without a rival, the community vote fee is never returned, and a lock vote means no one gets the name. The fee shown is the fund to join that vote now, read from the network: 0.1 DASH, doubling once the vote holds 250 requests and again for every 50 more.
 - The confirm step shows the registration fee, the community vote fee, the total, and the identity balance it is paid from. Where the DPNS contract picks the first request for a name, the balance must also hold the network's small name-admission reserve (0.001 DASH) on top of the fees; a balance without it is turned away before anything is paid. A low balance offers Top up and returns with the name kept. Availability and the community vote fee are re-checked on Pay; a fee that changed since it was approved is refused as changed terms.
 - Changing the name, identity, network or fees invalidates the payment review and vote consent. The backend rejects an unapproved community vote fee before spending funds.
 - The registration fee shown is the balance the network needs for both registration steps, which is above what it then charges. An identity that holds less than the total cannot pay and is refused before anything is sent, so the first step is never paid for a registration the second step would turn down.
@@ -1110,7 +1163,8 @@ As a user, I want to view past payments sent and received through DashPay so tha
 
 As an everyday user, I want to generate a DashPay QR code so that someone nearby can scan it to add me as a contact or send a payment.
 
-- QR code encodes DashPay profile or payment info.
+- The QR code is a DashPay contact code in the standard DashPay format (DIP-15), so other DashPay wallets can scan it. It shows the identity's username and works for one hour.
+- Scanning another wallet's contact QR code sends that contact a request it can accept automatically. An expired or unreadable code is refused before anything is sent.
 
 ### DPY-009: Edit contact info [Implemented]
 **Persona:** Alex, Priya
@@ -1200,10 +1254,10 @@ As a power user, I want to add a token by entering its contract ID or token ID d
 
 - Enter ID manually and add to token list.
 
-### TOK-004: Transfer tokens [Implemented]
+### TOK-004: Send tokens [Implemented]
 **Persona:** Alex, Priya
 
-As a user, I want to transfer tokens to another identity so that I can send tokens I own.
+As a user, I want to send tokens to another identity so that someone else can hold tokens I own.
 
 - Select token, enter recipient and amount.
 - Confirmation before broadcast.
@@ -1230,6 +1284,7 @@ As a token issuer, I want to mint additional tokens so that I can increase the c
 
 - Requires authorized identity.
 - Specify amount to mint.
+- A recipient can be chosen only when the token allows it; otherwise the screen and the confirmation name the token's destination identity.
 
 ### TOK-007: Burn tokens [Implemented]
 **Persona:** Jordan
@@ -1270,6 +1325,7 @@ As a user, I want to claim tokens distributed to me so that they appear in my ba
 
 - View available claims.
 - Claim action transfers tokens to identity.
+- Identities that belong to no wallet in this app, such as evonode identities, can claim too.
 
 ### TOK-012: Set token pricing and purchase tokens [Implemented]
 **Persona:** Jordan
@@ -1336,7 +1392,7 @@ As a user, I want to stop tracking a token balance for one of my identities so t
 
 As a token creator, I want every identity to be able to claim a fixed amount of my token exactly once, so that I can run a fair airdrop without a list of recipients.
 
-- The token creator offers a once-per-identity distribution with the amount each identity can claim, on networks that support it.
+- The token creator offers a once-per-identity distribution with the amount each identity can claim.
 - The prepared registration charge includes the network's extra fee for this distribution.
 - The Claim screen and My Tokens show the distribution.
 - After a successful claim, the Claim screen notes that the identity may have already claimed and when; the note never blocks claiming and can be dismissed.
@@ -1347,11 +1403,35 @@ As a token creator, I want every identity to be able to claim a fixed amount of 
 
 As a token creator, I want to create a token that holders cannot send to other identities, so that it can work as a membership badge or a non-transferable credit.
 
-- Supply & permissions offers "Allow ordinary transfers between holders", on by default. Unsupported networks refuse creation before payment while retaining the draft choice.
+- Supply & permissions offers "Allow ordinary transfers between holders", on by default.
 - The confirmation always states that holders cannot send the token when transfers are turned off.
-- A network that does not support it is refused before anything is paid.
-- For a token that cannot be transferred, My Tokens disables Transfer and says why.
+- For a token that cannot be transferred, My Tokens disables Send and says why; a balance still being checked is never called zero.
 - A transfer refused by the network is explained.
+
+### TOK-021: Token transactions go through the identity's wallet when it has one [Implemented]
+**Persona:** Alex, Jordan, Priya
+
+As a user, I want token transactions to use the wallet that holds my identity, and to be told up front when that wallet is not ready, so that I do not fill in a form the network step will refuse.
+
+- Token transactions (transfer, mint, burn, freeze, unfreeze, destroy frozen funds, pause, resume, claim, set price, purchase, settings update) of an identity that a wallet in this app holds are sent through that wallet.
+- An identity that no wallet in this app holds (masternode, evonode and key-only identities) sends them signed with its own keys; it needs no wallet.
+- When the identity's wallet is known but not loaded yet, My Tokens marks the identity "View only" with its transaction buttons disabled, and token action screens show the reason (unlock the wallet or wait for it to load) instead of the form.
+- Token action and direct purchase confirmations identify the signing key and its wallet when applicable, even with Advanced Options off; after a signer change closes a confirmation, the next prompt identifies the replacement.
+
+### TOK-022: See and use my identity's tokens in the Identity Hub [Implemented]
+**Persona:** Alex, Priya
+
+As an identity owner, I want to see the tokens this identity holds — with balances and information about rewards I can claim — inside the Identities hub, so that I don't have to find them in a token-first table that also shows issuer actions.
+
+- The hub has a Tokens tab (`Home · Contacts · Tokens · Profile`) listing this identity's tracked tokens with the balance in the token's decimals, a short ID, "Issued by you" and "Can't be sent" badges, and one plain-words status line per row: "Checking balance…" before a successful check or while refreshing, "No balance found." when a successful check leaves the balance absent (never shown as zero), "Rewards may be waiting for you in Tokens › My Tokens.", "You can claim {amount} once in Tokens › My Tokens." / "Claimed on {date}." for once-per-identity distributions, and "Add a key to this identity to send or claim tokens." for a view-only identity.
+- The Tokens tab has no count badge.
+- The hub offers no Send, Claim or administrative action; the status lines say where to claim. Dedicated hub sending and claiming flows are follow-up work; Tokens › My Tokens keeps these operations.
+- Balances refresh on arrival (older than two minutes) and on demand; a refresh already running elsewhere is never an error. A failed refresh is explained inline with "Try again" while known balances stay on screen with "Showing balances from {time}."
+- A fetched zero renders as a normal row; "Hide tokens with zero balance" (always visible, remembered per device) never hides a row still being checked.
+- Empty states distinguish no tokens on this device from every token dismissed for this identity ("Track tokens again", one request). Adding a token (by name or ID) sits in the header; checking a balance now, copying the ID and stop tracking (with confirmation) are in the row menu; the Receive dialog explains how a received token appears. Every network read waits for the masternode list, and for a disconnect to finish, and says so.
+- Token names from the chain are shown without control, direction-override or invisible characters; a name with nothing visible left shows the short token ID.
+- After a failed refresh every unchecked balance says "Couldn't check this balance." with Try again; a check refused because a refresh is already running is retried when it ends.
+- Design: `docs/ai-design/2026-10-28-identity-tokens/`.
 
 ## Contracts and Documents (DOC)
 
@@ -1429,6 +1509,39 @@ As a developer, I want to set a price on a document and allow others to purchase
 
 ---
 
+### DOC-010: Agree to a contract's fee for a document action [Implemented]
+**Persona:** Alex, Priya
+
+As a user acting on a document whose contract charges a fee, I want to see that fee and agree to it before anything is sent, so that I am never charged more than I accepted.
+
+- The estimated-fee panel shows the contract fee next to the network fee, split between the contract owner and its moderators. The owner portion is waived when the selected payer owns the contract; the agreement still carries the full declaration. Sponsorship makes the final charge conditional on the actual payer.
+- Sending asks for confirmation naming the fee and, for a fee that follows network fees, the most that can be charged ("up to N DASH") and the tolerated increase.
+- If network fees rise past that tolerance, the network refuses the action. Before another confirmation, the app requires a successful proved fee read. An unchanged multiplier is reported as unchanged; a failed read remains retryable without resubmitting the action.
+- A local agreement mismatch is refused before signing. A network mismatch is reported after submission: the contract fee is not collected, but rejection processed in a block can still incur gas. The user is asked to verify the selected contract and fee; a mismatch does not prove that the immutable fee declaration changed.
+
+---
+
+### DOC-011: Skip an optional token cost [Implemented]
+**Persona:** Alex, Priya
+
+As a user, when a document action's token cost is optional, I want to choose not to pay it, so that I can pay the network fee in credits instead.
+
+- A "Pay the token cost" option appears only when the token cost is optional.
+- Without it, the action carries no token payment and its network fee is paid from the identity's credits.
+
+---
+
+### DOC-012: View and claim a contract's fee pots [Implemented]
+**Persona:** Jordan
+
+As a contract owner or moderator, I want to see what my contract's document fees have collected and claim it, so that the fees reach my identity.
+
+- The Contracts screen offers "Fee Pots" on networks that support contract fees.
+- Both pots of a contract are shown with their balance and last payout (epoch, time, claimant).
+- Only an identity that receives a pot can claim it; the owner pot goes to the owner, the moderators pot to the whole moderation team.
+- A pot can be claimed once per epoch. The app shows the last payout's epoch but does not block a claim on it; a second claim in the same epoch is refused by the network, and the message says to try again once the next epoch starts.
+- After a claim, the pot and the claimant's new balance are shown.
+
 ## Developer and Power Tools (DEV)
 
 ### DEV-001: Decode state transitions [Implemented]
@@ -1467,7 +1580,8 @@ As a developer, I want to see raw JSON representations of documents and contract
 As a user, I want to see Platform status (epoch info, total credits, validators, version voting) so that I can understand the current state of the network.
 
 - Displays epoch info, validator list, withdrawal queue, and version voting status.
-- When the network runs a newer protocol version than this build knows, the current-epoch report advises updating Dash Evo Tool; some features stay unavailable until then.
+- DET supports Platform protocol 14 or newer on every network. On connection or reconnection, a verified older version shows a persistent warning to wait for the network upgrade or choose another network in Settings. A failed version check is logged without blocking operations; incompatible operations use normal server-error handling.
+- When the network runs a newer version than this build knows, the current-epoch report advises updating the app.
 - The recent withdrawal history, when it lists a failed withdrawal, notes that its amount is not returned to the identity, because it was too small to ever be paid out. Expired withdrawals are refunded and carry no note.
 
 ### DEV-006: View masternode list diff [Removed]
@@ -1709,6 +1823,7 @@ As a masternode operator, I want to load my masternode or evonode identity headl
 
 - Identity is fetched by ProTxHash over the network and persisted locally.
 - Private keys are accepted as WIF or hex, never echoed back, and redacted in logs.
+- det-cli reads each key from standard input or an owner-only file (`--<role>-private-key-stdin` / `--<role>-private-key-file`), several keys per call, or all keys from one labeled pipe (`--private-keys-stdin`); a key given as a command-line argument is refused.
 - Output reports which keys loaded, the available withdrawal modes, and the registered payout address.
 - The 'network' parameter is required and must match the active network.
 
@@ -1796,6 +1911,21 @@ As a user with more than one wallet, I want every wallet picker to show each wal
 - A wallet that cannot be used for the chosen funding method is greyed out, and hovering it says why and what to do instead.
 - If the balances of the wallet's identities cannot be read, the load-existing-identity screen says so, leaves them out of the totals instead of showing them as zero, and stays usable.
 - The top-bar wallet pill keeps its own format.
+
+### UX-007: See why the app could not start [Implemented]
+**Persona:** Alex, Priya, Jordan
+
+As a user whose app fails to start, I want a window that explains what happened so that I can fix it myself or ask for help with the right information.
+
+- When startup fails after the app window can open, the app shows a window instead of closing silently; the app itself does not open behind it.
+- An unexpected internal error while the app is being set up shows the same window with the general message. This includes building and first refreshing the opening screens after saved data is ready; the incomplete app is discarded and its background work is shut down within a time limit. If the shutdown takes longer, the window opens anyway and some background work may still be running.
+- When the app window itself cannot be opened, a system dialog says so with advice that fits the cause (updating the graphics drivers, or reconnecting to the desktop), names the log file when there is one, and links the issue page with a warning that it is public.
+- The window says in plain language what happened and what to try. A known cause (for example, a data folder other accounts can change) gets its own message; any other cause gets a general one.
+- It suggests reporting the problem on the project's issue page if the user cannot solve it, shows that address so it can be copied, and can open it in the browser.
+- It shows the technical details, selectable and with a Copy details button, and where the log file is.
+- It can ask an AI assistant for help: Ask AI previews a prepared question about the problem, and Copy question copies the same question for any assistant. The question includes the message and technical details with the home folder, user name and anything that looks like a key removed (also recovery phrases and keys written as hex or byte lists; base64 detection requires at least 44 characters with both uppercase and lowercase letters), and is sent only when the user chooses to. Send reveals an inline privacy warning; Confirm opens the assistant, while Cancel returns to the prompt without sending. The question tells the assistant never to ask for the recovery phrase, keys or passwords and never to suggest deleting the app data folder.
+- Copy details copies the technical details with the home folder shown as `~`. Standalone user and home-folder names are removed only when at least three bytes long; shorter names are kept.
+- Quit closes the app.
 
 ## Identities Hub (IDH)
 
@@ -1886,7 +2016,7 @@ As a masternode operator, I want to load my masternode by its ProTxHash and DIP3
 
 As a masternode operator, I want a card list of my loaded masternodes showing type, voter readiness, key status, and voting status, so that I can assess each node in seconds.
 
-- Each card shows a shortened ProTxHash (or alias as heading), a Masternode/Evonode type badge, voter-identity readiness ("Voting ready" / "No voting key"), a compact Voting/Owner/Payout key-status indicator, a username-voting status line, and an identity status dot with a text label.
+- Each card shows a shortened ProTxHash (or alias as heading), a Masternode/Evonode type badge, voting-key presence ("Voting key loaded" / "No voting key"), a compact Voting/Owner/Payout key-status indicator, a username-voting status line, and an identity status dot with a text label.
 - An empty state explains what a masternode identity is for and offers a primary "Load a masternode" action when none are loaded.
 - The Masternodes tab and its nav entry are visible only at the Detailed view interface mode or above; dropping below Detailed view while the tab is active falls back to the Identities screen.
 
@@ -1896,6 +2026,7 @@ As a masternode operator, I want a card list of my loaded masternodes showing ty
 As a masternode operator, I want to open a node, see its votes, and jump to voting with just that node when needed, so that I can fulfil and check my node's governance role.
 
 - Clicking a card opens a detail view with the keys summary, node actions, the node's type and voting weight, its masternode-list status, and a "This node's votes" table (name, choice, changes left, deadline).
+- Everything above the vote rows — the back row, the node header, its actions, the Keys and Danger zone sections, and the votes heading with `Vote with this node` — stays in place; only the vote rows scroll. The sections above take the height they need, up to about 60% of the page when the vote rows need the rest; beyond that they scroll on their own.
 - `Vote with this node` opens Masternodes ▸ Votes with the node set limited to that node, shown on the node-set chip. No draft is carried.
 - Voting uses the shared durable voting-operation path.
 - When no loaded node has a voting key, Votes explains what is missing and offers `Add a voting key` (or `Load a masternode` when no node is loaded).
@@ -1905,7 +2036,7 @@ As a masternode operator, I want to open a node, see its votes, and jump to voti
 
 As a masternode operator, I want to remove a masternode from DET, so that I can stop tracking a node I no longer operate.
 
-- The detail view's "Remove masternode" action shows a confirmation dialog before proceeding.
+- The detail view's "Remove masternode" action sits in a "Danger zone" section, collapsed on every visit to the node, which when opened turns red and states that the action affects this device only and the masternode stays on the network. The action shows a confirmation dialog before proceeding.
 - The confirmation explains that removal deletes local private keys and that loading the node again requires its ProTxHash and a private-key backup.
 - Confirming forgets the masternode and its associated voter identity, and the card disappears from the list.
 - Removal completes off the UI thread. Its outcome and any cleanup warnings remain visible after navigation, identify the affected network, and update the retained node view without affecting another network's nodes.
@@ -1925,7 +2056,7 @@ As a masternode operator, I want to set an optional password when I load my node
 
 - Leaving the load form's "Encryption password" field blank loads the node's keys unprotected (Tier-1), same as before; a password can be added later from the Key Info screen or the node's detail view.
 - Entering a password seals the entered voting/owner/payout keys encrypted-at-rest (Tier-2) at load time.
-- The detail view's Keys section shows the current protection tier ("Unprotected" / "Password-protected") and offers "Add password protection…" only while unprotected.
+- The detail view's Keys section is collapsed by default to a one-line summary: the key-role letters, the current protection tier ("Not password protected" / "Password protected"), and a warning when the voting key is missing. Opened, it offers "Add password protection…" only while unprotected.
 
 ### MN-007: Withdraw a node's credits [Implemented]
 **Persona:** Priya
@@ -1941,7 +2072,7 @@ As a masternode operator, I want to withdraw a node's Platform credits from its 
 
 As a masternode operator, I want to open the key screen for a node, so that I can view a private key/WIF, sign a message, or add/remove a key.
 
-- The detail view's "Manage keys ›" opens the existing Key Info screen scoped to the node.
+- The detail view's Keys section, once opened, lists a "Manage keys" button per key, each opening the existing Key Info screen scoped to the node.
 - The add-key purpose selector excludes OWNER and VOTING (Core-registered roles that cannot be added via Platform); TRANSFER/AUTHENTICATION/ENCRYPTION/DECRYPTION remain available.
 
 ### MN-009: Claim an evonode's token rewards [Implemented]
@@ -1950,6 +2081,7 @@ As a masternode operator, I want to open the key screen for a node, so that I ca
 As an evonode operator, I want to jump to token-reward claiming from the node's detail view, so that I can collect rewards my evonode earned.
 
 - An Evonode's detail view shows "Claim token rewards ›", routing to the existing Claim Tokens screen for that identity.
+- The claim is signed with the evonode identity's own keys; no wallet is needed.
 - The action is hidden entirely on a plain Masternode's detail view.
 
 ### MN-010: Keep the Masternodes tab consistent across a network switch [Implemented]

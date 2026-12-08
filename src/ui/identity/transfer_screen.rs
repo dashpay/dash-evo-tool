@@ -4,7 +4,8 @@ use crate::backend_task::{BackendTask, BackendTaskSuccessResult, FeeResult};
 use crate::context::AppContext;
 use crate::model::amount::Amount;
 use crate::model::fee_estimation::{format_credits_as_dash, max_spendable_credits};
-use crate::model::qualified_identity::QualifiedIdentity;
+use crate::model::identity_key_usability::{KeyRequirements, SigningScope};
+use crate::model::qualified_identity::{QualifiedIdentity, SigningKeyStatus};
 use crate::model::user_role::UserRole;
 use crate::model::wallet::Wallet;
 use crate::ui::components::amount_input::AmountInput;
@@ -25,7 +26,7 @@ use dash_sdk::dpp::address_funds::PlatformAddress;
 use dash_sdk::dpp::fee::Credits;
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
 use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeyGettersV0;
-use dash_sdk::dpp::identity::{KeyType, Purpose, SecurityLevel};
+use dash_sdk::dpp::identity::{Purpose, SecurityLevel};
 use dash_sdk::dpp::platform_value::string_encoding::Encoding;
 use dash_sdk::platform::{Identifier, IdentityPublicKey};
 use eframe::egui::{self, Frame, Margin, Ui};
@@ -33,10 +34,10 @@ use egui::{Color32, RichText};
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
-use super::get_selected_wallet;
 use super::keys::add_key_screen::AddKeyScreen;
+use super::{follow_signing_key_wallet, get_selected_wallet};
 use crate::ui::components::wallet_unlock_popup::{
-    WalletUnlockPopup, WalletUnlockResult, try_open_wallet_no_password, wallet_needs_unlock,
+    WalletUnlockPopup, WalletUnlockResult, show_wallet_lock_gate,
 };
 use crate::ui::helpers::{TransactionType, add_key_chooser};
 use crate::ui::theme::{ComponentStyles, DashColors, ResponseExt};
@@ -93,15 +94,13 @@ impl TransferScreen {
             .unwrap_or_default();
 
         let max_amount = identity.identity.balance();
-        let identity_clone = identity.identity.clone();
-        let selected_key = identity_clone.get_first_public_key_matching(
-            Purpose::TRANSFER,
-            SecurityLevel::full_range().into(),
-            KeyType::all_key_types().into(),
-            false,
-        );
-        let selected_wallet =
-            get_selected_wallet(&identity, None, selected_key).unwrap_or_else(|e| {
+        let identity_clone = identity.clone();
+        let selected_key = identity_clone.transfer_signing_key();
+        let selected_wallet = selected_key
+            .map_or(Ok(None), |key| {
+                get_selected_wallet(&identity, None, Some(key))
+            })
+            .unwrap_or_else(|e| {
                 MessageBanner::set_global(app_context.egui_ctx(), &e, MessageType::Error)
                     .disable_auto_dismiss();
                 None
@@ -134,13 +133,21 @@ impl TransferScreen {
     }
 
     fn render_key_selection(&mut self, ui: &mut Ui) -> AppAction {
-        add_key_chooser(
+        let action = add_key_chooser(
             ui,
             &self.app_context,
             &self.identity,
             &mut self.selected_key,
             TransactionType::Transfer,
-        )
+            SigningScope::NonBatch,
+        );
+        follow_signing_key_wallet(
+            &self.identity,
+            self.selected_key.as_ref(),
+            &mut self.selected_wallet,
+            &mut self.wallet_open_attempted,
+        );
+        action
     }
 
     fn render_amount_input(&mut self, ui: &mut Ui) {
@@ -574,6 +581,21 @@ impl ScreenLike for TransferScreen {
             self.max_amount = self.identity.identity.balance();
         }
         self.known_identities = identities;
+        let key_changed = super::reselect_unusable_key(
+            &self.identity,
+            &mut self.selected_key,
+            self.identity.transfer_signing_key(),
+        );
+        let wallet_changed = super::sync_signing_wallet(
+            Some(&self.identity),
+            self.selected_key.as_ref(),
+            &mut self.selected_wallet,
+            &mut self.wallet_open_attempted,
+        );
+        if key_changed || wallet_changed {
+            self.confirmation_popup = false;
+            self.confirmation_dialog = None;
+        }
     }
 
     /// Renders the UI components for the withdrawal screen
@@ -599,252 +621,248 @@ impl ScreenLike for TransferScreen {
         action |= island_central_panel(ui, |ui| {
             // A tall form scrolls so the Transfer action stays reachable.
             egui::ScrollArea::vertical().show(ui, |ui| {
-                let mut inner_action = AppAction::None;
+            let mut inner_action = AppAction::None;
 
-                // Show the success screen if the transfer was successful
-                if self.transfer_credits_status == TransferCreditsStatus::Complete {
-                    inner_action |= self.show_success(ui);
+            // Show the success screen if the transfer was successful
+            if self.transfer_credits_status == TransferCreditsStatus::Complete {
+                inner_action |= self.show_success(ui);
+                return inner_action;
+            }
+
+            // Outside developer mode the form opens exactly when the key its
+            // constructor pre-selects can sign, as the backend's own choice.
+            let key_status = if self.app_context.user_role().at_least(UserRole::Developer) {
+                if self.identity.identity.public_keys().is_empty() {
+                    SigningKeyStatus::NoneHeld
+                } else {
+                    SigningKeyStatus::Usable
+                }
+            } else {
+                self.identity.transfer_key_status()
+            };
+            let has_keys = key_status == SigningKeyStatus::Usable;
+
+            let key_for_info = key_info_when_available(
+                has_keys,
+                self.identity.matching_key_now(KeyRequirements::new(
+                    Purpose::TRANSFER,
+                    &SecurityLevel::full_range(),
+                    SigningScope::NonBatch,
+                )),
+            );
+
+            if !has_keys {
+                let message = if key_status == SigningKeyStatus::HeldButUnusable {
+                    "No transfer key on this device can sign a transfer from this identity. \
+                     Its transfer keys are disabled, expired, or not available on this device. \
+                     Add a new key, or load the wallet that holds one, then try again."
+                        .to_string()
+                } else {
+                    format!(
+                        "You do not have any transfer keys loaded for this {identity_type} identity.",
+                        identity_type = self.identity.identity_type
+                    )
+                };
+                ui.colored_label(egui::Color32::DARK_RED, message);
+                ui.add_space(10.0);
+
+                ui.horizontal(|ui| {
+                    if ui.button("Add key").clicked() {
+                        inner_action |= AppAction::AddScreen(Screen::AddKeyScreen(
+                            AddKeyScreen::new(self.identity.clone(), &self.app_context),
+                        ));
+                    }
+                    // Entering a key by hand is not the only remedy: a key this
+                    // identity left behind in the previous version's data can be
+                    // brought across from the keys list. The gate above is
+                    // untouched — it still correctly says this identity cannot
+                    // send; the branch just stops being a dead end.
+                    if ui
+                        .button("Manage keys")
+                        .clickable_tooltip("See every key of this identity and what it is for.")
+                        .clicked()
+                    {
+                        inner_action |= AppAction::AddScreen(Screen::KeysScreen(KeysScreen::new(
+                            self.identity.clone(),
+                            &self.app_context,
+                        )));
+                    }
+                });
+            } else {
+                if let Some(key) = key_for_info {
+                    if ui.button("Manage Transfer Key").clicked() {
+                        inner_action |=
+                            AppAction::AddScreen(Screen::KeyInfoScreen(KeyInfoScreen::new(
+                                self.identity.clone(),
+                                key.clone(),
+                                None,
+                                &self.app_context,
+                            )));
+                    }
+                    ui.add_space(5.0);
+                }
+
+                // Heading with checkbox on the same line
+                ui.horizontal(|ui| {
+                    ui.heading("Transfer Funds");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.checkbox(&mut self.show_advanced_options, "Show Advanced Options");
+                    });
+                });
+                ui.add_space(10.0);
+
+                // Input the amount to transfer
+                ui.heading("1. Input the amount to transfer");
+                ui.add_space(5.0);
+
+                // Show identity info
+                let identity_id_string = self.identity.identity.id().to_string(Encoding::Base58);
+                let name = self.app_context.identity_display_label(&self.identity);
+                let identity_label = format!("From: {name} ({identity_id_string})");
+                ui.label(identity_label);
+                ui.add_space(5.0);
+
+                self.render_amount_input(ui);
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                // Destination type selector
+                ui.heading("2. Select transfer destination type");
+                ui.add_space(5.0);
+                self.render_destination_type_selector(ui);
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                // Input the destination based on type
+                match self.destination_type {
+                    TransferDestinationType::Identity => {
+                        ui.heading("3. ID of the identity to transfer to");
+                        ui.add_space(5.0);
+                        self.render_to_identity_input(ui);
+                    }
+                    TransferDestinationType::PlatformAddress => {
+                        ui.heading("3. Platform address to transfer to");
+                        ui.add_space(5.0);
+                        self.render_platform_address_input(ui);
+                    }
+                }
+
+                // Select the key to sign with (only in advanced mode)
+                if self.show_advanced_options {
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+
+                    ui.heading("4. Select the key to sign the transaction with");
+                    ui.add_space(10.0);
+                    inner_action |= self.render_key_selection(ui);
+                }
+                if show_wallet_lock_gate(
+                    ui,
+                    &self.app_context,
+                    self.selected_wallet.as_ref(),
+                    &mut self.wallet_open_attempted,
+                    &mut self.wallet_unlock_popup,
+                ) {
                     return inner_action;
                 }
 
-                let has_keys = if self.app_context.user_role().at_least(UserRole::Developer) {
-                    !self.identity.identity.public_keys().is_empty()
-                } else {
-                    !self.identity.available_transfer_keys().is_empty()
+                ui.add_space(10.0);
+
+                // Fee estimation
+                let fee_estimator = self.app_context.fee_estimator();
+                let estimated_fee = match self.destination_type {
+                    TransferDestinationType::Identity => fee_estimator.estimate_credit_transfer(),
+                    TransferDestinationType::PlatformAddress => {
+                        // Platform address transfer has output cost
+                        fee_estimator.estimate_credit_transfer_to_addresses(1)
+                    }
                 };
 
-                let key_for_info = key_info_when_available(
-                    has_keys,
-                    self.identity.identity.get_first_public_key_matching(
-                        Purpose::TRANSFER,
-                        SecurityLevel::full_range().into(),
-                        KeyType::all_key_types().into(),
-                        false,
-                    ),
-                );
-
-                if !has_keys {
-                    ui.colored_label(
-                        egui::Color32::DARK_RED,
-                        format!(
-                            "You do not have any transfer keys loaded for this {identity_type} identity.",
-                            identity_type = self.identity.identity_type
-                        ),
-                    );
-                    ui.add_space(10.0);
-
-                    ui.horizontal(|ui| {
-                        if ui.button("Add key").clicked() {
-                            inner_action |= AppAction::AddScreen(Screen::AddKeyScreen(
-                                AddKeyScreen::new(self.identity.clone(), &self.app_context),
-                            ));
-                        }
-                        // Entering a key by hand is not the only remedy: a key this
-                        // identity left behind in the previous version's data can be
-                        // brought across from the keys list. The gate above is
-                        // untouched — it still correctly says this identity cannot
-                        // send; the branch just stops being a dead end.
-                        if ui
-                            .button("Manage keys")
-                            .clickable_tooltip("See every key of this identity and what it is for.")
-                            .clicked()
-                        {
-                            inner_action |= AppAction::AddScreen(Screen::KeysScreen(KeysScreen::new(
-                                self.identity.clone(),
-                                &self.app_context,
-                            )));
-                        }
-                    });
-                } else {
-                    if let Some(key) = key_for_info {
-                        if ui.button("Manage Transfer Key").clicked() {
-                            inner_action |=
-                                AppAction::AddScreen(Screen::KeyInfoScreen(KeyInfoScreen::new(
-                                    self.identity.clone(),
-                                    key.clone(),
-                                    None,
-                                    &self.app_context,
-                                )));
-                        }
-                        ui.add_space(5.0);
-                    }
-
-                    if self.selected_wallet.is_some()
-                        && let Some(wallet) = &self.selected_wallet
-                    {
-                        if !self.wallet_open_attempted {
-                            if let Err(e) = try_open_wallet_no_password(&self.app_context, wallet) {
-                                MessageBanner::set_global(ui.ctx(), &e, MessageType::Error)
-                                    .disable_auto_dismiss();
-                            }
-                            self.wallet_open_attempted = true;
-                        }
-                        if wallet_needs_unlock(wallet) {
-                            ui.add_space(10.0);
-                            ui.colored_label(
-                                egui::Color32::from_rgb(200, 150, 50),
-                                "Wallet is locked. Please unlock to continue.",
+                // Display estimated fee
+                let dark_mode = ui.style().visuals.dark_mode;
+                Frame::group(ui.style())
+                    .fill(DashColors::surface(dark_mode))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .corner_radius(5.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Estimated fee:")
+                                    .color(DashColors::text_secondary(dark_mode))
+                                    .size(14.0),
                             );
-                            ui.add_space(8.0);
-                            if ui.button("Unlock Wallet").clicked() {
-                                self.wallet_unlock_popup.open();
-                            }
-                            return inner_action;
-                        }
-                    }
-
-                    // Heading with checkbox on the same line
-                    ui.horizontal(|ui| {
-                        ui.heading("Transfer Funds");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.checkbox(&mut self.show_advanced_options, "Show Advanced Options");
+                            ui.label(
+                                RichText::new(format_credits_as_dash(estimated_fee))
+                                    .color(DashColors::text_primary(dark_mode))
+                                    .size(14.0),
+                            );
                         });
                     });
-                    ui.add_space(10.0);
 
-                    // Input the amount to transfer
-                    ui.heading("1. Input the amount to transfer");
-                    ui.add_space(5.0);
+                ui.add_space(10.0);
 
-                    // Show identity info
-                    let identity_id_string = self.identity.identity.id().to_string(Encoding::Base58);
-                    let name = self.app_context.identity_display_label(&self.identity);
-                    let identity_label = format!("From: {name} ({identity_id_string})");
-                    ui.label(identity_label);
-                    ui.add_space(5.0);
+                // Transfer button - check readiness based on destination type
+                let has_enough_balance = self.identity.identity.balance() > estimated_fee;
 
-                    self.render_amount_input(ui);
-
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(10.0);
-
-                    // Destination type selector
-                    ui.heading("2. Select transfer destination type");
-                    ui.add_space(5.0);
-                    self.render_destination_type_selector(ui);
-
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(10.0);
-
-                    // Input the destination based on type
-                    match self.destination_type {
-                        TransferDestinationType::Identity => {
-                            ui.heading("3. ID of the identity to transfer to");
-                            ui.add_space(5.0);
-                            self.render_to_identity_input(ui);
-                        }
+                let ready = self.amount.is_some()
+                    && self.selected_key.is_some()
+                    && has_enough_balance
+                    && !matches!(
+                        self.transfer_credits_status,
+                        TransferCreditsStatus::WaitingForResult,
+                    )
+                    && match self.destination_type {
+                        TransferDestinationType::Identity => !self.receiver_identity_id.is_empty(),
                         TransferDestinationType::PlatformAddress => {
-                            ui.heading("3. Platform address to transfer to");
-                            ui.add_space(5.0);
-                            self.render_platform_address_input(ui);
-                        }
-                    }
-
-                    // Select the key to sign with (only in advanced mode)
-                    if self.show_advanced_options {
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(10.0);
-
-                        ui.heading("4. Select the key to sign the transaction with");
-                        ui.add_space(10.0);
-                        inner_action |= self.render_key_selection(ui);
-                    }
-
-                    ui.add_space(10.0);
-
-                    // Fee estimation
-                    let fee_estimator = self.app_context.fee_estimator();
-                    let estimated_fee = match self.destination_type {
-                        TransferDestinationType::Identity => fee_estimator.estimate_credit_transfer(),
-                        TransferDestinationType::PlatformAddress => {
-                            // Platform address transfer has output cost
-                            fee_estimator.estimate_credit_transfer_to_addresses(1)
+                            !self.platform_address_input.is_empty()
                         }
                     };
+                let mut new_style = (**ui.style()).clone();
+                new_style.spacing.button_padding = egui::vec2(10.0, 5.0);
+                ui.set_style(new_style);
+                let button = egui::Button::new(RichText::new("Transfer").color(Color32::WHITE))
+                    .fill(DashColors::DASH_BLUE)
+                    .frame(true)
+                    .corner_radius(3.0);
 
-                    // Display estimated fee
-                    let dark_mode = ui.style().visuals.dark_mode;
-                    Frame::group(ui.style())
-                        .fill(DashColors::surface(dark_mode))
-                        .inner_margin(Margin::symmetric(10, 8))
-                        .corner_radius(5.0)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("Estimated fee:")
-                                        .color(DashColors::text_secondary(dark_mode))
-                                        .size(14.0),
-                                );
-                                ui.label(
-                                    RichText::new(format_credits_as_dash(estimated_fee))
-                                        .color(DashColors::text_primary(dark_mode))
-                                        .size(14.0),
-                                );
-                            });
-                        });
+                let hover_text = if !has_enough_balance {
+                    format!(
+                        "Insufficient balance for transfer fee (need at least {fee})",
+                        fee = format_credits_as_dash(estimated_fee)
+                    )
+                } else if ready {
+                    "Transfer credits to another identity or Platform address".to_string()
+                } else {
+                    "Please ensure all fields are filled correctly".to_string()
+                };
 
-                    ui.add_space(10.0);
-
-                    // Transfer button - check readiness based on destination type
-                    let has_enough_balance = self.identity.identity.balance() > estimated_fee;
-
-                    let ready = self.amount.is_some()
-                        && self.selected_key.is_some()
-                        && has_enough_balance
-                        && !matches!(
-                            self.transfer_credits_status,
-                            TransferCreditsStatus::WaitingForResult,
-                        )
-                        && match self.destination_type {
-                            TransferDestinationType::Identity => !self.receiver_identity_id.is_empty(),
-                            TransferDestinationType::PlatformAddress => {
-                                !self.platform_address_input.is_empty()
-                            }
-                        };
-                    let mut new_style = (**ui.style()).clone();
-                    new_style.spacing.button_padding = egui::vec2(10.0, 5.0);
-                    ui.set_style(new_style);
-                    let button = egui::Button::new(RichText::new("Transfer").color(Color32::WHITE))
-                        .fill(DashColors::DASH_BLUE)
-                        .frame(true)
-                        .corner_radius(3.0);
-
-                    let hover_text = if !has_enough_balance {
-                        format!(
-                            "Insufficient balance for transfer fee (need at least {fee})",
-                            fee = format_credits_as_dash(estimated_fee)
-                        )
-                    } else if ready {
-                        "Transfer credits to another identity or Platform address".to_string()
-                    } else {
-                        "Please ensure all fields are filled correctly".to_string()
-                    };
-
-                    if ui
-                        .add_enabled(ready, button)
-                        .clickable_tooltip(&hover_text)
-                        .disabled_tooltip(&hover_text)
-                        .clicked()
-                    {
-                        self.confirmation_popup = true;
-                    }
-
-                    if self.confirmation_popup {
-                        inner_action |= match self.destination_type {
-                            TransferDestinationType::Identity => self.show_confirmation_popup(ui),
-                            TransferDestinationType::PlatformAddress => {
-                                self.show_platform_address_confirmation_popup(ui)
-                            }
-                        };
-                    }
-
-                    // Status display is handled by the global MessageBanner
+                if ui
+                    .add_enabled(ready, button)
+                    .clickable_tooltip(&hover_text)
+                    .disabled_tooltip(&hover_text)
+                    .clicked()
+                {
+                    self.confirmation_popup = true;
                 }
 
-                inner_action
+                if self.confirmation_popup {
+                    inner_action |= match self.destination_type {
+                        TransferDestinationType::Identity => self.show_confirmation_popup(ui),
+                        TransferDestinationType::PlatformAddress => {
+                            self.show_platform_address_confirmation_popup(ui)
+                        }
+                    };
+                }
+
+                // Status display is handled by the global MessageBanner
+            }
+
+            inner_action
             })
             .inner
         });
@@ -867,7 +885,128 @@ impl ScreenLike for TransferScreen {
 
 #[cfg(test)]
 mod tests {
-    use super::key_info_when_available;
+    use super::*;
+    use crate::context::test_support::{auth_key, identity_holding, test_app_context};
+    use crate::ui::helpers::format_key_label;
+    use egui_kittest::kittest::Queryable;
+
+    /// An unbound, unlimited CRITICAL `TRANSFER` key `id`.
+    fn transfer_key(id: u32) -> IdentityPublicKey {
+        let IdentityPublicKey::V0(mut key) = auth_key(id, SecurityLevel::CRITICAL) else {
+            panic!("auth_key builds a version 0 key");
+        };
+        key.purpose = Purpose::TRANSFER;
+        key.into()
+    }
+
+    /// Regression: picking a transfer key by hand left the signing wallet as
+    /// it was, so the unlock prompt did not follow the chosen key.
+    #[test]
+    fn picking_a_transfer_key_by_hand_follows_its_wallet() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let context = test_app_context(dir.path());
+        let (first, second) = (transfer_key(1), transfer_key(2));
+        let mut identity = identity_holding(&[first.clone(), second.clone()]);
+        let wallet = crate::model::wallet::test_support::open_wallet_on(
+            crate::test_support::keys::labelled_seed("manual_transfer_key_wallet", 0),
+        );
+        let seed_hash = wallet.seed_hash();
+        crate::context::test_support::hold_as_wallet_reference(&mut identity, 2, seed_hash);
+        identity
+            .associated_wallets
+            .insert(seed_hash, Arc::new(RwLock::new(wallet)));
+        let mut screen = TransferScreen::new(identity, &context);
+        assert_eq!(screen.selected_key.as_ref().map(|key| key.id()), Some(1));
+        assert!(screen.selected_wallet.is_none());
+        screen.show_advanced_options = true;
+
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 1600.0))
+            .build_ui_state(
+                |ui, screen: &mut TransferScreen| {
+                    screen.ui(ui);
+                },
+                screen,
+            );
+        harness.run();
+        harness.get_by_value(&format_key_label(&first)).click();
+        harness.run();
+        harness.get_by_label(&format_key_label(&second)).click();
+        harness.run();
+
+        let screen = harness.state();
+        assert_eq!(screen.selected_key.as_ref().map(|key| key.id()), Some(2));
+        let wallet = screen
+            .selected_wallet
+            .as_ref()
+            .expect("the chosen key's wallet");
+        assert_eq!(wallet.read().expect("wallet").seed_hash(), seed_hash);
+    }
+
+    /// Regression: after a transfer key was added, a refresh reloaded the
+    /// identity but kept no key selected, so Transfer stayed disabled.
+    #[test]
+    fn a_refresh_picks_the_transfer_key_that_became_usable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let context = test_app_context(dir.path());
+        let mut screen = TransferScreen::new(
+            identity_holding(&[auth_key(1, SecurityLevel::CRITICAL)]),
+            &context,
+        );
+        assert!(screen.selected_key.is_none());
+        screen.confirmation_dialog = Some(ConfirmationDialog::new("Transfer", "Transfer 1?"));
+        let seed_hash = crate::ui::tokens::tests::store_identity_with_wallet_key(
+            &context,
+            identity_holding(&[auth_key(1, SecurityLevel::CRITICAL), transfer_key(2)]),
+            2,
+        );
+
+        screen.refresh();
+        assert_eq!(screen.selected_key.as_ref().map(|key| key.id()), Some(2));
+        let wallet = screen.selected_wallet.as_ref().expect("the key's wallet");
+        assert_eq!(wallet.read().expect("wallet").seed_hash(), seed_hash);
+        assert!(screen.confirmation_dialog.is_none());
+    }
+
+    /// Regression: the lock notice returned before the key chooser, so with
+    /// the default key's wallet locked the user could not pick a key held in
+    /// another wallet without first unlocking the unrelated one.
+    #[test]
+    fn a_locked_default_wallet_leaves_the_key_choice_open() {
+        use crate::context::test_support::{
+            identity_across_two_wallets_of, lock_with_password, test_app_context,
+        };
+        use crate::ui::ScreenLike;
+        use dash_sdk::dpp::identity::{Purpose, SecurityLevel};
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_app_context(dir.path());
+        let (identity, wallet_a, _wallet_b) =
+            identity_across_two_wallets_of(Purpose::TRANSFER, SecurityLevel::CRITICAL);
+        lock_with_password(&wallet_a);
+        let mut screen = super::TransferScreen::new(identity, &ctx);
+
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 1400.0))
+            .build_ui(|ui| {
+                screen.ui(ui);
+            });
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label_contains("Wallet is locked")
+                .is_some()
+        );
+        harness.get_by_label("Show Advanced Options").click();
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label_contains("Select the key to sign")
+                .is_some()
+        );
+    }
 
     #[test]
     fn key_info_is_offered_only_when_a_key_exists() {

@@ -10,12 +10,7 @@
 //! a structural note and a spot-check that `TokensScreen` (Token Creator) does
 //! NOT accidentally apply syncing_global to the N/A sites when rendering.
 //!
-//! Write-back: `syncing_global` component-level write-back is verified by
-//! `identity_selector::tests::syncing_global_writes_selection_to_app_context`.
-//!
-//! # TODO(WalletFixture / private-key fixture)
-//! Add screen-level write-back assertions (ComboBox click → `resolve_selected_identity()`
-//! moves) once an identity fixture with loaded AUTH HIGH/CRITICAL private keys exists.
+//! The workspace's issuer picker also writes the choice back to AppContext.
 
 use crate::support::{mount_app, with_isolated_data_dir};
 use dash_evo_tool::context::AppContext;
@@ -193,19 +188,6 @@ fn creator_workspace_help_has_context_and_restores_keyboard_focus() {
     });
 }
 
-fn build_ctx() -> (
-    Harness<'static, dash_evo_tool::app::AppState>,
-    Arc<AppContext>,
-) {
-    let mut h = Harness::builder().with_max_steps(100).build_eframe(|ctx| {
-        dash_evo_tool::app::AppState::new(ctx.egui_ctx.clone())
-            .expect("AppState builds")
-            .with_animations(false)
-    });
-    let ctx = crate::support::wait_for_wallet_backend(&mut h);
-    (h, ctx)
-}
-
 /// Stores a user identity holding one private key, as the Token Creator offers
 /// only identities with keys.
 fn seed_token_identity(app_context: &Arc<AppContext>, byte: u8, alias: &str) -> Identifier {
@@ -219,7 +201,10 @@ fn seed_token_identity(app_context: &Arc<AppContext>, byte: u8, alias: &str) -> 
         (PrivateKeyTarget::PrivateKeyOnMainIdentity, 0),
         (
             QualifiedIdentityPublicKey::from(key),
-            PrivateKeyData::Clear(rand::random()),
+            PrivateKeyData::Clear(dash_evo_tool::test_support::keys::labelled_secret(
+                "token_creator_identity",
+                u64::from(byte),
+            )),
         ),
     )]));
     let qi = QualifiedIdentity {
@@ -251,13 +236,17 @@ fn seed_token_identity(app_context: &Arc<AppContext>, byte: u8, alias: &str) -> 
 /// from the app-scoped selection, not always the first loaded identity.
 #[test]
 fn token_creator_defaults_to_app_scoped_identity() {
+    use egui::accesskit::Role;
+
     with_isolated_data_dir(|| {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         let _guard = rt.enter();
 
-        let (_h, ctx) = build_ctx();
+        let root = RootScreenType::RootScreenTokenCreator;
+        let mut h = mount_app(root);
+        let ctx = h.state().current_app_context().clone();
 
-        let _first = seed_token_identity(&ctx, 0xA1, "Token Alpha");
+        let first = seed_token_identity(&ctx, 0xA1, "Token Alpha");
         let second = seed_token_identity(&ctx, 0xB2, "Token Beta");
 
         ctx.set_selected_identity(Some(second));
@@ -269,6 +258,36 @@ fn token_creator_defaults_to_app_scoped_identity() {
             Some(second),
             "TokensScreen (TokenCreator) must default to the app-scoped selected identity"
         );
+
+        h.state_mut()
+            .main_screens
+            .insert(root, Screen::TokensScreen(Box::new(screen)));
+        h.set_size(egui::vec2(1260.0, 900.0));
+        h.run_steps(5);
+        h.get_by_label("7  Review").scroll_to_me();
+        h.run_steps(5);
+        h.get_by_label("7  Review").click();
+        h.run_steps(5);
+        let identity_label = |id| {
+            let identity = ctx.get_local_qualified_identity(&id).unwrap().unwrap();
+            ctx.identity_display_label(&identity)
+        };
+        let issuer = h.get_by_role_and_label(Role::ComboBox, "Identity:");
+        assert_eq!(
+            issuer.value().as_deref(),
+            Some(identity_label(second).as_str())
+        );
+        issuer.click();
+        h.run_steps(3);
+        h.get_by_label(&identity_label(first)).click();
+        h.run_steps(3);
+        assert_eq!(
+            h.get_by_role_and_label(Role::ComboBox, "Identity:")
+                .value()
+                .as_deref(),
+            Some(identity_label(first).as_str())
+        );
+        assert_eq!(ctx.selected_identity_id(), Some(first));
     });
 }
 
@@ -338,6 +357,41 @@ fn layout_token_info(app_context: &Arc<AppContext>) -> IdentityTokenInfo {
     }
 }
 
+/// Registers a fresh wallet, links `identity` to it at index 0 and waits until
+/// the wallet backend has loaded the wallet, so token actions are available
+/// for the identity.
+fn hold_in_a_loaded_wallet(app_context: &Arc<AppContext>, identity: &QualifiedIdentity) {
+    use dash_evo_tool::model::wallet::Wallet;
+    use dash_evo_tool::model::wallet::birth_height::WalletOrigin;
+    use std::time::{Duration, Instant};
+    use zeroize::Zeroize;
+
+    let mut seed: [u8; 64] = rand::random();
+    let wallet = Wallet::new_from_seed(seed, app_context.network(), Some("Tokens".into()), None)
+        .expect("wallet fixture");
+    let (seed_hash, _) = app_context
+        .register_wallet(wallet, &seed, WalletOrigin::Imported)
+        .expect("register wallet fixture");
+    seed.zeroize();
+    app_context
+        .insert_local_qualified_identity(identity, &Some((seed_hash, 0)))
+        .expect("link the identity to the wallet");
+
+    // Upstream registration runs in the background and is slow offline.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !app_context
+        .token_action_availability(&identity.identity.id())
+        .expect("availability")
+        .is_available()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the wallet holding the identity did not load"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Mint, burn, freeze, unfreeze, destroy-frozen-funds, pause and resume share
 /// one screen scaffold. Its "Advanced Options" checkbox must sit on the page
 /// heading's row and the first form step must follow right below — not be
@@ -355,6 +409,9 @@ fn token_action_forms_start_right_under_the_heading() {
         // so no private key material is needed.
         app_context.set_user_role(UserRole::Developer);
         let info = layout_token_info(&app_context);
+        // Token actions go through the wallet holding the identity; without
+        // one, the scaffold shows why instead of the form under test.
+        hold_in_a_loaded_wallet(&app_context, &info.identity);
 
         let screens = [
             ("Mint Tokens", ScreenType::MintTokensScreen(info.clone())),
@@ -497,10 +554,10 @@ fn seed_owned_token(
     use dash_sdk::dpp::data_contract::config::DataContractConfig;
     use dash_sdk::dpp::data_contract::v1::DataContractV1;
 
+    // Token actions go through the wallet holding the identity, so the
+    // identity is held in a loaded wallet for the action screens to open.
     let identity = identity_with_critical_key(app_context);
-    app_context
-        .insert_local_qualified_identity(&identity, &None)
-        .expect("seed identity");
+    hold_in_a_loaded_wallet(app_context, &identity);
 
     let token_config = TokenConfigurationPreset {
         features: TokenConfigurationPresetFeatures::WithExtremeActions,
@@ -672,6 +729,54 @@ impl TokenFixture {
             .expect("text field")
             .type_text(text);
         self.harness.run_steps(5);
+    }
+
+    /// Replaces the text of the field named `label` and checks that it took.
+    fn set_named_input(&mut self, label: &str, text: &str) {
+        let field = |harness: &Harness<'static, dash_evo_tool::app::AppState>| {
+            harness
+                .query_all_by_role_and_label(egui::accesskit::Role::TextInput, label)
+                .next()
+                .unwrap_or_else(|| panic!("no {label:?} field"))
+                .accesskit_node()
+                .value()
+        };
+        self.harness
+            .query_all_by_role_and_label(egui::accesskit::Role::TextInput, label)
+            .next()
+            .unwrap_or_else(|| panic!("no {label:?} field"))
+            .set_text_value_accesskit(text);
+        self.harness.run_steps(3);
+        assert_eq!(field(&self.harness).as_deref(), Some(text), "{label:?}");
+    }
+
+    /// The recipient, raw amount and dispatch context of each captured
+    /// token send.
+    fn captured_sends(
+        &self,
+    ) -> Vec<(
+        Identifier,
+        u64,
+        dash_evo_tool::backend_task::BackendTaskContext,
+    )> {
+        use dash_evo_tool::backend_task::BackendTask;
+        use dash_evo_tool::backend_task::tokens::TokenTask;
+        self.harness
+            .state()
+            .test_captured_dispatches()
+            .iter()
+            .filter_map(|(task, context)| match task {
+                BackendTask::TokenTask(task) => match task.as_ref() {
+                    TokenTask::TransferTokens {
+                        recipient_id,
+                        amount,
+                        ..
+                    } => Some((*recipient_id, *amount, context.clone())),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
     }
 
     fn confirmation_open(&self) -> bool {
@@ -1107,11 +1212,22 @@ fn power_user_gets_no_recipient_field_when_the_token_forbids_choosing() {
         f.show(Screen::MintTokensScreen(screen));
         f.harness.get_by_label("Recipient:");
 
-        let rules = f.info.token_config.distribution_rules_mut();
-        rules.set_minting_allow_choosing_destination(false);
-        rules.set_new_tokens_destination_identity(Some(Identifier::from(
-            rand::random::<[u8; 32]>(),
-        )));
+        // The mint follows the contract it is signed with; keep the token
+        // registry's copy in step with it.
+        let destination = Identifier::from(rand::random::<[u8; 32]>());
+        let dash_sdk::platform::DataContract::V1(contract) = &mut f.info.data_contract.contract
+        else {
+            panic!("a version 1 contract");
+        };
+        let signed = contract
+            .tokens
+            .get_mut(&0)
+            .expect("the token's configuration");
+        for config in [signed, &mut f.info.token_config] {
+            let rules = config.distribution_rules_mut();
+            rules.set_minting_allow_choosing_destination(false);
+            rules.set_new_tokens_destination_identity(Some(destination));
+        }
 
         for role in [UserRole::Power, UserRole::Developer] {
             f.app_context.set_user_role(role);
@@ -1200,14 +1316,14 @@ fn token_forms_show_one_heading_and_number_steps_from_one() {
         let _guard = rt.enter();
         let mut f = token_fixture();
         let info = f.info.clone();
-        let transfer_heading = format!("Transfer {SMOKE_TOKEN}");
+        let transfer_heading = format!("Send {SMOKE_TOKEN}");
 
         // (screen, page heading, a heading that must no longer repeat it)
         let cases = [
             (
                 ScreenType::TransferTokensScreen(f.balance.clone()),
                 transfer_heading.as_str(),
-                "Transfer Tokens",
+                "Send tokens",
             ),
             (
                 ScreenType::PurchaseTokenScreen(info.clone()),
@@ -1272,7 +1388,11 @@ fn token_creator_form_survives_left_panel_and_tab_navigation() {
         }
         h.get_by_role_and_label(Role::Button, "Identities").click();
         h.run_steps(3);
-        h.get_by_role_and_label(Role::Button, "Tokens").click();
+        // The hub also has a Tokens tab. Use the left navigation button.
+        h.get_all_by_role_and_label(Role::Button, "Tokens")
+            .min_by(|a, b| a.rect().center().x.total_cmp(&b.rect().center().x))
+            .expect("left navigation Tokens button")
+            .click();
         h.run_steps(3);
         h.get_by_role_and_label(Role::Button, "Token Creator")
             .click();
@@ -1423,6 +1543,461 @@ fn token_subnav_labels_stay_on_one_line() {
                  {panel_widths:?}"
             );
         }
+    });
+}
+
+/// The send confirmation keeps Tab off the form behind it, and confirming it
+/// dispatches the amount and recipient it shows, even if the form behind it
+/// is edited while it is open.
+#[test]
+fn the_send_confirmation_dispatches_what_it_shows() {
+    use dash_evo_tool::model::amount::Amount;
+    use dash_evo_tool::ui::tokens::transfer_tokens_screen::{SEND_LABEL, send_question};
+    use dash_sdk::dpp::identity::accessors::IdentitySettersV0;
+    use dash_sdk::dpp::platform_value::string_encoding::Encoding;
+    use egui::accesskit::Role;
+    with_isolated_data_dir(|| {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _guard = rt.enter();
+        let mut f = token_fixture();
+        f.harness.state_mut().test_capture_dispatches();
+        let mut sender = f.info.identity.clone();
+        sender.identity.set_balance(1_000_000_000);
+        f.app_context
+            .update_local_qualified_identity(&sender)
+            .expect("fund the sender");
+        let shown = Identifier::from([0x55; 32]);
+        let other = Identifier::from([0x66; 32]).to_string(Encoding::Base58);
+        f.open(ScreenType::TransferTokensScreen(f.balance.clone()));
+        f.set_named_input("Amount:", "1");
+        f.set_named_input("Identity ID", &shown.to_string(Encoding::Base58));
+        f.click_button(SEND_LABEL);
+        let amount = Amount::new(100_000_000, 8).with_unit_name(SMOKE_TOKEN);
+        let question = send_question(&amount, &shown.to_string(Encoding::Base58));
+        assert!(f.harness.query_by_label(&question).is_some());
+
+        // The dialog has no text field, so any focused one is behind it.
+        for _ in 0..60 {
+            f.harness.key_press(egui::Key::Tab);
+            f.harness.run_steps(1);
+            assert!(
+                !f.harness
+                    .query_all_by_role(Role::TextInput)
+                    .any(|node| node.accesskit_node().is_focused()),
+                "Tab reaches a field behind the confirmation"
+            );
+        }
+        for (label, text) in [("Amount:", "2"), ("Identity ID", other.as_str())] {
+            f.harness
+                .query_all_by_role_and_label(Role::TextInput, label)
+                .next()
+                .unwrap_or_else(|| panic!("no {label:?} field"))
+                .set_text_value_accesskit(text);
+            f.harness.run_steps(3);
+        }
+        assert!(
+            f.harness.query_by_label(&question).is_some(),
+            "the confirmation still shows what it was opened for"
+        );
+        f.click_button(SEND_LABEL);
+
+        let sent: Vec<_> = f
+            .captured_sends()
+            .into_iter()
+            .map(|(recipient, amount, _)| (recipient, amount))
+            .collect();
+        assert_eq!(sent, vec![(shown, 100_000_000)]);
+    });
+}
+
+/// A recipient ID that does not parse is refused before the confirmation
+/// opens, with a sentence that names the field and says what to do.
+#[test]
+fn the_send_screen_explains_an_invalid_recipient() {
+    use dash_evo_tool::ui::tokens::transfer_tokens_screen::{CONFIRM_SEND_TITLE, SEND_LABEL};
+    use dash_sdk::dpp::identity::accessors::IdentitySettersV0;
+    with_isolated_data_dir(|| {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _guard = rt.enter();
+        let mut f = token_fixture();
+        f.harness.state_mut().test_capture_dispatches();
+        let mut sender = f.info.identity.clone();
+        sender.identity.set_balance(1_000_000_000);
+        f.app_context
+            .update_local_qualified_identity(&sender)
+            .expect("fund the sender");
+        f.open(ScreenType::TransferTokensScreen(f.balance.clone()));
+        f.set_named_input("Amount:", "1");
+        f.set_named_input("Identity ID", "not-an-identity");
+        f.click_button(SEND_LABEL);
+        assert!(f.harness.query_by_label(CONFIRM_SEND_TITLE).is_none());
+        assert!(
+            f.harness
+                .query_by_label("This recipient ID is not valid. Check it and try again.")
+                .is_some(),
+            "the banner explains the invalid recipient"
+        );
+        assert!(f.captured_sends().is_empty());
+    });
+}
+
+/// The send screen asks in Send wording, and its success line names the
+/// amount and recipient that were confirmed, even if the recipient field is
+/// edited while the send runs.
+#[test]
+fn the_send_screen_reports_the_confirmed_recipient() {
+    use dash_evo_tool::app::TaskResult;
+    use dash_evo_tool::backend_task::{BackendTaskSuccessResult, FeeResult};
+    use dash_evo_tool::model::amount::Amount;
+    use dash_evo_tool::ui::tokens::transfer_tokens_screen::{
+        CONFIRM_SEND_TITLE, SEND_LABEL, send_question, sent_text,
+    };
+    use dash_sdk::dpp::identity::accessors::IdentitySettersV0;
+    use dash_sdk::dpp::platform_value::string_encoding::Encoding;
+    with_isolated_data_dir(|| {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _guard = rt.enter();
+        let mut f = token_fixture();
+        f.harness.state_mut().test_capture_dispatches();
+        // The sender pays the fee in credits.
+        let mut sender = f.info.identity.clone();
+        sender.identity.set_balance(1_000_000_000);
+        f.app_context
+            .update_local_qualified_identity(&sender)
+            .expect("fund the sender");
+        let recipient_id = Identifier::from([0x55; 32]);
+        let recipient = recipient_id.to_string(Encoding::Base58);
+        f.open(ScreenType::TransferTokensScreen(f.balance.clone()));
+        f.set_named_input("Amount:", "1");
+        f.set_named_input("Identity ID", &recipient);
+        f.click_button(SEND_LABEL);
+        let amount = Amount::new(100_000_000, 8).with_unit_name(SMOKE_TOKEN);
+        assert!(f.harness.query_by_label(CONFIRM_SEND_TITLE).is_some());
+        assert!(
+            f.harness
+                .query_by_label(&send_question(&amount, &recipient))
+                .is_some(),
+            "the confirmation names the amount and the recipient"
+        );
+        f.click_button(SEND_LABEL);
+        let sends = f.captured_sends();
+        let [(sent_to, sent_amount, context)] = &sends[..] else {
+            panic!("expected one token send");
+        };
+        assert_eq!((*sent_to, *sent_amount), (recipient_id, 100_000_000));
+
+        let other = Identifier::from([0x66; 32]).to_string(Encoding::Base58);
+        f.set_named_input("Identity ID", &other);
+        rt.block_on(
+            f.harness
+                .state()
+                .task_result_sender
+                .send(TaskResult::Success {
+                    context: context.clone(),
+                    result: Box::new(BackendTaskSuccessResult::TransferredTokens(
+                        FeeResult::estimated_only(0),
+                    )),
+                }),
+        )
+        .expect("deliver the send result");
+        f.harness.run_steps(3);
+        assert!(
+            f.harness
+                .query_by_label(&sent_text(&amount, &recipient))
+                .is_some(),
+            "the success line names the confirmed recipient"
+        );
+        assert!(f.harness.query_by_label_contains("Transfer").is_none());
+    });
+}
+
+/// A contract holding one most-restrictive token at position 0, owned by
+/// `owner_id`.
+fn token_contract(owner_id: Identifier) -> dash_sdk::platform::DataContract {
+    use dash_sdk::dpp::data_contract::TokenConfiguration;
+    use dash_sdk::dpp::data_contract::associated_token::token_configuration::v0::TokenConfigurationV0;
+    use dash_sdk::dpp::data_contract::config::DataContractConfig;
+    use dash_sdk::dpp::data_contract::v1::DataContractV1;
+    let mut contract = DataContractV1 {
+        id: Identifier::from([0x7C; 32]),
+        version: 1,
+        owner_id,
+        document_types: BTreeMap::new(),
+        config: DataContractConfig::default_for_version(PlatformVersion::latest())
+            .expect("contract config"),
+        schema_defs: None,
+        groups: BTreeMap::new(),
+        tokens: BTreeMap::new(),
+        keywords: Vec::new(),
+        created_at: None,
+        updated_at: None,
+        created_at_block_height: None,
+        updated_at_block_height: None,
+        created_at_epoch: None,
+        updated_at_epoch: None,
+        description: None,
+    };
+    contract.tokens.insert(
+        0,
+        TokenConfiguration::V0(TokenConfigurationV0::default_most_restrictive()),
+    );
+    dash_sdk::platform::DataContract::V1(contract)
+}
+
+/// An identity no wallet holds (a masternode or key-only identity) signs
+/// token transactions with its own keys, so its action screen offers the
+/// form instead of a reason to wait.
+#[test]
+fn token_action_screen_of_a_wallet_less_identity_offers_the_form() {
+    use dash_evo_tool::model::qualified_contract::QualifiedContract;
+    use dash_evo_tool::model::token::TOKEN_ACTIONS_WAIT_FOR_WALLET;
+    use dash_evo_tool::ui::tokens::burn_tokens_screen::BurnTokensScreen;
+    use dash_evo_tool::ui::tokens::tokens_screen::IdentityTokenInfo;
+    use dash_evo_tool::ui::{RootScreenType, Screen};
+    use dash_sdk::dpp::data_contract::accessors::v1::DataContractV1Getters;
+    use egui_kittest::kittest::Queryable;
+
+    with_isolated_data_dir(|| {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _guard = rt.enter();
+        let mut harness = crate::support::mount_app(RootScreenType::RootScreenMyTokenBalances);
+        let ctx = harness.state().current_app_context().clone();
+        // Every burn rule allows a developer through to the form.
+        ctx.set_user_role(UserRole::Developer);
+
+        let identity = identity_with_critical_key(&ctx);
+        ctx.insert_local_qualified_identity(&identity, &None)
+            .expect("store the wallet-less identity");
+        let contract = token_contract(identity.identity.id());
+        let token_config = contract.tokens()[&0].clone();
+        let info = IdentityTokenInfo {
+            token_id: Identifier::from([0x7D; 32]),
+            token_alias: "Gamma".to_string(),
+            identity,
+            data_contract: QualifiedContract {
+                contract,
+                alias: None,
+            },
+            token_config,
+            token_position: 0,
+        };
+        harness
+            .state_mut()
+            .screen_stack
+            .push(Screen::BurnTokensScreen(BurnTokensScreen::new(info, &ctx)));
+        harness.run_steps(3);
+
+        assert_eq!(
+            harness
+                .query_all_by_label_contains(TOKEN_ACTIONS_WAIT_FOR_WALLET)
+                .count(),
+            0,
+            "a wallet-less identity has no wallet to wait for"
+        );
+        assert!(
+            harness
+                .query_all_by_label_contains("Amount to burn")
+                .count()
+                > 0,
+            "the burn form is offered"
+        );
+    });
+}
+
+/// A token action screen opened while the identity's wallet is not open
+/// says to wait, and offers the form as soon as there is nothing to wait
+/// for, without leaving the screen: here the wallet is removed, so the
+/// identity acts without one.
+#[test]
+fn an_open_token_action_screen_offers_the_form_once_it_need_not_wait() {
+    use dash_evo_tool::model::qualified_contract::QualifiedContract;
+    use dash_evo_tool::model::token::TOKEN_ACTIONS_WAIT_FOR_WALLET;
+    use dash_evo_tool::model::wallet::Wallet;
+    use dash_evo_tool::ui::tokens::burn_tokens_screen::BurnTokensScreen;
+    use dash_evo_tool::ui::tokens::tokens_screen::IdentityTokenInfo;
+    use dash_evo_tool::ui::{RootScreenType, Screen};
+    use dash_sdk::dpp::data_contract::accessors::v1::DataContractV1Getters;
+    use egui_kittest::kittest::Queryable;
+    use std::sync::{Arc, RwLock};
+
+    with_isolated_data_dir(|| {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _guard = rt.enter();
+        let mut harness = crate::support::mount_app(RootScreenType::RootScreenMyTokenBalances);
+        let ctx = harness.state().current_app_context().clone();
+        ctx.set_user_role(UserRole::Developer);
+
+        // Link the identity to a wallet the app knows but has not loaded.
+        let wallet = Wallet::new_from_seed(rand::random(), ctx.network(), None, None)
+            .expect("wallet fixture");
+        let seed_hash = wallet.seed_hash();
+        ctx.wallet_context()
+            .insert_test_wallet(seed_hash, Arc::new(RwLock::new(wallet)));
+        let identity = identity_with_critical_key(&ctx);
+        ctx.insert_local_qualified_identity(&identity, &Some((seed_hash, 0)))
+            .expect("link the identity to the wallet");
+        let contract = token_contract(identity.identity.id());
+        let token_config = contract.tokens()[&0].clone();
+        let info = IdentityTokenInfo {
+            token_id: Identifier::from([0x7E; 32]),
+            token_alias: "Delta".to_string(),
+            identity: identity.clone(),
+            data_contract: QualifiedContract {
+                contract,
+                alias: None,
+            },
+            token_config,
+            token_position: 0,
+        };
+        harness
+            .state_mut()
+            .screen_stack
+            .push(Screen::BurnTokensScreen(BurnTokensScreen::new(info, &ctx)));
+        harness.run_steps(3);
+        assert_eq!(
+            harness
+                .query_all_by_label_contains(TOKEN_ACTIONS_WAIT_FOR_WALLET)
+                .count(),
+            1,
+            "the screen waits for the wallet"
+        );
+
+        ctx.remove_wallet(&seed_hash).expect("remove the wallet");
+        harness.run_steps(3);
+
+        assert_eq!(
+            harness
+                .query_all_by_label_contains(TOKEN_ACTIONS_WAIT_FOR_WALLET)
+                .count(),
+            0,
+            "the wait is over"
+        );
+        assert!(
+            harness
+                .query_all_by_label_contains("Amount to burn")
+                .count()
+                > 0,
+            "the burn form is offered"
+        );
+    });
+}
+
+/// Burn, Claim and Purchase run a balance refresh after the operation. Once
+/// the operation is reported done, an error from that refresh must not turn
+/// the screen back into its form, which invites a second, paid operation.
+#[test]
+fn a_completed_token_operation_stays_done_when_its_refresh_fails() {
+    use dash_evo_tool::backend_task::{BackendTaskSuccessResult, FeeResult};
+    use dash_evo_tool::ui::MessageType;
+    with_isolated_data_dir(|| {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _guard = rt.enter();
+        let mut f = token_fixture();
+        let info = f.info.clone();
+        let basic = IdentityTokenBasicInfo {
+            token_id: info.token_id,
+            token_alias: info.token_alias.clone(),
+            identity_id: info.identity.identity.id(),
+            contract_id: f.balance.data_contract_id,
+            token_position: 0,
+        };
+        let fee = FeeResult::estimated_only(0);
+        let cases = [
+            (
+                ScreenType::BurnTokensScreen(info.clone()).create_screen(&f.app_context),
+                BackendTaskSuccessResult::BurnedTokens(fee.clone()),
+            ),
+            (
+                Screen::ClaimTokensScreen(ClaimTokensScreen::new(
+                    basic,
+                    info.data_contract.clone(),
+                    info.token_config.clone(),
+                    &f.app_context,
+                )),
+                BackendTaskSuccessResult::ClaimedTokens(fee.clone()),
+            ),
+            (
+                ScreenType::PurchaseTokenScreen(info.clone()).create_screen(&f.app_context),
+                BackendTaskSuccessResult::PurchasedTokens(fee.clone()),
+            ),
+        ];
+        for (screen, done) in cases {
+            f.show(screen);
+            let screen = f
+                .harness
+                .state_mut()
+                .screen_stack
+                .last_mut()
+                .expect("screen");
+            screen.display_task_result(done);
+            screen.display_message("The balance refresh failed.", MessageType::Error);
+            f.harness.run_steps(3);
+            assert!(
+                f.harness.query_by_label("Back to Tokens").is_some(),
+                "the success screen stays after a failed refresh"
+            );
+        }
+    });
+}
+
+/// Importing a token by ID refreshes balances after the import with the
+/// explicit balance query, so a failed check is visible to the user.
+#[test]
+fn importing_a_token_by_id_queries_balances_explicitly() {
+    use dash_evo_tool::app::AppAction;
+    use dash_evo_tool::backend_task::BackendTask;
+    use dash_evo_tool::backend_task::tokens::TokenTask;
+    with_isolated_data_dir(|| {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _guard = rt.enter();
+        let f = token_fixture();
+        let Screen::AddTokenById(screen) = ScreenType::AddTokenById.create_screen(&f.app_context)
+        else {
+            panic!("an import-by-ID screen");
+        };
+        // The import form's token ID field predates this test and has no
+        // accessible name on this base; naming it is not this change.
+        let mut import = crate::support::builder_with_app_fonts()
+            .with_size(egui::vec2(1280.0, 900.0))
+            .with_accessibility_check(false)
+            .build_ui_state(
+                |ui,
+                 state: &mut (
+                    dash_evo_tool::ui::tokens::add_token_by_id_screen::AddTokenByIdScreen,
+                    Vec<AppAction>,
+                )| {
+                    let action = state.0.ui(ui);
+                    state.1.push(action);
+                },
+                (screen, Vec::new()),
+            );
+        import.state_mut().0.display_task_result(
+            dash_evo_tool::backend_task::BackendTaskSuccessResult::FetchedContractWithTokenPosition(
+                f.info.data_contract.contract.clone(),
+                0,
+            ),
+        );
+        import.run_steps(3);
+        import
+            .get_all_by_role_and_label(egui::accesskit::Role::Button, "Import Token")
+            .last()
+            .expect("import form button")
+            .click();
+        import.run_steps(2);
+        let tasks = import
+            .state_mut()
+            .1
+            .drain(..)
+            .find_map(|action| match action {
+                AppAction::BackendTasks(tasks, _) => Some(tasks),
+                _ => None,
+            })
+            .expect("the import is dispatched");
+        assert!(matches!(
+            tasks.last(),
+            Some(BackendTask::TokenTask(task))
+                if matches!(**task, TokenTask::QueryMyTokenBalances)
+        ));
     });
 }
 

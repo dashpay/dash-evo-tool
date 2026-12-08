@@ -13,10 +13,11 @@ use dash_sdk::dpp::dashcore::hashes::sha256;
 use dash_sdk::dpp::{
     data_contract::{
         accessors::{v0::DataContractV0Getters, v1::DataContractV1Getters},
+        group::accessors::v0::GroupV0Getters,
         serialized_version::DataContractInSerializationFormat,
     },
     identity::{
-        Identity, PartialIdentity, Purpose, SecurityLevel,
+        Identity, PartialIdentity, Purpose, SecurityLevel, accessors::IdentityGettersV0,
         identity_public_key::accessors::v0::IdentityPublicKeyGettersV0, signer::Signer,
     },
     serialization::{PlatformSerializable, PlatformSerializableWithPlatformVersion},
@@ -32,6 +33,31 @@ use dash_sdk::dpp::{
 use dash_sdk::platform::transition::{
     broadcast::BroadcastStateTransition, put_settings::PutSettings,
 };
+use futures::{StreamExt, TryStreamExt, stream};
+use std::collections::BTreeSet;
+
+/// Backend-owned verdicts retained when persisting the receipt fails.
+#[derive(Debug, Default)]
+pub(crate) struct TokenCreationAcceptance {
+    accepted: arc_swap::ArcSwapOption<RegistrationRecord>,
+    not_sent: arc_swap::ArcSwapOption<RegistrationRecord>,
+}
+
+async fn claim_after_preflight(
+    journal: &TokenRegistrationJournal<'_>,
+    record: &RegistrationRecord,
+    contract: &DataContract,
+    preflight: impl std::future::Future<Output = Result<u64, TaskError>>,
+    now: impl FnOnce() -> u64,
+) -> Result<(), TaskError> {
+    preflight.await?;
+    crate::model::token_creator::contract::validate_submission_time(contract, now()).map_err(
+        |source| TaskError::InvalidTokenDraft {
+            source: Box::new(source),
+        },
+    )?;
+    journal.claim(record)
+}
 
 fn settings() -> Option<PutSettings> {
     let mut settings = PutSettings {
@@ -64,7 +90,72 @@ async fn reserve_reviewed_nonce(
     Ok(reserved)
 }
 
+async fn validate_creator_group_members(
+    sdk: &Sdk,
+    contract: &DataContract,
+    owner: &Identity,
+) -> Result<(), TaskError> {
+    use crate::model::token_creator::{DraftError, DraftIssue, Section};
+
+    let members: BTreeSet<_> = contract
+        .groups()
+        .values()
+        .flat_map(|group| group.members().keys().copied())
+        .collect();
+    // Platform checks the member's master-key tree. An identity without a
+    // master key does not qualify, even if getIdentity returns a record.
+    let has_master_key = |identity: &Identity| {
+        identity
+            .public_keys()
+            .values()
+            .any(|key| key.security_level() == SecurityLevel::MASTER)
+    };
+    let checks = stream::iter(members)
+        .map(|identity| async move {
+            let eligible = if identity == owner.id() {
+                has_master_key(owner)
+            } else {
+                Identity::fetch(sdk, identity)
+                    .await?
+                    .as_ref()
+                    .is_some_and(has_master_key)
+            };
+            if !eligible {
+                return Err(TaskError::InvalidTokenDraft {
+                    source: Box::new(DraftError::new(
+                        Section::Groups,
+                        "Group member identity",
+                        DraftIssue::GroupMemberNotFound { identity },
+                    )),
+                });
+            }
+            Ok::<_, TaskError>(())
+        })
+        .buffered(8);
+    await_network_request_with_timeout(
+        NETWORK_REQUEST_TIMEOUT,
+        checks.try_for_each(futures::future::ok),
+        |source| TaskError::TokenCreatorReadTimeout { source },
+    )
+    .await?
+}
+
 impl AppContext {
+    /// Schedule a balance refresh after confirmation and local token caching.
+    pub(super) fn finish_token_creation(
+        self: &Arc<Self>,
+        result: Result<BackendTaskSuccessResult, TaskError>,
+        sender: crate::utils::egui_mpsc::SenderAsync<TaskResult>,
+    ) -> Result<BackendTaskSuccessResult, TaskError> {
+        if let Ok(BackendTaskSuccessResult::TokenCreationOutcome(outcome)) = &result
+            && outcome.record.status == RegistrationStatus::Confirmed
+            && outcome.local_cache_saved
+        {
+            self.spawn_token_creation_balance_refresh(sender);
+        }
+        result
+    }
+
     async fn creator_current_owner(
         &self,
         sdk: &Sdk,
@@ -144,6 +235,7 @@ impl AppContext {
                 source: Box::new(source),
             }
         })?;
+        validate_creator_group_members(sdk, &contract, &identity.identity).await?;
         // The transition is built here, not by `PutContract`, so run its preflight.
         dash_sdk::platform::transition::put_contract::ensure_private_document_entries_fit(
             &contract, None,
@@ -151,7 +243,7 @@ impl AppContext {
         .map_err(|error| match error {
             dash_sdk::Error::Protocol(source) => TaskError::InvalidTokenDraft {
                 source: Box::new(crate::model::token_creator::DraftError::private_documents(
-                    source,
+                    source, version,
                 )),
             },
             other => TaskError::from(other),
@@ -215,6 +307,8 @@ impl AppContext {
                 required,
             });
         }
+        crate::backend_task::contract::prepare_contract_signing_key(sdk, &identity, &prepared.key)
+            .await?;
         let nonce = reserve_reviewed_nonce(sdk, owner, prepared.nonce).await?;
         let version = sdk.version();
         if version.protocol_version != prepared.protocol_version {
@@ -273,14 +367,6 @@ impl AppContext {
             alias: prepared.alias,
             status: RegistrationStatus::Submitted,
         };
-        // Persist before the first possible send. A crash after this point never enables paid retry.
-        crate::model::token_creator::contract::validate_submission_time(
-            &prepared.contract,
-            chrono::Utc::now().timestamp_millis().max(0) as u64,
-        )
-        .map_err(|source| TaskError::InvalidTokenDraft {
-            source: Box::new(source),
-        })?;
         if sdk.version().protocol_version != prepared.protocol_version {
             return Err(TaskError::TokenCreatorChanged);
         }
@@ -299,7 +385,20 @@ impl AppContext {
             .map_err(|source| TaskError::InvalidTokenDraft {
                 source: Box::new(source),
             })?;
-        journal.claim(&record)?;
+        claim_after_preflight(
+            &journal,
+            &record,
+            &prepared.contract,
+            crate::backend_task::contract::prepare_contract_signing_key(
+                sdk,
+                &identity,
+                &prepared.key,
+            ),
+            || chrono::Utc::now().timestamp_millis().max(0) as u64,
+        )
+        .await?;
+        // A corrected retry may reuse the immutable record; its previous no-send proof is spent.
+        self.token_creation_acceptance.not_sent.store(None);
         if let Err(error) = transition.broadcast(sdk, settings()).await {
             return self.creator_broadcast_error(&journal, record, error);
         }
@@ -327,7 +426,11 @@ impl AppContext {
             )
         ) {
             record.status = RegistrationStatus::NotSubmitted;
+            self.token_creation_acceptance
+                .not_sent
+                .store(Some(Arc::new(record.clone())));
             journal.update(&record)?;
+            self.token_creation_acceptance.not_sent.store(None);
             return Err(TaskError::TokenCreatorNotSent {
                 source: Box::new(source),
             });
@@ -371,6 +474,9 @@ impl AppContext {
         record.contract_id = contract.id();
         record.token_id = contract.token_id(0).ok_or(TaskError::TokenCreatorChanged)?;
         record.status = RegistrationStatus::Confirmed;
+        self.token_creation_acceptance
+            .accepted
+            .store(Some(Arc::new(record.clone())));
         let journal_saved = journal
             .update(&record)
             .map_err(|error| {
@@ -392,27 +498,31 @@ impl AppContext {
         )))
     }
 
+    /// Repairs local caches before a confirmed receipt can be replaced.
+    pub(crate) fn repair_token_creation_receipt(
+        &self,
+        record: &RegistrationRecord,
+    ) -> Result<(), TaskError> {
+        let contract = record.contract().map_err(protocol)?;
+        self.creator_cache_receipt(&contract, &record.alias)
+    }
+
     /// Saves the accepted contract and its token only where nothing is cached yet: a later
     /// configuration update may have replaced the creation-time settings.
     fn creator_cache_receipt(&self, accepted: &DataContract, alias: &str) -> Result<(), TaskError> {
-        let cached = match self.get_contract_by_id(&accepted.id()) {
-            Ok(cached) => cached.map(|cached| cached.contract),
-            Err(error) => {
-                tracing::warn!(
-                    ?error,
-                    "Cached token contract is unreadable; filling missing tokens from the accepted contract"
-                );
-                None
-            }
-        };
+        let cached = self
+            .get_contract_by_id(&accepted.id())?
+            .map(|cached| cached.contract);
         let contract = cached.as_ref().unwrap_or(accepted);
         let mut missing = Vec::new();
-        for position in contract.tokens().keys().copied() {
-            // An existing entry is kept even if this build cannot read it.
-            if let Some(token_id) = contract.token_id(position)
-                && !self.has_token_entry(&token_id)?
-            {
-                missing.push(position);
+        for position in accepted.tokens().keys().copied() {
+            if let Some(token_id) = contract.token_id(position) {
+                if self.has_token_entry(&token_id)? {
+                    // Preserve existing bytes, but only report a readable cache as saved.
+                    self.get_token_config_for_id(&token_id)?;
+                } else {
+                    missing.push(position);
+                }
             }
         }
         // The contract entry itself is written only when absent.
@@ -423,8 +533,7 @@ impl AppContext {
         )
     }
 
-    /// Saves the receipt of a creation Platform confirmed, from the proven record alone: a
-    /// network read could return a later version of the contract and look like a conflict.
+    /// Retries a receipt save using backend acceptance or an already confirmed journal entry.
     pub(super) fn save_confirmed_token_creation(
         &self,
         proven: RegistrationRecord,
@@ -435,6 +544,15 @@ impl AppContext {
             || proven.network != self.network
             || current.attempt_id != proven.attempt_id
             || current.contract_bytes != proven.contract_bytes
+        {
+            return Err(TaskError::TokenCreatorChanged);
+        }
+        if current.status != RegistrationStatus::Confirmed
+            && !self
+                .token_creation_acceptance
+                .accepted
+                .load_full()
+                .is_some_and(|accepted| *accepted == proven)
         {
             return Err(TaskError::TokenCreatorChanged);
         }
@@ -456,6 +574,19 @@ impl AppContext {
             // later state (it may have been updated) or downgrade an accepted payment.
             let accepted = record.contract().map_err(protocol)?;
             return self.creator_accept(&journal, record, accepted);
+        }
+        if let Some(proven) = self.token_creation_acceptance.not_sent.load_full() {
+            let mut expected = record.clone();
+            expected.status = RegistrationStatus::NotSubmitted;
+            if expected == *proven {
+                journal.update(&proven)?;
+                self.token_creation_acceptance.not_sent.store(None);
+                return Err(TaskError::TokenCreatorNotSent {
+                    source: Box::new(dash_sdk::Error::DapiClientError(
+                        dash_sdk::dapi_client::DapiClientError::NoAvailableAddresses,
+                    )),
+                });
+            }
         }
         if record.status == RegistrationStatus::NotSubmitted {
             return Err(TaskError::TokenCreatorChanged);
@@ -513,6 +644,178 @@ mod tests {
     }
     use dash_sdk::dpp::version::PlatformVersion;
 
+    #[tokio::test]
+    async fn allocation_expiring_during_preflight_never_claims_or_broadcasts() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let (record, _) = fixture(&context);
+        let version = PlatformVersion::latest();
+        let mut draft = TokenDraft::example(false);
+        draft.scheduled_enabled = true;
+        draft
+            .scheduled
+            .push(crate::model::token_creator::ScheduleDraft {
+                id: 0,
+                timestamp: Some(1000),
+                recipient: crate::model::token_creator::Recipient::Owner,
+                amount: crate::model::token_creator::amount::TokenAmountInput::tokens("1"),
+            });
+        let contract = canonical_contract(
+            record.owner,
+            7,
+            draft
+                .parse(record.owner, context.network, version, 0)
+                .unwrap(),
+            version,
+        )
+        .unwrap();
+        let journal = context.token_registration_journal().unwrap();
+        let clock = std::cell::Cell::new(999);
+        let mut broadcast = false;
+        let result = async {
+            claim_after_preflight(
+                &journal,
+                &record,
+                &contract,
+                async {
+                    tokio::task::yield_now().await;
+                    clock.set(1001);
+                    Ok(0)
+                },
+                || clock.get(),
+            )
+            .await?;
+            broadcast = true;
+            Ok::<_, TaskError>(())
+        }
+        .await;
+        assert!(
+            matches!(result, Err(TaskError::InvalidTokenDraft { source })
+            if source.section == crate::model::token_creator::Section::Distribution)
+        );
+        assert!(journal.read().unwrap().is_none());
+        assert!(!broadcast);
+    }
+
+    async fn dispatch_recovers_payer_balance(local_cache_available: bool) {
+        use crate::backend_task::{BackendTask, CacheDomain, CacheUpdate};
+        use dash_sdk::dpp::identity::accessors::IdentitySettersV0;
+        use dash_sdk::query_types::IdentityBalance;
+
+        let dir = tempfile::tempdir().unwrap();
+        let context = if local_cache_available {
+            crate::context::test_support::wired_test_app_context(dir.path()).await
+        } else {
+            let context = crate::context::test_support::test_app_context(dir.path());
+            // Identity storage works, but the token cache requires a ready wallet backend.
+            context.set_det_kv_override_for_test(crate::wallet_backend::DetKv::from_store(
+                Arc::new(crate::wallet_backend::kv_test_support::InMemoryKv::default()),
+            ));
+            context
+        };
+        let (record, accepted) = fixture(&context);
+        context
+            .token_registration_journal()
+            .unwrap()
+            .claim(&record)
+            .unwrap();
+        let mut payer =
+            crate::context::test_support::bare_user_identity(record.owner, context.network);
+        payer.identity.set_balance(10_000_000_000);
+        context.update_local_qualified_identity(&payer).unwrap();
+        let stored_balance = || {
+            context
+                .get_local_qualified_identity(&record.owner)
+                .unwrap()
+                .unwrap()
+                .identity
+                .balance()
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let sender = crate::utils::egui_mpsc::SenderAsync::new(tx, context.egui_ctx().clone());
+        let task = || BackendTask::TokenTask(Box::new(TokenTask::CheckTokenCreation));
+        let mut sdk = mock_sdk();
+        sdk.mock()
+            .expect_fetch::<DataContract, _>(record.contract_id, None)
+            .await
+            .unwrap();
+        context.sdk.store(Arc::new(sdk));
+
+        // A successful status query with no confirmation must not read credits.
+        let gate = context.test_fee_payer_refresh_gate.lock().await;
+        let result = context
+            .run_backend_task(task(), sender.clone())
+            .await
+            .unwrap();
+        let BackendTaskSuccessResult::TokenCreationOutcome(outcome) = result else {
+            panic!("expected unresolved receipt");
+        };
+        assert_eq!(outcome.record.status, RegistrationStatus::Unknown);
+        assert!(!context.subtasks.is_active("fee_payer_balance_refresh"));
+        assert_eq!(stored_balance(), 10_000_000_000);
+        assert!(
+            rx.try_recv().is_err(),
+            "unresolved outcome announced a cache change"
+        );
+
+        let mut sdk = mock_sdk();
+        sdk.mock()
+            .expect_fetch(record.contract_id, Some(accepted))
+            .await
+            .unwrap();
+        sdk.mock()
+            .expect_fetch::<IdentityBalance, _>(record.owner, Some(9_000_000_000))
+            .await
+            .unwrap();
+        context.sdk.store(Arc::new(sdk));
+        let result = context.run_backend_task(task(), sender).await.unwrap();
+        let BackendTaskSuccessResult::TokenCreationOutcome(outcome) = result else {
+            panic!("expected confirmed receipt");
+        };
+        assert_eq!(outcome.record.status, RegistrationStatus::Confirmed);
+        assert_eq!(outcome.local_cache_saved, local_cache_available);
+        assert_eq!(
+            stored_balance(),
+            10_000_000_000,
+            "balance read delayed the receipt"
+        );
+        drop(gate);
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match rx.recv().await {
+                    Some(TaskResult::CacheUpdated(update))
+                        if update.domain == CacheDomain::Identities =>
+                    {
+                        assert_eq!(
+                            update,
+                            CacheUpdate {
+                                network: context.network,
+                                domain: CacheDomain::Identities
+                            }
+                        );
+                        break;
+                    }
+                    Some(_) => continue,
+                    None => panic!("channel closed before the payer balance was announced"),
+                }
+            }
+        })
+        .await
+        .expect("recovered confirmation must announce the payer balance refresh");
+        assert_eq!(stored_balance(), 9_000_000_000);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn token_creation_recovery_dispatch_refreshes_owner_credits() {
+        dispatch_recovers_payer_balance(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn token_creation_recovery_dispatch_refreshes_credits_when_token_cache_fails() {
+        dispatch_recovers_payer_balance(false).await;
+    }
+
     #[test]
     fn token_registration_transport_or_retry_exhaustion_remains_unknown() {
         for source in [
@@ -536,6 +839,13 @@ mod tests {
             assert_eq!(
                 journal.read().unwrap().unwrap().status,
                 RegistrationStatus::Unknown
+            );
+            assert!(
+                context
+                    .token_creation_acceptance
+                    .not_sent
+                    .load_full()
+                    .is_none()
             );
         }
     }
@@ -571,6 +881,95 @@ mod tests {
                 .unwrap()
                 .blocks_registration()
         );
+    }
+
+    #[tokio::test]
+    async fn definite_no_send_survives_failed_journal_update() {
+        for changed in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(crate::wallet_backend::kv_test_support::FailingKv::default());
+            let context = crate::context::test_support::test_app_context_with_kv(
+                dir.path(),
+                Arc::new(crate::wallet_backend::DetKv::from_store(store.clone())),
+            );
+            let (mut record, _) = fixture(&context);
+            record.status = RegistrationStatus::Submitted;
+            let journal = context.token_registration_journal().unwrap();
+            journal.claim(&record).unwrap();
+            store.fail_next_puts_containing("token-registration", 1);
+            let error = dash_sdk::Error::DapiClientError(
+                dash_sdk::dapi_client::DapiClientError::NoAvailableAddresses,
+            );
+            assert!(matches!(
+                context.creator_broadcast_error(&journal, record.clone(), error),
+                Err(TaskError::TokenCreatorJournal { .. })
+            ));
+            assert_eq!(journal.read().unwrap(), Some(record.clone()));
+            drop(journal);
+            if changed != 0 {
+                if changed == 2 {
+                    record.attempt_id = [98; 32];
+                }
+                // Vary the alias independently of the attempt identifier.
+                if changed == 1 {
+                    record.alias.push_str(" changed");
+                }
+                context
+                    .app_kv()
+                    .put(
+                        crate::wallet_backend::DetScope::Global,
+                        "testnet:token-registration:v1",
+                        &record,
+                    )
+                    .unwrap();
+            }
+            let mut sdk = dash_sdk::SdkBuilder::new_mock()
+                .with_version(PlatformVersion::latest())
+                .build()
+                .unwrap();
+            sdk.mock()
+                .expect_fetch::<DataContract, _>(record.contract_id, None)
+                .await
+                .unwrap();
+            if changed == 0 {
+                store.fail_next_puts_containing("token-registration", 1);
+                assert!(matches!(
+                    context.check_token_creation(&sdk).await,
+                    Err(TaskError::TokenCreatorJournal { .. })
+                ));
+                assert_eq!(
+                    context.token_registration_record().unwrap(),
+                    Some(record.clone())
+                );
+            }
+            let result = context.check_token_creation(&sdk).await;
+            let current = context.token_registration_record().unwrap().unwrap();
+            if changed != 0 {
+                assert!(current.blocks_registration());
+                assert_eq!(current.alias, record.alias);
+            } else {
+                assert!(
+                    matches!(result, Err(TaskError::TokenCreatorNotSent { .. })),
+                    "{result:?}"
+                );
+                assert_eq!(current.status, RegistrationStatus::NotSubmitted);
+                assert!(
+                    context
+                        .token_creation_acceptance
+                        .not_sent
+                        .load_full()
+                        .is_none()
+                );
+                assert!(!current.blocks_registration());
+                let mut next = record;
+                next.attempt_id = [99; 32];
+                context
+                    .token_registration_journal()
+                    .unwrap()
+                    .claim(&next)
+                    .unwrap();
+            }
+        }
     }
 
     #[test]
@@ -623,6 +1022,129 @@ mod tests {
                 .blocks_registration()
         );
     }
+    #[tokio::test]
+    async fn token_creator_confirmed_status_starts_a_separate_balance_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::wired_test_app_context(dir.path()).await;
+        context
+            .wallet_backend()
+            .unwrap()
+            .mark_quorum_keys_ready_for_test();
+        let (record, accepted) = fixture(&context);
+        context
+            .token_registration_journal()
+            .unwrap()
+            .claim(&record)
+            .unwrap();
+        let mut sdk = dash_sdk::SdkBuilder::new_mock()
+            .with_version(PlatformVersion::latest())
+            .build()
+            .unwrap();
+        sdk.mock()
+            .expect_fetch(record.contract_id, Some(accepted))
+            .await
+            .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let sender = crate::utils::egui_mpsc::SenderAsync::new(tx, context.egui_ctx().clone());
+
+        let result = context
+            .run_token_task(TokenTask::CheckTokenCreation, &sdk, sender)
+            .await
+            .unwrap();
+        let BackendTaskSuccessResult::TokenCreationOutcome(outcome) = result else {
+            panic!("expected a confirmed receipt");
+        };
+        assert_eq!(outcome.record.status, RegistrationStatus::Confirmed);
+        assert!(outcome.local_cache_saved);
+        assert!(context.subtasks.is_active("token_creation_balance_refresh"));
+
+        // With no local identities, the refresh fails. Its result is independent of the receipt.
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while context.subtasks.is_active("token_creation_balance_refresh") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("refresh completes");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            context.token_registration_record().unwrap().unwrap().status,
+            RegistrationStatus::Confirmed
+        );
+    }
+
+    #[tokio::test]
+    async fn token_creator_confirmed_status_populates_the_local_token_balance() {
+        use dash_sdk::platform::tokens::identity_token_balances::{
+            IdentityTokenBalances, IdentityTokenBalancesQuery,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let (record, accepted) = fixture(&context);
+        let pair = IdentityTokenIdentifier {
+            identity_id: record.owner,
+            token_id: record.token_id,
+        };
+        context
+            .token_registration_journal()
+            .unwrap()
+            .claim(&record)
+            .unwrap();
+        let mut sdk = dash_sdk::SdkBuilder::new_mock()
+            .with_version(PlatformVersion::latest())
+            .build()
+            .unwrap();
+        sdk.mock()
+            .expect_fetch(record.contract_id, Some(accepted))
+            .await
+            .unwrap();
+        sdk.mock()
+            .expect_fetch_many::<Identifier, TokenAmount, _, IdentityTokenBalances>(
+                IdentityTokenBalancesQuery {
+                    identity_id: pair.identity_id,
+                    token_ids: vec![pair.token_id],
+                },
+                Some([(pair.token_id, Some(1000))].into_iter().collect()),
+            )
+            .await
+            .unwrap();
+        context.sdk.store(Arc::new(sdk.clone()));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let sender = crate::utils::egui_mpsc::SenderAsync::new(tx, context.egui_ctx().clone());
+        context.ensure_wallet_backend(sender.clone()).await.unwrap();
+        context
+            .wallet_backend()
+            .unwrap()
+            .mark_quorum_keys_ready_for_test();
+        let owner =
+            crate::context::test_support::bare_user_identity(pair.identity_id, context.network);
+        context
+            .insert_local_qualified_identity(&owner, &None)
+            .unwrap();
+
+        let result = context
+            .run_token_task(TokenTask::CheckTokenCreation, &sdk, sender)
+            .await
+            .unwrap();
+        let BackendTaskSuccessResult::TokenCreationOutcome(outcome) = result else {
+            panic!("expected a confirmed receipt");
+        };
+        assert_eq!(outcome.record.status, RegistrationStatus::Confirmed);
+        let balances = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Some(balance) = context.identity_token_balances().unwrap().get(&pair) {
+                    break balance.balance;
+                }
+                rx.recv()
+                    .await
+                    .expect("the context still has an open channel");
+            }
+        })
+        .await
+        .expect("the balance refresh publishes the new token balance");
+        assert_eq!(balances, 1000);
+    }
+
     #[tokio::test]
     async fn token_registration_status_query_does_not_confirm_a_different_contract() {
         let dir = tempfile::tempdir().unwrap();
@@ -688,6 +1210,21 @@ mod tests {
                 .blocks_registration()
         );
     }
+    #[test]
+    fn confirmed_claim_preserves_receipt_when_local_repair_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let (mut confirmed, _) = fixture(&context);
+        confirmed.status = RegistrationStatus::Confirmed;
+        let journal = context.token_registration_journal().unwrap();
+        journal.claim(&confirmed).unwrap();
+        let mut next = confirmed.clone();
+        next.attempt_id = [99; 32];
+        next.status = RegistrationStatus::Submitted;
+        assert!(journal.claim(&next).is_err());
+        assert_eq!(journal.read().unwrap(), Some(confirmed));
+    }
+
     #[tokio::test]
     async fn token_registration_expired_review_schedule_returns_to_distribution_before_signing() {
         let dir = tempfile::tempdir().unwrap();
@@ -802,6 +1339,82 @@ mod tests {
             .unwrap()
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn token_review_checks_group_members_on_platform() {
+        use crate::model::token_creator::{
+            DraftIssue, Section,
+            groups::{GroupDraft, MemberDraft},
+        };
+        use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeySettersV0;
+        use dash_sdk::dpp::platform_value::string_encoding::Encoding;
+        use dash_sdk::query_types::IdentityNonceFetcher;
+
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::wired_test_app_context(dir.path()).await;
+        let add_master_key = |identity: &mut Identity| {
+            let mut master = identity.get_public_key_by_id(1).unwrap().clone();
+            master.set_id(2);
+            master.set_security_level(SecurityLevel::MASTER);
+            identity.add_public_key(master);
+        };
+        let mut owner = owner_holding(&context, 43, |_| {});
+        add_master_key(&mut owner.identity);
+        let member = owner_holding(&context, 44, |_| {});
+        let mut regular_member = member.identity.clone();
+        add_master_key(&mut regular_member);
+        let owner_id = owner.identity.id();
+        let member_id = member.identity.id();
+        let mut group = GroupDraft::new(0);
+        group.members = [owner_id, member_id]
+            .map(|id| MemberDraft {
+                identity: id.to_string(Encoding::Base58),
+                weight: "1".into(),
+            })
+            .into();
+        let mut draft = TokenDraft::example(false);
+        draft.groups.push(group);
+        let key = owner.identity.get_public_key_by_id(1).unwrap().clone();
+
+        for (fetched, eligible) in [
+            (None, false),
+            (Some(member.identity.clone()), false),
+            (Some(regular_member), true),
+        ] {
+            let mut sdk = mock_sdk();
+            sdk.mock()
+                .expect_fetch::<Identity, _>(owner_id, Some(owner.identity.clone()))
+                .await
+                .unwrap();
+            sdk.mock()
+                .expect_fetch::<Identity, _>(member_id, fetched)
+                .await
+                .unwrap();
+            sdk.mock()
+                .expect_fetch::<IdentityNonceFetcher, _>(owner_id, Some(IdentityNonceFetcher(6)))
+                .await
+                .unwrap();
+            let result = context
+                .prepare_token_creation(&sdk, draft.clone(), owner_id, key.clone())
+                .await;
+            if eligible {
+                assert!(
+                    matches!(
+                        result,
+                        Ok(BackendTaskSuccessResult::TokenCreationPrepared(_))
+                    ),
+                    "{result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&result, Err(TaskError::InvalidTokenDraft { source })
+                    if source.section == Section::Groups
+                        && matches!(source.issue, DraftIssue::GroupMemberNotFound { identity } if identity == member_id)),
+                    "{result:?}"
+                );
+            }
+        }
+    }
+
     /// `read_only` only stops the key record from changing; Platform lets such
     /// a key sign. A disabled key still cannot.
     #[tokio::test(flavor = "multi_thread")]
@@ -833,6 +1446,59 @@ mod tests {
                 .await,
             Err(TaskError::TokenCreatorKeyUnavailable)
         ));
+    }
+
+    // TODO: Exercise protocol-14 expiry with verified metadata; SDK mock expectations are unverified.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn guided_submission_preflights_limited_key_before_claim() {
+        use dash_sdk::query_types::{IdentityBalance, IdentityNonceFetcher};
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::wired_test_app_context(dir.path()).await;
+        let mut owner = owner_holding(&context, 44, |key| {
+            *key = key.clone().with_limits(None, Some(1000))
+        });
+        let mut sdk = mock_sdk();
+        use dash_sdk::dpp::identity::accessors::IdentitySettersV0;
+        owner.identity.set_balance(100_000_000_000);
+        sdk.mock().set_response_time_ms(2000);
+        sdk.mock()
+            .expect_fetch::<Identity, _>(owner.identity.id(), Some(owner.identity.clone()))
+            .await
+            .unwrap();
+        sdk.mock()
+            .expect_fetch::<IdentityBalance, _>(owner.identity.id(), Some(owner.identity.balance()))
+            .await
+            .unwrap();
+        sdk.mock()
+            .expect_fetch::<IdentityNonceFetcher, _>(
+                owner.identity.id(),
+                Some(IdentityNonceFetcher(6)),
+            )
+            .await
+            .unwrap();
+        let prepared = context
+            .prepare_token_creation(
+                &sdk,
+                TokenDraft::example(false),
+                owner.identity.id(),
+                owner.identity.get_public_key_by_id(1).unwrap().clone(),
+            )
+            .await
+            .unwrap();
+        let BackendTaskSuccessResult::TokenCreationPrepared(prepared) = prepared else {
+            panic!("expected preparation")
+        };
+        let result = context.submit_token_creation(&sdk, *prepared).await;
+        assert!(
+            matches!(
+                result,
+                Err(TaskError::ContractSigningKeyUnavailable
+                    | TaskError::ContractSigningProtocolUnconfirmed
+                    | TaskError::ContractSigningKeyHasLimits)
+            ),
+            "{result:?}"
+        );
+        assert!(context.token_registration_record().unwrap().is_none());
     }
 
     /// The SDK's PutContract preflight refuses private document types whose
@@ -898,7 +1564,7 @@ mod tests {
     /// Restoring a receipt must not replace token settings a later update
     /// saved, but it still fills a missing token entry.
     #[tokio::test(flavor = "multi_thread")]
-    async fn token_registration_restore_keeps_newer_token_settings() {
+    async fn review_regression_restore_keeps_newer_settings_without_tracking_later_tokens() {
         use dash_sdk::dpp::data_contract::associated_token::token_configuration::accessors::v0::TokenConfigurationV0Setters;
         let dir = tempfile::tempdir().unwrap();
         let context = crate::context::test_support::wired_test_app_context(dir.path()).await;
@@ -935,6 +1601,7 @@ mod tests {
         let mut newer_config = contract.expected_token_configuration(0).unwrap().clone();
         newer_config.set_max_supply(Some(456));
         newer.add_token(0, newer_config.clone());
+        newer.add_token(1, newer_config.clone());
         context.replace_contract(contract.id(), &newer).unwrap();
         context.remove_token(&token_id).unwrap();
         context
@@ -945,12 +1612,16 @@ mod tests {
             Some(newer_config),
             "a missing entry is filled from the cached contract"
         );
+        assert!(
+            !context
+                .has_token_entry(&newer.token_id(1).unwrap())
+                .unwrap()
+        );
     }
 
-    /// A cache entry this build cannot read never blocks the restore: it is
-    /// kept as it is, and missing entries are still filled.
+    /// An unreadable contract must not make healthy tracked tokens disappear.
     #[tokio::test(flavor = "multi_thread")]
-    async fn token_registration_restore_fills_missing_entries_past_unreadable_ones() {
+    async fn review_regression_restore_preserves_healthy_tokens_beside_unreadable_contract() {
         let dir = tempfile::tempdir().unwrap();
         let context = crate::context::test_support::wired_test_app_context(dir.path()).await;
         let (mut record, contract) = fixture(&context);
@@ -958,68 +1629,226 @@ mod tests {
         let journal = context.token_registration_journal().unwrap();
         journal.claim(&record).unwrap();
         let token_id = contract.token_id(0).unwrap();
+        let version = PlatformVersion::latest();
+        let healthy = canonical_contract(
+            record.owner,
+            8,
+            TokenDraft::example(false)
+                .parse(record.owner, context.network, version, 0)
+                .unwrap(),
+            version,
+        )
+        .unwrap();
+        context
+            .insert_contract_if_not_exists(
+                &healthy,
+                Some("Healthy"),
+                crate::model::qualified_contract::InsertTokensToo::AllTokensShouldBeAdded,
+            )
+            .unwrap();
 
-        context.put_unreadable_token_entry_for_test(&token_id, &contract.id());
-        let Ok(BackendTaskSuccessResult::TokenCreationOutcome(outcome)) =
-            context.creator_accept(&journal, record.clone(), contract.clone())
-        else {
-            panic!("the restore is accepted");
-        };
-        assert!(outcome.local_cache_saved);
-        assert!(
-            context.get_token_config_for_id(&token_id).is_err(),
-            "the unreadable entry is left as it was"
-        );
+        // An unreadable payload, then an unreadable stored record.
+        for envelope in [false, true] {
+            context.remove_contract(&contract.id()).unwrap();
+            context.put_unreadable_token_entry_for_test(&token_id, &contract.id(), envelope);
+            let Ok(BackendTaskSuccessResult::TokenCreationOutcome(outcome)) =
+                context.creator_accept(&journal, record.clone(), contract.clone())
+            else {
+                panic!("the restore is accepted ({envelope})");
+            };
+            assert!(!outcome.local_cache_saved, "{envelope}");
+            assert!(
+                context.get_token_config_for_id(&token_id).is_err(),
+                "the unreadable entry is left as it was ({envelope})"
+            );
 
-        context.remove_token(&token_id).unwrap();
-        context.put_unreadable_contract_entry_for_test(&contract.id());
-        let Ok(BackendTaskSuccessResult::TokenCreationOutcome(outcome)) =
-            context.creator_accept(&journal, record, contract.clone())
-        else {
-            panic!("the restore is accepted");
-        };
-        assert!(outcome.local_cache_saved);
+            context.remove_token(&token_id).unwrap();
+            context.put_unreadable_contract_entry_for_test(&contract.id(), envelope);
+            let Ok(BackendTaskSuccessResult::TokenCreationOutcome(outcome)) =
+                context.creator_accept(&journal, record.clone(), contract.clone())
+            else {
+                panic!("the restore is accepted ({envelope})");
+            };
+            let listed = context
+                .get_all_known_tokens_with_data_contract()
+                .expect("restoring an unreadable contract must not break the registry");
+            assert!(listed.contains_key(&healthy.token_id(0).unwrap()));
+            assert!(outcome.journal_saved);
+            assert!(!outcome.local_cache_saved, "{envelope}");
+            assert!(!context.has_token_entry(&token_id).unwrap());
+            assert!(context.get_contract_by_id(&contract.id()).is_err());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn receipt_retry_rejects_a_pending_record_relabeled_confirmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::wired_test_app_context(dir.path()).await;
+        let (mut record, _) = fixture(&context);
+        record.status = RegistrationStatus::Submitted;
+        context
+            .token_registration_journal()
+            .unwrap()
+            .claim(&record)
+            .unwrap();
+        let mut claimed = record.clone();
+        claimed.status = RegistrationStatus::Confirmed;
+        assert!(matches!(
+            context.save_confirmed_token_creation(claimed),
+            Err(TaskError::TokenCreatorChanged)
+        ));
         assert_eq!(
-            context.get_token_config_for_id(&token_id).unwrap(),
-            Some(contract.expected_token_configuration(0).unwrap().clone()),
-            "the missing token is filled from the accepted contract"
+            context.token_registration_record().unwrap(),
+            Some(record.clone())
         );
+        assert!(
+            context
+                .token_registration_record()
+                .unwrap()
+                .unwrap()
+                .blocks_registration()
+        );
+        assert!(!context.has_token_entry(&record.token_id).unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn receipt_retry_cannot_reuse_acceptance_for_another_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::wired_test_app_context(dir.path()).await;
+        let (record, contract) = fixture(&context);
+        let journal = context.token_registration_journal().unwrap();
+        journal.claim(&record).unwrap();
+        context
+            .creator_accept(&journal, record.clone(), contract)
+            .unwrap();
+        let mut next = record;
+        next.attempt_id = [77; 32];
+        next.status = RegistrationStatus::Submitted;
+        journal.claim(&next).unwrap();
+        drop(journal);
+        let mut claimed = next.clone();
+        claimed.status = RegistrationStatus::Confirmed;
+        assert!(matches!(
+            context.save_confirmed_token_creation(claimed),
+            Err(TaskError::TokenCreatorChanged)
+        ));
+        assert_eq!(context.token_registration_record().unwrap(), Some(next));
+    }
+
+    #[test]
+    fn receipt_retry_restores_a_durable_confirmation_without_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let (record, contract) = fixture(&context);
+        let journal = context.token_registration_journal().unwrap();
+        journal.claim(&record).unwrap();
+        let Ok(BackendTaskSuccessResult::TokenCreationOutcome(outcome)) =
+            context.creator_accept(&journal, record, contract)
+        else {
+            panic!("expected acceptance")
+        };
+        assert!(outcome.journal_saved);
+        drop(journal);
+        let kv = context.app_kv();
+        drop(context);
+        let reopened_dir = tempfile::tempdir().unwrap();
+        let reopened =
+            crate::context::test_support::test_app_context_with_kv(reopened_dir.path(), kv);
+        let Ok(BackendTaskSuccessResult::TokenCreationOutcome(restored)) =
+            reopened.save_confirmed_token_creation(outcome.record.clone())
+        else {
+            panic!("expected offline restore")
+        };
+        assert!(restored.journal_saved);
+        assert_eq!(restored.record, outcome.record);
     }
 
     /// After Platform confirmed a creation whose receipt was not saved, the
     /// retry saves the proven record without reading the network, so a later
     /// configuration update can never turn it into a conflict.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_confirmed_receipt_is_saved_from_the_proven_record() {
+    async fn receipt_retry_uses_backend_acceptance_after_journal_write_failure() {
+        use dash_sdk::dpp::dashcore::Network;
         let dir = tempfile::tempdir().unwrap();
-        let context = crate::context::test_support::wired_test_app_context(dir.path()).await;
-        let (mut record, _) = fixture(&context);
+        let store = Arc::new(crate::wallet_backend::kv_test_support::FailingKv::default());
+        let context = crate::context::test_support::test_app_context_with_kv(
+            dir.path(),
+            Arc::new(crate::wallet_backend::DetKv::from_store(store.clone())),
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(32);
+        context
+            .ensure_wallet_backend(crate::utils::egui_mpsc::SenderAsync::new(
+                tx,
+                context.egui_ctx().clone(),
+            ))
+            .await
+            .unwrap();
+        let (mut record, contract) = fixture(&context);
         let journal = context.token_registration_journal().unwrap();
         journal.claim(&record).unwrap();
         record.status = RegistrationStatus::Submitted;
         journal.update(&record).unwrap();
+        store.fail_next_puts_containing("token-registration", 1);
+        let Ok(BackendTaskSuccessResult::TokenCreationOutcome(accepted)) =
+            context.creator_accept(&journal, record.clone(), contract)
+        else {
+            panic!("expected verified acceptance")
+        };
+        assert!(!accepted.journal_saved);
+        assert_eq!(
+            journal.read().unwrap().unwrap().status,
+            RegistrationStatus::Submitted
+        );
         drop(journal);
         let status = || {
             let journal = context.token_registration_journal().unwrap();
             journal.read().unwrap().unwrap().status
         };
-        let mut proven = record.clone();
-        proven.status = RegistrationStatus::Confirmed;
+        let proven = accepted.record;
 
-        let mut other = proven.clone();
-        other.attempt_id = [99; 32];
-        assert!(matches!(
-            context.save_confirmed_token_creation(other),
-            Err(TaskError::TokenCreatorChanged)
-        ));
-        assert_eq!(status(), RegistrationStatus::Submitted);
+        let other_network = if context.network == Network::Testnet {
+            Network::Devnet
+        } else {
+            Network::Testnet
+        };
+        type Change = fn(&mut RegistrationRecord, Network);
+        let foreign: [(&str, Change); 4] = [
+            ("another attempt", |r, _| r.attempt_id = [99; 32]),
+            ("other contract bytes", |r, _| r.contract_bytes.push(0)),
+            ("another network", |r, network| r.network = network),
+            ("not confirmed", |r, _| {
+                r.status = RegistrationStatus::Submitted
+            }),
+        ];
+        for (case, change) in foreign {
+            let mut other = proven.clone();
+            change(&mut other, other_network);
+            assert!(
+                matches!(
+                    context.save_confirmed_token_creation(other),
+                    Err(TaskError::TokenCreatorChanged)
+                ),
+                "{case}"
+            );
+            assert_eq!(status(), RegistrationStatus::Submitted, "{case}");
+        }
 
         let Ok(BackendTaskSuccessResult::TokenCreationOutcome(outcome)) =
-            context.save_confirmed_token_creation(proven)
+            context.save_confirmed_token_creation(proven.clone())
         else {
             panic!("the proven receipt is saved");
         };
         assert!(outcome.journal_saved && outcome.local_cache_saved);
+        assert_eq!(status(), RegistrationStatus::Confirmed);
+
+        // A journal an earlier network check left at Conflict is repaired.
+        {
+            let journal = context.token_registration_journal().unwrap();
+            let mut conflict = journal.read().unwrap().unwrap();
+            conflict.status = RegistrationStatus::Conflict;
+            journal.update(&conflict).unwrap();
+        }
+        assert!(context.save_confirmed_token_creation(proven).is_ok());
         assert_eq!(status(), RegistrationStatus::Confirmed);
     }
 }

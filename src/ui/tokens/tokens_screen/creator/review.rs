@@ -59,21 +59,49 @@ impl TokensScreen {
                 }
                 if record.status == RegistrationStatus::Confirmed {
                     ui.label("These identifiers come from the accepted contract. A draft or a broadcast alone is not proof of creation.");
-                    if let Some(outcome) = &self.creator_workspace.outcome
-                        && (!outcome.local_cache_saved || !outcome.journal_saved)
+                    if self
+                        .creator_workspace
+                        .outcome
+                        .as_ref()
+                        .is_none_or(|outcome| {
+                            !outcome.local_cache_saved
+                                || !outcome.journal_saved
+                                || outcome.record != record
+                        })
                     {
                         ui.label("The token was created, but a local save did not finish. Restore the local receipt to save it and the token again; this does not create or pay for another token.");
                     }
                     if ui.button("Open contract").clicked() {
-                        self.tokens_subscreen = super::super::TokensSubscreen::SearchTokens;
-                        self.selected_contract_id = Some(record.contract_id);
-                        self.contract_details_loading = true;
-                        self.selected_contract_description = None;
-                        self.selected_token_infos.clear();
-                        action=AppAction::BackendTask(BackendTask::ContractTask(Box::new(crate::backend_task::contract::ContractTask::FetchContractsWithDescriptions(vec![record.contract_id]))));
+                        let mut details = TokensScreen::new(
+                            &self.app_context,
+                            super::super::TokensSubscreen::SearchTokens,
+                        );
+                        details.selected_contract_id = Some(record.contract_id);
+                        details.contract_details_from_receipt = true;
+                        details.contract_details_loading = true;
+                        details.pending_backend_task = Some(BackendTask::ContractTask(Box::new(
+                            crate::backend_task::contract::ContractTask::FetchContractsWithDescriptions(
+                                vec![record.contract_id],
+                            ),
+                        )));
+                        action = AppAction::AddScreen(crate::ui::Screen::TokensScreen(Box::new(
+                            details,
+                        )));
                     }
                     if ui
-                        .add_enabled(!pending, egui::Button::new("Create another token"))
+                        .add_enabled(
+                            !pending
+                                && self
+                                    .creator_workspace
+                                    .outcome
+                                    .as_ref()
+                                    .is_some_and(|outcome| {
+                                        outcome.journal_saved
+                                            && outcome.local_cache_saved
+                                            && outcome.record == record
+                                    }),
+                            egui::Button::new("Create another token"),
+                        )
                         .clicked()
                     {
                         self.creator_workspace = CreatorWorkspace {
@@ -136,6 +164,17 @@ impl TokensScreen {
             });
             return action;
         }
+        self.invalidate_creator_review();
+        self.selected_key = self.selected_identity.as_ref().and_then(|identity| {
+            self.selected_key.as_ref().and_then(|key| {
+                crate::ui::helpers::signable_key_now(
+                    identity,
+                    key,
+                    self.app_context.contract_signing_scope(),
+                )
+                .cloned()
+            })
+        });
         let mut unlocked = false;
         card(ui, |ui| {
             heading(
@@ -155,17 +194,29 @@ impl TokensScreen {
                 "readiness",
                 &mut self.creator_workspace.help,
             );
+            let mut issuers = self
+                .identities
+                .values()
+                .filter(|identity| super::super::offered_by_token_creator(identity))
+                .peekable();
+            let no_issuers = issuers.peek().is_none();
+            let previous_issuer = self.selected_identity.as_ref().map(|qi| qi.identity.id());
             ui.add_enabled_ui(!pending, |ui| {
                 action |= crate::ui::helpers::add_identity_key_chooser(
                     ui,
                     &self.app_context,
-                    self.identities.values(),
+                    issuers,
                     &mut self.selected_identity,
                     &mut self.selected_key,
                     crate::ui::helpers::TransactionType::RegisterContract,
+                    self.app_context.contract_signing_scope(),
                 );
             });
-            if self.identities.is_empty() && ui.button("Load identity").clicked() {
+            let issuer = self.selected_identity.as_ref().map(|qi| qi.identity.id());
+            if issuer != previous_issuer {
+                self.app_context.set_selected_identity(issuer);
+            }
+            if no_issuers && ui.button("Load identity").clicked() {
                 action = AppAction::AddScreen(
                     crate::ui::ScreenType::AddExistingIdentity.create_screen(&self.app_context),
                 );
@@ -482,6 +533,91 @@ mod tests {
             owner_balance: 2,
         }
     }
+    /// A prepared review was built for its owner. When a reload deselects that
+    /// identity, the review goes, so it cannot be submitted under whichever
+    /// identity is chosen next.
+    #[test]
+    fn deselecting_the_owner_drops_its_prepared_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let mut screen =
+            TokensScreen::new(&context, super::super::super::TokensSubscreen::TokenCreator);
+        screen.selected_identity = Some(crate::context::test_support::bare_user_identity(
+            dash_sdk::platform::Identifier::from([17; 32]),
+            context.network,
+        ));
+        screen.creator_workspace.prepared = Some(prepared(&context));
+        screen.creator_workspace.acknowledged = true;
+
+        // The identity is no longer stored.
+        screen.refresh_token_creator_identity();
+
+        assert!(screen.selected_identity.is_none());
+        assert!(screen.creator_workspace.prepared.is_none());
+        assert!(!screen.creator_workspace.acknowledged);
+    }
+    fn authorized_review(context: &std::sync::Arc<crate::context::AppContext>) -> TokensScreen {
+        let mut prepared = prepared(context);
+        let identity = crate::context::test_support::user_identity_with_signing_key(
+            prepared.contract.owner_id(),
+            context.network,
+            true,
+        );
+        prepared.key = identity.identity.public_keys()[&1].clone();
+        let mut screen =
+            TokensScreen::new(context, super::super::super::TokensSubscreen::TokenCreator);
+        screen.selected_key = Some(prepared.key.clone());
+        screen.selected_identity = Some(identity);
+        screen.creator_workspace.prepared = Some(prepared);
+        screen.creator_workspace.acknowledged = true;
+        screen
+    }
+
+    #[test]
+    fn an_expired_published_key_invalidates_an_authorized_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let mut screen = authorized_review(&context);
+        screen.invalidate_creator_review();
+        assert!(screen.creator_workspace.prepared.is_some());
+        assert!(screen.creator_workspace.acknowledged);
+
+        let expired = screen
+            .selected_key
+            .clone()
+            .unwrap()
+            .with_limits(None, Some(1));
+        screen
+            .selected_identity
+            .as_mut()
+            .unwrap()
+            .identity
+            .add_public_key(expired);
+        screen.invalidate_creator_review();
+
+        assert!(screen.creator_workspace.prepared.is_none());
+        assert!(!screen.creator_workspace.acknowledged);
+    }
+
+    #[test]
+    fn losing_the_signing_wallet_invalidates_the_review_and_clears_the_wallet() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let mut screen = authorized_review(&context);
+        screen.selected_wallet = Some(std::sync::Arc::new(std::sync::RwLock::new(
+            crate::model::wallet::test_support::open_wallet(),
+        )));
+        screen.wallet_open_attempted = true;
+        screen.selected_key = None;
+
+        screen.update_selected_wallet();
+
+        assert!(screen.selected_wallet.is_none());
+        assert!(!screen.wallet_open_attempted);
+        assert!(screen.creator_workspace.prepared.is_none());
+        assert!(!screen.creator_workspace.acknowledged);
+    }
+
     #[test]
     fn token_registration_preparation_result_never_approves_a_draft_edited_while_waiting() {
         let dir = tempfile::tempdir().unwrap();
@@ -620,6 +756,139 @@ mod tests {
             );
         harness.run();
         (harness, actions)
+    }
+
+    #[test]
+    fn review_regression_unsaved_confirmation_cannot_be_dismissed() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let (screen, record) = confirmed_but_unsaved(&context);
+        let (mut harness, _) = render_review(screen);
+        assert!(
+            harness
+                .get_by_label("Create another token")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            !harness
+                .get_by_label("Restore local receipt · no payment")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert_eq!(
+            harness.state().creator_workspace.recovery.as_ref(),
+            Some(&record)
+        );
+        harness
+            .state_mut()
+            .creator_workspace
+            .outcome
+            .as_mut()
+            .unwrap()
+            .journal_saved = true;
+        harness.run_steps(2);
+        assert!(
+            harness
+                .get_by_label("Create another token")
+                .accesskit_node()
+                .is_disabled()
+        );
+        harness
+            .state_mut()
+            .creator_workspace
+            .outcome
+            .as_mut()
+            .unwrap()
+            .local_cache_saved = true;
+        harness.run_steps(2);
+        assert!(
+            !harness
+                .get_by_label("Create another token")
+                .accesskit_node()
+                .is_disabled()
+        );
+        harness.get_by_label("Create another token").click();
+        harness.run_steps(2);
+        assert!(harness.state().creator_workspace.recovery.is_none());
+    }
+
+    #[test]
+    fn open_contract_then_return_to_creator_preserves_receipt() {
+        use crate::ui::ScreenLike;
+        use egui_kittest::kittest::Queryable;
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let (screen, record) = confirmed_but_unsaved(&context);
+        let (mut harness, actions) = render_review(screen);
+        harness.get_by_label("Open contract").click();
+        harness.run_steps(2);
+        let Some(AppAction::AddScreen(crate::ui::Screen::TokensScreen(mut details))) =
+            actions.borrow_mut().pop()
+        else {
+            panic!("Opening the contract should push its details screen.");
+        };
+        assert_eq!(details.selected_contract_id, Some(record.contract_id));
+        assert!(details.contract_details_loading);
+        details.contract_details_loading = false;
+        let contract_id = record.contract_id;
+        let mut details_harness = crate::test_support::harness_builder_with_app_fonts()
+            .build_ui_state(
+                move |ui, (screen, action): &mut (Box<TokensScreen>, AppAction)| {
+                    let result = screen.render_contract_details(ui, &contract_id);
+                    if !matches!(result, AppAction::None) {
+                        *action = result;
+                    }
+                },
+                (details, AppAction::None),
+            );
+        details_harness.run();
+        details_harness
+            .get_by_label("Back to Token Creator")
+            .click();
+        details_harness.run_steps(2);
+        assert!(matches!(details_harness.state().1, AppAction::PopScreen));
+        harness.state_mut().reset_to_root_view();
+        harness.state_mut().refresh_on_arrival();
+        assert!(matches!(
+            harness.state().tokens_subscreen,
+            super::super::super::TokensSubscreen::TokenCreator
+        ));
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Token created").is_some());
+        assert!(
+            harness
+                .query_by_label("Restore local receipt · no payment")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Create another token").is_some());
+        assert_eq!(
+            harness.state().creator_workspace.recovery.as_ref(),
+            Some(&record)
+        );
+    }
+
+    #[test]
+    fn confirmed_receipt_after_restart_requires_restore() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let (mut screen, _) = confirmed_but_unsaved(&context);
+        screen.creator_workspace.outcome = None;
+        let (harness, _) = render_review(screen);
+        assert!(
+            harness
+                .get_by_label("Create another token")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(
+            !harness
+                .get_by_label("Restore local receipt · no payment")
+                .accesskit_node()
+                .is_disabled()
+        );
     }
 
     /// A failed retry must not hide a creation Platform already confirmed.

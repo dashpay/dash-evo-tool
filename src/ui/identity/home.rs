@@ -7,17 +7,17 @@ use crate::app::AppAction;
 use crate::backend_task::BackendTask;
 use crate::context::AppContext;
 use crate::model::fee_estimation::{format_credits_as_dash, format_duffs_as_dash};
-use crate::model::identity_name::shorten_id;
 use crate::model::qualified_identity::QualifiedIdentity;
+use crate::ui::ScreenType;
 use crate::ui::components::avatar::Avatar;
-use crate::ui::components::message_banner::MessageBanner;
+use crate::ui::components::copyable_id::CopyableId;
 use crate::ui::components::qr_code_image::QrCodeImage;
 use crate::ui::identity::tabs::IdentityHubTab;
+use crate::ui::identity::token_copy::{ADD_TOKEN_LABEL, RECEIVE_TOKENS_HINT};
 pub use crate::ui::state::identity_home::HomeState;
 use crate::ui::state::{AvatarCache, contacts_view::ContactsState};
 use crate::ui::theme::{ComponentStyles, DashColors, ResponseExt, Shape, Spacing};
 use crate::ui::wallets::send_screen::IdentitySendMode;
-use crate::ui::{MessageType, ScreenType};
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
 use dash_sdk::dpp::platform_value::string_encoding::Encoding;
 use dash_sdk::platform::Identifier;
@@ -151,34 +151,14 @@ pub fn render_header(
                         |ui| {
                             ui.spacing_mut().interact_size = username_action_size;
                             ui.spacing_mut().button_padding = egui::vec2(Spacing::XS, Spacing::XXS);
-                            ui.label(
-                                RichText::new(shorten_id(&full_id))
-                                    .monospace()
-                                    .color(DashColors::text_secondary(dark)),
+                            CopyableId::new(
+                                &full_id,
+                                "Copy full identity ID",
+                                "Copy the full identity ID.",
+                                "The identity ID was copied to the clipboard.",
                             )
-                            .info_tooltip(&full_id);
-                            let copy = ui
-                                .add(
-                                    ComponentStyles::secondary_button("📋", dark)
-                                        .min_size(username_action_size),
-                                )
-                                .clickable_tooltip("Copy the full identity ID.");
-                            copy.widget_info(|| {
-                                egui::WidgetInfo::labeled(
-                                    egui::Role::Button,
-                                    true,
-                                    "Copy full identity ID",
-                                )
-                            });
-                            if copy.clicked() {
-                                ui.ctx().copy_text(full_id);
-                                MessageBanner::replace_global(
-                                    ui.ctx(),
-                                    "The identity ID was copied to the clipboard.",
-                                    "The identity ID was copied to the clipboard.",
-                                    MessageType::Success,
-                                );
-                            }
+                            .button_size(username_action_size)
+                            .show(ui);
                         },
                     );
                 },
@@ -374,6 +354,7 @@ fn render_main_column(
         }
         if ComponentStyles::add_secondary_button(ui, "Receive", dark).clicked() {
             state.receive_open = true;
+            state.receive_tokens_hint = false;
         }
         if ComponentStyles::add_secondary_button(ui, "Top up", dark).clicked() {
             action = AppAction::AddScreen(
@@ -480,16 +461,24 @@ fn render_payments(ui: &mut Ui, app_context: &Arc<AppContext>, state: &HomeState
     action
 }
 
-fn render_receive(
+/// The Receive dialog. Opened from the Tokens tab (`receive_tokens_hint`) it
+/// also says how a received token shows up, since tokens reach an identity
+/// the same way Dash does.
+pub(super) fn render_receive(
     ui: &mut Ui,
     app_context: &Arc<AppContext>,
     identity: &QualifiedIdentity,
     state: &mut HomeState,
 ) -> AppAction {
     let mut action = AppAction::None;
+    let tokens_hint = state.receive_tokens_hint;
     let response = egui::Modal::new(egui::Id::unique("identity_receive")).show(ui.ctx(), |ui| {
         ui.set_max_width(400.0);
-        ui.heading("Receive Dash");
+        ui.heading(if tokens_hint {
+            "Receive"
+        } else {
+            "Receive Dash"
+        });
         let name = app_context.main_username(identity);
         let share = name
             .as_ref()
@@ -497,7 +486,11 @@ fn render_receive(
             .unwrap_or_else(|| identity.identity.id().to_string(Encoding::Base58));
         if let Some(name) = name {
             ui.strong(format!("@{name}"));
-            ui.label("Share your username with someone sending to your identity.");
+            ui.label(if tokens_hint {
+                "Share your username with someone sending Dash or tokens to your identity."
+            } else {
+                "Share your username with someone sending to your identity."
+            });
             if ui.button("Copy username").clicked() {
                 ui.ctx().copy_text(share.clone());
             }
@@ -524,6 +517,16 @@ fn render_receive(
                     )
             })
             .show(ui, &share);
+        if tokens_hint {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RECEIVE_TOKENS_HINT);
+                if ui.link(ADD_TOKEN_LABEL).clicked() {
+                    action =
+                        AppAction::AddScreen(ScreenType::AddTokenById.create_screen(app_context));
+                    state.receive_open = false;
+                }
+            });
+        }
         if ui.button("Done").clicked() {
             state.receive_open = false;
         }

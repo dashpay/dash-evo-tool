@@ -63,16 +63,7 @@ impl TokensScreen {
                 }
                 if record.status == RegistrationStatus::Confirmed {
                     ui.label("These identifiers come from the accepted contract. A draft or a broadcast alone is not proof of creation.");
-                    if self
-                        .creator_workspace
-                        .outcome
-                        .as_ref()
-                        .is_none_or(|outcome| {
-                            !outcome.local_cache_saved
-                                || !outcome.journal_saved
-                                || outcome.record != record
-                        })
-                    {
+                    if !self.receipt_saved(&record) {
                         ui.label("The token was created, but a local save did not finish. Restore the local receipt to save it and the token again; this does not create or pay for another token.");
                     }
                     if ui.button("Open contract").clicked() {
@@ -94,16 +85,7 @@ impl TokensScreen {
                     }
                     if ui
                         .add_enabled(
-                            !pending
-                                && self
-                                    .creator_workspace
-                                    .outcome
-                                    .as_ref()
-                                    .is_some_and(|outcome| {
-                                        outcome.journal_saved
-                                            && outcome.local_cache_saved
-                                            && outcome.record == record
-                                    }),
+                            !pending && self.receipt_saved(&record),
                             egui::Button::new("Create another token"),
                         )
                         .clicked()
@@ -193,6 +175,19 @@ impl TokensScreen {
         });
         action
     }
+    /// Both local saves of this confirmed creation finished.
+    pub(super) fn receipt_saved(
+        &self,
+        record: &crate::model::token_creator::registration::RegistrationRecord,
+    ) -> bool {
+        self.creator_workspace
+            .outcome
+            .as_ref()
+            .is_some_and(|outcome| {
+                outcome.journal_saved && outcome.local_cache_saved && outcome.record == *record
+            })
+    }
+
     pub(super) fn begin_workspace_task(&mut self, task: TokenTask) -> AppAction {
         if self.creator_workspace.pending.is_some() {
             return AppAction::None;
@@ -227,7 +222,7 @@ impl TokensScreen {
                 self.creator_workspace.acknowledged = false;
             }
             BackendTaskSuccessResult::TokenCreationOutcome(outcome) => {
-                self.creator_workspace.creating = false;
+                self.close_create_dialog();
                 self.creator_workspace.recovery = Some(outcome.record.clone());
                 self.creator_workspace.outcome = Some(*outcome.clone());
                 self.creator_workspace.prepared = None;

@@ -6,7 +6,7 @@ use crate::app::AppAction;
 use crate::backend_task::tokens::TokenTask;
 use crate::backend_task::{BackendTask, BackendTaskContext};
 use crate::model::token_creator::registration::{
-    PreparedRegistration, RegistrationRecord, RegistrationStatus,
+    PreparedRegistration, RegistrationOutcome, RegistrationRecord, RegistrationStatus,
 };
 use crate::model::token_creator::{Section, TokenDraft};
 use crate::ui::components::MessageBanner;
@@ -243,6 +243,14 @@ fn paying_needs_the_confirmation_and_submits_once() {
     creator.harness.get_by_label(REVIEWED).click();
     creator.harness.run_steps(SETTLE);
     assert!(enabled(&creator.harness, PAY));
+    // Closing withdraws the confirmation; reopening asks for it again.
+    click(&mut creator.harness, "Cancel");
+    assert!(creator.harness.query_by_label(TITLE).is_none());
+    click(&mut creator.harness, "Create");
+    assert!(!enabled(&creator.harness, PAY));
+    creator.harness.get_by_label(CONFIRM);
+    creator.harness.get_by_label(REVIEWED).click();
+    creator.harness.run_steps(SETTLE);
     click(&mut creator.harness, PAY);
     click(&mut creator.harness, PAY);
 
@@ -281,27 +289,42 @@ fn a_running_request_or_a_shown_receipt_disables_create_with_its_reason() {
     assert!(!enabled(&creator.harness, "Create"));
     creator.harness.get_by_label(WAIT);
 
-    for (status, reason) in [
-        (
-            RegistrationStatus::Submitted,
-            "A previous creation is not confirmed yet. Check its status above.",
-        ),
-        (
-            RegistrationStatus::Unknown,
-            "A previous creation is not confirmed yet. Check its status above.",
-        ),
+    const UNCONFIRMED: &str = "A previous creation is not confirmed yet. Check its status above.";
+    const REPORTED: &str =
+        "The network reported a problem with the previous creation. Check its status above.";
+    for (status, saved, reason) in [
+        (RegistrationStatus::Submitted, false, UNCONFIRMED),
+        (RegistrationStatus::Unknown, false, UNCONFIRMED),
         (
             RegistrationStatus::Conflict,
-            "A previous creation is not confirmed yet. Check its status above.",
+            false,
+            "A contract with this ID already exists with different settings. Check its status above.",
+        ),
+        (RegistrationStatus::ReportedRejection, false, REPORTED),
+        (
+            RegistrationStatus::ReportedExistingContract,
+            false,
+            REPORTED,
+        ),
+        (
+            RegistrationStatus::ReportedMissingGroupMember(Identifier::from([20; 32])),
+            false,
+            REPORTED,
         ),
         (
             RegistrationStatus::Confirmed,
+            false,
+            "This token was created, but its local receipt is not saved. Choose Restore local receipt, then Create another token.",
+        ),
+        (
+            RegistrationStatus::Confirmed,
+            true,
             "This token was created. Choose Create another token to start a new one.",
         ),
     ] {
         let workspace = &mut creator.harness.state_mut().creator_workspace;
         workspace.pending = None;
-        workspace.recovery = Some(RegistrationRecord {
+        let record = RegistrationRecord {
             attempt_id: [5; 32],
             network: context.network,
             owner: Identifier::from([17; 32]),
@@ -313,7 +336,13 @@ fn a_running_request_or_a_shown_receipt_disables_create_with_its_reason() {
             contract_bytes: Vec::new(),
             alias: "Fixture".into(),
             status,
+        };
+        workspace.outcome = saved.then(|| RegistrationOutcome {
+            record: record.clone(),
+            local_cache_saved: true,
+            journal_saved: true,
         });
+        workspace.recovery = Some(record);
         creator.harness.run_steps(SETTLE);
         assert!(!enabled(&creator.harness, "Create"), "{status:?}");
         creator.harness.get_by_label(reason);

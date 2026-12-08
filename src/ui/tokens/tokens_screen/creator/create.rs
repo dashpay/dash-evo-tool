@@ -26,11 +26,35 @@ impl TokensScreen {
             return Some(WAIT);
         }
         let record = self.creator_workspace.recovery.as_ref()?;
-        Some(if record.status == RegistrationStatus::Confirmed {
-            "This token was created. Choose Create another token to start a new one."
-        } else {
-            "A previous creation is not confirmed yet. Check its status above."
+        Some(match record.status {
+            RegistrationStatus::Confirmed if self.receipt_saved(record) => {
+                "This token was created. Choose Create another token to start a new one."
+            }
+            RegistrationStatus::Confirmed => {
+                "This token was created, but its local receipt is not saved. Choose Restore local receipt, then Create another token."
+            }
+            RegistrationStatus::Conflict => {
+                "A contract with this ID already exists with different settings. Check its status above."
+            }
+            RegistrationStatus::ReportedRejection
+            | RegistrationStatus::ReportedExistingContract
+            | RegistrationStatus::ReportedMissingGroupMember(_)
+            | RegistrationStatus::ReportedContractIssue(_) => {
+                "The network reported a problem with the previous creation. Check its status above."
+            }
+            RegistrationStatus::NotSubmitted
+            | RegistrationStatus::Submitted
+            | RegistrationStatus::Unknown
+            | RegistrationStatus::Rejected => {
+                "A previous creation is not confirmed yet. Check its status above."
+            }
         })
+    }
+
+    /// Closes the creation dialog; a later opening asks for the confirmation again.
+    pub(super) fn close_create_dialog(&mut self) {
+        self.creator_workspace.creating = false;
+        self.creator_workspace.acknowledged = false;
     }
 
     /// The last step's footer action: checks the draft offline, then opens
@@ -92,7 +116,7 @@ impl TokensScreen {
         if current {
             self.creator_workspace.section = source.section;
         }
-        self.creator_workspace.creating = false;
+        self.close_create_dialog();
         self.creator_workspace
             .problems
             .report(source, checked, message, current);
@@ -107,7 +131,7 @@ impl TokensScreen {
             return action;
         }
         if self.creator_workspace.recovery.is_some() {
-            self.creator_workspace.creating = false;
+            self.close_create_dialog();
             return action;
         }
         let pending = self.creator_workspace.pending.is_some();
@@ -190,7 +214,7 @@ impl TokensScreen {
             });
         });
         if (cancel || modal.should_close()) && !pending {
-            self.creator_workspace.creating = false;
+            self.close_create_dialog();
         }
         action
     }

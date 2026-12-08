@@ -2250,6 +2250,36 @@ pub enum TaskError {
     )]
     ContractSigningKeyHasLimits,
 
+    #[error("No key on this device can sign this action. Add a suitable key or load its wallet, then try again.")]
+    SigningKeyNotUsable {
+        #[source]
+        source: Box<platform_wallet::error::PlatformWalletError>,
+    },
+
+    #[error("Your available funds or the fee changed. Review the amount and fee again before sending.")]
+    ShieldedPlanChanged {
+        #[source]
+        source: Box<platform_wallet::error::PlatformWalletError>,
+    },
+
+    #[error("This payment needs too many separate funds. Try sending a smaller amount.")]
+    ShieldedSpendTooManyNotes {
+        #[source]
+        source: Box<platform_wallet::error::PlatformWalletError>,
+    },
+
+    #[error("This withdrawal amount is outside the allowed range. Choose a different amount and try again.")]
+    ShieldedWithdrawalAmountOutOfRange {
+        #[source]
+        source: Box<platform_wallet::error::PlatformWalletError>,
+    },
+
+    #[error("The network requires a newer app version. Update the app before trying again.")]
+    NetworkProtocolVersionUnsupported {
+        #[source]
+        source: Box<platform_wallet::error::PlatformWalletError>,
+    },
+
     #[error("The network's signing rules are not confirmed yet. Wait for the connection to refresh and try again.")]
     ContractSigningProtocolUnconfirmed,
 

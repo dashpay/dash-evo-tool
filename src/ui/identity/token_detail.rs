@@ -274,4 +274,17 @@ mod tests {
         perpetual.recurring_recipient = true;
         assert_eq!(rewards_text(&perpetual), REWARDS_OVER_TIME);
     }
+
+    /// A claim date past the calendar's range is treated as unknown, never
+    /// shown as an empty "Claimed on ." date.
+    #[test]
+    fn an_unreadable_claim_date_is_not_shown_as_an_empty_date() {
+        let mut row = row();
+        row.once_claim = Some(OnceClaim {
+            amount: 100,
+            claimed_at_ms: Some(u64::MAX),
+        });
+        assert_eq!(row.claimed_on_date(), None);
+        assert!(!rewards_text(&row).starts_with("Claimed on "));
+    }
 }

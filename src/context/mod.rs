@@ -271,7 +271,8 @@ pub struct AppContext {
     secret_store: Arc<SecretStore>,
     // subtasks started by the app context, used for graceful shutdown
     pub(crate) subtasks: Arc<TaskManager>,
-    pub(crate) token_balance_refresh_in_flight: AtomicBool,
+    pub(crate) active_token_balance_refresh:
+        ArcSwapOption<crate::backend_task::tokens::TokenBalanceRefreshScope>,
     pub(crate) token_creation_acceptance: crate::backend_task::tokens::TokenCreationAcceptance,
     /// Tracks the connection status to currently active network
     pub(crate) connection_status: Arc<ConnectionStatus>,
@@ -646,7 +647,7 @@ impl AppContext {
             det_kv_override: Mutex::new(None),
             secret_store,
             subtasks,
-            token_balance_refresh_in_flight: AtomicBool::new(false),
+            active_token_balance_refresh: ArcSwapOption::empty(),
             token_creation_acceptance: Default::default(),
             connection_status,
             migration_status: Arc::new(MigrationStatus::new_idle()),

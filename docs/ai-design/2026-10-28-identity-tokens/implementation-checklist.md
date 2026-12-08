@@ -7,7 +7,7 @@ disagree, **this checklist wins** (it records the user's decisions on README §1
 Scope: README §10 Phase 0, Phase 1, Phase 2. **Phase 3 is out of scope**
 (token activity, Buy from row, inline reward estimate).
 
-**As built (user decision, TOK-021):** the hub offers no Send or Claim and
+**As built (user decision, TOK-022):** the hub offers no Send or Claim and
 the Tokens tab has no count badge; the row status lines say where to claim
 (Tokens › My Tokens). Hub sending and claiming are follow-up work. Items
 marked *dropped* below record that decision. The Home card (P2.1) ships in
@@ -60,7 +60,7 @@ Each item needs code + a test (unit or kittest) unless marked *(no test)*.
 - [x] X.1 All copy from wireframes T9, with Q2/Q4 changes; i18n-ready complete sentences, no jargon (AGENTS.md error rules), technical detail only via `with_details`.
 - [x] X.2 No admin action rendered anywhere in the hub except the Manage link.
 - [x] X.3 Theme tokens only (`DashColors`, `Spacing`, `Shape`); light + dark; focus visible; disabled controls carry reasons.
-- [x] X.4 `docs/user-stories.md` TOK-021 → `[Implemented]` with acceptance criteria matching this checklist; TOK-004 and TOK-020 use "Send" wording.
+- [x] X.4 `docs/user-stories.md` TOK-022 → `[Implemented]` with acceptance criteria matching this checklist; TOK-004 and TOK-020 use "Send" wording.
 - [x] X.5 `cargo fmt --all`; clippy clean for touched targets; narrow tests + `kittest` green.
 
 ## Accepted deviations and additions

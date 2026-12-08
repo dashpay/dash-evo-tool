@@ -26,7 +26,9 @@ use dash_sdk::{
 
 use crate::{
     context::AppContext,
-    model::{qualified_identity::QualifiedIdentity, wallet::Wallet},
+    model::{
+        identity_key_usability::SigningScope, qualified_identity::QualifiedIdentity, wallet::Wallet,
+    },
 };
 
 pub mod activity;
@@ -169,6 +171,64 @@ pub fn removed_identities_banner(
     }
 }
 
+/// The wallet that derives `key`, the key the caller signs with, for the
+/// unlock prompt. `None` when no key is chosen or no wallet derives it.
+pub fn wallet_for_signing_key(
+    qualified_identity: &QualifiedIdentity,
+    key: Option<&IdentityPublicKey>,
+) -> Option<Arc<RwLock<Wallet>>> {
+    get_selected_wallet(qualified_identity, None, Some(key?))
+        .ok()
+        .flatten()
+}
+
+/// Follows the chosen key's wallet, retrying its no-password open only on change.
+pub fn follow_signing_key_wallet(
+    qualified_identity: &QualifiedIdentity,
+    key: Option<&IdentityPublicKey>,
+    wallet: &mut Option<Arc<RwLock<Wallet>>>,
+    open_attempted: &mut bool,
+) {
+    sync_signing_wallet(Some(qualified_identity), key, wallet, open_attempted);
+}
+
+/// Follow the selected signing key and return whether its wallet changed.
+pub(crate) fn sync_signing_wallet(
+    identity: Option<&QualifiedIdentity>,
+    key: Option<&IdentityPublicKey>,
+    selected_wallet: &mut Option<Arc<RwLock<Wallet>>>,
+    wallet_open_attempted: &mut bool,
+) -> bool {
+    let next = identity.and_then(|identity| wallet_for_signing_key(identity, key));
+    let changed = match (&*selected_wallet, &next) {
+        (Some(previous), Some(next)) => !Arc::ptr_eq(previous, next),
+        (None, None) => false,
+        _ => true,
+    };
+    if changed {
+        *wallet_open_attempted = false;
+    }
+    *selected_wallet = next;
+    changed
+}
+
+/// Keeps `selected` while `identity` can still sign a non-batch transition
+/// with it; otherwise takes `fallback`. Returns whether the key changed.
+pub(crate) fn reselect_unusable_key(
+    identity: &QualifiedIdentity,
+    selected: &mut Option<IdentityPublicKey>,
+    fallback: Option<&IdentityPublicKey>,
+) -> bool {
+    if selected.as_ref().is_some_and(|key| {
+        crate::ui::helpers::signable_key_now(identity, key, SigningScope::NonBatch).is_some()
+    }) {
+        return false;
+    }
+    let changed = selected.as_ref() != fallback;
+    *selected = fallback.cloned();
+    changed
+}
+
 /// Retrieves the appropriate wallet (if any) associated with the given identity.
 ///
 /// # Description
@@ -211,13 +271,13 @@ pub fn get_selected_wallet(
         let dpns_contract = &context.dpns_contract();
 
         // Attempt to fetch the `preorder` document type from the DPNS contract.
-        let preorder_document_type = dpns_contract
+        dpns_contract
             .document_type_for_name("preorder")
             .map_err(|e| format!("DPNS preorder document type not found: {}", e))?;
 
         // Attempt to retrieve the public key from the identity.
         qualified_identity
-            .document_signing_key(&preorder_document_type)
+            .username_registration_key(dpns_contract)
             .ok_or_else(|| {
                 "Identity doesn't have an authentication key for signing document transitions"
                     .to_string()
@@ -248,6 +308,31 @@ mod tests {
 
     use super::*;
     use crate::ui::MessageType;
+
+    /// Regression: screens fixed the wallet to unlock when the identity was
+    /// chosen, so a key picked under Advanced from another wallet still
+    /// prompted for the first wallet. The wallet follows the chosen key.
+    #[test]
+    fn the_wallet_to_unlock_follows_the_chosen_key() {
+        use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
+        let (identity, wallet_a, wallet_b) =
+            crate::context::test_support::identity_across_two_wallets();
+        let key = |id| identity.identity.public_keys()[&id].clone();
+        let mut wallet = Some(Arc::clone(&wallet_a));
+        let mut open_attempted = true;
+
+        follow_signing_key_wallet(&identity, Some(&key(2)), &mut wallet, &mut open_attempted);
+        assert!(wallet.as_ref().is_some_and(|w| Arc::ptr_eq(w, &wallet_b)));
+        assert!(!open_attempted, "the new wallet gets its no-password open");
+
+        open_attempted = true;
+        follow_signing_key_wallet(&identity, Some(&key(2)), &mut wallet, &mut open_attempted);
+        assert!(wallet.as_ref().is_some_and(|w| Arc::ptr_eq(w, &wallet_b)));
+        assert!(open_attempted, "the same wallet is not opened again");
+
+        follow_signing_key_wallet(&identity, None, &mut wallet, &mut open_attempted);
+        assert!(wallet.is_none(), "no key, no wallet to unlock");
+    }
 
     /// The one case a naive if/else-if chain gets wrong: when the associated
     /// voter identity's cleanup failed *and* the primary or voter's own

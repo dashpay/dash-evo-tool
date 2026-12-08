@@ -234,7 +234,7 @@ fn render_state_bar(ui: &mut Ui, state: &IdentityTokensState, home: &mut HomeSta
     let dark = ui.visuals().dark_mode;
     ui.horizontal_wrapped(|ui| {
         if let Some(time_ms) = state.last_refreshed_at_ms() {
-            let text = if state.refresh_failure().is_some() {
+            let text = if state.last_refresh_failed() {
                 stale_since_text(time_ms)
             } else {
                 last_updated_text(time_ms)
@@ -382,7 +382,11 @@ fn render_list(
                     if index > 0 {
                         ui.separator();
                     }
-                    action |= render_row(ui, app_context, state, row, &context);
+                    action |= ui
+                        .push_id(row.pair(), |ui| {
+                            render_row(ui, app_context, state, row, &context)
+                        })
+                        .inner;
                 }
             });
             ui.add_space(Spacing::SM);
@@ -414,7 +418,15 @@ fn render_row(
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = Spacing::SM;
             paint_token_monogram(ui, row, ROW_MONOGRAM_SIZE);
-            let actions_width = if wide { ACTIONS_COLUMN_WIDTH } else { 0.0 };
+            let actions_width = if wide {
+                ACTIONS_COLUMN_WIDTH
+            } else {
+                egui::WidgetText::from(MENU_LABEL)
+                    .into_galley(ui, None, f32::INFINITY, egui::TextStyle::Button)
+                    .size()
+                    .x
+                    + 2.0 * ui.spacing().button_padding.x
+            };
             let balance_width = if wide { BALANCE_COLUMN_WIDTH } else { 0.0 };
             let name_width =
                 (ui.available_width() - actions_width - balance_width - 2.0 * Spacing::SM)
@@ -590,7 +602,7 @@ fn render_row_menu(
     context: &RowContext,
 ) -> AppAction {
     let mut action = AppAction::None;
-    let refreshing = state.refreshing(app_context);
+    let refreshing = state.refreshing(app_context) || state.pair_check_pending(&row.pair());
     let response = ui.menu_button(MENU_LABEL, |ui| {
         if ui
             .add_enabled(
@@ -770,6 +782,9 @@ mod tests {
             (SpvStatus::Syncing, false, DISABLED_NOT_SYNCED),
             (SpvStatus::Stopping, true, DISABLED_NOT_CONNECTED),
             (SpvStatus::Stopped, false, DISABLED_NOT_CONNECTED),
+            (SpvStatus::Stopped, true, DISABLED_NOT_CONNECTED),
+            (SpvStatus::Idle, true, DISABLED_NOT_CONNECTED),
+            (SpvStatus::Error, true, DISABLED_NOT_CONNECTED),
         ] {
             status.set_spv_status(spv);
             status.set_masternodes_ready(masternodes_ready);

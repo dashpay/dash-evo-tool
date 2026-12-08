@@ -1546,6 +1546,12 @@ fn regression_import_by_id_restores_a_dismissed_token() {
             .expect("stop-tracking request");
         ctx.mark_token_balance_untracked(pair)
             .expect("persist dismissal");
+        let not_imported = IdentityTokenIdentifier {
+            identity_id: identity,
+            token_id: tokens[1],
+        };
+        ctx.mark_token_balance_untracked(not_imported)
+            .expect("persist dismissal of a token left out of the import");
         assert!(
             ctx.get_all_known_tokens()
                 .expect("global registry")
@@ -1611,7 +1617,7 @@ fn regression_import_by_id_restores_a_dismissed_token() {
                 _ => None,
             })
             .expect("import saves contract");
-        let (sender, _receiver) = tokio::sync::mpsc::channel(8);
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
         runtime
             .block_on(ctx.run_contract_task(
                 task,
@@ -1619,6 +1625,31 @@ fn regression_import_by_id_restores_a_dismissed_token() {
                 dash_evo_tool::utils::egui_mpsc::SenderAsync::new(sender, egui::Context::default()),
             ))
             .unwrap();
+        let mut tokens_cache_updated = false;
+        while let Ok(report) = receiver.try_recv() {
+            tokens_cache_updated |= matches!(
+                report,
+                dash_evo_tool::backend_task::TaskResult::CacheUpdated(
+                    dash_evo_tool::backend_task::CacheUpdate {
+                        domain: dash_evo_tool::backend_task::CacheDomain::Tokens,
+                        ..
+                    }
+                )
+            );
+        }
+        assert!(
+            tokens_cache_updated,
+            "the import reports a Tokens cache change"
+        );
+        let dismissed = ctx.untracked_token_balances().expect("dismissals");
+        assert!(
+            !dismissed.contains(&pair),
+            "the imported token is tracked again"
+        );
+        assert!(
+            dismissed.contains(&not_imported),
+            "a token left out of the import stays dismissed"
+        );
         hub.state_mut().0.refresh_on_arrival();
         hub.run_steps(3);
         assert!(
@@ -1652,53 +1683,7 @@ fn regression_search_can_reimport_a_dismissed_known_token() {
             action,
             AppAction::SetMainScreen(RootScreenType::RootScreenTokenSearch)
         )));
-        let contract = ctx.get_contract_by_token_id(&tokens[0]).unwrap().unwrap();
-        let contract_id = contract.contract.id();
-        let token = dash_evo_tool::ui::tokens::tokens_screen::TokenInfo {
-            token_id: tokens[0],
-            token_name: "DashCoffee".into(),
-            data_contract_id: contract_id,
-            token_position: 0,
-            token_configuration: contract.contract.tokens()[&0].clone(),
-            description: None,
-        };
-        let mut screen = TokensScreen::new(&ctx, TokensSubscreen::SearchTokens);
-        screen.selected_contract_id = Some(contract_id);
-        screen.display_backend_task_result(
-            &BackendTaskContext::Other,
-            dash_evo_tool::backend_task::BackendTaskSuccessResult::ContractsWithDescriptions(
-                BTreeMap::from([(contract_id, (None, vec![token]))]),
-            ),
-        );
-        let mut search = crate::support::builder_with_app_fonts()
-            .with_size(egui::vec2(1280.0, 900.0))
-            .build_ui_state(
-                |ui, state: &mut (TokensScreen, Vec<AppAction>)| {
-                    let action = state.0.ui(ui);
-                    state.1.push(action);
-                },
-                (screen, Vec::new()),
-            );
-        search.run_steps(3);
-        search.get_by_label("Add to My Tokens").click();
-        search.run_steps(2);
-        let task = search
-            .state_mut()
-            .1
-            .drain(..)
-            .find_map(|action| match action {
-                AppAction::BackendTasks(tasks, _) => {
-                    tasks.into_iter().find_map(|task| match task {
-                        BackendTask::TokenTask(task)
-                            if matches!(*task, TokenTask::SaveTokenLocally(_)) =>
-                        {
-                            Some(*task)
-                        }
-                        _ => None,
-                    })
-                }
-                _ => None,
-            })
+        let task = search_save_task(&ctx, tokens[0])
             .expect("a dismissed known token can be imported again");
         let (sender, _receiver) = tokio::sync::mpsc::channel(8);
         runtime
@@ -1711,5 +1696,71 @@ fn regression_search_can_reimport_a_dismissed_known_token() {
         hub.state_mut().0.refresh_on_arrival();
         hub.run_steps(3);
         assert!(hub.query_by_label("DashCoffee").is_some());
+    });
+}
+
+/// Offers `token_id` in token search, clicks "Add to My Tokens" and returns
+/// the save task the click dispatched, if any.
+fn search_save_task(ctx: &Arc<AppContext>, token_id: Identifier) -> Option<TokenTask> {
+    let contract = ctx.get_contract_by_token_id(&token_id).unwrap().unwrap();
+    let contract_id = contract.contract.id();
+    let token = dash_evo_tool::ui::tokens::tokens_screen::TokenInfo {
+        token_id,
+        token_name: "DashCoffee".into(),
+        data_contract_id: contract_id,
+        token_position: 0,
+        token_configuration: contract.contract.tokens()[&0].clone(),
+        description: None,
+    };
+    let mut screen = TokensScreen::new(ctx, TokensSubscreen::SearchTokens);
+    screen.selected_contract_id = Some(contract_id);
+    screen.display_backend_task_result(
+        &BackendTaskContext::Other,
+        dash_evo_tool::backend_task::BackendTaskSuccessResult::ContractsWithDescriptions(
+            BTreeMap::from([(contract_id, (None, vec![token]))]),
+        ),
+    );
+    let mut search = crate::support::builder_with_app_fonts()
+        .with_size(egui::vec2(1280.0, 900.0))
+        .build_ui_state(
+            |ui, state: &mut (TokensScreen, Vec<AppAction>)| {
+                let action = state.0.ui(ui);
+                state.1.push(action);
+            },
+            (screen, Vec::new()),
+        );
+    search.run_steps(3);
+    search.get_by_label("Add to My Tokens").click();
+    search.run_steps(2);
+    search
+        .state_mut()
+        .1
+        .drain(..)
+        .find_map(|action| match action {
+            AppAction::BackendTasks(tasks, _) => tasks.into_iter().find_map(|task| match task {
+                BackendTask::TokenTask(task) if matches!(*task, TokenTask::SaveTokenLocally(_)) => {
+                    Some(*task)
+                }
+                _ => None,
+            }),
+            _ => None,
+        })
+}
+
+#[test]
+fn regression_search_still_refuses_a_known_token_nobody_dismissed() {
+    with_isolated_data_dir(|| {
+        let (_runtime, ctx) = fresh_app_context();
+        let identity = seed_signing_identity(&ctx, 0xA2);
+        let tokens = seed_three_tokens(&ctx, identity);
+        ctx.mark_token_balance_untracked(IdentityTokenIdentifier {
+            identity_id: identity,
+            token_id: tokens[1],
+        })
+        .unwrap();
+        assert!(
+            search_save_task(&ctx, tokens[0]).is_none(),
+            "a known token nobody dismissed is refused as already added"
+        );
     });
 }

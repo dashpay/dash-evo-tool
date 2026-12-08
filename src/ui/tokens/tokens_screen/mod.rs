@@ -836,9 +836,10 @@ impl TokensScreen {
         &mut self,
         token_info: TokenInfo,
     ) -> Result<AppAction, TaskError> {
-        let dismissed = self.app_context.untracked_token_balances()?;
         if self.all_known_tokens.contains_key(&token_info.token_id)
-            && !dismissed
+            && !self
+                .app_context
+                .untracked_token_balances()?
                 .iter()
                 .any(|pair| pair.token_id == token_info.token_id)
         {

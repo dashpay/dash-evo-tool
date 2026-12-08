@@ -683,14 +683,20 @@ impl TokenFixture {
     }
 
     /// Clicks the screen's primary button (the last button carrying `label`,
-    /// so a breadcrumb with the same text is skipped).
+    /// so a breadcrumb with the same text is skipped), scrolled into view first
+    /// as a user would in a form taller than the window.
     fn click_button(&mut self, label: &str) {
+        self.primary_button(label).scroll_to_me();
+        self.harness.run_steps(3);
+        self.primary_button(label).click();
+        self.harness.run_steps(5);
+    }
+
+    fn primary_button<'a>(&'a self, label: &'a str) -> egui_kittest::Node<'a> {
         self.harness
             .query_all_by_role_and_label(egui::accesskit::Role::Button, label)
             .last()
             .unwrap_or_else(|| panic!("no {label:?} button"))
-            .click();
-        self.harness.run_steps(5);
     }
 
     /// Clicks the top panel's breadcrumb `label` (the left navigation repeats
@@ -985,22 +991,23 @@ fn token_screens_open_with_an_intact_layout_and_lead_back() {
             f.open(screen_type);
             assert_intact_layout(&f.harness, name, navigation_panel);
             if name == "Transfer" {
+                use dash_evo_tool::ui::tokens::transfer_tokens_screen::SEND_LABEL;
                 let transfer = |h: &Harness<'static, dash_evo_tool::app::AppState>| {
-                    h.query_all_by_role_and_label(egui::accesskit::Role::Button, "Transfer")
+                    h.query_all_by_role_and_label(egui::accesskit::Role::Button, SEND_LABEL)
                         .last()
-                        .expect("Transfer form action")
+                        .expect("Send form action")
                         .rect()
                 };
                 f.harness
-                    .query_all_by_role_and_label(egui::accesskit::Role::Button, "Transfer")
+                    .query_all_by_role_and_label(egui::accesskit::Role::Button, SEND_LABEL)
                     .last()
-                    .expect("Transfer form action")
+                    .expect("Send form action")
                     .scroll_to_me();
                 f.harness.run_steps(5);
                 let visible = f.harness.ctx.content_rect().shrink(30.0);
                 assert!(
                     visible.contains_rect(transfer(&f.harness)),
-                    "the Transfer action must be reachable inside the form: {:?}",
+                    "the Send action must be reachable inside the form: {:?}",
                     transfer(&f.harness)
                 );
             }

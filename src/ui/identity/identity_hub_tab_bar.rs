@@ -1,7 +1,7 @@
 //! Horizontal tab bar for the unified Identities hub.
 //!
 //! Renders the four top-level tabs — `Home`, `Contacts`, `Tokens`, `Profile`
-//! — as a single-row, selectable button strip that sits directly beneath the
+//! — as a selectable button strip that sits directly beneath the
 //! identity summary on every hub tab. The selected tab uses the project's
 //! `DashColors::DASH_BLUE` accent fill; unselected tabs use the transparent /
 //! border-light treatment shared with the existing subscreen chooser panels.
@@ -106,7 +106,7 @@ impl IdentityHubTabBar {
         let dark_mode = ui.ctx().global_style().visuals.dark_mode;
         let mut response = IdentityHubTabBarResponse::default();
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = Spacing::SM;
             for tab in IdentityHubTab::ALL {
                 let is_selected = tab == self.selected;

@@ -17,19 +17,25 @@ use crate::context::AppContext;
 use crate::model::dashpay::{ContactInfoField, UnreadableContactInfoPolicy};
 use crate::ui::components::component_trait::Component;
 use crate::ui::components::confirmation_dialog::{ConfirmationDialog, ConfirmationStatus};
+use crate::ui::components::inline_notice::InlineNotice;
 use crate::ui::components::left_panel::add_left_panel;
 use crate::ui::components::message_banner::{BannerHandle, MessageBanner, OptionBannerExt};
 use crate::ui::components::styled::island_central_panel;
 use crate::ui::components::top_panel::add_top_panel_with_breadcrumb;
+use crate::ui::components::wallet_unlock_popup::{WalletUnlockPopup, WalletUnlockResult};
 use crate::ui::state::hub_selection::{HubSelection, HubView, effective_view};
 use crate::ui::state::identity_tokens::IdentityTokensState;
+use crate::ui::state::locked_wallet_hint::{
+    LockedWallet, LockedWalletHint, UNLOCK_LINK_LABEL, locked_wallet_hint,
+};
+use crate::ui::theme::Spacing;
 use crate::ui::{MessageType, RootScreenType, ScreenLike, ScreenType};
 use dash_sdk::dpp::dashcore::Network;
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
 use dash_sdk::platform::Identifier;
 use eframe::egui::{self, Context};
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use super::home::HomeState;
 use super::landing::HubLanding;
@@ -116,6 +122,9 @@ pub struct IdentityHubScreen {
     /// screen's write, so the context-free handler that follows it ignores it.
     foreign_contact_info_error: bool,
     pending_contact_info_confirmations: VecDeque<ContactInfoTaskKey>,
+    /// Unlock prompt opened from the locked-wallet hint, and the wallet it unlocks.
+    wallet_unlock_popup: WalletUnlockPopup,
+    unlock_wallet: Option<Arc<RwLock<crate::model::wallet::Wallet>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -190,7 +199,39 @@ impl IdentityHubScreen {
             contact_info_dispatches: HashMap::new(),
             foreign_contact_info_error: false,
             pending_contact_info_confirmations: VecDeque::new(),
+            wallet_unlock_popup: WalletUnlockPopup::new(),
+            unlock_wallet: None,
         }
+    }
+
+    /// Hint for locked wallets, whose identities are looked for only once unlocked.
+    fn locked_wallet_hint(&self) -> Option<LockedWalletHint> {
+        // Only wallets the hub lists count; filter before the roster read.
+        let wallet_filter = self.app_context.selected_wallet_hash();
+        let locked_hashes: Vec<_> = self
+            .app_context
+            .locked_wallet_hashes()
+            .into_iter()
+            .filter(|seed_hash| wallet_filter.is_none_or(|filter| filter == *seed_hash))
+            .collect();
+        if locked_hashes.is_empty() {
+            return None;
+        }
+        let wallets = self.app_context.wallet_context();
+        // An unreadable store lists no identity, so the hint stays.
+        let with_identities = self
+            .app_context
+            .wallet_seed_hashes_with_user_identities()
+            .unwrap_or_default();
+        let locked: Vec<_> = locked_hashes
+            .into_iter()
+            .map(|seed_hash| LockedWallet {
+                seed_hash,
+                alias: wallets.hd_alias(&seed_hash),
+                has_listed_identity: with_identities.contains(&seed_hash),
+            })
+            .collect();
+        locked_wallet_hint(&locked, wallet_filter.as_ref())
     }
 
     fn capture_contact_info_update(&mut self, action: &AppAction) {
@@ -368,6 +409,8 @@ impl IdentityHubScreen {
         self.avatar_cache.invalidate();
         self.pending_avatars.clear();
         self.load_error_banner.take_and_clear();
+        self.wallet_unlock_popup.close();
+        self.unlock_wallet = None;
     }
 
     /// Resolve the current landing state from the active-network identity
@@ -409,6 +452,9 @@ impl IdentityHubScreen {
 
     /// Select a different tab (used by tab-bar click handling + in-screen deep links).
     pub fn select_tab(&mut self, tab: IdentityHubTab) {
+        if tab == IdentityHubTab::Tokens && self.selected_tab != tab {
+            self.tokens_state.arrive();
+        }
         self.selected_tab = tab;
     }
 
@@ -585,7 +631,7 @@ impl ScreenLike for IdentityHubScreen {
             | BackendTaskSuccessResult::RemovedIdentities { .. }
             // The completion decides from the context whether this was a full
             // refresh, which settles a failure the hub still shows.
-            | BackendTaskSuccessResult::FetchedTokenBalances => true,
+            | BackendTaskSuccessResult::FetchedTokenBalances { .. } => true,
             BackendTaskSuccessResult::DashPayAvatar { url, .. } => self.is_waiting_for_avatar(url),
             _ => false,
         };
@@ -596,7 +642,11 @@ impl ScreenLike for IdentityHubScreen {
         }
     }
 
-    fn observe_backend_error(&mut self, _context: &BackendTaskContext, error: &TaskError) {
+    fn observe_backend_error(&mut self, context: &BackendTaskContext, error: &TaskError) {
+        if matches!(error, TaskError::TokenBalancesNotChecked { .. }) {
+            self.tokens_state
+                .record_error(context, error, crate::utils::time::now_ms());
+        }
         self.handle_contact_request_error(error);
     }
     fn cached_data_changed(&mut self, update: crate::backend_task::CacheUpdate) {
@@ -667,7 +717,7 @@ impl ScreenLike for IdentityHubScreen {
         // computation AND the Picker arm (the Onboarding surface needs no list).
         // TODO(IDH-003 follow-up): also fold `landing()`'s load and the
         // breadcrumb switcher's per-frame loads into a single shared snapshot.
-        let frame_identities = if matches!(landing, HubLanding::Onboarding) {
+        let mut frame_identities = if matches!(landing, HubLanding::Onboarding) {
             Vec::new()
         } else {
             // FR-6: User identities only — the picker grid never lists MN/Evonode.
@@ -688,6 +738,17 @@ impl ScreenLike for IdentityHubScreen {
                     .unwrap_or_default(),
             }
         };
+        // A signing wallet inferred from a key is not a persisted wallet membership.
+        // Keep the explicitly selected public record visible in that case.
+        if let Some(id) = self.app_context.selected_identity_id()
+            && !frame_identities
+                .iter()
+                .any(|identity| identity.identity.id() == id)
+            && let Ok(Some(identity)) = self.app_context.get_local_qualified_identity(&id)
+            && identity.identity_type == crate::model::qualified_identity::IdentityType::User
+        {
+            frame_identities.push(identity);
+        }
         for identity in &frame_identities {
             self.profile_cache.seed_cached(&self.app_context, identity);
         }
@@ -718,10 +779,21 @@ impl ScreenLike for IdentityHubScreen {
         let mut picked_identity: Option<String> = None;
         // The tab whose content this frame rendered, if the hub shows one.
         let mut rendered_tab: Option<IdentityHubTab> = None;
+        let locked_hint = self.locked_wallet_hint();
+        let mut unlock_requested = None;
         action |= island_central_panel(ui, |ui| {
             // Claim the island's full width so its bordered panel reaches the
             // window edges; each view lays out its own content inside it.
             ui.set_min_width(ui.available_width());
+            if let Some(hint) = &locked_hint {
+                let response = InlineNotice::new(MessageType::Info, &hint.text)
+                    .with_link(UNLOCK_LINK_LABEL)
+                    .show(ui);
+                if response.clicked.is_some() {
+                    unlock_requested = Some(hint.unlock_target);
+                }
+                ui.add_space(Spacing::SM);
+            }
             match view {
                 HubView::Onboarding => super::onboarding::render(ui, &self.app_context),
                 HubView::Picker => super::picker::render(
@@ -753,7 +825,7 @@ impl ScreenLike for IdentityHubScreen {
                         if let Some(tab) =
                             super::home::apply_outcome(&mut self.home_state, header_outcome)
                         {
-                            self.selected_tab = tab;
+                            self.select_tab(tab);
                             self.settings_tab.focus_section(header_outcome);
                         }
                         ui.add_space(16.0);
@@ -766,7 +838,7 @@ impl ScreenLike for IdentityHubScreen {
                                 // so the incoming tab re-dispatches once.
                                 self.contacts_state.reset();
                             }
-                            self.selected_tab = clicked;
+                            self.select_tab(clicked);
                         }
                         ui.add_space(16.0);
                         rendered_tab = Some(self.selected_tab);
@@ -795,7 +867,7 @@ impl ScreenLike for IdentityHubScreen {
                                     } else if next_tab != self.selected_tab {
                                         self.contacts_state.reset();
                                     }
-                                    self.selected_tab = next_tab;
+                                    self.select_tab(next_tab);
                                     self.settings_tab.focus_section(outcome);
                                 }
                                 home_action
@@ -853,6 +925,22 @@ impl ScreenLike for IdentityHubScreen {
         // add entries.
         if let Some(effect) = breadcrumb_switcher::add_identity_command_effect(&action) {
             action = self.apply_breadcrumb_effect(effect);
+        }
+
+        if let Some(seed_hash) = unlock_requested
+            && let Some(wallet) = self.app_context.wallet_context().hd_wallet(&seed_hash)
+        {
+            self.unlock_wallet = Some(wallet);
+            self.wallet_unlock_popup.open();
+        }
+        // Unlocking starts identity discovery for the wallet on its own.
+        if let Some(wallet) = self.unlock_wallet.clone()
+            && self
+                .wallet_unlock_popup
+                .show(ctx, &wallet, &self.app_context)
+                != WalletUnlockResult::Pending
+        {
+            self.unlock_wallet = None;
         }
 
         self.prepare_contact_info_dialog();
@@ -961,12 +1049,14 @@ impl ScreenLike for IdentityHubScreen {
         // Another screen's token task changed the balances the hub shows. Pair
         // checks and Stop tracking answer like a full refresh but read less, so
         // only a full refresh ends a failure and satisfies the arrival rule.
-        if matches!(result, BackendTaskSuccessResult::FetchedTokenBalances) {
-            if matches!(context.operation(), BackendTaskContext::TokenBalanceRefresh) {
-                self.tokens_state.balances_refreshed_elsewhere(
-                    crate::utils::time::now_ms(),
-                    IdentityTokensState::roster(&self.app_context),
-                );
+        if let BackendTaskSuccessResult::FetchedTokenBalances { read_identities } = result {
+            if matches!(
+                context.operation(),
+                BackendTaskContext::TokenBalanceRefresh
+                    | BackendTaskContext::TokenBalanceRefreshAfterOperation
+            ) {
+                self.tokens_state
+                    .balances_refreshed_elsewhere(crate::utils::time::now_ms(), read_identities);
             } else {
                 self.tokens_state
                     .cached_data_changed(crate::backend_task::CacheDomain::Tokens);
@@ -1609,6 +1699,259 @@ mod tests {
         identity_id
     }
 
+    // A real backend refresh against a mocked balance read. The caller controls when
+    // the completed task is delivered, independently of changes to the local roster.
+    async fn completed_balance_refresh() -> (
+        tempfile::TempDir,
+        Arc<AppContext>,
+        Identifier,
+        BackendTaskSuccessResult,
+    ) {
+        use dash_sdk::dpp::balances::credits::TokenAmount;
+        use dash_sdk::dpp::data_contract::associated_token::token_configuration::{
+            TokenConfiguration, v0::TokenConfigurationV0,
+        };
+        use dash_sdk::platform::tokens::identity_token_balances::{
+            IdentityTokenBalances, IdentityTokenBalancesQuery,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let first = id(7);
+        let token = id(8);
+        let mut sdk = dash_sdk::SdkBuilder::new_mock()
+            .with_version(PlatformVersion::latest())
+            .build()
+            .unwrap();
+        sdk.mock()
+            .expect_fetch_many::<Identifier, TokenAmount, _, IdentityTokenBalances>(
+                IdentityTokenBalancesQuery {
+                    identity_id: first,
+                    token_ids: vec![token],
+                },
+                Some([(token, Some(10))].into_iter().collect()),
+            )
+            .await
+            .unwrap();
+        context.sdk.store(Arc::new(sdk));
+        let (tx, _rx) = tokio::sync::mpsc::channel::<TaskResult>(32);
+        let sender = SenderAsync::new(tx, context.egui_ctx().clone());
+        context.ensure_wallet_backend(sender.clone()).await.unwrap();
+        context
+            .wallet_backend()
+            .unwrap()
+            .mark_quorum_keys_ready_for_test();
+        context
+            .connection_status()
+            .set_spv_status(crate::model::spv_status::SpvStatus::Running);
+        context.connection_status().set_masternodes_ready(true);
+        assert_eq!(seed_user_identity(&context, 7), first);
+        context
+            .insert_token(
+                &token,
+                "Token",
+                TokenConfiguration::V0(TokenConfigurationV0::default_most_restrictive()),
+                &id(9),
+                0,
+            )
+            .unwrap();
+        let result = context.query_my_token_balances(sender).await.unwrap();
+        (dir, context, first, result)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tokens_review_external_refresh_covers_only_the_identities_it_read() {
+        let (_dir, context, first, result) = completed_balance_refresh().await;
+        let late = seed_user_identity(&context, 10);
+        let mut hub = IdentityHubScreen::new(&context);
+        hub.observe_backend_result(&BackendTaskContext::TokenBalanceRefresh, &result);
+        for (identity, due) in [(first, false), (late, true)] {
+            context.set_selected_identity(Some(identity));
+            hub.tokens_state
+                .rows(&context, &context.resolve_selected_identity().unwrap());
+            hub.tokens_state.arrive();
+            assert_eq!(hub.tokens_state.last_refreshed_at_ms().is_some(), !due);
+            let action = hub
+                .tokens_state
+                .load_action(&context, crate::utils::time::now_ms());
+            assert_eq!(
+                matches!(action, AppAction::BackendTaskWithContext { .. }),
+                due
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tokens_review_external_partial_refresh_updates_only_its_full_read_coverage() {
+        let (_dir, context, read, _) = completed_balance_refresh().await;
+        let unread = seed_user_identity(&context, 10);
+        let mut hub = IdentityHubScreen::new(&context);
+        let partial = TaskError::TokenBalancesNotChecked {
+            identities: vec![unread],
+            read_identities: vec![read],
+        };
+        context.set_selected_identity(Some(read));
+        hub.tokens_state
+            .rows(&context, &context.resolve_selected_identity().unwrap());
+        hub.observe_backend_error(&BackendTaskContext::Other, &partial);
+        assert!(hub.tokens_state.last_refreshed_at_ms().is_none());
+        hub.observe_backend_error(
+            &BackendTaskContext::TokenBalanceRefreshAfterOperation,
+            &partial,
+        );
+        assert!(hub.tokens_state.last_refreshed_at_ms().is_some());
+        assert!(hub.tokens_state.refresh_failure().is_none());
+        context.set_selected_identity(Some(unread));
+        hub.tokens_state
+            .rows(&context, &context.resolve_selected_identity().unwrap());
+        assert!(hub.tokens_state.last_refreshed_at_ms().is_none());
+        assert!(hub.tokens_state.refresh_failure().is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tokens_review_post_operation_refresh_clears_the_hidden_hubs_failure() {
+        let (_dir, context, first, result) = completed_balance_refresh().await;
+        let mut hub = IdentityHubScreen::new(&context);
+        context.set_selected_identity(Some(first));
+        hub.tokens_state
+            .rows(&context, &context.resolve_selected_identity().unwrap());
+        let AppAction::BackendTaskWithContext {
+            context: request, ..
+        } = hub.tokens_state.refresh_action(&context)
+        else {
+            panic!("refresh was not dispatched");
+        };
+        hub.tokens_state
+            .record_error(&request, &TaskError::TokenBalanceRefreshDisconnected, 1);
+        assert!(hub.tokens_state.refresh_failure().is_some());
+        hub.observe_backend_result(
+            &BackendTaskContext::TokenBalanceRefreshAfterOperation,
+            &result,
+        );
+        assert!(hub.tokens_state.refresh_failure().is_none());
+        hub.tokens_state.arrive();
+        assert!(matches!(
+            hub.tokens_state
+                .load_action(&context, crate::utils::time::now_ms()),
+            AppAction::None
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tokens_review_returning_to_the_tab_rechecks_its_age() {
+        let (_dir, context, owner, _) = completed_balance_refresh().await;
+        context.set_selected_identity(Some(owner));
+        let mut hub = IdentityHubScreen::new(&context);
+        hub.select_tab(IdentityHubTab::Tokens);
+        hub.tokens_state
+            .rows(&context, &context.resolve_selected_identity().unwrap());
+        hub.tokens_state
+            .balances_refreshed_elsewhere(1, vec![owner]);
+        assert!(matches!(
+            hub.tokens_state.load_action(&context, 2),
+            AppAction::None
+        ));
+        hub.select_tab(IdentityHubTab::Home);
+        hub.select_tab(IdentityHubTab::Tokens);
+        hub.tokens_state
+            .rows(&context, &context.resolve_selected_identity().unwrap());
+        assert!(matches!(
+            hub.tokens_state.load_action(&context, 180_001),
+            AppAction::BackendTaskWithContext { .. }
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tokens_review_clicking_back_to_tokens_dispatches_an_overdue_refresh() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+
+        let (_dir, context, owner, _) = completed_balance_refresh().await;
+        context.set_selected_identity(Some(owner));
+        let mut hub = IdentityHubScreen::new(&context);
+        hub.select_tab(IdentityHubTab::Tokens);
+        let mut harness = crate::test_support::harness_builder_with_app_fonts()
+            .with_size(egui::vec2(1280.0, 1000.0))
+            .build_ui_state(
+                |ui, (hub, refreshes): &mut (IdentityHubScreen, Vec<BackendTaskContext>)| {
+                    if let AppAction::BackendTaskWithContext {
+                        task: BackendTask::TokenTask(task),
+                        context,
+                    } = hub.ui(ui)
+                        && matches!(
+                            *task,
+                            crate::backend_task::tokens::TokenTask::QueryMyTokenBalances
+                        )
+                    {
+                        refreshes.push(context);
+                    }
+                },
+                (hub, Vec::new()),
+            );
+        harness.run_steps(3);
+        let (hub, refreshes) = harness.state_mut();
+        let first = refreshes
+            .pop()
+            .expect("the first visit dispatched a refresh");
+        hub.tokens_state
+            .record_error(&first, &TaskError::TokenBalanceRefreshDisconnected, 1);
+        hub.select_tab(IdentityHubTab::Home);
+        harness.run_steps(3);
+        let row = harness
+            .get_by_role_and_label(Role::Button, "Home")
+            .rect()
+            .center()
+            .y;
+        harness
+            .get_all_by_role_and_label(Role::Button, "Tokens")
+            .find(|button| (button.rect().center().y - row).abs() < 2.0)
+            .expect("Tokens button in the tab strip")
+            .click();
+        harness.run_steps(4);
+        assert_eq!(harness.state().0.selected_tab(), IdentityHubTab::Tokens);
+        assert_eq!(harness.state().1.len(), 1);
+    }
+
+    /// The locked-wallet hint is built every frame, after the hub listed its
+    /// identities. Building it must not replace the sign-time prompt copy of
+    /// the identities the hub listed, or a password prompt for one of them
+    /// loses its name and hint.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_locked_wallet_hint_keeps_the_listed_identities_prompt_copy() {
+        use crate::model::secret::Secret;
+        use crate::model::wallet::Wallet;
+
+        let (_dir, context) = wired_test_context().await;
+        let listed = seed_user_identity(&context, 0x61);
+        let mut locked = Wallet::new_from_seed(
+            crate::test_support::keys::seed(),
+            context.network,
+            Some("Savings".to_string()),
+            Some(&Secret::new("correct password")),
+        )
+        .expect("protected wallet");
+        locked.wallet_seed.close();
+        context
+            .wallet_context()
+            .insert_test_wallet(locked.seed_hash(), Arc::new(RwLock::new(locked)));
+        let mut screen = IdentityHubScreen::new(&context);
+
+        // One hub frame: list the identities, then build the hint.
+        assert_eq!(screen.landing(context.egui_ctx()), HubLanding::Home);
+        assert!(
+            screen.locked_wallet_hint().is_some(),
+            "precondition: the locked wallet without an identity is hinted"
+        );
+
+        let prompt_index = context.wallet_backend().expect("backend").secret_access();
+        assert!(
+            prompt_index
+                .identity_prompt_meta(&listed.to_buffer())
+                .is_some(),
+            "the hint must leave the listed identity's prompt copy in place"
+        );
+    }
+
     /// Right after the app starts, the network's masternode list is not synced
     /// yet, so the first profile load fails. The hub must ask for the profile
     /// again once the list is ready, instead of leaving the identity without
@@ -2191,6 +2534,7 @@ mod tests {
                         public_message: None,
                         avatar_hash: None,
                         avatar_fingerprint: None,
+                        ..Default::default()
                     },
                 ),
             )
@@ -3318,5 +3662,64 @@ mod tests {
                 contact_id: id(4),
             })
         );
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interop_hub_keeps_a_selected_unlinked_identity_with_a_bound_wallet_key() {
+        use crate::context::test_support::identity_with_bound_wallet_key;
+        use dash_sdk::dpp::data_contract::accessors::v0::DataContractV0Getters;
+        use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
+
+        let (_dir, ctx) = wired_test_context().await;
+        ctx.connection_status().set_masternodes_ready(true);
+        let (identity, wallet) = identity_with_bound_wallet_key(ContractBounds::SingleContract {
+            id: ctx.dashpay_contract().id(),
+        });
+        let id = identity.identity.id();
+        let seed_hash = wallet.read().unwrap().seed_hash();
+        ctx.wallet_context().insert_test_wallet(seed_hash, wallet);
+        ctx.insert_local_qualified_identity(&identity, &None)
+            .expect("walletless record");
+        assert!(ctx.stored_identity_wallet_link(&id).unwrap().is_none());
+        assert!(
+            ctx.load_local_qualified_identities_for_wallet(&seed_hash)
+                .unwrap()
+                .is_empty()
+        );
+
+        ctx.set_selected_identity(Some(id));
+        assert_eq!(ctx.selected_identity_id(), Some(id));
+        let mut harness = crate::test_support::harness_builder_with_app_fonts()
+            .with_size(egui::vec2(1280.0, 1000.0))
+            .build_ui_state(
+                |ui, state: &mut (IdentityHubScreen, Vec<Identifier>)| {
+                    if let AppAction::BackendTaskWithContext {
+                        task: BackendTask::DashPayTask(task),
+                        ..
+                    } = state.0.ui(ui)
+                        && let DashPayTask::LoadProfile { identity } = *task
+                    {
+                        state.1.push(identity.identity.id());
+                    }
+                },
+                (IdentityHubScreen::new(&ctx), Vec::new()),
+            );
+        harness.run_steps(4);
+        assert!(
+            harness.state().1.contains(&id),
+            "Home requests the selected identity's profile"
+        );
+
+        ctx.set_selected_hd_wallet(Some(seed_hash));
+        assert_eq!(
+            ctx.selected_identity_id(),
+            None,
+            "an explicit wallet filter still reconciles"
+        );
+        assert!(
+            ctx.load_local_qualified_identities_for_wallet(&seed_hash)
+                .unwrap()
+                .is_empty()
+        );
+        ctx.wallet_backend().unwrap().shutdown().await;
     }
 }

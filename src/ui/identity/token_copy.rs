@@ -51,7 +51,7 @@ pub const EMPTY_BODY: &str = "Tokens are assets issued on Dash Platform. A token
 pub const DISMISSED_HEADING: &str = "Nothing tracked for this identity";
 pub const FIRST_LOAD: &str =
     "Checking balances for the first time. This usually takes a few seconds.";
-pub const FOOTNOTE: &str = "Select Refresh to check balances again. A token you don't see here can be added with Add a token.";
+pub const FOOTNOTE: &str = "Select Refresh to check balances again. Select Add a token to find one by name or enter its ID.";
 
 // Receive dialog.
 pub const RECEIVE_TOKENS_HINT: &str = "A token you receive shows under Tokens once you add it.";
@@ -100,7 +100,9 @@ pub fn dismissed_body_text(identity: &str) -> String {
 
 /// "Stop tracking {token} for {identity}? …"
 pub fn stop_tracking_question(token: &str, identity: &str) -> String {
-    format!("Stop tracking {token} for {identity}? You can add it again at any time.")
+    format!(
+        "Stop tracking {token} for {identity}? To restore it in My Tokens, select Check beside this identity’s balance."
+    )
 }
 
 /// Accessible name of a row's ••• button: "More actions for {token}".

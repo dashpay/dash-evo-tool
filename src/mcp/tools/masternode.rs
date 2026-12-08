@@ -41,6 +41,7 @@ pub struct MasternodeIdentityLoad;
 /// zeroize-on-drop from the moment they are deserialized — no intermediate
 /// plain-`String` window exists before or during the SPV wait.
 #[derive(Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct MasternodeIdentityLoadParams {
     /// ProTxHash of the masternode/evonode (its identity ID). Accepts hex (the
     /// canonical encoding) or Base58.
@@ -99,6 +100,9 @@ pub struct MasternodeIdentityLoadOutput {
     /// any.
     payout_address: Option<String>,
     dpns_names: Vec<String>,
+    /// Set when the identity was saved but the wallet store could not
+    /// confirm it as belonging to no wallet; says what to do next.
+    warning: Option<String>,
 }
 
 impl ToolBase for MasternodeIdentityLoad {
@@ -198,7 +202,11 @@ impl AsyncTool<DashMcpService> for MasternodeIdentityLoad {
             .await
             .map_err(McpToolError::TaskFailed)?;
 
-        let BackendTaskSuccessResult::LoadedIdentity(qi) = result else {
+        let BackendTaskSuccessResult::LoadedIdentity {
+            identity: qi,
+            warning,
+        } = result
+        else {
             return Err(McpToolError::Internal(format!(
                 "Unexpected task result: {result:?}"
             )));
@@ -239,6 +247,7 @@ impl AsyncTool<DashMcpService> for MasternodeIdentityLoad {
                 .masternode_payout_address(ctx.network())
                 .map(|addr| addr.to_string()),
             dpns_names: qi.dpns_names.iter().map(|d| d.name.clone()).collect(),
+            warning: warning.map(|warning| warning.to_string()),
         })
     }
 }
@@ -253,6 +262,7 @@ impl AsyncTool<DashMcpService> for MasternodeIdentityLoad {
 pub struct MasternodeCreditsWithdraw;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct MasternodeCreditsWithdrawParams {
     /// Base58 identity ID of the loaded masternode/evonode identity.
     pub identity_id: String,
@@ -378,13 +388,15 @@ fn resolve_withdrawal_plan(
         .map(|k| k.identity_public_key.id())
         .ok_or_else(|| McpToolError::InvalidParam {
             message: match key_mode {
-                KeyMode::Owner => "The owner key (owner_private_key) needed for owner-mode \
-                                   withdrawals is not loaded. Re-run masternode-identity-load \
-                                   with owner_private_key included."
+                KeyMode::Owner => "The owner key needed for owner-mode withdrawals is not loaded. \
+                                   Run masternode-identity-load --owner-private-key-stdin in det-cli, \
+                                   or set the MCP JSON field owner_private_key on masternode_identity_load. \
+                                   Reloading replaces the loaded keys. Include every key you want to keep using."
                     .to_owned(),
-                KeyMode::Transfer => "The payout key (payout_private_key) needed for \
-                                      transfer-mode withdrawals is not loaded. Re-run \
-                                      masternode-identity-load with payout_private_key included."
+                KeyMode::Transfer => "The payout key needed for transfer-mode withdrawals is not loaded. \
+                                      Run masternode-identity-load --payout-private-key-stdin in det-cli, \
+                                      or set the MCP JSON field payout_private_key on masternode_identity_load. \
+                                      Reloading replaces the loaded keys. Include every key you want to keep using."
                     .to_owned(),
             },
         })?;
@@ -905,9 +917,12 @@ mod tests {
         let qi = masternode_fixture(false, true);
         let err = resolve_withdrawal_plan(&qi, KeyMode::Owner, "", Network::Testnet).unwrap_err();
         assert!(matches!(err, McpToolError::InvalidParam { .. }));
+        let message = err.to_string();
         assert!(
-            err.to_string().contains("owner_private_key"),
-            "message names the param: {err}"
+            message.contains("masternode-identity-load --owner-private-key-stdin")
+                && message.contains("MCP JSON field owner_private_key")
+                && message.contains("Reloading replaces the loaded keys."),
+            "message names both inputs and explains what reloading does: {err}"
         );
     }
 
@@ -918,9 +933,12 @@ mod tests {
         let addr = testnet_core_address();
         let err =
             resolve_withdrawal_plan(&qi, KeyMode::Transfer, &addr, Network::Testnet).unwrap_err();
+        let message = err.to_string();
         assert!(
-            err.to_string().contains("payout_private_key"),
-            "message names the param: {err}"
+            message.contains("masternode-identity-load --payout-private-key-stdin")
+                && message.contains("MCP JSON field payout_private_key")
+                && message.contains("Reloading replaces the loaded keys."),
+            "message names both inputs and explains what reloading does: {err}"
         );
     }
 

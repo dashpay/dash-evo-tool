@@ -15,14 +15,15 @@ impl TokensScreen {
     ) -> AppAction {
         let mut action = AppAction::None;
 
-        let mut go_back = false;
-        ui.horizontal(|ui| {
-            if ui.button("Back to Search Results").clicked() {
-                go_back = true;
+        let back_label = if self.contract_details_from_receipt {
+            "Back to Token Creator"
+        } else {
+            "Back to Search Results"
+        };
+        if ui.horizontal(|ui| ui.button(back_label).clicked()).inner {
+            if self.contract_details_from_receipt {
+                return AppAction::PopScreen;
             }
-        });
-
-        if go_back {
             self.selected_contract_id = None;
             self.contract_details_loading = false;
             self.selected_contract_description = None;

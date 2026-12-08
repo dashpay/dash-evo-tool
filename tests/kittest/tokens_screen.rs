@@ -10,12 +10,7 @@
 //! a structural note and a spot-check that `TokensScreen` (Token Creator) does
 //! NOT accidentally apply syncing_global to the N/A sites when rendering.
 //!
-//! Write-back: `syncing_global` component-level write-back is verified by
-//! `identity_selector::tests::syncing_global_writes_selection_to_app_context`.
-//!
-//! # TODO(WalletFixture / private-key fixture)
-//! Add screen-level write-back assertions (ComboBox click → `resolve_selected_identity()`
-//! moves) once an identity fixture with loaded AUTH HIGH/CRITICAL private keys exists.
+//! The workspace's issuer picker also writes the choice back to AppContext.
 
 use crate::support::{mount_app, with_isolated_data_dir};
 use dash_evo_tool::context::AppContext;
@@ -41,29 +36,164 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// Shown next to Simple mode's "Create Token" until a preset is chosen.
-const SIMPLE_PRESET_HINT: &str = "Choose a preset to create the token.";
-/// Shown next to Advanced mode's "Register Token Contract" until a preset or Custom is chosen.
-const ADVANCED_PRESET_HINT: &str = "Choose a preset, or Custom to use the rules below.";
-
-fn build_ctx() -> (
-    Harness<'static, dash_evo_tool::app::AppState>,
-    Arc<AppContext>,
-) {
-    let mut h = Harness::builder().with_max_steps(100).build_eframe(|ctx| {
-        dash_evo_tool::app::AppState::new(ctx.egui_ctx.clone())
-            .expect("AppState builds")
-            .with_animations(false)
+#[test]
+fn creator_workspace_comparison_prioritizes_changed_authority() {
+    with_isolated_data_dir(|| {
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let _guard = rt.enter();
+        let mut h = mount_app(RootScreenType::RootScreenTokenCreator);
+        h.set_size(egui::vec2(1260.0, 780.0));
+        h.run_steps(5);
+        h.get_by_label("Compare owner example").scroll_to_me();
+        h.run_steps(5);
+        h.get_by_label("Compare owner example").click();
+        h.run_steps(5);
+        h.get_by_label("Changes to your draft");
+        let apply = h.get_by_label("Apply these changes").rect();
+        for caption in [
+            "Mint additional tokens · performer",
+            "Burn own tokens · performer",
+            "Pause or resume transfers · performer",
+        ] {
+            let changed = h.get_by_label(caption).rect();
+            assert!(
+                changed.bottom() < apply.top(),
+                "Changed authority must precede the visible Apply action: {changed:?} / {apply:?}"
+            );
+        }
+        h.get_by_label("Full comparison including unchanged settings");
     });
-    let ctx = crate::support::wait_for_wallet_backend(&mut h);
-    (h, ctx)
 }
 
+#[test]
+fn creator_workspace_policy_choices_remain_reachable_with_a_banner() {
+    use dash_evo_tool::ui::{MessageType, components::MessageBanner};
+    with_isolated_data_dir(|| {
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let _guard = rt.enter();
+        let mut h = mount_app(RootScreenType::RootScreenTokenCreator);
+        h.set_size(egui::vec2(1260.0, 780.0));
+        MessageBanner::set_global(
+            &h.ctx,
+            "Disconnected. Reconnect from the Network screen.",
+            MessageType::Warning,
+        )
+        .disable_auto_dismiss();
+        h.run_steps(5);
+        // The approved layout scrolls the policy card; every choice must become clickable.
+        for (caption, decision) in [
+            ("Compare fixed example", "Keep my draft"),
+            ("Compare owner example", "Apply these changes"),
+        ] {
+            h.get_by_label(caption).scroll_to_me();
+            h.run_steps(5);
+            let footer = h.get_by_label_contains("Continue:").rect();
+            let choice = h.get_by_label(caption).rect();
+            assert!(
+                choice.bottom() <= footer.top() && choice.top() >= 0.0,
+                "The scrolled choice {caption} must be visible above the footer: {choice:?} / {footer:?}"
+            );
+            h.get_by_label(caption).click();
+            h.run_steps(5);
+            h.get_by_label("Changes to your draft");
+            h.get_by_label(decision).click();
+            h.run_steps(5);
+            assert!(h.query_by_label("Changes to your draft").is_none());
+            assert!(h.get_by_label_contains("Continue:").rect().bottom() < 780.0);
+        }
+        h.get_by_label("Choose custom rules →").scroll_to_me();
+        h.run_steps(5);
+        let custom = h.get_by_label("Choose custom rules →").rect();
+        assert!(custom.bottom() <= h.get_by_label_contains("Continue:").rect().top());
+        h.get_by_label("Choose custom rules →").click();
+        h.run_steps(5);
+        h.get_by_label("Supply & permissions");
+        assert!(h.get_by_label_contains("Continue:").rect().bottom() < 780.0);
+    });
+}
+
+#[test]
+fn creator_workspace_exposes_named_fields_and_persistent_navigation() {
+    use egui::accesskit::Role;
+    with_isolated_data_dir(|| {
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let _guard = rt.enter();
+        let mut h = mount_app(RootScreenType::RootScreenTokenCreator);
+        h.set_size(egui::vec2(1260.0, 780.0));
+        h.run_steps(5);
+        h.get_by_label("Create a token");
+        h.get_by_label("Start with its purpose. Decide what can change later.");
+        h.get_by_role_and_label(Role::TextInput, "Token name")
+            .focus();
+        h.event(egui::Event::Text("NamedCoin".into()));
+        h.run_steps(2);
+        let next = h.get_by_label_contains("Continue:").rect();
+        let summary = h.get_by_label("Your token").rect();
+        assert!(
+            next.bottom() < 780.0,
+            "Continue must remain in the viewport: {next:?}"
+        );
+        assert!(
+            summary.top() < 400.0,
+            "Summary must remain beside the editor: {summary:?}"
+        );
+        h.get_by_label_contains("Continue:").click();
+        h.run_steps(5);
+        assert!(h.get_by_label_contains("Continue:").rect().bottom() < 780.0);
+        assert!(h.get_by_label("Your token").rect().top() < 400.0);
+        h.get_by_label("← Back").click();
+        h.run_steps(3);
+        assert_eq!(
+            h.get_by_role_and_label(Role::TextInput, "Token name")
+                .accesskit_node()
+                .value()
+                .as_deref(),
+            Some("NamedCoin")
+        );
+    });
+}
+
+#[test]
+fn creator_workspace_help_has_context_and_restores_keyboard_focus() {
+    with_isolated_data_dir(|| {
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let _guard = rt.enter();
+        let mut h = mount_app(RootScreenType::RootScreenTokenCreator);
+        h.set_size(egui::vec2(1260.0, 780.0));
+        h.run_steps(5);
+        let help = h.get_by_label("Help: Issuer readiness");
+        assert!(help.rect().height() >= 32.0);
+        help.focus();
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        h.get_by_label("Back to the form");
+        h.key_press(egui::Key::Tab);
+        h.key_press(egui::Key::Tab);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        assert!(h.get_by_label("Help: Issuer readiness").is_focused());
+    });
+}
+
+/// Stores a user identity holding one private key, as the Token Creator offers
+/// only identities with keys.
 fn seed_token_identity(app_context: &Arc<AppContext>, byte: u8, alias: &str) -> Identifier {
     let pv = PlatformVersion::latest();
     let identity =
         Identity::create_basic_identity(Identifier::from([byte; 32]), pv).expect("basic identity");
     let id = identity.id();
+    let key = dash_sdk::platform::IdentityPublicKey::default_versioned(pv)
+        .expect("identity key structure");
+    let private_keys = KeyStorage::from(BTreeMap::from([(
+        (PrivateKeyTarget::PrivateKeyOnMainIdentity, 0),
+        (
+            QualifiedIdentityPublicKey::from(key),
+            PrivateKeyData::Clear(dash_evo_tool::test_support::keys::labelled_secret(
+                "token_creator_identity",
+                u64::from(byte),
+            )),
+        ),
+    )]));
     let qi = QualifiedIdentity {
         identity,
         associated_voter_identity: None,
@@ -71,7 +201,7 @@ fn seed_token_identity(app_context: &Arc<AppContext>, byte: u8, alias: &str) -> 
         associated_owner_key_id: None,
         identity_type: IdentityType::User,
         alias: Some(alias.to_string()),
-        private_keys: KeyStorage::default(),
+        private_keys,
         dpns_names: vec![dash_evo_tool::model::qualified_identity::DPNSNameInfo {
             name: alias.to_string(),
             acquired_at: 0,
@@ -93,13 +223,17 @@ fn seed_token_identity(app_context: &Arc<AppContext>, byte: u8, alias: &str) -> 
 /// from the app-scoped selection, not always the first loaded identity.
 #[test]
 fn token_creator_defaults_to_app_scoped_identity() {
+    use egui::accesskit::Role;
+
     with_isolated_data_dir(|| {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         let _guard = rt.enter();
 
-        let (_h, ctx) = build_ctx();
+        let root = RootScreenType::RootScreenTokenCreator;
+        let mut h = mount_app(root);
+        let ctx = h.state().current_app_context().clone();
 
-        let _first = seed_token_identity(&ctx, 0xA1, "Token Alpha");
+        let first = seed_token_identity(&ctx, 0xA1, "Token Alpha");
         let second = seed_token_identity(&ctx, 0xB2, "Token Beta");
 
         ctx.set_selected_identity(Some(second));
@@ -111,6 +245,36 @@ fn token_creator_defaults_to_app_scoped_identity() {
             Some(second),
             "TokensScreen (TokenCreator) must default to the app-scoped selected identity"
         );
+
+        h.state_mut()
+            .main_screens
+            .insert(root, Screen::TokensScreen(Box::new(screen)));
+        h.set_size(egui::vec2(1260.0, 900.0));
+        h.run_steps(5);
+        h.get_by_label("7  Review").scroll_to_me();
+        h.run_steps(5);
+        h.get_by_label("7  Review").click();
+        h.run_steps(5);
+        let identity_label = |id| {
+            let identity = ctx.get_local_qualified_identity(&id).unwrap().unwrap();
+            ctx.identity_display_label(&identity)
+        };
+        let issuer = h.get_by_role_and_label(Role::ComboBox, "Identity:");
+        assert_eq!(
+            issuer.value().as_deref(),
+            Some(identity_label(second).as_str())
+        );
+        issuer.click();
+        h.run_steps(3);
+        h.get_by_label(&identity_label(first)).click();
+        h.run_steps(3);
+        assert_eq!(
+            h.get_by_role_and_label(Role::ComboBox, "Identity:")
+                .value()
+                .as_deref(),
+            Some(identity_label(first).as_str())
+        );
+        assert_eq!(ctx.selected_identity_id(), Some(first));
     });
 }
 
@@ -180,6 +344,41 @@ fn layout_token_info(app_context: &Arc<AppContext>) -> IdentityTokenInfo {
     }
 }
 
+/// Registers a fresh wallet, links `identity` to it at index 0 and waits until
+/// the wallet backend has loaded the wallet, so token actions are available
+/// for the identity.
+fn hold_in_a_loaded_wallet(app_context: &Arc<AppContext>, identity: &QualifiedIdentity) {
+    use dash_evo_tool::model::wallet::Wallet;
+    use dash_evo_tool::model::wallet::birth_height::WalletOrigin;
+    use std::time::{Duration, Instant};
+    use zeroize::Zeroize;
+
+    let mut seed: [u8; 64] = rand::random();
+    let wallet = Wallet::new_from_seed(seed, app_context.network(), Some("Tokens".into()), None)
+        .expect("wallet fixture");
+    let (seed_hash, _) = app_context
+        .register_wallet(wallet, &seed, WalletOrigin::Imported)
+        .expect("register wallet fixture");
+    seed.zeroize();
+    app_context
+        .insert_local_qualified_identity(identity, &Some((seed_hash, 0)))
+        .expect("link the identity to the wallet");
+
+    // Upstream registration runs in the background and is slow offline.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !app_context
+        .token_action_availability(&identity.identity.id())
+        .expect("availability")
+        .is_available()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the wallet holding the identity did not load"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Mint, burn, freeze, unfreeze, destroy-frozen-funds, pause and resume share
 /// one screen scaffold. Its "Advanced Options" checkbox must sit on the page
 /// heading's row and the first form step must follow right below — not be
@@ -197,6 +396,9 @@ fn token_action_forms_start_right_under_the_heading() {
         // so no private key material is needed.
         app_context.set_user_role(UserRole::Developer);
         let info = layout_token_info(&app_context);
+        // Token actions go through the wallet holding the identity; without
+        // one, the scaffold shows why instead of the form under test.
+        hold_in_a_loaded_wallet(&app_context, &info.identity);
 
         let screens = [
             ("Mint Tokens", ScreenType::MintTokensScreen(info.clone())),
@@ -288,92 +490,27 @@ fn my_tokens_create_token_button_opens_token_creator() {
     });
 }
 
-/// The "holders can send this token" choice is offered only in the Advanced
-/// section: Simple mode hides it, Advanced Options show it once Advanced is
-/// expanded. Simple mode's confirmation does not mention the default.
+/// Ordinary transfer policy remains editable while drafting without an identity.
 #[test]
-fn holders_can_send_option_is_offered_only_under_advanced() {
-    use crate::identity_home::{key, seed_identity};
-    use dash_evo_tool::ui::RootScreenType;
-    use dash_sdk::dpp::identity::Purpose;
-    use egui::accesskit::Role;
-    use egui_kittest::kittest::Queryable;
-
-    const OPTION: &str = "Holders can send this token to other identities";
-
+fn creator_workspace_transfer_policy_is_available_without_identity() {
     with_isolated_data_dir(|| {
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
         let _guard = rt.enter();
-
-        let mut harness = crate::support::mount_app(RootScreenType::RootScreenTokenCreator);
-        harness.set_size(egui::vec2(1280.0, 2400.0));
-        let app_context = harness.state().current_app_context().clone();
-        let auth_key = key(1, Purpose::AUTHENTICATION);
-        seed_identity(&app_context, vec![auth_key.clone()], vec![auth_key]);
-        harness.run_steps(5);
-
-        assert!(
-            harness.query_by_label(OPTION).is_none(),
-            "Simple mode must not offer the holders-can-send option"
-        );
-
-        // Simple mode inputs, top to bottom: name, description, initial supply, max supply.
-        for (index, text) in [(0, "SendCoin"), (2, "1000")] {
-            harness
-                .query_all_by_role(Role::TextInput)
-                .nth(index)
-                .expect("token creator text input")
-                .focus();
-            harness.event(egui::Event::Text(text.to_owned()));
-            harness.run_steps(2);
-        }
-        harness.get_by_value("Select a preset...").click();
-        harness.run_steps(2);
-        harness
-            .get_by_label("All Allowed - All actions enabled")
-            .click();
-        harness.run_steps(3);
-        harness
-            .get_by_role_and_label(Role::Button, "Create Token")
-            .click();
-        harness.run_steps(3);
-
-        assert!(
-            harness
-                .query_all_by_label_contains("Are you sure you want to register")
-                .next()
-                .is_some(),
-            "the confirmation must open"
-        );
-        assert!(
-            harness
-                .query_all_by_label_contains("Holders can send this token to other identities.")
-                .next()
-                .is_none(),
-            "Simple mode's confirmation must not mention the transferable default"
-        );
-        harness
-            .get_by_role_and_label(Role::Button, "Cancel")
-            .click();
-        harness.run_steps(3);
-
-        harness.get_by_label("Show Advanced Options").click();
-        harness.run_steps(3);
-        assert!(
-            harness.query_by_label(OPTION).is_none(),
-            "the option must stay hidden while Advanced is collapsed"
-        );
-
-        harness
-            .query_all_by_role_and_label(Role::Button, "+")
-            .next()
-            .expect("Advanced section toggle")
-            .click();
-        harness.run_steps(3);
-        assert!(
-            harness.query_by_label(OPTION).is_some(),
-            "the expanded Advanced section must offer the holders-can-send option"
-        );
+        let mut h = mount_app(RootScreenType::RootScreenTokenCreator);
+        h.set_size(egui::vec2(1260.0, 780.0));
+        h.run_steps(3);
+        h.get_by_label_contains("Continue:").click();
+        h.run_steps(3);
+        let option = "Allow transfers between holders";
+        h.get_by_label(option).scroll_to_me();
+        h.run_steps(3);
+        h.get_by_label(option).click();
+        h.run_steps(3);
+        h.get_by_label("Ordinary transfers cannot be enabled later. Other token actions retain their own rules.");
+        h.get_by_label("Transfers: not allowed · permanent choice");
+        h.get_by_label_contains("Continue:").click();
+        h.run_steps(3);
+        h.get_by_label("Enable recurring distribution");
     });
 }
 
@@ -404,10 +541,10 @@ fn seed_owned_token(
     use dash_sdk::dpp::data_contract::config::DataContractConfig;
     use dash_sdk::dpp::data_contract::v1::DataContractV1;
 
+    // Token actions go through the wallet holding the identity, so the
+    // identity is held in a loaded wallet for the action screens to open.
     let identity = identity_with_critical_key(app_context);
-    app_context
-        .insert_local_qualified_identity(&identity, &None)
-        .expect("seed identity");
+    hold_in_a_loaded_wallet(app_context, &identity);
 
     let token_config = TokenConfigurationPreset {
         features: TokenConfigurationPresetFeatures::WithExtremeActions,
@@ -581,6 +718,54 @@ impl TokenFixture {
         self.harness.run_steps(5);
     }
 
+    /// Replaces the text of the field named `label` and checks that it took.
+    fn set_named_input(&mut self, label: &str, text: &str) {
+        let field = |harness: &Harness<'static, dash_evo_tool::app::AppState>| {
+            harness
+                .query_all_by_role_and_label(egui::accesskit::Role::TextInput, label)
+                .next()
+                .unwrap_or_else(|| panic!("no {label:?} field"))
+                .accesskit_node()
+                .value()
+        };
+        self.harness
+            .query_all_by_role_and_label(egui::accesskit::Role::TextInput, label)
+            .next()
+            .unwrap_or_else(|| panic!("no {label:?} field"))
+            .set_text_value_accesskit(text);
+        self.harness.run_steps(3);
+        assert_eq!(field(&self.harness).as_deref(), Some(text), "{label:?}");
+    }
+
+    /// The recipient, raw amount and dispatch context of each captured
+    /// token send.
+    fn captured_sends(
+        &self,
+    ) -> Vec<(
+        Identifier,
+        u64,
+        dash_evo_tool::backend_task::BackendTaskContext,
+    )> {
+        use dash_evo_tool::backend_task::BackendTask;
+        use dash_evo_tool::backend_task::tokens::TokenTask;
+        self.harness
+            .state()
+            .test_captured_dispatches()
+            .iter()
+            .filter_map(|(task, context)| match task {
+                BackendTask::TokenTask(task) => match task.as_ref() {
+                    TokenTask::TransferTokens {
+                        recipient_id,
+                        amount,
+                        ..
+                    } => Some((*recipient_id, *amount, context.clone())),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
     fn confirmation_open(&self) -> bool {
         self.harness
             .query_all_by_role(egui::accesskit::Role::Window)
@@ -603,17 +788,39 @@ fn assert_intact_layout(
     use egui::accesskit::Role;
     const MAX_GAP: f32 = 120.0;
     let height = harness.ctx.content_rect().height();
-    let mut nodes: Vec<(egui::Rect, Role)> = harness
+    let mut nodes: Vec<(egui::Rect, Role, egui::Rect)> = harness
         .query_all_by_label_contains("")
-        .map(|node| (node.rect(), node.accesskit_node().role()))
-        .filter(|(rect, _)| {
+        .filter(|node| {
+            // The creator's seven-step row deliberately scrolls horizontally. Its selected
+            // step is checked separately after resize; editor controls must still fit.
+            screen != "Token Creator"
+                || !dash_evo_tool::model::token_creator::Section::ALL
+                    .into_iter()
+                    .enumerate()
+                    .any(|(index, section)| {
+                        node.accesskit_node().label().as_deref()
+                            == Some(format!("{}  {}", index + 1, section.label()).as_str())
+                    })
+        })
+        .map(|node| {
+            // SAFETY: the value is an egui `Id` that egui itself gave to AccessKit.
+            let id =
+                unsafe { egui::Id::from_high_entropy_bits(node.accesskit_node().locate().0.0) };
+            // The part left after clipping, which a scroll area limits to its view.
+            let visible = harness
+                .ctx
+                .read_response(id)
+                .map_or(node.rect(), |response| response.interact_rect);
+            (node.rect(), node.accesskit_node().role(), visible)
+        })
+        .filter(|(rect, _, _)| {
             rect.left() >= content_left && rect.top() >= 100.0 && rect.bottom() <= height
         })
         .collect();
     assert!(!nodes.is_empty(), "{screen}: the central panel is empty");
     nodes.sort_by(|a, b| a.0.top().total_cmp(&b.0.top()));
     let mut bottom = nodes[0].0.bottom();
-    for (rect, _) in &nodes[1..] {
+    for (rect, _, _) in &nodes[1..] {
         let gap = rect.top() - bottom;
         assert!(
             gap <= MAX_GAP,
@@ -621,27 +828,28 @@ fn assert_intact_layout(
         );
         bottom = bottom.max(rect.bottom());
     }
-    let controls: Vec<egui::Rect> = nodes
+    let controls: Vec<(egui::Rect, egui::Rect)> = nodes
         .iter()
-        .filter(|(_, role)| {
+        .filter(|(_, role, _)| {
             matches!(
                 role,
                 Role::Button | Role::CheckBox | Role::RadioButton | Role::ComboBox
             )
         })
-        .map(|(rect, _)| *rect)
+        .map(|(rect, _, visible)| (*rect, *visible))
         .collect();
     // The central panel's island ends 30px before the window edge (panel
     // margin plus the island's inner margin); anything further right is clipped.
     let visible_right = harness.ctx.content_rect().width() - 30.0;
-    for control in &controls {
+    for (control, _) in &controls {
         assert!(
             control.right() <= visible_right + 0.5,
             "{screen}: a control at {control:?} is cut off past x={visible_right}"
         );
     }
-    for (i, a) in controls.iter().enumerate() {
-        for b in &controls[i + 1..] {
+    // Compare what is visible: a scroll area clips the controls scrolled out of view.
+    for (i, (_, a)) in controls.iter().enumerate() {
+        for (_, b) in &controls[i + 1..] {
             let overlap = a.intersect(*b);
             assert!(
                 overlap.width() <= 2.0 || overlap.height() <= 2.0,
@@ -811,6 +1019,13 @@ fn token_screens_open_with_an_intact_layout_and_lead_back() {
         f.harness.run_steps(5);
         f.harness.get_by_label(SMOKE_TOKEN);
 
+        // A banner, such as a late error from an earlier screen's request,
+        // shortens the panel: the editors must scroll, not overlap.
+        dash_evo_tool::ui::components::MessageBanner::set_global(
+            f.app_context.egui_ctx(),
+            "Could not load token pricing. Check your connection and try again.",
+            dash_evo_tool::ui::MessageType::Error,
+        );
         for (name, root) in [
             ("Search Tokens", RootScreenType::RootScreenTokenSearch),
             ("Token Creator", RootScreenType::RootScreenTokenCreator),
@@ -942,11 +1157,22 @@ fn power_user_gets_no_recipient_field_when_the_token_forbids_choosing() {
         f.show(Screen::MintTokensScreen(screen));
         f.harness.get_by_label("Recipient:");
 
-        let rules = f.info.token_config.distribution_rules_mut();
-        rules.set_minting_allow_choosing_destination(false);
-        rules.set_new_tokens_destination_identity(Some(Identifier::from(
-            rand::random::<[u8; 32]>(),
-        )));
+        // The mint follows the contract it is signed with; keep the token
+        // registry's copy in step with it.
+        let destination = Identifier::from(rand::random::<[u8; 32]>());
+        let dash_sdk::platform::DataContract::V1(contract) = &mut f.info.data_contract.contract
+        else {
+            panic!("a version 1 contract");
+        };
+        let signed = contract
+            .tokens
+            .get_mut(&0)
+            .expect("the token's configuration");
+        for config in [signed, &mut f.info.token_config] {
+            let rules = config.distribution_rules_mut();
+            rules.set_minting_allow_choosing_destination(false);
+            rules.set_new_tokens_destination_identity(Some(destination));
+        }
 
         for role in [UserRole::Power, UserRole::Developer] {
             f.app_context.set_user_role(role);
@@ -1082,199 +1308,89 @@ fn token_forms_show_one_heading_and_number_steps_from_one() {
     });
 }
 
-/// Leaving the Token Creator through the left panel (e.g. to top up the identity)
-/// and coming back through the Tokens subscreen tab keeps the whole form,
-/// including the chosen preset.
+/// Draft inputs survive both navigation routes without needing signing readiness.
 #[test]
 fn token_creator_form_survives_left_panel_and_tab_navigation() {
-    use crate::identity_home::{key, seed_identity};
-    use dash_evo_tool::ui::RootScreenType;
-    use dash_sdk::dpp::identity::Purpose;
     use egui::accesskit::Role;
-    use egui_kittest::kittest::Queryable;
-
     with_isolated_data_dir(|| {
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
         let _guard = rt.enter();
-
-        let mut harness = crate::support::mount_app(RootScreenType::RootScreenTokenCreator);
-        let app_context = harness.state().current_app_context().clone();
-        let auth_key = key(1, Purpose::AUTHENTICATION);
-        seed_identity(&app_context, vec![auth_key.clone()], vec![auth_key]);
-        harness.run_steps(5);
-
-        let type_into = |harness: &mut Harness<'static, dash_evo_tool::app::AppState>,
-                         index: usize,
-                         text: &str| {
-            harness
-                .query_all_by_role(Role::TextInput)
-                .nth(index)
-                .expect("token creator text input")
-                .focus();
-            harness.event(egui::Event::Text(text.to_owned()));
-            harness.run_steps(2);
-        };
-        // Simple mode inputs, top to bottom: name, description, initial supply, max supply.
-        type_into(&mut harness, 0, "PresetCoin");
-        type_into(&mut harness, 1, "Kept across navigation");
-        type_into(&mut harness, 2, "1000");
-
-        harness.get_by_value("Select a preset...").click();
-        harness.run_steps(2);
-        harness
-            .get_by_label("All Allowed - All actions enabled")
-            .click();
-        harness.run_steps(3);
-
-        let assert_form_kept = |harness: &Harness<'static, dash_evo_tool::app::AppState>,
-                                route: &str| {
-            assert!(
-                harness.query_all_by_value("PresetCoin").count() >= 1,
-                "the token name must survive {route}"
-            );
-            assert!(
-                harness.query_all_by_value("Kept across navigation").count() >= 1,
-                "the description must survive {route}"
-            );
-            assert!(
-                harness.query_by_value("All Allowed").is_some(),
-                "the chosen preset must survive {route}"
-            );
-            // The hint next to "Create Token" names whatever still blocks it.
-            for hint in [
-                SIMPLE_PRESET_HINT,
-                "Enter a token name to continue.",
-                "Enter an initial supply to continue.",
-            ] {
-                assert!(
-                    harness.query_by_label(hint).is_none(),
-                    "\"Create Token\" must stay enabled after {route}"
-                );
-            }
-        };
-        assert_form_kept(&harness, "filling the form");
-
-        // Leave through the left panel (as when topping up the identity) and come back.
-        harness
-            .get_by_role_and_label(Role::Button, "Identities")
-            .click();
-        harness.run_steps(3);
-        // The Identities hub has its own "Tokens" tab, so pick the left-panel
-        // button: it is the leftmost match.
-        harness
-            .get_all_by_role_and_label(Role::Button, "Tokens")
+        let mut h = mount_app(RootScreenType::RootScreenTokenCreator);
+        h.set_size(egui::vec2(1260.0, 780.0));
+        h.run_steps(3);
+        for (label, value) in [("Token name", "KeptCoin"), ("Plural name", "KeptCoins")] {
+            h.get_by_role_and_label(Role::TextInput, label).focus();
+            h.event(egui::Event::Text(value.into()));
+            h.run_steps(2);
+        }
+        h.get_by_role_and_label(Role::Button, "Identities").click();
+        h.run_steps(3);
+        // The hub also has a Tokens tab. Use the left navigation button.
+        h.get_all_by_role_and_label(Role::Button, "Tokens")
             .min_by(|a, b| a.rect().center().x.total_cmp(&b.rect().center().x))
-            .expect("the left-panel Tokens button")
+            .expect("left navigation Tokens button")
             .click();
-        harness.run_steps(3);
-        harness
-            .get_by_role_and_label(Role::Button, "Token Creator")
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Token Creator")
             .click();
-        harness.run_steps(3);
-        assert_form_kept(&harness, "a left-panel round trip");
-
-        // Leave through the Tokens subscreen tabs and come back.
-        harness
-            .get_by_role_and_label(Role::Button, "My Tokens")
+        h.run_steps(3);
+        assert_eq!(
+            h.get_by_role_and_label(Role::TextInput, "Token name")
+                .accesskit_node()
+                .value()
+                .as_deref(),
+            Some("KeptCoin")
+        );
+        h.get_by_role_and_label(Role::Button, "My Tokens").click();
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Token Creator")
             .click();
-        harness.run_steps(3);
-        harness
-            .get_by_role_and_label(Role::Button, "Token Creator")
-            .click();
-        harness.run_steps(3);
-        assert_form_kept(&harness, "a subscreen-tab round trip");
+        h.run_steps(3);
+        assert_eq!(
+            h.get_by_role_and_label(Role::TextInput, "Token name")
+                .accesskit_node()
+                .value()
+                .as_deref(),
+            Some("KeptCoin")
+        );
+        assert_eq!(
+            h.get_by_role_and_label(Role::TextInput, "Plural name")
+                .accesskit_node()
+                .value()
+                .as_deref(),
+            Some("KeptCoins")
+        );
     });
 }
 
-/// Advanced mode's "Register Token Contract" is blocked, like Simple mode's
-/// "Create Token", until a preset (or individually chosen "Custom" rules) is picked.
 #[test]
-fn advanced_register_requires_a_preset_choice() {
-    use crate::identity_home::{key, seed_identity};
-    use dash_evo_tool::ui::RootScreenType;
-    use dash_sdk::dpp::identity::Purpose;
-    use egui::accesskit::Role;
-    use egui_kittest::kittest::{NodeT, Queryable};
-
+fn creator_workspace_review_keeps_drafting_separate_from_readiness() {
     with_isolated_data_dir(|| {
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
         let _guard = rt.enter();
-
-        let mut harness = crate::support::mount_app(RootScreenType::RootScreenTokenCreator);
-        let app_context = harness.state().current_app_context().clone();
-        let auth_key = key(1, Purpose::AUTHENTICATION);
-        seed_identity(&app_context, vec![auth_key.clone()], vec![auth_key]);
-        harness.run_steps(5);
-
-        // Fill the required fields in Simple mode: name and initial supply.
-        for (index, text) in [(0, "GateCoin"), (2, "1000")] {
-            harness
-                .query_all_by_role(Role::TextInput)
-                .nth(index)
-                .expect("token creator text input")
-                .focus();
-            harness.event(egui::Event::Text(text.to_owned()));
-            harness.run_steps(2);
+        let mut h = mount_app(RootScreenType::RootScreenTokenCreator);
+        h.set_size(egui::vec2(1260.0, 780.0));
+        h.run_steps(3);
+        for _ in 0..6 {
+            h.get_by_label_contains("Continue:").click();
+            h.run_steps(3);
         }
-        let toggle_advanced = |harness: &mut Harness<'static, dash_evo_tool::app::AppState>| {
-            harness.get_by_label("Show Advanced Options").click();
-            harness.run_steps(3);
-        };
-        let click_register = |harness: &mut Harness<'static, dash_evo_tool::app::AppState>| {
-            harness
-                .get_by_role_and_label(Role::Button, "Register Token Contract")
-                .click();
-            harness.run_steps(3);
-        };
-        const CONFIRMATION: &str = "Confirm Token Contract Registration";
+        h.get_by_label("Load identity");
         assert!(
-            harness.query_by_label(SIMPLE_PRESET_HINT).is_some(),
-            "Simple mode must say a preset is needed"
+            h.query_by_label_contains("Continue:").is_none(),
+            "Review is last"
         );
-        // Room for the whole Advanced form, so its bottom buttons are on screen.
-        harness.set_size(egui::vec2(1280.0, 2400.0));
-        harness.run_steps(2);
-
-        toggle_advanced(&mut harness);
+        let selected = h.get_by_label("7  Review").rect();
+        h.set_size(egui::vec2(1000.0, 780.0));
+        h.run_steps(5);
+        let narrow = h.get_by_label("7  Review").rect();
         assert!(
-            harness.query_by_label(ADVANCED_PRESET_HINT).is_some(),
-            "the blocked button must say why"
+            narrow.left() >= 0.0 && narrow.right() <= 1000.0,
+            "Selected Review must be revealed after resize: {selected:?} → {narrow:?}"
         );
-        assert!(harness.query_by_label(SIMPLE_PRESET_HINT).is_none());
-        click_register(&mut harness);
-        assert!(
-            harness.query_by_label(CONFIRMATION).is_none(),
-            "\"Register Token Contract\" must do nothing until a preset is chosen"
-        );
-
-        // Pick a preset in Simple mode, then return to Advanced mode.
-        toggle_advanced(&mut harness);
-        harness.get_by_value("Select a preset...").click();
-        harness.run_steps(2);
-        harness
-            .get_by_label("All Allowed - All actions enabled")
-            .click();
-        harness.run_steps(3);
-        toggle_advanced(&mut harness);
-        assert!(harness.query_by_label(ADVANCED_PRESET_HINT).is_none());
-        // Advanced mode also asks for the plural name, right after the singular one.
-        let plural_index = harness
-            .query_all_by_role(Role::TextInput)
-            .position(|node| node.accesskit_node().value().as_deref() == Some("GateCoin"))
-            .expect("singular name input")
-            + 1;
-        harness
-            .query_all_by_role(Role::TextInput)
-            .nth(plural_index)
-            .expect("plural name input")
-            .focus();
-        harness.event(egui::Event::Text("GateCoins".to_owned()));
-        harness.run_steps(2);
-        click_register(&mut harness);
-        assert!(
-            harness.query_by_label(CONFIRMATION).is_some(),
-            "\"Register Token Contract\" must open the confirmation once a preset is chosen"
-        );
+        h.get_by_label("← Back").click();
+        h.run_steps(3);
+        h.get_by_label("Document types · JSON");
     });
 }
 
@@ -1367,11 +1483,107 @@ fn token_subnav_labels_stay_on_one_line() {
     });
 }
 
+/// The send confirmation keeps Tab off the form behind it, and confirming it
+/// dispatches the amount and recipient it shows, even if the form behind it
+/// is edited while it is open.
+#[test]
+fn the_send_confirmation_dispatches_what_it_shows() {
+    use dash_evo_tool::model::amount::Amount;
+    use dash_evo_tool::ui::tokens::transfer_tokens_screen::{SEND_LABEL, send_question};
+    use dash_sdk::dpp::identity::accessors::IdentitySettersV0;
+    use dash_sdk::dpp::platform_value::string_encoding::Encoding;
+    use egui::accesskit::Role;
+    with_isolated_data_dir(|| {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _guard = rt.enter();
+        let mut f = token_fixture();
+        f.harness.state_mut().test_capture_dispatches();
+        let mut sender = f.info.identity.clone();
+        sender.identity.set_balance(1_000_000_000);
+        f.app_context
+            .update_local_qualified_identity(&sender)
+            .expect("fund the sender");
+        let shown = Identifier::from([0x55; 32]);
+        let other = Identifier::from([0x66; 32]).to_string(Encoding::Base58);
+        f.open(ScreenType::TransferTokensScreen(f.balance.clone()));
+        f.set_named_input("Amount:", "1");
+        f.set_named_input("Identity ID", &shown.to_string(Encoding::Base58));
+        f.click_button(SEND_LABEL);
+        let amount = Amount::new(100_000_000, 8).with_unit_name(SMOKE_TOKEN);
+        let question = send_question(&amount, &shown.to_string(Encoding::Base58));
+        assert!(f.harness.query_by_label(&question).is_some());
+
+        // The dialog has no text field, so any focused one is behind it.
+        for _ in 0..60 {
+            f.harness.key_press(egui::Key::Tab);
+            f.harness.run_steps(1);
+            assert!(
+                !f.harness
+                    .query_all_by_role(Role::TextInput)
+                    .any(|node| node.accesskit_node().is_focused()),
+                "Tab reaches a field behind the confirmation"
+            );
+        }
+        for (label, text) in [("Amount:", "2"), ("Identity ID", other.as_str())] {
+            f.harness
+                .query_all_by_role_and_label(Role::TextInput, label)
+                .next()
+                .unwrap_or_else(|| panic!("no {label:?} field"))
+                .set_text_value_accesskit(text);
+            f.harness.run_steps(3);
+        }
+        assert!(
+            f.harness.query_by_label(&question).is_some(),
+            "the confirmation still shows what it was opened for"
+        );
+        f.click_button(SEND_LABEL);
+
+        let sent: Vec<_> = f
+            .captured_sends()
+            .into_iter()
+            .map(|(recipient, amount, _)| (recipient, amount))
+            .collect();
+        assert_eq!(sent, vec![(shown, 100_000_000)]);
+    });
+}
+
+/// A recipient ID that does not parse is refused before the confirmation
+/// opens, with a sentence that names the field and says what to do.
+#[test]
+fn the_send_screen_explains_an_invalid_recipient() {
+    use dash_evo_tool::ui::tokens::transfer_tokens_screen::{CONFIRM_SEND_TITLE, SEND_LABEL};
+    use dash_sdk::dpp::identity::accessors::IdentitySettersV0;
+    with_isolated_data_dir(|| {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _guard = rt.enter();
+        let mut f = token_fixture();
+        f.harness.state_mut().test_capture_dispatches();
+        let mut sender = f.info.identity.clone();
+        sender.identity.set_balance(1_000_000_000);
+        f.app_context
+            .update_local_qualified_identity(&sender)
+            .expect("fund the sender");
+        f.open(ScreenType::TransferTokensScreen(f.balance.clone()));
+        f.set_named_input("Amount:", "1");
+        f.set_named_input("Identity ID", "not-an-identity");
+        f.click_button(SEND_LABEL);
+        assert!(f.harness.query_by_label(CONFIRM_SEND_TITLE).is_none());
+        assert!(
+            f.harness
+                .query_by_label("This recipient ID is not valid. Check it and try again.")
+                .is_some(),
+            "the banner explains the invalid recipient"
+        );
+        assert!(f.captured_sends().is_empty());
+    });
+}
+
 /// The send screen asks in Send wording, and its success line names the
 /// amount and recipient that were confirmed, even if the recipient field is
 /// edited while the send runs.
 #[test]
 fn the_send_screen_reports_the_confirmed_recipient() {
+    use dash_evo_tool::app::TaskResult;
     use dash_evo_tool::backend_task::{BackendTaskSuccessResult, FeeResult};
     use dash_evo_tool::model::amount::Amount;
     use dash_evo_tool::ui::tokens::transfer_tokens_screen::{
@@ -1390,10 +1602,11 @@ fn the_send_screen_reports_the_confirmed_recipient() {
         f.app_context
             .update_local_qualified_identity(&sender)
             .expect("fund the sender");
-        let recipient = Identifier::from([0x55; 32]).to_string(Encoding::Base58);
+        let recipient_id = Identifier::from([0x55; 32]);
+        let recipient = recipient_id.to_string(Encoding::Base58);
         f.open(ScreenType::TransferTokensScreen(f.balance.clone()));
-        f.fill_text_input(0, "1");
-        f.fill_text_input(1, &recipient);
+        f.set_named_input("Amount:", "1");
+        f.set_named_input("Identity ID", &recipient);
         f.click_button(SEND_LABEL);
         let amount = Amount::new(100_000_000, 8).with_unit_name(SMOKE_TOKEN);
         assert!(f.harness.query_by_label(CONFIRM_SEND_TITLE).is_some());
@@ -1404,18 +1617,26 @@ fn the_send_screen_reports_the_confirmed_recipient() {
             "the confirmation names the amount and the recipient"
         );
         f.click_button(SEND_LABEL);
-        assert_eq!(f.harness.state().test_captured_dispatches().len(), 1);
+        let sends = f.captured_sends();
+        let [(sent_to, sent_amount, context)] = &sends[..] else {
+            panic!("expected one token send");
+        };
+        assert_eq!((*sent_to, *sent_amount), (recipient_id, 100_000_000));
 
         let other = Identifier::from([0x66; 32]).to_string(Encoding::Base58);
-        f.fill_text_input(1, &format!("{other}x"));
-        f.harness
-            .state_mut()
-            .screen_stack
-            .last_mut()
-            .expect("the send screen")
-            .display_task_result(BackendTaskSuccessResult::TransferredTokens(
-                FeeResult::estimated_only(0),
-            ));
+        f.set_named_input("Identity ID", &other);
+        rt.block_on(
+            f.harness
+                .state()
+                .task_result_sender
+                .send(TaskResult::Success {
+                    context: context.clone(),
+                    result: Box::new(BackendTaskSuccessResult::TransferredTokens(
+                        FeeResult::estimated_only(0),
+                    )),
+                }),
+        )
+        .expect("deliver the send result");
         f.harness.run_steps(3);
         assert!(
             f.harness
@@ -1424,6 +1645,177 @@ fn the_send_screen_reports_the_confirmed_recipient() {
             "the success line names the confirmed recipient"
         );
         assert!(f.harness.query_by_label_contains("Transfer").is_none());
+    });
+}
+
+/// A contract holding one most-restrictive token at position 0, owned by
+/// `owner_id`.
+fn token_contract(owner_id: Identifier) -> dash_sdk::platform::DataContract {
+    use dash_sdk::dpp::data_contract::TokenConfiguration;
+    use dash_sdk::dpp::data_contract::associated_token::token_configuration::v0::TokenConfigurationV0;
+    use dash_sdk::dpp::data_contract::config::DataContractConfig;
+    use dash_sdk::dpp::data_contract::v1::DataContractV1;
+    let mut contract = DataContractV1 {
+        id: Identifier::from([0x7C; 32]),
+        version: 1,
+        owner_id,
+        document_types: BTreeMap::new(),
+        config: DataContractConfig::default_for_version(PlatformVersion::latest())
+            .expect("contract config"),
+        schema_defs: None,
+        groups: BTreeMap::new(),
+        tokens: BTreeMap::new(),
+        keywords: Vec::new(),
+        created_at: None,
+        updated_at: None,
+        created_at_block_height: None,
+        updated_at_block_height: None,
+        created_at_epoch: None,
+        updated_at_epoch: None,
+        description: None,
+    };
+    contract.tokens.insert(
+        0,
+        TokenConfiguration::V0(TokenConfigurationV0::default_most_restrictive()),
+    );
+    dash_sdk::platform::DataContract::V1(contract)
+}
+
+/// An identity no wallet holds (a masternode or key-only identity) signs
+/// token transactions with its own keys, so its action screen offers the
+/// form instead of a reason to wait.
+#[test]
+fn token_action_screen_of_a_wallet_less_identity_offers_the_form() {
+    use dash_evo_tool::model::qualified_contract::QualifiedContract;
+    use dash_evo_tool::model::token::TOKEN_ACTIONS_WAIT_FOR_WALLET;
+    use dash_evo_tool::ui::tokens::burn_tokens_screen::BurnTokensScreen;
+    use dash_evo_tool::ui::tokens::tokens_screen::IdentityTokenInfo;
+    use dash_evo_tool::ui::{RootScreenType, Screen};
+    use dash_sdk::dpp::data_contract::accessors::v1::DataContractV1Getters;
+    use egui_kittest::kittest::Queryable;
+
+    with_isolated_data_dir(|| {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _guard = rt.enter();
+        let mut harness = crate::support::mount_app(RootScreenType::RootScreenMyTokenBalances);
+        let ctx = harness.state().current_app_context().clone();
+        // Every burn rule allows a developer through to the form.
+        ctx.set_user_role(UserRole::Developer);
+
+        let identity = identity_with_critical_key(&ctx);
+        ctx.insert_local_qualified_identity(&identity, &None)
+            .expect("store the wallet-less identity");
+        let contract = token_contract(identity.identity.id());
+        let token_config = contract.tokens()[&0].clone();
+        let info = IdentityTokenInfo {
+            token_id: Identifier::from([0x7D; 32]),
+            token_alias: "Gamma".to_string(),
+            identity,
+            data_contract: QualifiedContract {
+                contract,
+                alias: None,
+            },
+            token_config,
+            token_position: 0,
+        };
+        harness
+            .state_mut()
+            .screen_stack
+            .push(Screen::BurnTokensScreen(BurnTokensScreen::new(info, &ctx)));
+        harness.run_steps(3);
+
+        assert_eq!(
+            harness
+                .query_all_by_label_contains(TOKEN_ACTIONS_WAIT_FOR_WALLET)
+                .count(),
+            0,
+            "a wallet-less identity has no wallet to wait for"
+        );
+        assert!(
+            harness
+                .query_all_by_label_contains("Amount to burn")
+                .count()
+                > 0,
+            "the burn form is offered"
+        );
+    });
+}
+
+/// A token action screen opened while the identity's wallet is not open
+/// says to wait, and offers the form as soon as there is nothing to wait
+/// for, without leaving the screen: here the wallet is removed, so the
+/// identity acts without one.
+#[test]
+fn an_open_token_action_screen_offers_the_form_once_it_need_not_wait() {
+    use dash_evo_tool::model::qualified_contract::QualifiedContract;
+    use dash_evo_tool::model::token::TOKEN_ACTIONS_WAIT_FOR_WALLET;
+    use dash_evo_tool::model::wallet::Wallet;
+    use dash_evo_tool::ui::tokens::burn_tokens_screen::BurnTokensScreen;
+    use dash_evo_tool::ui::tokens::tokens_screen::IdentityTokenInfo;
+    use dash_evo_tool::ui::{RootScreenType, Screen};
+    use dash_sdk::dpp::data_contract::accessors::v1::DataContractV1Getters;
+    use egui_kittest::kittest::Queryable;
+    use std::sync::{Arc, RwLock};
+
+    with_isolated_data_dir(|| {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _guard = rt.enter();
+        let mut harness = crate::support::mount_app(RootScreenType::RootScreenMyTokenBalances);
+        let ctx = harness.state().current_app_context().clone();
+        ctx.set_user_role(UserRole::Developer);
+
+        // Link the identity to a wallet the app knows but has not loaded.
+        let wallet = Wallet::new_from_seed(rand::random(), ctx.network(), None, None)
+            .expect("wallet fixture");
+        let seed_hash = wallet.seed_hash();
+        ctx.wallet_context()
+            .insert_test_wallet(seed_hash, Arc::new(RwLock::new(wallet)));
+        let identity = identity_with_critical_key(&ctx);
+        ctx.insert_local_qualified_identity(&identity, &Some((seed_hash, 0)))
+            .expect("link the identity to the wallet");
+        let contract = token_contract(identity.identity.id());
+        let token_config = contract.tokens()[&0].clone();
+        let info = IdentityTokenInfo {
+            token_id: Identifier::from([0x7E; 32]),
+            token_alias: "Delta".to_string(),
+            identity: identity.clone(),
+            data_contract: QualifiedContract {
+                contract,
+                alias: None,
+            },
+            token_config,
+            token_position: 0,
+        };
+        harness
+            .state_mut()
+            .screen_stack
+            .push(Screen::BurnTokensScreen(BurnTokensScreen::new(info, &ctx)));
+        harness.run_steps(3);
+        assert_eq!(
+            harness
+                .query_all_by_label_contains(TOKEN_ACTIONS_WAIT_FOR_WALLET)
+                .count(),
+            1,
+            "the screen waits for the wallet"
+        );
+
+        ctx.remove_wallet(&seed_hash).expect("remove the wallet");
+        harness.run_steps(3);
+
+        assert_eq!(
+            harness
+                .query_all_by_label_contains(TOKEN_ACTIONS_WAIT_FOR_WALLET)
+                .count(),
+            0,
+            "the wait is over"
+        );
+        assert!(
+            harness
+                .query_all_by_label_contains("Amount to burn")
+                .count()
+                > 0,
+            "the burn form is offered"
+        );
     });
 }
 
@@ -1486,10 +1878,9 @@ fn a_completed_token_operation_stays_done_when_its_refresh_fails() {
 }
 
 /// Importing a token by ID refreshes balances after the import with the
-/// quiet post-operation refresh, so a refresh that misses adds no red
-/// banner beside the imported token.
+/// explicit balance query, so a failed check is visible to the user.
 #[test]
-fn importing_a_token_by_id_refreshes_balances_quietly() {
+fn importing_a_token_by_id_queries_balances_explicitly() {
     use dash_evo_tool::app::AppAction;
     use dash_evo_tool::backend_task::BackendTask;
     use dash_evo_tool::backend_task::tokens::TokenTask;
@@ -1542,7 +1933,7 @@ fn importing_a_token_by_id_refreshes_balances_quietly() {
         assert!(matches!(
             tasks.last(),
             Some(BackendTask::TokenTask(task))
-                if matches!(**task, TokenTask::RefreshBalancesAfterOperation)
+                if matches!(**task, TokenTask::QueryMyTokenBalances)
         ));
     });
 }

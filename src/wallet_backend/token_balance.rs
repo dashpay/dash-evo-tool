@@ -44,37 +44,19 @@ use platform_wallet_storage::SqlitePersister;
 /// least one sync pass; an unsynced identity is simply absent.
 type IdentityBalances = BTreeMap<Identifier, u64>;
 
-/// When upstream last completed a pass per identity, in Unix seconds.
-pub(super) type SyncStamps = BTreeMap<Identifier, u64>;
-
-/// The identities an upstream pass that ran between `started` and `finished`
-/// read. Upstream leaves an identity's stamp alone when its read fails; a read
-/// after the clock stepped back stamps an earlier second, so any change counts.
-pub(super) fn refreshed_between(
-    started: &SyncStamps,
-    finished: &SyncStamps,
+/// Only identities fully read by this pass may publish the incoming snapshot.
+pub(super) fn refreshed_in_pass(
+    summary: &platform_wallet::manager::identity_sync::IdentitySyncPassSummary,
 ) -> BTreeSet<Identifier> {
-    finished
-        .iter()
-        .filter(|(identity_id, at)| **at != started.get(*identity_id).copied().unwrap_or(0))
-        .map(|(identity_id, _)| *identity_id)
-        .collect()
-}
-
-/// Start a pass after the second of the latest stamp in `started`: upstream
-/// stamps in whole seconds, so a pass ending in that second would look unread.
-/// Waits at most a second: a stamp further ahead means the clock stepped
-/// back, and the pass then stamps an earlier, different second anyway.
-pub(super) async fn after_latest_stamp_second(started: &SyncStamps) {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    if let Some(latest) = started.values().max()
-        && *latest >= now.as_secs()
-    {
-        let wait = std::time::Duration::from_secs(latest + 1).saturating_sub(now);
-        tokio::time::sleep(wait.min(std::time::Duration::from_secs(1))).await;
+    if summary.sync_unix_seconds == 0 {
+        return BTreeSet::new();
     }
+    summary
+        .identity_results
+        .iter()
+        .filter(|(_, outcome)| outcome.is_ok())
+        .map(|(identity, _)| *identity)
+        .collect()
 }
 
 /// DET-typed, lock-free token-balance snapshot. Maps each *synced* identity
@@ -226,17 +208,12 @@ impl TokenBalanceStore {
         }
     }
 
-    /// Read the upstream cache: its DET-facing balance fields and when each
-    /// identity was last read.
+    /// Read the upstream cache into DET-facing balance fields.
     pub(super) async fn read_upstream(
         sync: &IdentitySyncManager<SqlitePersister>,
-    ) -> (TokenBalanceSnapshot, SyncStamps) {
+    ) -> TokenBalanceSnapshot {
         let state = sync.all_state().await;
-        let stamps = state
-            .values()
-            .map(|state| (state.identity_id, state.last_sync_unix))
-            .collect();
-        let snapshot = Self::snapshot_from(state.into_values().filter_map(|state| {
+        Self::snapshot_from(state.into_values().filter_map(|state| {
             if state.last_sync_unix == 0 {
                 return None;
             }
@@ -246,8 +223,7 @@ impl TokenBalanceStore {
                 .map(|info| (info.token_id, info.balance))
                 .collect();
             Some((state.identity_id, balances))
-        }));
-        (snapshot, stamps)
+        }))
     }
 
     /// Surgically set one `(identity, token)` balance in the published
@@ -262,6 +238,27 @@ impl TokenBalanceStore {
     /// Drop an unwatched pair without waiting for an in-flight network read.
     pub(super) fn remove(&self, identity_id: Identifier, token_id: Identifier) {
         self.write_local(identity_id, token_id, None);
+    }
+
+    /// Retire an old deletion when tracking resumes, without clearing a newer removal.
+    pub(super) fn restore_tracking(
+        &self,
+        identity_id: Identifier,
+        token_ids: &[Identifier],
+        before: &TokenBalanceSnapshot,
+    ) {
+        self.snapshot.rcu(|current| {
+            let mut next = (**current).clone();
+            for token_id in token_ids {
+                let pair = (identity_id, *token_id);
+                if current.get(&identity_id, token_id).is_none()
+                    && !current.locally_written_since(before, pair)
+                {
+                    next.local_writes.remove(&pair);
+                }
+            }
+            next
+        });
     }
 
     fn write_local(&self, identity_id: Identifier, token_id: Identifier, amount: Option<u64>) {
@@ -344,18 +341,65 @@ mod tests {
             .await
             .expect("wallet backend");
         let backend = ctx.wallet_backend().expect("wired wallet backend");
-        backend.mark_masternodes_ready_for_test();
+        backend.mark_quorum_keys_ready_for_test();
 
         *crate::wallet_backend::poison::MutexRecover::lock_recover(
             &backend.inner.token_balances.write_during_baseline_read,
         ) = Some((identity_id, token_id, 20));
         backend
-            .sync_token_balances_now(vec![(identity_id, vec![token_id])])
+            .sync_token_balances_now(vec![(identity_id, vec![token_id])], None)
             .await
             .expect("refresh");
         let refreshed = backend.token_balances().get(&identity_id, &token_id);
         backend.shutdown().await;
         assert_eq!(refreshed, Some(20));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retracking_a_zero_balance_publishes_checked_zero() {
+        use crate::context::test_support::test_app_context_for_network;
+        use crate::utils::egui_mpsc::SenderAsync;
+        use dash_sdk::dpp::dashcore::Network;
+        use dash_sdk::platform::tokens::identity_token_balances::{
+            IdentityTokenBalances, IdentityTokenBalancesQuery,
+        };
+
+        let directory = tempfile::tempdir().expect("app data directory");
+        let network = Network::Regtest;
+        let ctx = test_app_context_for_network(directory.path(), network);
+        let (identity_id, token_id) = (id(1), id(2));
+        let mut sdk = dash_sdk::SdkBuilder::new_mock()
+            .with_network(network)
+            .build()
+            .expect("mock Platform SDK");
+        sdk.mock()
+            .expect_fetch_many::<Identifier, u64, _, IdentityTokenBalances>(
+                IdentityTokenBalancesQuery {
+                    identity_id,
+                    token_ids: vec![token_id],
+                },
+                Some([(token_id, Some(0))].into_iter().collect()),
+            )
+            .await
+            .expect("token balance mock response");
+        ctx.sdk.store(Arc::new(sdk));
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        ctx.ensure_wallet_backend(SenderAsync::new(tx, ctx.egui_ctx().clone()))
+            .await
+            .expect("wallet backend");
+        let backend = ctx.wallet_backend().expect("wired wallet backend");
+        backend.mark_quorum_keys_ready_for_test();
+
+        backend.apply_known_token_balance(identity_id, token_id, 0);
+        backend.unwatch_identity_token(identity_id, token_id).await;
+        assert_eq!(backend.token_balances().get(&identity_id, &token_id), None);
+        backend
+            .sync_token_balances_now(vec![(identity_id, vec![token_id])], None)
+            .await
+            .expect("refresh");
+        let refreshed = backend.token_balances().get(&identity_id, &token_id);
+        backend.shutdown().await;
+        assert_eq!(refreshed, Some(0));
     }
 
     /// A transaction's proof-derived balance stays until an upstream pass
@@ -382,19 +426,20 @@ mod tests {
             .await
             .expect("wallet backend");
         let backend = ctx.wallet_backend().expect("wired wallet backend");
-        backend.mark_masternodes_ready_for_test();
+        backend.mark_quorum_keys_ready_for_test();
 
         backend.apply_known_token_balance(identity_id, token_id, 20);
         let outcome = backend
-            .sync_token_balances_now(vec![(identity_id, vec![token_id])])
+            .sync_token_balances_now(vec![(identity_id, vec![token_id])], None)
             .await;
         let refreshed = backend.token_balances().get(&identity_id, &token_id);
         backend.shutdown().await;
         assert_eq!(
             outcome,
-            Err(super::super::TokenBalanceSyncError::NotRead(vec![
-                identity_id
-            ]))
+            Err(super::super::TokenBalanceSyncError::NotRead {
+                unread: vec![identity_id],
+                read: vec![],
+            })
         );
         assert_eq!(refreshed, Some(20));
     }
@@ -463,23 +508,6 @@ mod tests {
         assert_eq!(store.load().get(&identity, &token), Some(7));
     }
 
-    /// The wait for the next stamp second is at most a second, even when
-    /// the clock stepped back behind a stamp.
-    #[tokio::test]
-    async fn the_wait_for_the_next_stamp_second_is_bounded() {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_secs();
-        let ahead = SyncStamps::from([(id(1), now + 3_600)]);
-        tokio::time::timeout(
-            std::time::Duration::from_millis(1_500),
-            after_latest_stamp_second(&ahead),
-        )
-        .await
-        .expect("waits at most a second");
-    }
-
     /// An identity the pass did not read keeps what was published: upstream's
     /// placeholder zero for a newly watched token is never shown.
     #[test]
@@ -493,21 +521,72 @@ mod tests {
     }
 
     #[test]
-    fn refreshed_between_names_the_identities_whose_stamp_moved() {
-        let (same, newer, new, gone) = (id(1), id(2), id(3), id(4));
-        let started = SyncStamps::from([(same, 10), (newer, 10), (gone, 10)]);
-        let finished = SyncStamps::from([(same, 10), (newer, 11), (new, 5)]);
-        assert_eq!(
-            refreshed_between(&started, &finished),
-            BTreeSet::from([newer, new])
+    fn partial_batch_failure_is_not_fully_refreshed() {
+        use platform_wallet::manager::identity_sync::{
+            IdentitySyncPassSummary, IdentityTokenSyncOutcome, TokenBalanceBatchOutcome,
+            TokenBalanceReadError,
+        };
+        let identity = id(1);
+        let summary = IdentitySyncPassSummary {
+            identity_results: BTreeMap::from([(
+                identity,
+                IdentityTokenSyncOutcome {
+                    batches: vec![
+                        TokenBalanceBatchOutcome::Ok {
+                            balances: BTreeMap::new(),
+                            proved_at: platform_wallet::wallet::identity::BlockTime::new(1, 1, 1),
+                        },
+                        TokenBalanceBatchOutcome::Err {
+                            token_ids: vec![id(2)],
+                            error: TokenBalanceReadError::Fetch(dash_sdk::Error::Generic(
+                                "test failure".into(),
+                            )),
+                        },
+                    ],
+                },
+            )]),
+            sync_unix_seconds: 11,
+        };
+        let refreshed = refreshed_in_pass(&summary);
+        assert!(!summary.identity_results[&identity].is_ok());
+        assert!(
+            !refreshed.contains(&identity),
+            "a failed batch must leave the identity unread"
         );
-        let never_read = SyncStamps::from([(new, 0)]);
-        assert!(refreshed_between(&SyncStamps::new(), &never_read).is_empty());
-        // A read after the clock stepped back stamps an earlier second.
-        let stepped_back = SyncStamps::from([(same, 9)]);
+        let token = id(2);
+        let store = store_with([(identity, BTreeMap::from([(token, 5)]))]);
+        let before = store.load();
+        store.replace(
+            snapshot(identity, &[(token, 10)]),
+            &before,
+            &before,
+            &refreshed,
+        );
+        assert_eq!(store.load().get(&identity, &token), Some(5));
+        let requested = BTreeSet::from([identity]);
         assert_eq!(
-            refreshed_between(&started, &stepped_back),
-            BTreeSet::from([same])
+            requested
+                .difference(&refreshed)
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![identity]
+        );
+    }
+
+    #[test]
+    fn complete_pass_reads_same_second_and_skipped_pass_ignores_stamp_movement() {
+        use platform_wallet::manager::identity_sync::{
+            IdentitySyncPassSummary, IdentityTokenSyncOutcome,
+        };
+        let identity = id(1);
+        let summary = IdentitySyncPassSummary {
+            identity_results: BTreeMap::from([(identity, IdentityTokenSyncOutcome::default())]),
+            sync_unix_seconds: 10,
+        };
+        assert_eq!(refreshed_in_pass(&summary), BTreeSet::from([identity]));
+        assert_eq!(
+            refreshed_in_pass(&IdentitySyncPassSummary::default()),
+            BTreeSet::new()
         );
     }
 
@@ -530,6 +609,23 @@ mod tests {
             &BTreeSet::from([identity]),
         );
         assert_eq!(store.load().get(&identity, &token), Some(20));
+    }
+
+    #[test]
+    fn removal_during_retracking_wins_over_a_successful_read() {
+        let (identity, token) = (id(1), id(2));
+        let store = store_with([(identity, BTreeMap::from([(token, 0)]))]);
+        store.remove(identity, token);
+        let before = store.load();
+        store.remove(identity, token);
+        store.restore_tracking(identity, &[token], &before);
+        store.replace(
+            snapshot(identity, &[(token, 5)]),
+            &snapshot(identity, &[(token, 0)]),
+            &before,
+            &BTreeSet::from([identity]),
+        );
+        assert_eq!(store.load().get(&identity, &token), None);
     }
 
     /// TB1: a synced identity's balance is readable through the view.

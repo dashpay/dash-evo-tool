@@ -219,6 +219,23 @@ fn seed_token_identity(app_context: &Arc<AppContext>, byte: u8, alias: &str) -> 
     id
 }
 
+/// Names the token and applies the fixed-supply example, so the draft can be
+/// created.
+fn fill_valid_draft(h: &mut Harness<'static, dash_evo_tool::app::AppState>) {
+    use egui::accesskit::Role;
+    for (label, value) in [("Token name", "AlphaCoin"), ("Plural name", "AlphaCoins")] {
+        h.get_by_role_and_label(Role::TextInput, label).focus();
+        h.event(egui::Event::Text(value.into()));
+        h.run_steps(2);
+    }
+    h.get_by_label("Compare fixed example").scroll_to_me();
+    h.run_steps(5);
+    h.get_by_label("Compare fixed example").click();
+    h.run_steps(5);
+    h.get_by_label("Apply these changes").click();
+    h.run_steps(5);
+}
+
 /// W4 B4: `TokensScreen` in `TokenCreator` subscreen must seed `selected_identity`
 /// from the app-scoped selection, not always the first loaded identity.
 #[test]
@@ -251,10 +268,15 @@ fn token_creator_defaults_to_app_scoped_identity() {
             .insert(root, Screen::TokensScreen(Box::new(screen)));
         h.set_size(egui::vec2(1260.0, 900.0));
         h.run_steps(5);
+        fill_valid_draft(&mut h);
         h.get_by_label("7  Review").scroll_to_me();
         h.run_steps(5);
         h.get_by_label("7  Review").click();
         h.run_steps(5);
+        // The owner is chosen in the creation dialog.
+        h.get_by_role_and_label(Role::Button, "Create").click();
+        h.run_steps(15);
+        h.get_by_label("Create your token");
         let identity_label = |id| {
             let identity = ctx.get_local_qualified_identity(&id).unwrap().unwrap();
             ctx.identity_display_label(&identity)
@@ -1371,7 +1393,10 @@ fn creator_workspace_review_keeps_drafting_separate_from_readiness() {
             h.get_by_label_contains("Continue:").click();
             h.run_steps(3);
         }
-        h.get_by_label("Load identity");
+        // Review previews the draft; the owner is chosen when creating it.
+        h.get_by_label("Draft overview");
+        assert!(h.query_by_label("Load identity").is_none());
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Create");
         assert!(
             h.query_by_label_contains("Continue:").is_none(),
             "Review is last"

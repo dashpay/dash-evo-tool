@@ -1,6 +1,9 @@
 //! The sequential Token Creator workspace and screen-specific controls.
 
 mod basics;
+mod create;
+#[cfg(test)]
+mod create_tests;
 mod dialogs;
 mod distribution;
 mod documents;
@@ -72,7 +75,7 @@ impl TokensScreen {
             if let Some(identity) = &self.selected_identity {
                 ui.label(format!("Owner: {}", identity.display_string()));
             } else {
-                ui.label("Drafting is available. Choose an identity in Review when you are ready.");
+                ui.label("Drafting is available. You choose the owner identity when you create the token.");
             }
             help(ui, &mut self.creator_workspace.help, "readiness");
         });
@@ -233,18 +236,25 @@ impl TokensScreen {
                 "Step {step} of 7. Your draft is kept as you continue.",
                 step = position + 1
             ));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(next) = Section::ALL.get(position + 1)
-                    && ComponentStyles::add_primary_button(
-                        ui,
-                        format!("Continue: {} →", next.label()),
-                    )
-                    .clicked()
-                {
-                    self.creator_workspace.navigate(true);
-                }
-            });
+            ui.with_layout(
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| match Section::ALL.get(position + 1) {
+                    Some(next) => {
+                        if ComponentStyles::add_primary_button(
+                            ui,
+                            format!("Continue: {} →", next.label()),
+                        )
+                        .clicked()
+                        {
+                            self.creator_workspace.navigate(true);
+                        }
+                    }
+                    None => self.footer_create(ui),
+                },
+            );
         });
+        // Help opened from the creation dialog shows above it.
+        action |= self.show_create_dialog(context);
         dialogs::show(context, &mut self.creator_workspace);
         let (network, version) = (
             self.app_context.network,

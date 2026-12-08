@@ -2222,6 +2222,7 @@ mod tests {
         mut screen: TokensScreen,
     ) -> egui_kittest::Harness<'static, TokensScreen> {
         screen.creator_workspace.section = crate::model::token_creator::Section::Review;
+        screen.creator_workspace.creating = true;
         let mut harness = crate::test_support::harness_builder_with_app_fonts()
             .with_size(egui::vec2(1260.0, 900.0))
             .build_ui_state(
@@ -2265,7 +2266,7 @@ mod tests {
         harness.get_by_label("Draft overview");
         assert!(
             harness
-                .get_by_label("Check settings")
+                .get_by_label("Continue")
                 .accesskit_node()
                 .is_disabled()
         );
@@ -2309,6 +2310,8 @@ mod tests {
                 harness.query_by_label("Load identity").is_none(),
                 "{case}: eligible roster"
             );
+            // The creation dialog settles before the picker opens.
+            harness.run_steps(3);
             harness.get_by_value("Select Identity…").click();
             harness.run();
             harness.get_by_label(&context.identity_display_label(&eligible));

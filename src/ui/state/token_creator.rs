@@ -47,6 +47,8 @@ pub struct CreatorWorkspace {
     pub recovery_loaded: bool,
     pub dismissed_receipt: Option<[u8; 32]>,
     pub acknowledged: bool,
+    /// The creation dialog is open: choose the owner, check, confirm and pay.
+    pub creating: bool,
     pub last_navigation: Option<(Section, u32)>,
     pub problems: DraftProblems,
 }

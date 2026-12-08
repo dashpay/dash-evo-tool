@@ -127,6 +127,16 @@ fn completes_pending_operation(
     }
 }
 
+/// An "Add to My Tokens" in flight.
+struct PendingTokenAdd {
+    /// The contract fetch: My Tokens lists the token only once it stored the contract.
+    fetch: BackendTaskContext,
+    contract_stored: bool,
+    /// The save, whose outcome alone ends the add.
+    save: BackendTaskContext,
+    banner: BannerHandle,
+}
+
 /// Represents the status of the user's search
 #[derive(PartialEq, Eq, Clone)]
 pub enum ContractSearchStatus {
@@ -467,9 +477,7 @@ pub struct TokensScreen {
     token_info_popup_opening_guard: ModalOpeningGuard,
     explanation_popup_opening_guard: ModalOpeningGuard,
     show_pop_up_info: Option<String>,
-    /// The "Add to My Tokens" in flight: the dispatch of its save, whose
-    /// outcome alone ends it, and its progress banner.
-    adding_token: Option<(BackendTaskContext, BannerHandle)>,
+    adding_token: Option<PendingTokenAdd>,
     operation_banner: Option<BannerHandle>,
 }
 
@@ -853,15 +861,22 @@ impl TokensScreen {
         let save = dispatch(BackendTask::TokenTask(Box::new(
             TokenTask::SaveTokenLocally(token_info),
         )));
-        let handle = MessageBanner::set_global(
+        // Retire the earlier add first: set_global reuses a banner with the same text.
+        if let Some(earlier) = self.adding_token.take() {
+            earlier.banner.clear();
+        }
+        let banner = MessageBanner::set_global(
             self.app_context.egui_ctx(),
             "Adding token...",
             MessageType::Info,
         );
-        handle.with_elapsed();
-        if let Some((_, earlier)) = self.adding_token.replace((save.1.clone(), handle)) {
-            earlier.clear();
-        }
+        banner.with_elapsed();
+        self.adding_token = Some(PendingTokenAdd {
+            fetch: fetch.1.clone(),
+            contract_stored: false,
+            save: save.1.clone(),
+            banner,
+        });
 
         // Always save the token locally and refresh balances
         // The contract will be fetched automatically when needed
@@ -878,13 +893,13 @@ impl TokensScreen {
     }
 
     /// Ends the "Add to My Tokens" whose save reported under `context`,
-    /// retiring its banner. Returns whether one ended.
+    /// retiring its banner. Returns whether My Tokens lists the token.
     fn finish_token_add(&mut self, context: &BackendTaskContext) -> bool {
-        let Some((_, banner)) = self.adding_token.take_if(|(save, _)| *save == *context) else {
+        let Some(add) = self.adding_token.take_if(|add| add.save == *context) else {
             return false;
         };
-        banner.clear();
-        true
+        add.banner.clear();
+        add.contract_stored
     }
 
     fn goto_next_search_page(&mut self) -> AppAction {
@@ -1523,9 +1538,16 @@ impl ScreenLike for TokensScreen {
                     &self.token_pricing_data,
                 );
             }
+            BackendTaskSuccessResult::FetchedContracts(contracts) => {
+                if let Some(add) = self.adding_token.as_mut()
+                    && add.fetch == *context
+                {
+                    add.contract_stored = contracts.iter().any(Option::is_some);
+                }
+            }
             BackendTaskSuccessResult::SavedToken => {
-                let added = self.finish_token_add(context);
-                if added {
+                let listed = self.finish_token_add(context);
+                if listed {
                     MessageBanner::set_global(
                         self.app_context.egui_ctx(),
                         "The token was added to My Tokens.",
@@ -1828,6 +1850,74 @@ mod tests {
 
         assert!(!adding_token_banner_shown(&screen));
         assert!(search.is_live());
+    }
+
+    /// A second add, or a double click, while one runs keeps "Adding token..."
+    /// up until the latest add's save reports.
+    #[test]
+    fn a_second_add_keeps_the_adding_token_banner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::test_app_context(tmp.path());
+        let mut screen = TokensScreen::new(&ctx, TokensSubscreen::SearchTokens);
+        let first = start_token_add(&mut screen);
+        let second = start_token_add(&mut screen);
+        assert!(adding_token_banner_shown(&screen));
+
+        screen.display_backend_task_result(
+            &token_add_step(&first, is_token_save),
+            BackendTaskSuccessResult::SavedToken,
+        );
+        assert!(adding_token_banner_shown(&screen));
+
+        screen.display_backend_task_result(
+            &token_add_step(&second, is_token_save),
+            BackendTaskSuccessResult::SavedToken,
+        );
+        assert!(!adding_token_banner_shown(&screen));
+    }
+
+    /// My Tokens lists a saved token only once its contract is stored, so the
+    /// add confirms the token only after its own contract fetch stored it.
+    #[test]
+    fn token_add_confirms_only_a_token_my_tokens_lists() {
+        let contract_fetch = |task: &BackendTask| matches!(task, BackendTask::ContractTask(_));
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::test_app_context(tmp.path());
+        let contract = known_token(Identifier::from([1; 32]), &ctx).data_contract;
+        for (fetch_outcome, listed) in [
+            (Err(TaskError::BackendTaskBatchAborted), false),
+            (
+                Ok(BackendTaskSuccessResult::FetchedContracts(vec![None])),
+                false,
+            ),
+            (
+                Ok(BackendTaskSuccessResult::FetchedContracts(vec![Some(
+                    contract.clone(),
+                )])),
+                true,
+            ),
+        ] {
+            let mut screen = TokensScreen::new(&ctx, TokensSubscreen::SearchTokens);
+            MessageBanner::clear_all_global(ctx.egui_ctx());
+            let tasks = start_token_add(&mut screen);
+
+            let fetch = token_add_step(&tasks, contract_fetch);
+            match fetch_outcome {
+                Ok(result) => screen.display_backend_task_result(&fetch, result),
+                Err(error) => screen.display_backend_task_error(&fetch, &error),
+            }
+            screen.display_backend_task_result(
+                &token_add_step(&tasks, is_token_save),
+                BackendTaskSuccessResult::SavedToken,
+            );
+
+            assert!(!adding_token_banner_shown(&screen));
+            let confirmed =
+                crate::ui::components::message_banner::global_banner_texts(ctx.egui_ctx())
+                    .iter()
+                    .any(|text| text == "The token was added to My Tokens.");
+            assert_eq!(confirmed, listed);
+        }
     }
 
     #[test]

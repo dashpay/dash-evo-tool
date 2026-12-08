@@ -54,7 +54,7 @@ Each item needs code + a test (unit or kittest) unless marked *(no test)*.
 ### Phase 2
 - [ ] P2.1 Home Tokens card, shown iff any balance > 0 OR a claim is pending (Q5), without Claim (several claims show a count); "See all tokens" opens the Tokens tab.
 - [x] P2.2 Token detail page (row click / "Token details"): facts in plain words, copyable IDs, Manage (Q3 rule; opens Tokens › My Tokens on that token through the pending-token-selection courier), Stop tracking. *Dropped:* Send/Claim.
-- [x] P2.3 Many-token controls: filter by name/symbol and sort; remembered per device together with hide-zero.
+- [x] P2.3 Many-token controls: filter by name or ID and sort; remembered per device together with hide-zero.
 
 ### Cross-cutting
 - [x] X.1 All copy from wireframes T9, with Q2/Q4 changes; i18n-ready complete sentences, no jargon (AGENTS.md error rules), technical detail only via `with_details`.

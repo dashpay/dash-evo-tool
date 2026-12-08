@@ -215,17 +215,26 @@ fn leaving_a_maximum_below_the_initial_supply_explains_it() {
     assert!(harness.query_by_label(BELOW_INITIAL).is_none());
 }
 
-#[test]
-fn a_check_result_for_an_edited_draft_neither_moves_nor_takes_focus() {
-    let (mut harness, _dir) = creator(Section::Supply, 1260.0);
+/// A check of the owner's draft with a bad token name fails while the
+/// creator shows Supply; `edited` changes the draft before the result.
+fn check_fails_while_on_supply(
+    edited: bool,
+) -> (Harness<'static, TokensScreen>, tempfile::TempDir) {
+    let (mut harness, dir) = creator(Section::Supply, 1260.0);
     let screen = harness.state_mut();
-    let mut checked = screen.creator_workspace.draft.clone();
-    checked.names[0].singular = "Bad Name".into();
     let network = screen.app_context.network;
     let owner = Identifier::from([7; 32]);
+    screen.selected_identity = Some(crate::context::test_support::bare_user_identity(
+        owner, network,
+    ));
+    screen.creator_workspace.draft.names[0].singular = "Bad Name".into();
+    let checked = screen.creator_workspace.draft.clone();
     let source = checked
         .parse(owner, network, PlatformVersion::latest(), 0)
         .expect_err("a token name with a space is invalid");
+    if edited {
+        screen.creator_workspace.draft.names[0].singular = "GoodName".into();
+    }
     let request = BackendTaskContext::for_dispatch_on(&BackendTask::None, network);
     screen.creator_workspace.pending = Some(request.clone());
     screen.creator_workspace.pending_draft = Some((owner, checked));
@@ -236,7 +245,12 @@ fn a_check_result_for_an_edited_draft_neither_moves_nor_takes_focus() {
         },
     );
     harness.run();
+    (harness, dir)
+}
 
+#[test]
+fn a_check_result_for_an_edited_draft_neither_moves_nor_takes_focus() {
+    let (harness, _dir) = check_fails_while_on_supply(true);
     assert_eq!(harness.state().creator_workspace.section, Section::Supply);
     assert!(harness.state().creator_workspace.problems.arrive.is_none());
     assert!(
@@ -246,6 +260,25 @@ fn a_check_result_for_an_edited_draft_neither_moves_nor_takes_focus() {
         "the edited draft no longer has the problem"
     );
     harness.get_by_label("1  Basics");
+}
+
+#[test]
+fn a_check_result_for_the_current_draft_leads_to_the_field() {
+    let (harness, _dir) = check_fails_while_on_supply(false);
+    assert_eq!(harness.state().creator_workspace.section, Section::Basics);
+    assert!(token_name(&harness).is_focused());
+    assert!(
+        global_banner_texts(&harness.ctx)
+            .iter()
+            .any(|text| text == BANNER)
+    );
+    // The banner stays until the problem is fixed.
+    for seconds in 1..=10 {
+        assert!(
+            harness.query_by_label(&format!("({seconds}s)")).is_none(),
+            "the banner does not count down"
+        );
+    }
 }
 
 #[test]
@@ -308,4 +341,31 @@ fn an_overlay_above_a_field_does_not_check_the_field() {
         "the untouched names stay quiet"
     );
     harness.get_by_label("1  Basics");
+}
+
+#[test]
+fn revealing_a_marked_step_keeps_the_selected_step_in_view() {
+    let (mut harness, _dir) = creator(Section::Distribution, NARROW);
+    harness.state_mut().creator_workspace.draft.once_enabled = true;
+    harness.run();
+    const AMOUNT: &str = "Amount per identity";
+    harness
+        .get_by_role_and_label(Role::TextInput, AMOUNT)
+        .focus();
+    harness.run();
+    harness
+        .get_by_role_and_label(Role::TextInput, AMOUNT)
+        .set_text_value_accesskit("0");
+    harness.run();
+    harness.state_mut().creator_workspace.section = Section::Documents;
+    harness.run();
+    assert!(tab_in_view(
+        &harness,
+        "3  Distribution, needs a correction",
+        NARROW
+    ));
+    assert!(
+        tab_in_view(&harness, "6  Search & documents", NARROW),
+        "the selected step stays visible when both fit"
+    );
 }

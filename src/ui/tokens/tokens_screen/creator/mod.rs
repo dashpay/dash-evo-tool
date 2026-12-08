@@ -88,7 +88,7 @@ impl TokensScreen {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let mut reveal_marked = None;
+                    let (mut reveal_marked, mut selected_index) = (None, 0);
                     for (index, section) in Section::ALL.into_iter().enumerate() {
                         let selected = self.creator_workspace.section == section;
                         let marked = self.creator_workspace.problems.marks(section);
@@ -117,17 +117,25 @@ impl TokensScreen {
                         if response.clicked() {
                             self.creator_workspace.section = section;
                         }
+                        if selected {
+                            selected_index = index;
+                        }
                         if selected && reveal_selected {
                             response.scroll_to_me(Some(egui::Align::Center));
                         }
                         if self.creator_workspace.problems.reveal == Some(section) {
-                            reveal_marked = Some(response);
+                            reveal_marked = Some((index, response));
                         }
                     }
-                    // A newly marked step wins over the selected one.
-                    if let Some(response) = reveal_marked {
+                    // The marked step goes to the edge on the selected step's
+                    // side, so the selected step stays visible when both fit.
+                    if let Some((index, response)) = reveal_marked {
                         self.creator_workspace.problems.reveal = None;
-                        response.scroll_to_me(Some(egui::Align::Center));
+                        response.scroll_to_me(Some(if index < selected_index {
+                            egui::Align::Min
+                        } else {
+                            egui::Align::Max
+                        }));
                     }
                 });
             });
@@ -275,6 +283,9 @@ impl TokensScreen {
                 previous.clear();
             }
             let banner = MessageBanner::set_global(context, message, MessageType::Error);
+            // Stays until the problem is fixed or replaced; a problem
+            // outside any field has no other text.
+            banner.disable_auto_dismiss();
             banner.with_typed_action(
                 format!("Go to {section}", section = section.label()),
                 GoToDraftProblem { section, field },
@@ -364,6 +375,8 @@ fn text(
 const LIVE_ERRORS: &str = "creator_live_errors";
 
 /// Shows an input's own error and records it, so its field does not repeat it.
+/// Display-only: identical sentences are shown once, different wording shows
+/// both, and nothing is derived from the text.
 fn live_error(ui: &mut Ui, error: impl ToString) {
     let text = error.to_string();
     ui.colored_label(ui.visuals().error_fg_color, &text);

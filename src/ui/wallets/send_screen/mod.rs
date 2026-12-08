@@ -6836,6 +6836,31 @@ mod tests {
         assert!(harness.query_by_label("Fee check failed").is_none());
     }
 
+    /// A failed Core fee check is not repeated on its own, so the form points
+    /// to Retry instead of asking the user to wait for a fee.
+    #[test]
+    fn a_failed_asset_lock_fee_check_points_to_retry() {
+        let (mut screen, _temp_dir) = send_screen();
+        screen.selected_source = Some(SourceSelection::CoreWallet);
+        screen.validated_destination = Some(ValidatedAddress::Shielded(String::new()));
+        screen.amount = Some(Amount::new_dash(0.5));
+        let fee_check = screen
+            .asset_lock_fee
+            .ensure_requested(screen.asset_lock_fee_key())
+            .expect("the form must ask for the Core fee");
+        screen.display_backend_task_error(
+            &BackendTaskContext::for_dispatch_on(&fee_check, Network::Testnet),
+            &TaskError::AssetLockFeeQuoteTimedOut,
+        );
+
+        assert_eq!(
+            screen.missing_step(),
+            Some(form_view::ASSET_LOCK_FEE_CHECK_FAILED),
+            "nothing is checked again until the user retries"
+        );
+        assert!(screen.prepare_send().is_err(), "no unpriced confirmation");
+    }
+
     /// When the fee for shielding Core funds cannot be read for the protocol
     /// version in use, no fee check can ever start. The form says why and
     /// points to another balance instead of waiting for a fee forever.
@@ -6887,6 +6912,11 @@ mod tests {
                 .is_none(),
             "no fee check can start, so the form must not ask to wait for one"
         );
+        assert!(
+            harness.query_by_label("Unavailable").is_some(),
+            "the summary must not promise a fee the form cannot check"
+        );
+        assert!(harness.query_by_label("Calculated when you send").is_none());
         assert!(
             !harness
                 .get_by_label("Send")

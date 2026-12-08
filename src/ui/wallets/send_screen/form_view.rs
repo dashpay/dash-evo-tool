@@ -140,6 +140,11 @@ const SHIELDED_BALANCE_UNVERIFIED: &str = "Your private balance is still being c
 
 /// Why Core funds cannot pay into a private balance: the shielding fee cannot
 /// be read for the protocol version in use, so no fee check can start.
+/// Shown when the Core fee check of an asset-lock payment failed: nothing
+/// is checked again until the user asks for it.
+pub(super) const ASSET_LOCK_FEE_CHECK_FAILED: &str =
+    "The Core transaction fee could not be checked. Use Retry fee check.";
+
 pub(super) const SHIELD_FROM_CORE_FEE_UNAVAILABLE: &str = "The shielding fee cannot be checked in this version of the app, so Core funds cannot move into a private balance. Choose another balance in Pay from, or update the app to the latest version.";
 
 /// Short name of a balance kind (spec D-14).
@@ -1798,6 +1803,10 @@ impl WalletSendScreen {
                                             false,
                                         );
                                     }
+                                } else if self.destination_kind() == Some(AddressKind::Shielded)
+                                    && self.shield_from_core_platform_fee_duffs().is_none()
+                                {
+                                    row(ui, "Network fee", "Unavailable".into(), false);
                                 } else {
                                     row(
                                         ui,
@@ -1887,6 +1896,12 @@ impl WalletSendScreen {
                 .is_some_and(|key| self.asset_lock_fee.is_busy(&key))
             {
                 return Some(crate::model::spend_limit::FEE_CHECK_WAITS_FOR_SPEND_MESSAGE);
+            }
+            if self
+                .asset_lock_fee_key()
+                .is_some_and(|key| self.asset_lock_fee.is_failed(&key))
+            {
+                return Some(ASSET_LOCK_FEE_CHECK_FAILED);
             }
             return Some("Wait for the Core transaction fee before confirming.");
         }

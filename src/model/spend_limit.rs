@@ -7,7 +7,8 @@ pub const SPEND_IN_PROGRESS_MESSAGE: &str = "Another transaction from this walle
 
 /// Why the Core fee of a payment funded from a wallet is not checked while
 /// another of its transactions is still being built or confirmed.
-pub const FEE_CHECK_WAITS_FOR_SPEND_MESSAGE: &str = "Another transaction from this wallet is still in progress. Wait for it to finish, then the Core transaction fee is checked again.";
+pub const FEE_CHECK_WAITS_FOR_SPEND_MESSAGE: &str =
+    "The Core transaction fee is checked when the other transaction from this wallet finishes.";
 
 /// The output script a Core payment pays to. Its size is part of the
 /// transaction the fee is charged on, so a Max is quoted for one kind.

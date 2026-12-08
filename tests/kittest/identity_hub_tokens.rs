@@ -1665,6 +1665,39 @@ fn a_token_page_whose_row_leaves_returns_to_the_list() {
     });
 }
 
+/// Like the row menu, the detail page's Check balance now is disabled while
+/// that token's own check runs, so a second click is never silently ignored.
+#[test]
+fn a_pending_check_disables_check_now_on_the_detail_page() {
+    with_isolated_data_dir(|| {
+        let (_runtime, app_context) = fresh_app_context();
+        let identity = seed_signing_identity(&app_context, 0xD6);
+        seed_three_tokens(&app_context, identity);
+        let mut hub = mount_tokens_tab(&app_context);
+        let arrival = balance_refreshes(&hub)
+            .pop()
+            .expect("the arrival refresh is running");
+        hub.state_mut().0.display_backend_task_result(
+            &arrival,
+            dash_evo_tool::backend_task::BackendTaskSuccessResult::FetchedTokenBalances {
+                read_identities: vec![identity],
+            },
+        );
+        hub.run_steps(2);
+        hub.get_by_label("DashCoffee").click();
+        hub.run_steps(3);
+        hub.get_by_label(token_copy::CHECK_NOW_LABEL).click();
+        hub.run_steps(2);
+        assert!(asked_for_a_pair_check(&hub), "precondition: the check runs");
+        assert!(
+            hub.get_by_label(token_copy::CHECK_NOW_LABEL)
+                .accesskit_node()
+                .is_disabled(),
+            "the button must not look clickable while its check runs"
+        );
+    });
+}
+
 #[test]
 fn check_balance_now_on_the_detail_page_says_why_it_waits_for_a_running_refresh() {
     with_isolated_data_dir(|| {

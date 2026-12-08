@@ -168,7 +168,8 @@ pub fn render(
                     }
                     ui.add_space(Spacing::SM);
                 }
-                let refreshing = state.refreshing(app_context);
+                let refreshing =
+                    state.refreshing(app_context) || state.pair_check_pending(&row.pair());
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(

@@ -1,92 +1,13 @@
 use super::super::TokenNameLanguage;
 use super::*;
-use crate::model::token_creator::{NameDraft, Section};
+use crate::model::token_creator::{DraftField, NameDraft, Section};
 use crate::ui::state::token_creator::Proposal;
 
 pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
     card(ui, |ui| {
         heading(ui, "What are you creating?", "basics", &mut state.help);
         ui.label("Give people a recognizable name, then choose how the supply should work.");
-        if let Some(name) = state.draft.names.first_mut() {
-            ui.columns(2, |columns| {
-                text(
-                    &mut columns[0],
-                    "Token name",
-                    "name",
-                    &mut name.singular,
-                    &mut state.help,
-                );
-                columns[0].small("Required. For example, StudioCredit.");
-                text(
-                    &mut columns[1],
-                    "Plural name",
-                    "plural",
-                    &mut name.plural,
-                    &mut state.help,
-                );
-                columns[1].small("Required. For example, StudioCredits.");
-            });
-        }
-        ui.small("Use 3 to 25 UTF-8 bytes without spaces. Accented letters and other multibyte characters use more than one byte each.");
-        egui::CollapsingHeader::new("Names in other languages").show(ui, |ui| {
-            ui.label("Keep one set of names per language.");
-            let mut remove = None;
-            for (index, name) in state.draft.names.iter_mut().enumerate() {
-                ui.push_id(index, |ui| {
-                    let caption = label(ui, "Language", "localizations", &mut state.help);
-                    egui::ComboBox::from_id_salt("language")
-                        .selected_text(&name.language)
-                        .show_ui(ui, |ui| {
-                            for language in TokenNameLanguage::selection_order() {
-                                ui.selectable_value(
-                                    &mut name.language,
-                                    language.iso_code().into(),
-                                    language.ui_label(),
-                                );
-                            }
-                        })
-                        .response
-                        .labelled_by(caption.id);
-                    if index > 0 {
-                        text(
-                            ui,
-                            "Token name",
-                            "name",
-                            &mut name.singular,
-                            &mut state.help,
-                        );
-                        text(
-                            ui,
-                            "Plural name",
-                            "plural",
-                            &mut name.plural,
-                            &mut state.help,
-                        );
-                        if ui.button("Remove language").clicked() {
-                            remove = Some(index);
-                        }
-                    }
-                    checkbox(
-                        ui,
-                        "Include this name in search",
-                        "keywords",
-                        &mut name.searchable,
-                        &mut state.help,
-                    );
-                });
-            }
-            if let Some(index) = remove {
-                state.draft.names.remove(index);
-            }
-            if ui.button("Add language").clicked() {
-                state.draft.names.push(NameDraft {
-                    language: "es".into(),
-                    singular: String::new(),
-                    plural: String::new(),
-                    searchable: false,
-                });
-            }
-        });
+        field(ui, state, &[DraftField::TokenNames], true, names);
         checkbox(
             ui,
             "Capitalize token names",
@@ -98,31 +19,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
     card(ui, |ui| {
         heading(ui, "Choose a supply policy", "policy", &mut state.help);
         ui.label("A starting point is a choice about power. Nothing is selected for you.");
-        ui.horizontal_wrapped(|ui| {
-            for (limited, caption, title) in [
-                (false, "Compare fixed example", "Fixed supply"),
-                (
-                    true,
-                    "Compare owner example",
-                    "Owner-managed, with a hard cap",
-                ),
-            ] {
-                if ui.button(caption).clicked() {
-                    state.proposal = Some(Proposal {
-                        title,
-                        draft: state.draft.example_proposal(limited),
-                    });
-                }
-            }
-            if ui.button("Choose custom rules →").clicked() {
-                state.draft.policy = Policy::Custom;
-                state.section = Section::Supply;
-            }
-        });
-        ui.label(policy_label(state.draft.policy));
-        if state.undo.is_some() && ui.button("Undo last example or template").clicked() {
-            state.undo_proposal();
-        }
+        field(ui, state, &[DraftField::StartingPolicy], true, policy);
         for (title, body, key) in [
             (
                 "Fixed supply",
@@ -148,4 +45,120 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
             }
         });
     });
+}
+
+/// The token's names in every language; returns the first name's input.
+fn names(ui: &mut Ui, state: &mut CreatorWorkspace) -> Option<egui::Response> {
+    let mut first = None;
+    if let Some(name) = state.draft.names.first_mut() {
+        ui.columns(2, |columns| {
+            first = Some(text(
+                &mut columns[0],
+                "Token name",
+                "name",
+                &mut name.singular,
+                &mut state.help,
+            ));
+            columns[0].small("Required. For example, StudioCredit.");
+            text(
+                &mut columns[1],
+                "Plural name",
+                "plural",
+                &mut name.plural,
+                &mut state.help,
+            );
+            columns[1].small("Required. For example, StudioCredits.");
+        });
+    }
+    ui.small("Use 3 to 25 UTF-8 bytes without spaces. Accented letters and other multibyte characters use more than one byte each.");
+    egui::CollapsingHeader::new("Names in other languages").show(ui, |ui| {
+        ui.label("Keep one set of names per language.");
+        let mut remove = None;
+        for (index, name) in state.draft.names.iter_mut().enumerate() {
+            ui.push_id(index, |ui| {
+                let caption = label(ui, "Language", "localizations", &mut state.help);
+                egui::ComboBox::from_id_salt("language")
+                    .selected_text(&name.language)
+                    .show_ui(ui, |ui| {
+                        for language in TokenNameLanguage::selection_order() {
+                            ui.selectable_value(
+                                &mut name.language,
+                                language.iso_code().into(),
+                                language.ui_label(),
+                            );
+                        }
+                    })
+                    .response
+                    .labelled_by(caption.id);
+                if index > 0 {
+                    text(
+                        ui,
+                        "Token name",
+                        "name",
+                        &mut name.singular,
+                        &mut state.help,
+                    );
+                    text(
+                        ui,
+                        "Plural name",
+                        "plural",
+                        &mut name.plural,
+                        &mut state.help,
+                    );
+                    if ui.button("Remove language").clicked() {
+                        remove = Some(index);
+                    }
+                }
+                checkbox(
+                    ui,
+                    "Include this name in search",
+                    "keywords",
+                    &mut name.searchable,
+                    &mut state.help,
+                );
+            });
+        }
+        if let Some(index) = remove {
+            state.draft.names.remove(index);
+        }
+        if ui.button("Add language").clicked() {
+            state.draft.names.push(NameDraft {
+                language: "es".into(),
+                singular: String::new(),
+                plural: String::new(),
+                searchable: false,
+            });
+        }
+    });
+    first
+}
+
+/// The supply policy choices and the current choice.
+fn policy(ui: &mut Ui, state: &mut CreatorWorkspace) -> Option<egui::Response> {
+    ui.horizontal_wrapped(|ui| {
+        for (limited, caption, title) in [
+            (false, "Compare fixed example", "Fixed supply"),
+            (
+                true,
+                "Compare owner example",
+                "Owner-managed, with a hard cap",
+            ),
+        ] {
+            if ui.button(caption).clicked() {
+                state.proposal = Some(Proposal {
+                    title,
+                    draft: state.draft.example_proposal(limited),
+                });
+            }
+        }
+        if ui.button("Choose custom rules →").clicked() {
+            state.draft.policy = Policy::Custom;
+            state.section = Section::Supply;
+        }
+    });
+    ui.label(policy_label(state.draft.policy));
+    if state.undo.is_some() && ui.button("Undo last example or template").clicked() {
+        state.undo_proposal();
+    }
+    None
 }

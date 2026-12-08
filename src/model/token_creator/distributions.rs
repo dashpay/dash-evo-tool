@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use dash_sdk::dpp::data_contract::associated_token::token_perpetual_distribution::distribution_function::DistributionFunction;
 use dash_sdk::dpp::version::PlatformVersion;
-use super::{DraftError, DraftIssue, Section};
+use super::{DraftError, DraftField, DraftIssue, Section};
 use super::amount::{TokenAmountInput};
 
 /// The eight supported recurring functions. Random is not accepted by Platform.
@@ -267,7 +267,11 @@ impl FunctionDraft {
         self.values.get(&key).map_or("", String::as_str).trim()
     }
     fn error(&self, key: Parameter, issue: DraftIssue) -> DraftError {
-        DraftError::new(Section::Distribution, key.label(), issue)
+        DraftError::new(
+            Section::Distribution,
+            DraftField::FunctionParameter(key),
+            issue,
+        )
     }
     fn unsigned(&self, key: Parameter) -> Result<u64, DraftError> {
         let text = self.text(key);
@@ -415,12 +419,12 @@ impl FunctionDraft {
         let validation = function
             .validate(registration_index, version)
             .map_err(|source| {
-                DraftError::protocol(Section::Distribution, "Recurring function", source)
+                DraftError::protocol(Section::Distribution, DraftField::RecurringFunction, source)
             })?;
         if !validation.is_valid() {
             return Err(DraftError::consensus(
                 Section::Distribution,
-                "Recurring function",
+                DraftField::RecurringFunction,
                 validation.errors,
             ));
         }
@@ -446,14 +450,24 @@ pub fn evaluate_preview(
     let mut rows = Vec::new();
     for index in 0..=10 {
         let x = registration_index.checked_add(index).ok_or_else(|| {
-            DraftError::new(Section::Distribution, "Preview index", DraftIssue::Unsigned)
+            DraftError::new(
+                Section::Distribution,
+                DraftField::PreviewIndex,
+                DraftIssue::Unsigned,
+            )
         })?;
         let amount = function
             .evaluate(registration_index, x, version)
-            .map_err(|source| DraftError::protocol(Section::Distribution, "Preview", source))?;
+            .map_err(|source| {
+                DraftError::protocol(Section::Distribution, DraftField::Preview, source)
+            })?;
         if index > 0 {
             cumulative = cumulative.checked_add(amount).ok_or_else(|| {
-                DraftError::new(Section::Distribution, "Preview total", DraftIssue::Unsigned)
+                DraftError::new(
+                    Section::Distribution,
+                    DraftField::PreviewTotal,
+                    DraftIssue::Unsigned,
+                )
             })?;
         }
         rows.push(EmissionRow {

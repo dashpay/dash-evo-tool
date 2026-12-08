@@ -44,7 +44,8 @@ impl RecurringDraft {
         if !self.enabled {
             return Ok(None);
         }
-        let error = |issue| DraftError::new(Section::Distribution, "Recurring interval", issue);
+        let error =
+            |issue| DraftError::new(Section::Distribution, DraftField::RecurringInterval, issue);
         let interval = self
             .interval
             .parse::<u64>()
@@ -74,12 +75,12 @@ impl RecurringDraft {
         let validation = distribution_type
             .validate_structure_interval(network, version)
             .map_err(|source| {
-                DraftError::protocol(Section::Distribution, "Recurring interval", source)
+                DraftError::protocol(Section::Distribution, DraftField::RecurringInterval, source)
             })?;
         if !validation.is_valid() {
             return Err(DraftError::consensus(
                 Section::Distribution,
-                "Recurring interval",
+                DraftField::RecurringInterval,
                 validation.errors,
             ));
         }
@@ -112,65 +113,27 @@ impl TokenDraft {
         version: &PlatformVersion,
         now_ms: u64,
     ) -> Result<TokenContractParams, DraftError> {
-        if self.policy == Policy::Unselected {
-            return Err(DraftError::new(
-                Section::Basics,
-                "Starting policy",
-                DraftIssue::Policy,
-            ));
-        }
-        if self.decimals > 16 {
-            return Err(DraftError::new(
-                Section::Supply,
-                "Decimal places",
-                DraftIssue::Amount(AmountError::Decimals),
-            ));
-        }
+        self.check_policy()?;
+        self.check_decimals()?;
         let token_names = self.parse_names(version)?;
-        let description = self.description.trim();
-        if !description.is_empty() && !(3..=100).contains(&description.len()) {
-            return Err(DraftError::new(
-                Section::Documents,
-                "Description",
-                DraftIssue::Description,
-            ));
-        }
-        let base_supply = self
-            .initial
-            .parse(self.decimals)
-            .map_err(|source| DraftError::new(Section::Supply, "Initial supply", source.into()))?;
-        if base_supply > i64::MAX as u64 {
-            return Err(DraftError::new(
-                Section::Supply,
-                "Initial supply",
-                DraftIssue::Allocation,
-            ));
-        }
-        let max_supply = if self.no_maximum {
-            None
-        } else {
-            Some(self.maximum.parse(self.decimals).map_err(|source| {
-                DraftError::new(Section::Supply, "Maximum supply", source.into())
-            })?)
-        };
-        if max_supply.is_some_and(|maximum| maximum < base_supply) {
-            return Err(DraftError::new(
-                Section::Supply,
-                "Maximum supply",
-                DraftIssue::Supply,
-            ));
-        }
+        let description = self.parse_description()?;
+        let base_supply = self.parse_initial()?;
+        let max_supply = self.parse_maximum(base_supply)?;
         let mut groups = BTreeMap::new();
         let mut remap = BTreeMap::new();
         for (index, group) in self.groups.iter().enumerate() {
             let position = u16::try_from(index).map_err(|_| {
-                DraftError::new(Section::Groups, "Group position", DraftIssue::Unsigned)
+                DraftError::new(
+                    Section::Groups,
+                    DraftField::GroupPosition,
+                    DraftIssue::Unsigned,
+                )
             })?;
             groups.insert(position, group.parse(version)?);
             if remap.insert(group.position, position).is_some() {
                 return Err(DraftError::new(
                     Section::Groups,
-                    "Group position",
+                    DraftField::GroupPosition,
                     DraftIssue::DuplicateGroup,
                 ));
             }
@@ -182,7 +145,7 @@ impl TokenDraft {
         {
             return Err(DraftError::new(
                 Section::Groups,
-                "Main group",
+                DraftField::MainGroup,
                 DraftIssue::MissingGroup,
             ));
         }
@@ -203,43 +166,14 @@ impl TokenDraft {
             .permissions
             .main_group_change
             .parse(&positions, self.main_group)
-            .map_err(|issue| DraftError::new(Section::Groups, "Main group replacement", issue))?;
+            .map_err(|issue| {
+                DraftError::new(Section::Groups, DraftField::MainGroupReplacement, issue)
+            })?;
         remap_actor(&mut main_control_group_change_authorized);
-        let destination = match &self.mint_recipient {
-            Recipient::None => None,
-            other => Some(other.identity(owner).map_err(|issue| {
-                DraftError::new(Section::Supply, "Default mint recipient", issue)
-            })?),
-        };
-        let override_rule = self.permissions.get(RuleKind::Override);
-        if destination.is_none()
-            && !self.permissions.allow_mint_recipient_choice
-            && (override_rule.performer != ActorDraft::NoOne
-                || override_rule.administrator != ActorDraft::NoOne)
-        {
-            return Err(DraftError::new(
-                Section::Supply,
-                "Default mint recipient",
-                DraftIssue::MintDestination,
-            ));
-        }
+        let destination = self.parse_mint_destination(owner)?;
         let perpetual_distribution = self.recurring.parse(self.decimals, network, version)?;
         let pre_programmed_distribution = self.parse_schedule(owner, now_ms)?;
-        let once_amount = if self.once_enabled {
-            let amount = self.once_amount.parse(self.decimals).map_err(|source| {
-                DraftError::new(Section::Distribution, "Amount per identity", source.into())
-            })?;
-            if amount == 0 || amount > crate::model::token::MAX_ONCE_PER_IDENTITY_AMOUNT {
-                return Err(DraftError::new(
-                    Section::Distribution,
-                    "Amount per identity",
-                    DraftIssue::Allocation,
-                ));
-            }
-            Some(amount)
-        } else {
-            None
-        };
+        let once_amount = self.parse_once_amount()?;
         let distribution_rules = crate::model::token::distribution_rules_with_once_per_identity(
             TokenDistributionRulesV0 {
                 perpetual_distribution,
@@ -295,11 +229,169 @@ impl TokenDraft {
         })
     }
 
+    /// Checks one field with the same step [`Self::parse`] runs for it, so
+    /// both report the same problem. Fields only the complete check can judge
+    /// pass here. A placeholder owner stands in: no field rule depends on it.
+    pub fn check_field(
+        &self,
+        field: DraftField,
+        network: Network,
+        version: &PlatformVersion,
+        now_ms: u64,
+    ) -> Result<(), DraftError> {
+        let owner = Identifier::default();
+        match field {
+            DraftField::StartingPolicy => self.check_policy(),
+            DraftField::DecimalPlaces => self.check_decimals(),
+            DraftField::TokenNames => self.parse_names(version).map(drop),
+            DraftField::Description => self.parse_description().map(drop),
+            DraftField::InitialSupply => self.parse_initial().map(drop),
+            DraftField::MaximumSupply => self
+                .parse_maximum(self.parse_initial().unwrap_or_default())
+                .map(drop),
+            DraftField::DefaultMintRecipient => self.parse_mint_destination(owner).map(drop),
+            DraftField::Rule(_) => {
+                let positions: BTreeSet<_> =
+                    self.groups.iter().map(|group| group.position).collect();
+                self.permissions
+                    .parse(&positions, self.main_group)
+                    .map(drop)
+            }
+            DraftField::RecurringInterval
+            | DraftField::RecurringFunction
+            | DraftField::FunctionParameter(_)
+            | DraftField::PhaseAmount => self
+                .recurring
+                .parse(self.decimals, network, version)
+                .map(drop),
+            DraftField::ScheduledAllocation | DraftField::ScheduledAmount => {
+                self.parse_schedule(owner, now_ms).map(drop)
+            }
+            DraftField::AmountPerIdentity => self.parse_once_amount().map(drop),
+            DraftField::SearchKeywords => self.parse_keywords().map(drop),
+            DraftField::DocumentTypeJson => self.parse_documents().map(drop),
+            DraftField::Group | DraftField::GroupMembers => self
+                .groups
+                .iter()
+                .try_for_each(|group| group.parse(version).map(drop)),
+            _ => Ok(()),
+        }
+    }
+
+    fn check_policy(&self) -> Result<(), DraftError> {
+        if self.policy == Policy::Unselected {
+            return Err(DraftError::new(
+                Section::Basics,
+                DraftField::StartingPolicy,
+                DraftIssue::Policy,
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_decimals(&self) -> Result<(), DraftError> {
+        if self.decimals > 16 {
+            return Err(DraftError::new(
+                Section::Supply,
+                DraftField::DecimalPlaces,
+                DraftIssue::Amount(AmountError::Decimals),
+            ));
+        }
+        Ok(())
+    }
+
+    fn parse_description(&self) -> Result<&str, DraftError> {
+        let description = self.description.trim();
+        if !description.is_empty() && !(3..=100).contains(&description.len()) {
+            return Err(DraftError::new(
+                Section::Documents,
+                DraftField::Description,
+                DraftIssue::Description,
+            ));
+        }
+        Ok(description)
+    }
+
+    fn parse_initial(&self) -> Result<TokenAmount, DraftError> {
+        let base_supply = self.initial.parse(self.decimals).map_err(|source| {
+            DraftError::new(Section::Supply, DraftField::InitialSupply, source.into())
+        })?;
+        if base_supply > i64::MAX as u64 {
+            return Err(DraftError::new(
+                Section::Supply,
+                DraftField::InitialSupply,
+                DraftIssue::Allocation,
+            ));
+        }
+        Ok(base_supply)
+    }
+
+    fn parse_maximum(&self, base_supply: TokenAmount) -> Result<Option<TokenAmount>, DraftError> {
+        let max_supply = if self.no_maximum {
+            None
+        } else {
+            Some(self.maximum.parse(self.decimals).map_err(|source| {
+                DraftError::new(Section::Supply, DraftField::MaximumSupply, source.into())
+            })?)
+        };
+        if max_supply.is_some_and(|maximum| maximum < base_supply) {
+            return Err(DraftError::new(
+                Section::Supply,
+                DraftField::MaximumSupply,
+                DraftIssue::Supply,
+            ));
+        }
+        Ok(max_supply)
+    }
+
+    fn parse_mint_destination(&self, owner: Identifier) -> Result<Option<Identifier>, DraftError> {
+        let destination = match &self.mint_recipient {
+            Recipient::None => None,
+            other => Some(other.identity(owner).map_err(|issue| {
+                DraftError::new(Section::Supply, DraftField::DefaultMintRecipient, issue)
+            })?),
+        };
+        let override_rule = self.permissions.get(RuleKind::Override);
+        if destination.is_none()
+            && !self.permissions.allow_mint_recipient_choice
+            && (override_rule.performer != ActorDraft::NoOne
+                || override_rule.administrator != ActorDraft::NoOne)
+        {
+            return Err(DraftError::new(
+                Section::Supply,
+                DraftField::DefaultMintRecipient,
+                DraftIssue::MintDestination,
+            ));
+        }
+        Ok(destination)
+    }
+
+    fn parse_once_amount(&self) -> Result<Option<TokenAmount>, DraftError> {
+        if !self.once_enabled {
+            return Ok(None);
+        }
+        let amount = self.once_amount.parse(self.decimals).map_err(|source| {
+            DraftError::new(
+                Section::Distribution,
+                DraftField::AmountPerIdentity,
+                source.into(),
+            )
+        })?;
+        if amount == 0 || amount > crate::model::token::MAX_ONCE_PER_IDENTITY_AMOUNT {
+            return Err(DraftError::new(
+                Section::Distribution,
+                DraftField::AmountPerIdentity,
+                DraftIssue::Allocation,
+            ));
+        }
+        Ok(Some(amount))
+    }
+
     fn parse_names(
         &self,
         version: &PlatformVersion,
     ) -> Result<Vec<(String, String, String)>, DraftError> {
-        let error = |issue| DraftError::new(Section::Basics, "Token names and languages", issue);
+        let error = |issue| DraftError::new(Section::Basics, DraftField::TokenNames, issue);
         let mut languages = BTreeSet::new();
         let mut localizations = BTreeMap::new();
         for name in &self.names {
@@ -335,12 +427,12 @@ impl TokenDraft {
         let validation = conventions
             .validate_localizations(version)
             .map_err(|source| {
-                DraftError::protocol(Section::Basics, "Token names and languages", source)
+                DraftError::protocol(Section::Basics, DraftField::TokenNames, source)
             })?;
         if !validation.is_valid() {
             return Err(DraftError::consensus(
                 Section::Basics,
-                "Token names and languages",
+                DraftField::TokenNames,
                 validation.errors,
             ));
         }
@@ -382,7 +474,7 @@ impl TokenDraft {
             {
                 return Err(DraftError::new(
                     Section::Documents,
-                    "Search keywords",
+                    DraftField::SearchKeywords,
                     DraftIssue::Keyword,
                 ));
             }
@@ -391,7 +483,7 @@ impl TokenDraft {
         if keywords.len() > 50 {
             return Err(DraftError::new(
                 Section::Documents,
-                "Search keywords",
+                DraftField::SearchKeywords,
                 DraftIssue::Keyword,
             ));
         }
@@ -402,7 +494,8 @@ impl TokenDraft {
     pub fn parse_documents(
         &self,
     ) -> Result<Option<BTreeMap<String, serde_json::Value>>, DraftError> {
-        let error = |issue| DraftError::new(Section::Documents, "Document type JSON", issue);
+        let error =
+            |issue| DraftError::new(Section::Documents, DraftField::DocumentTypeJson, issue);
         let text = self.documents.trim();
         if text.is_empty() {
             return Ok(None);
@@ -437,7 +530,13 @@ impl TokenDraft {
         if !self.scheduled_enabled {
             return Ok(None);
         }
-        let error = |issue| DraftError::new(Section::Distribution, "Scheduled allocation", issue);
+        let error = |issue| {
+            DraftError::new(
+                Section::Distribution,
+                DraftField::ScheduledAllocation,
+                issue,
+            )
+        };
         if self.scheduled.is_empty() {
             return Err(error(DraftIssue::EmptySchedule));
         }
@@ -759,5 +858,54 @@ mod tests {
                 },
             ];
         assert!(draft.parse(owner, Network::Testnet, version, 0).is_err());
+    }
+
+    /// Leaving a field checks it with the same step the full check runs, so
+    /// both report the same field and problem.
+    #[test]
+    fn a_field_check_reports_what_the_full_check_reports() {
+        type Break = fn(&mut TokenDraft);
+        let breaks: [(DraftField, Break); 11] = [
+            (DraftField::StartingPolicy, |d| {
+                d.policy = Policy::Unselected
+            }),
+            (DraftField::TokenNames, |d| {
+                d.names[0].singular = "Bad Name".into()
+            }),
+            (DraftField::Description, |d| d.description = "ab".into()),
+            (DraftField::InitialSupply, |d| d.initial.text = "x".into()),
+            (DraftField::MaximumSupply, |d| d.maximum.text = "1".into()),
+            (DraftField::DefaultMintRecipient, |d| {
+                d.mint_recipient = Recipient::Identity("not an id".into())
+            }),
+            (DraftField::RecurringInterval, |d| {
+                d.recurring.enabled = true;
+                d.recurring.interval = "0".into();
+            }),
+            (DraftField::ScheduledAllocation, |d| {
+                d.scheduled_enabled = true
+            }),
+            (DraftField::AmountPerIdentity, |d| {
+                d.once_enabled = true;
+                d.once_amount.text = "0".into();
+            }),
+            (DraftField::SearchKeywords, |d| d.keywords = "a".into()),
+            (DraftField::DocumentTypeJson, |d| d.documents = "{".into()),
+        ];
+        let valid = TokenDraft::example(false);
+        for (field, break_field) in breaks {
+            let check = |draft: &TokenDraft| {
+                draft.check_field(field, Network::Testnet, PlatformVersion::latest(), 1000)
+            };
+            assert!(check(&valid).is_ok(), "{field}: the example is valid");
+            let mut draft = valid.clone();
+            break_field(&mut draft);
+            let full = parse(&draft).unwrap_err();
+            let single = check(&draft).unwrap_err();
+            assert_eq!(full.field, field, "{field}: full check");
+            assert_eq!(single.field, field, "{field}: field check");
+            assert_eq!(single.section, full.section, "{field}");
+            assert_eq!(single.to_string(), full.to_string(), "{field}");
+        }
     }
 }

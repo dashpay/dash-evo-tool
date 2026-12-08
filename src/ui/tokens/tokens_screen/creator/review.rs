@@ -429,6 +429,11 @@ impl TokensScreen {
         if let TaskError::InvalidTokenDraft { source } = error {
             self.creator_workspace.notice = Some(format!("{}: {source}", source.field));
             self.creator_workspace.error_section = Some(source.section);
+            self.creator_workspace.section = source.section;
+            let workspace = &mut self.creator_workspace;
+            workspace
+                .problems
+                .report(source, &workspace.draft, error.to_string());
         }
         // A creation Platform already confirmed stays shown; the journal may still lag it.
         let confirmed = self
@@ -681,7 +686,7 @@ mod tests {
         let invalid = TaskError::InvalidTokenDraft {
             source: Box::new(crate::model::token_creator::DraftError::new(
                 Section::Supply,
-                "Supply",
+                crate::model::token_creator::DraftField::MaximumSupply,
                 crate::model::token_creator::DraftIssue::Supply,
             )),
         };
@@ -771,7 +776,7 @@ mod tests {
         let error = TaskError::InvalidTokenDraft {
             source: Box::new(crate::model::token_creator::DraftError::new(
                 Section::Supply,
-                "Supply",
+                crate::model::token_creator::DraftField::MaximumSupply,
                 crate::model::token_creator::DraftIssue::Supply,
             )),
         };

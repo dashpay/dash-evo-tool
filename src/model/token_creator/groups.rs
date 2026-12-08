@@ -1,7 +1,7 @@
 //! Stable local group references and checked weighted membership.
 
 use super::rules::parse_identity;
-use super::{DraftError, DraftIssue, Section};
+use super::{DraftError, DraftField, DraftIssue, Section};
 use dash_sdk::dpp::data_contract::group::{Group, v0::GroupV0};
 use dash_sdk::dpp::version::PlatformVersion;
 use std::collections::BTreeMap;
@@ -47,8 +47,7 @@ impl GroupDraft {
 
     /// Checks duplicates before map insertion and delegates protocol limits to DPP.
     pub fn parse(&self, version: &PlatformVersion) -> Result<Group, DraftError> {
-        let error =
-            |issue| DraftError::new(Section::Groups, "Group members and approval power", issue);
+        let error = |issue| DraftError::new(Section::Groups, DraftField::GroupMembers, issue);
         let required_power = self
             .threshold
             .parse::<u32>()
@@ -89,11 +88,11 @@ impl GroupDraft {
             &BTreeMap::from([(0, group.clone())]),
             version,
         )
-        .map_err(|source| DraftError::protocol(Section::Groups, "Group", source))?;
+        .map_err(|source| DraftError::protocol(Section::Groups, DraftField::Group, source))?;
         if !validation.is_valid() {
             return Err(DraftError::consensus(
                 Section::Groups,
-                "Group",
+                DraftField::Group,
                 validation.errors,
             ));
         }

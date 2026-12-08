@@ -2785,6 +2785,13 @@ impl App for AppState {
             }
         }
         self.drain_overlay_actions(ctx);
+        // A banner action no screen in view claimed opens the screen it names.
+        if let Some(route) = MessageBanner::settle_typed_actions(ctx)
+            && !self.network_selection_required
+        {
+            self.set_main_screen(route);
+            self.screen_stack.clear();
+        }
 
         #[cfg(feature = "testing")]
         actions.extend(self.test_actions.drain(..).map(|action| (None, action)));

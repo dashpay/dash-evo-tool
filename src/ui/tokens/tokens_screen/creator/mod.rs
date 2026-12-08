@@ -4,6 +4,8 @@ mod basics;
 mod dialogs;
 mod distribution;
 mod documents;
+#[cfg(test)]
+mod draft_problem_tests;
 mod groups;
 mod review;
 mod supply;
@@ -13,7 +15,10 @@ use super::TokensScreen;
 use crate::app::AppAction;
 use crate::model::token_creator::amount::{TokenAmountInput, format_amount};
 use crate::model::token_creator::rules::{ActorDraft, RuleKind};
-use crate::model::token_creator::{Policy, Recipient, Section};
+use crate::model::token_creator::{DraftField, Policy, Recipient, Section};
+use crate::ui::MessageType;
+use crate::ui::components::MessageBanner;
+use crate::ui::components::inline_notice::InlineNotice;
 use crate::ui::state::token_creator::CreatorWorkspace;
 use crate::ui::theme::ComponentStyles;
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
@@ -21,6 +26,13 @@ use egui::{Context, RichText, Ui};
 
 const TUTORIAL_URL: &str =
     "https://drive.google.com/drive/folders/1ECWS2d_-OeHXTW-Ur-qFlf_mZzYUIqQ1?usp=sharing";
+
+/// The "Go to" action of a failed check's banner.
+#[derive(Clone)]
+struct GoToDraftProblem {
+    section: Section,
+    field: DraftField,
+}
 
 impl TokensScreen {
     fn is_current_creator_draft(
@@ -37,6 +49,7 @@ impl TokensScreen {
     pub(super) fn render_token_workspace(&mut self, context: &Context, ui: &mut Ui) -> AppAction {
         let mut action = AppAction::None;
         self.creator_workspace.draft.reconcile_policy();
+        self.show_draft_problem_banner(context);
         if self
             .creator_workspace
             .reviewed_draft
@@ -76,13 +89,29 @@ impl TokensScreen {
                 ui.horizontal(|ui| {
                     for (index, section) in Section::ALL.into_iter().enumerate() {
                         let selected = self.creator_workspace.section == section;
+                        let marked = self.creator_workspace.problems.marks(section);
+                        let (number, name) = (index + 1, section.label());
+                        let caption = format!("{number}  {name}");
+                        let text = if marked {
+                            RichText::new(format!("{caption} \u{26A0}"))
+                                .color(ui.visuals().error_fg_color)
+                        } else {
+                            RichText::new(&caption)
+                        };
                         let response = ui.add(
-                            egui::Button::selectable(
-                                selected,
-                                format!("{}  {}", index + 1, section.label()),
-                            )
-                            .wrap_mode(egui::TextWrapMode::Extend),
+                            egui::Button::selectable(selected, text)
+                                .wrap_mode(egui::TextWrapMode::Extend),
                         );
+                        if marked {
+                            response.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::Role::Button,
+                                    ui.is_enabled(),
+                                    selected,
+                                    format!("{number}  {name}, needs a correction"),
+                                )
+                            });
+                        }
                         if response.clicked() {
                             self.creator_workspace.section = section;
                         }
@@ -213,7 +242,38 @@ impl TokensScreen {
             });
         });
         dialogs::show(context, &mut self.creator_workspace);
+        let (network, version) = (
+            self.app_context.network,
+            self.app_context.platform_version(),
+        );
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        let workspace = &mut self.creator_workspace;
+        workspace.problems.end_frame(&workspace.draft, |field| {
+            workspace.draft.check_field(field, network, version, now_ms)
+        });
         action
+    }
+
+    /// Raises the banner of a failed check, and follows its "Go to" action.
+    fn show_draft_problem_banner(&mut self, context: &Context) {
+        let problems = &mut self.creator_workspace.problems;
+        if let Some(GoToDraftProblem { section, field }) = MessageBanner::take_typed_action(context)
+        {
+            self.creator_workspace.section = section;
+            problems.arrive = Some(field);
+        }
+        if let Some((section, field, message)) = problems.raise.take() {
+            if let Some((_, previous)) = problems.banner.take() {
+                previous.clear();
+            }
+            let banner = MessageBanner::set_global(context, message, MessageType::Error);
+            banner.with_typed_action(
+                format!("Go to {section}", section = section.label()),
+                GoToDraftProblem { section, field },
+                Some(crate::ui::RootScreenType::RootScreenTokenCreator),
+            );
+            problems.banner = Some((field, banner));
+        }
     }
 }
 
@@ -277,11 +337,78 @@ fn label(ui: &mut Ui, text: &str, key: &str, topic: &mut Option<String>) -> egui
     .inner
 }
 
-fn text(ui: &mut Ui, caption: &str, key: &str, value: &mut String, topic: &mut Option<String>) {
+fn text(
+    ui: &mut Ui,
+    caption: &str,
+    key: &str,
+    value: &mut String,
+    topic: &mut Option<String>,
+) -> egui::Response {
     let caption = label(ui, caption, key, topic);
-    ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY))
+    let response = ui
+        .add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY))
         .labelled_by(caption.id);
     ui.add_space(8.0);
+    response
+}
+
+/// The inputs of `fields`, framed and followed by their problem (`notice`;
+/// otherwise `content` shows it). Leaving one of the inputs checks it; a
+/// failed check scrolls here and focuses the input `content` returns.
+fn field(
+    ui: &mut Ui,
+    state: &mut CreatorWorkspace,
+    fields: &[DraftField],
+    notice: bool,
+    content: impl FnOnce(&mut Ui, &mut CreatorWorkspace) -> Option<egui::Response>,
+) {
+    let problem = state.problems.problem(fields).map(str::to_owned);
+    let stroke = if problem.is_some() {
+        ComponentStyles::input_stroke_error()
+    } else {
+        egui::Stroke::new(2.0, egui::Color32::TRANSPARENT)
+    };
+    // An explicit scope keeps the inputs' ids, and so their focus, when a
+    // banner above the creator appears or goes.
+    let scope = ui.scope_id().with(("creator_field", fields[0].label()));
+    let shown = ui
+        .scope_builder(egui::UiBuilder::new().scope_id(scope), |ui| {
+            egui::Frame::new()
+                .stroke(stroke)
+                .corner_radius(crate::ui::theme::Shape::RADIUS_SM)
+                .inner_margin(4)
+                .show(ui, |ui| content(ui, state))
+        })
+        .inner;
+    if notice && let Some(problem) = &problem {
+        InlineNotice::new(MessageType::Error, problem).show(ui);
+        ui.add_space(8.0);
+    }
+    let rect = shown.response.rect;
+    if let Some(id) = ui.memory(|memory| memory.focused())
+        && ui
+            .ctx()
+            .read_response(id)
+            .is_some_and(|input| rect.contains_rect(input.rect))
+    {
+        state.problems.focused(fields[0], id);
+    }
+    if state
+        .problems
+        .arrive
+        .is_some_and(|arrive| fields.contains(&arrive))
+    {
+        // The click that led here would take the focus away again.
+        if ui.input(|input| input.pointer.any_down() || input.pointer.any_released()) {
+            ui.ctx().request_repaint();
+            return;
+        }
+        state.problems.arrive = None;
+        ui.scroll_to_rect(rect, Some(egui::Align::Center));
+        if let Some(input) = shown.inner {
+            input.request_focus();
+        }
+    }
 }
 
 fn checkbox(ui: &mut Ui, caption: &str, key: &str, value: &mut bool, topic: &mut Option<String>) {
@@ -298,30 +425,34 @@ fn amount(
     value: &mut TokenAmountInput,
     decimals: u8,
     topic: &mut Option<String>,
-) {
+) -> egui::Response {
     let caption_response = label(ui, caption, key, topic);
-    ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut value.text).desired_width(180.0))
-            .labelled_by(caption_response.id);
-        let mut raw = value.base_units;
-        egui::ComboBox::from_id_salt((caption, "units"))
-            .selected_text(if raw { "base units" } else { "tokens" })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut raw, false, "tokens");
-                ui.selectable_value(&mut raw, true, "base units");
-            })
-            .response
-            .widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::Role::ComboBox,
-                    ui.is_enabled(),
-                    format!("{caption} units"),
-                )
-            });
-        if let Err(error) = value.change_units(raw, decimals) {
-            ui.colored_label(ui.visuals().error_fg_color, error.to_string());
-        }
-    });
+    let input = ui
+        .horizontal(|ui| {
+            let input = ui
+                .add(egui::TextEdit::singleline(&mut value.text).desired_width(180.0))
+                .labelled_by(caption_response.id);
+            let mut raw = value.base_units;
+            egui::ComboBox::from_id_salt((caption, "units"))
+                .selected_text(if raw { "base units" } else { "tokens" })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut raw, false, "tokens");
+                    ui.selectable_value(&mut raw, true, "base units");
+                })
+                .response
+                .widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::ComboBox,
+                        ui.is_enabled(),
+                        format!("{caption} units"),
+                    )
+                });
+            if let Err(error) = value.change_units(raw, decimals) {
+                ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+            }
+            input
+        })
+        .inner;
     if !value.text.trim().is_empty() {
         match value.parse(decimals) {
             Ok(raw) => {
@@ -336,6 +467,7 @@ fn amount(
         }
     }
     ui.add_space(8.0);
+    input
 }
 
 fn policy_label(policy: Policy) -> &'static str {

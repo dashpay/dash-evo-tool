@@ -1,8 +1,9 @@
 //! Retained draft, navigation, and reversible comparison state for Token Creator.
 
 use crate::model::token_creator::rules::RuleKind;
-use crate::model::token_creator::{DraftError, Section, TokenDraft};
+use crate::model::token_creator::{DraftError, DraftField, Section, TokenDraft};
 use crate::ui::components::local_schedule_input::LocalScheduleInput;
+use crate::ui::components::message_banner::BannerHandle;
 use std::collections::BTreeMap;
 
 /// Which authority rows are shown; hidden rules remain part of the draft.
@@ -47,6 +48,90 @@ pub struct CreatorWorkspace {
     pub acknowledged: bool,
     pub error_section: Option<Section>,
     pub last_navigation: Option<(Section, u32)>,
+    pub problems: DraftProblems,
+}
+
+/// Draft problems shown at their fields, and where a failed check leads.
+#[derive(Default)]
+pub struct DraftProblems {
+    /// Each field's current problem: its step and message.
+    shown: BTreeMap<DraftField, (Section, String)>,
+    /// The draft the shown problems were checked against.
+    checked: Option<TokenDraft>,
+    /// The field to scroll to and focus when it is next shown.
+    pub arrive: Option<DraftField>,
+    /// The field and input holding focus at the end of the last frame.
+    focus: Option<(DraftField, egui::Id)>,
+    /// The field and input seen holding focus during this frame.
+    focus_seen: Option<(DraftField, egui::Id)>,
+    /// A failed check's problem waiting for its banner: step, field, message.
+    pub raise: Option<(Section, DraftField, String)>,
+    /// A failed check's banner, kept while its field shows the problem.
+    pub banner: Option<(DraftField, BannerHandle)>,
+}
+
+impl DraftProblems {
+    /// Shows a failed check's problem at its field, leads there and asks for
+    /// a banner saying `message`.
+    pub fn report(&mut self, error: &DraftError, draft: &TokenDraft, message: String) {
+        self.shown
+            .insert(error.field, (error.section, error.to_string()));
+        self.checked = Some(draft.clone());
+        self.arrive = Some(error.field);
+        self.raise = Some((error.section, error.field, message));
+    }
+
+    /// The problem shown for any of `fields`.
+    pub fn problem(&self, fields: &[DraftField]) -> Option<&str> {
+        fields
+            .iter()
+            .find_map(|field| self.shown.get(field))
+            .map(|(_, text)| text.as_str())
+    }
+
+    /// Whether a field of `section` shows a problem.
+    pub fn marks(&self, section: Section) -> bool {
+        self.shown.values().any(|(shown, _)| *shown == section)
+    }
+
+    /// Records that input `id` of `field` holds focus this frame.
+    pub fn focused(&mut self, field: DraftField, id: egui::Id) {
+        self.focus_seen = Some((field, id));
+    }
+
+    /// Checks a field whose input lost focus this frame, and re-checks every
+    /// shown problem once the draft changes, so a fixed field clears.
+    pub fn end_frame(
+        &mut self,
+        draft: &TokenDraft,
+        check: impl Fn(DraftField) -> Result<(), DraftError>,
+    ) {
+        let left = self.focus.filter(|focus| Some(*focus) != self.focus_seen);
+        self.focus = self.focus_seen.take();
+        let mut fields: Vec<DraftField> = left.map(|(field, _)| field).into_iter().collect();
+        if !self.shown.is_empty() && self.checked.as_ref() != Some(draft) {
+            fields.extend(self.shown.keys().copied());
+        }
+        if fields.is_empty() {
+            return;
+        }
+        for field in fields {
+            self.shown.remove(&field);
+            if let Err(error) = check(field) {
+                self.shown
+                    .insert(error.field, (error.section, error.to_string()));
+            }
+        }
+        self.checked = Some(draft.clone());
+        if self
+            .banner
+            .as_ref()
+            .is_some_and(|(field, _)| !self.shown.contains_key(field))
+            && let Some((_, banner)) = self.banner.take()
+        {
+            banner.clear();
+        }
+    }
 }
 
 impl CreatorWorkspace {

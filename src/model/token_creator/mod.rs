@@ -99,19 +99,106 @@ impl Section {
     }
 }
 
+/// The editable input a validation failure points to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DraftField {
+    StartingPolicy,
+    TokenNames,
+    DecimalPlaces,
+    InitialSupply,
+    MaximumSupply,
+    DefaultMintRecipient,
+    Rule(rules::RuleKind),
+    Description,
+    SearchKeywords,
+    DocumentTypeJson,
+    DocumentTypes,
+    DocumentActionFees,
+    Group,
+    GroupMembers,
+    GroupMemberIdentity,
+    GroupPosition,
+    GroupReferences,
+    Groups,
+    MainGroup,
+    MainGroupReplacement,
+    RecurringInterval,
+    RecurringFunction,
+    FunctionParameter(distributions::Parameter),
+    PhaseAmount,
+    Preview,
+    PreviewIndex,
+    PreviewTotal,
+    ScheduledAllocation,
+    ScheduledAmount,
+    AmountPerIdentity,
+    Distribution,
+    TokenSettings,
+    Contract,
+    ContractSize,
+}
+
+impl DraftField {
+    /// The field's name as shown with its problem.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::StartingPolicy => "Starting policy",
+            Self::TokenNames => "Token names and languages",
+            Self::DecimalPlaces => "Decimal places",
+            Self::InitialSupply => "Initial supply",
+            Self::MaximumSupply => "Maximum supply",
+            Self::DefaultMintRecipient => "Default mint recipient",
+            Self::Rule(kind) => kind.label(),
+            Self::Description => "Description",
+            Self::SearchKeywords => "Search keywords",
+            Self::DocumentTypeJson => "Document type JSON",
+            Self::DocumentTypes => "Document types",
+            Self::DocumentActionFees => "Document action fees",
+            Self::Group => "Group",
+            Self::GroupMembers => "Group members and approval power",
+            Self::GroupMemberIdentity => "Group member identity",
+            Self::GroupPosition => "Group position",
+            Self::GroupReferences => "Group references",
+            Self::Groups => "Groups",
+            Self::MainGroup => "Main group",
+            Self::MainGroupReplacement => "Main group replacement",
+            Self::RecurringInterval => "Recurring interval",
+            Self::RecurringFunction => "Recurring function",
+            Self::FunctionParameter(parameter) => parameter.label(),
+            Self::PhaseAmount => "Phase amount",
+            Self::Preview => "Preview",
+            Self::PreviewIndex => "Preview index",
+            Self::PreviewTotal => "Preview total",
+            Self::ScheduledAllocation => "Scheduled allocation",
+            Self::ScheduledAmount => "Scheduled amount",
+            Self::AmountPerIdentity => "Amount per identity",
+            Self::Distribution => "Distribution",
+            Self::TokenSettings => "Token settings",
+            Self::Contract => "Contract",
+            Self::ContractSize => "Contract size",
+        }
+    }
+}
+
+impl std::fmt::Display for DraftField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 /// A validation failure retains a typed cause and the field to revisit.
 #[derive(Debug, thiserror::Error)]
 #[error("{issue}")]
 pub struct DraftError {
     pub section: Section,
-    pub field: &'static str,
+    pub field: DraftField,
     #[source]
     pub issue: DraftIssue,
 }
 
 impl DraftError {
     /// Associates a failure with an editable field.
-    pub fn new(section: Section, field: &'static str, issue: DraftIssue) -> Self {
+    pub fn new(section: Section, field: DraftField, issue: DraftIssue) -> Self {
         Self {
             section,
             field,
@@ -121,7 +208,7 @@ impl DraftError {
     /// Preserves a protocol failure without displaying its technical text.
     pub fn protocol(
         section: Section,
-        field: &'static str,
+        field: DraftField,
         source: impl Into<Box<ProtocolError>>,
     ) -> Self {
         Self::new(
@@ -172,10 +259,10 @@ impl DraftError {
                 source: Box::new(source),
             },
         };
-        Self::new(Section::Documents, "Document types", issue)
+        Self::new(Section::Documents, DraftField::DocumentTypes, issue)
     }
     /// Reports the first typed protocol validation cause.
-    pub fn consensus(section: Section, field: &'static str, errors: Vec<ConsensusError>) -> Self {
+    pub fn consensus(section: Section, field: DraftField, errors: Vec<ConsensusError>) -> Self {
         Self::new(
             section,
             field,
@@ -561,7 +648,7 @@ impl TokenDraft {
         if decimals > 16 {
             return Err(DraftError::new(
                 Section::Supply,
-                "Decimal places",
+                DraftField::DecimalPlaces,
                 AmountError::Decimals.into(),
             ));
         }
@@ -575,34 +662,49 @@ impl TokenDraft {
                 error = Some(DraftError::new(section, field, source.into()));
             }
         };
-        retarget(&mut self.initial, true, Section::Supply, "Initial supply");
+        retarget(
+            &mut self.initial,
+            true,
+            Section::Supply,
+            DraftField::InitialSupply,
+        );
         retarget(
             &mut self.maximum,
             !self.no_maximum,
             Section::Supply,
-            "Maximum supply",
+            DraftField::MaximumSupply,
         );
         retarget(
             &mut self.once_amount,
             self.once_enabled,
             Section::Distribution,
-            "Amount per identity",
+            DraftField::AmountPerIdentity,
         );
         for row in &mut self.scheduled {
             retarget(
                 &mut row.amount,
                 self.scheduled_enabled,
                 Section::Distribution,
-                "Scheduled amount",
+                DraftField::ScheduledAmount,
             );
         }
         for function in &mut self.recurring.functions {
             let active = self.recurring.enabled && function.kind == self.recurring.function;
             for (parameter, amount) in &mut function.amounts {
-                retarget(amount, active, Section::Distribution, parameter.label());
+                retarget(
+                    amount,
+                    active,
+                    Section::Distribution,
+                    DraftField::FunctionParameter(*parameter),
+                );
             }
             for (_, amount) in &mut function.steps {
-                retarget(amount, active, Section::Distribution, "Phase amount");
+                retarget(
+                    amount,
+                    active,
+                    Section::Distribution,
+                    DraftField::PhaseAmount,
+                );
             }
         }
         self.decimals = decimals;

@@ -1,6 +1,6 @@
 //! Token authorities, independent of form visibility or template selection.
 
-use super::{DraftError, DraftIssue, Section};
+use super::{DraftError, DraftField, DraftIssue, Section};
 use dash_sdk::dpp::data_contract::associated_token::token_configuration::v0::{
     TokenConfigurationPreset, TokenConfigurationPresetFeatures,
 };
@@ -299,7 +299,7 @@ impl RuleBundle {
             result[kind as usize] = self
                 .get(kind)
                 .parse(groups, main)
-                .map_err(|issue| DraftError::new(Section::Supply, kind.label(), issue))?;
+                .map_err(|issue| DraftError::new(Section::Supply, DraftField::Rule(kind), issue))?;
         }
         Ok(result)
     }

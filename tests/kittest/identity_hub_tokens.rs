@@ -1607,13 +1607,9 @@ fn regression_import_by_id_restores_a_dismissed_token() {
             .state_mut()
             .1
             .drain(..)
-            .find_map(|action| match action {
-                AppAction::BackendTasks(tasks, _) => {
-                    tasks.into_iter().find_map(|task| match task {
-                        BackendTask::ContractTask(task) => Some(*task),
-                        _ => None,
-                    })
-                }
+            .flat_map(dispatched_tasks)
+            .find_map(|task| match task {
+                BackendTask::ContractTask(task) => Some(*task),
                 _ => None,
             })
             .expect("import saves contract");
@@ -1683,7 +1679,9 @@ fn regression_search_can_reimport_a_dismissed_known_token() {
             action,
             AppAction::SetMainScreen(RootScreenType::RootScreenTokenSearch)
         )));
-        let task = search_save_task(&ctx, tokens[0])
+        let task = search_add_dispatch(&ctx, tokens[0])
+            .into_iter()
+            .find_map(save_task)
             .expect("a dismissed known token can be imported again");
         let (sender, _receiver) = tokio::sync::mpsc::channel(8);
         runtime
@@ -1699,9 +1697,32 @@ fn regression_search_can_reimport_a_dismissed_known_token() {
     });
 }
 
+/// Every task an action dispatches, whichever dispatch form it uses.
+fn dispatched_tasks(action: AppAction) -> Vec<BackendTask> {
+    match action {
+        AppAction::BackendTask(task) | AppAction::BackendTaskWithContext { task, .. } => {
+            vec![task]
+        }
+        AppAction::BackendTasks(tasks, _) => tasks,
+        AppAction::BackendTasksWithContexts(tasks, _) => {
+            tasks.into_iter().map(|(task, _)| task).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn save_task(task: BackendTask) -> Option<TokenTask> {
+    match task {
+        BackendTask::TokenTask(task) if matches!(*task, TokenTask::SaveTokenLocally(_)) => {
+            Some(*task)
+        }
+        _ => None,
+    }
+}
+
 /// Offers `token_id` in token search, clicks "Add to My Tokens" and returns
-/// the save task the click dispatched, if any.
-fn search_save_task(ctx: &Arc<AppContext>, token_id: Identifier) -> Option<TokenTask> {
+/// every task the screen dispatched.
+fn search_add_dispatch(ctx: &Arc<AppContext>, token_id: Identifier) -> Vec<BackendTask> {
     let contract = ctx.get_contract_by_token_id(&token_id).unwrap().unwrap();
     let contract_id = contract.contract.id();
     let token = dash_evo_tool::ui::tokens::tokens_screen::TokenInfo {
@@ -1736,15 +1757,8 @@ fn search_save_task(ctx: &Arc<AppContext>, token_id: Identifier) -> Option<Token
         .state_mut()
         .1
         .drain(..)
-        .find_map(|action| match action {
-            AppAction::BackendTasks(tasks, _) => tasks.into_iter().find_map(|task| match task {
-                BackendTask::TokenTask(task) if matches!(*task, TokenTask::SaveTokenLocally(_)) => {
-                    Some(*task)
-                }
-                _ => None,
-            }),
-            _ => None,
-        })
+        .flat_map(dispatched_tasks)
+        .collect()
 }
 
 #[test]
@@ -1758,8 +1772,9 @@ fn regression_search_still_refuses_a_known_token_nobody_dismissed() {
             token_id: tokens[1],
         })
         .unwrap();
+        let dispatched = search_add_dispatch(&ctx, tokens[0]);
         assert!(
-            search_save_task(&ctx, tokens[0]).is_none(),
+            !dispatched.into_iter().any(|task| save_task(task).is_some()),
             "a known token nobody dismissed is refused as already added"
         );
     });

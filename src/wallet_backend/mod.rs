@@ -177,8 +177,11 @@ pub(crate) enum TokenBalanceSyncError {
     MasternodesNotReady,
     /// Upstream's own pass outlasted the wait for it.
     UpstreamPassStillRunning,
-    /// The pass ran but read none of these identities' balances.
-    NotRead(Vec<dash_sdk::platform::Identifier>),
+    /// The pass finished with a mix of read and unread watch sets.
+    NotRead {
+        unread: Vec<dash_sdk::platform::Identifier>,
+        read: Vec<dash_sdk::platform::Identifier>,
+    },
 }
 
 /// Whether DET's stops left upstream identity sync admitting passes: even
@@ -3807,7 +3810,7 @@ impl WalletBackend {
             Vec<dash_sdk::platform::Identifier>,
         )>,
         wait_until: Option<tokio::time::Instant>,
-    ) -> Result<(), TokenBalanceSyncError> {
+    ) -> Result<Vec<dash_sdk::platform::Identifier>, TokenBalanceSyncError> {
         let store = &self.inner.token_balances;
         let identity_sync = self.inner.pwm.identity_sync();
         // Upstream reads only identities that watch a token.
@@ -3858,9 +3861,12 @@ impl WalletBackend {
         store.replace(incoming, &pre_pass, &before, &refreshed);
         let unread: Vec<_> = requested.difference(&refreshed).copied().collect();
         if unread.is_empty() {
-            Ok(())
+            Ok(requested.into_iter().collect())
         } else {
-            Err(TokenBalanceSyncError::NotRead(unread))
+            Err(TokenBalanceSyncError::NotRead {
+                unread,
+                read: requested.intersection(&refreshed).copied().collect(),
+            })
         }
     }
 

@@ -595,11 +595,6 @@ impl IdentityTokensState {
         self.prefs_dirty = false;
     }
 
-    /// The list controls changed since they were last written to the device.
-    pub fn prefs_dirty(&self) -> bool {
-        self.prefs_dirty
-    }
-
     /// When the selected identity's balances were last refreshed (Unix ms).
     pub fn last_refreshed_at_ms(&self) -> Option<u64> {
         self.owner
@@ -2235,22 +2230,22 @@ mod tests {
         assert!(!context.identity_tokens_view_prefs().hide_zero_balances);
         state.rows(&context, &identity(2));
         assert!(context.identity_tokens_view_prefs().hide_zero_balances);
-        assert!(!state.prefs_dirty());
+        assert!(!state.prefs_dirty);
     }
 
     #[test]
     fn edited_prefs_are_dirty_until_saved() {
         let mut state = IdentityTokensState::default();
-        assert!(!state.prefs_dirty());
+        assert!(!state.prefs_dirty);
         state.edit_prefs(IdentityTokensViewPrefs {
             hide_zero_balances: true,
             ..Default::default()
         });
-        assert!(state.prefs_dirty());
+        assert!(state.prefs_dirty);
         let same = state.prefs.clone().expect("edited");
         state.prefs_dirty = false;
         state.edit_prefs(same);
-        assert!(!state.prefs_dirty(), "an unchanged edit is not dirty");
+        assert!(!state.prefs_dirty, "an unchanged edit is not dirty");
     }
 
     /// A token cache notification re-reads the rows on the next frame, from

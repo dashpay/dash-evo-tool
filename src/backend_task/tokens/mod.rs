@@ -607,6 +607,8 @@ impl AppContext {
                 // Importing a token is intent to track it, so it overrides an
                 // earlier "stop tracking" of the same token.
                 self.clear_untracked_token(&token_id)?;
+                self.notify_cache_changed(super::CacheDomain::Tokens, &sender)
+                    .await;
 
                 Ok(BackendTaskSuccessResult::SavedToken)
             }
@@ -1495,5 +1497,45 @@ mod token_action_routing_tests {
             ),
             "{err:?}"
         );
+    }
+
+    /// Saving a token tells the screens to re-read the registry, so My Tokens
+    /// lists it even when no balance refresh reports afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn saving_a_token_locally_reports_the_token_cache_change() {
+        use crate::backend_task::{CacheDomain, CacheUpdate};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (ctx, sender, mut rx) = offline_context(dir.path()).await;
+        while rx.try_recv().is_ok() {}
+        let token = TokenInfo {
+            token_id: Identifier::random(),
+            data_contract_id: Identifier::random(),
+            token_name: "Coffee".into(),
+            token_position: 0,
+            token_configuration: TokenConfiguration::V0(
+                TokenConfigurationV0::default_most_restrictive(),
+            ),
+            description: None,
+        };
+
+        let sdk = ctx.sdk.load_full();
+        let saved = ctx
+            .run_token_task(TokenTask::SaveTokenLocally(token), &sdk, sender)
+            .await
+            .expect("save the token");
+
+        assert!(matches!(saved, BackendTaskSuccessResult::SavedToken));
+        let mut reported = false;
+        while let Ok(report) = rx.try_recv() {
+            reported |= matches!(
+                report,
+                TaskResult::CacheUpdated(CacheUpdate {
+                    network,
+                    domain: CacheDomain::Tokens,
+                }) if network == ctx.network
+            );
+        }
+        assert!(reported, "the save must report a token cache change");
     }
 }

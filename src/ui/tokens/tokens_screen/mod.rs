@@ -137,6 +137,13 @@ struct PendingTokenAdd {
     banner: BannerHandle,
 }
 
+/// Dropping an add retires its banner, so a closed screen leaves none behind.
+impl Drop for PendingTokenAdd {
+    fn drop(&mut self) {
+        self.banner.clone().clear();
+    }
+}
+
 /// Represents the status of the user's search
 #[derive(PartialEq, Eq, Clone)]
 pub enum ContractSearchStatus {
@@ -862,9 +869,7 @@ impl TokensScreen {
             TokenTask::SaveTokenLocally(token_info),
         )));
         // Retire the earlier add first: set_global reuses a banner with the same text.
-        if let Some(earlier) = self.adding_token.take() {
-            earlier.banner.clear();
-        }
+        self.adding_token = None;
         let banner = MessageBanner::set_global(
             self.app_context.egui_ctx(),
             "Adding token...",
@@ -895,11 +900,9 @@ impl TokensScreen {
     /// Ends the "Add to My Tokens" whose save reported under `context`,
     /// retiring its banner. Returns whether My Tokens lists the token.
     fn finish_token_add(&mut self, context: &BackendTaskContext) -> bool {
-        let Some(add) = self.adding_token.take_if(|add| add.save == *context) else {
-            return false;
-        };
-        add.banner.clear();
-        add.contract_stored
+        self.adding_token
+            .take_if(|add| add.save == *context)
+            .is_some_and(|add| add.contract_stored)
     }
 
     fn goto_next_search_page(&mut self) -> AppAction {
@@ -1812,7 +1815,9 @@ mod tests {
         for context in [balances, BackendTaskContext::TokenBalanceRefresh] {
             screen.display_backend_task_result(
                 &context,
-                BackendTaskSuccessResult::FetchedTokenBalances,
+                BackendTaskSuccessResult::FetchedTokenBalances {
+                    read_identities: vec![],
+                },
             );
         }
         for context in [fetch, another_save] {
@@ -1876,6 +1881,25 @@ mod tests {
             BackendTaskSuccessResult::SavedToken,
         );
         assert!(!adding_token_banner_shown(&screen));
+    }
+
+    /// A stacked screen closed before its add reports takes the add's banner
+    /// with it: no other screen can retire it.
+    #[test]
+    fn closing_the_screen_retires_its_adding_token_banner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::test_app_context(tmp.path());
+        let mut screen = TokensScreen::new(&ctx, TokensSubscreen::SearchTokens);
+        start_token_add(&mut screen);
+        assert!(adding_token_banner_shown(&screen));
+
+        drop(screen);
+
+        assert!(
+            !crate::ui::components::message_banner::global_banner_texts(ctx.egui_ctx())
+                .iter()
+                .any(|text| text == "Adding token...")
+        );
     }
 
     /// My Tokens lists a saved token only once its contract is stored, so the

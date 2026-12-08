@@ -63,7 +63,6 @@ pub(crate) struct PendingContractAttempts {
 #[derive(Debug, Clone)]
 struct SentAttempt {
     contract: DataContract,
-    kind: RegistrationKind,
     alias: Option<String>,
 }
 
@@ -72,11 +71,8 @@ enum FoundRegistration {
     /// The current request's, as sent now or, if `earlier_version`, as an
     /// earlier attempt of the same request sent it.
     ThisRequest { earlier_version: bool },
-    /// An earlier attempt of another request: a different kind or name.
-    EarlierRequest {
-        kind: RegistrationKind,
-        alias: Option<String>,
-    },
+    /// An earlier attempt of another request: a different name.
+    EarlierRequest { alias: Option<String> },
     /// No attempt from this app: registered elsewhere with the same nonce.
     Elsewhere,
 }
@@ -98,150 +94,17 @@ impl Drop for RegistrationBeingSent<'_> {
     }
 }
 
-/// What the user registered. The registration is the same; its result and
-/// wording differ.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RegistrationKind {
-    /// A contract from the contract registration screen.
-    Contract,
-    /// A token's contract from the token creator.
-    Token,
-}
-
-impl RegistrationKind {
-    fn registered(
-        self,
-        fee_result: FeeResult,
-        save_warning: Option<ContractSaveWarning>,
-        earlier_version: bool,
-    ) -> BackendTaskSuccessResult {
-        match self {
-            Self::Contract => BackendTaskSuccessResult::RegisteredContract {
-                fee_result,
-                save_warning,
-                earlier_version,
-            },
-            Self::Token => BackendTaskSuccessResult::RegisteredTokenContract {
-                save_warning,
-                earlier_version,
-            },
-        }
-    }
-
-    fn save_warning(self, contract_id: Identifier, source: TaskError) -> ContractSaveWarning {
-        let source = Arc::new(source);
-        match self {
-            Self::Contract => ContractSaveWarning::Contract {
-                contract_id,
-                source,
-            },
-            Self::Token => ContractSaveWarning::Token {
-                contract_id,
-                source,
-            },
-        }
-    }
-
-    fn replaced_by_earlier(
-        self,
-        contract_id: Identifier,
-        unsaved: Option<ContractSaveWarning>,
-    ) -> TaskError {
-        match self {
-            Self::Contract => TaskError::ContractRegistrationReplacedByEarlier {
-                contract_id,
-                unsaved,
-            },
-            Self::Token => TaskError::TokenRegistrationReplacedByEarlier {
-                contract_id,
-                unsaved,
-            },
-        }
-    }
-
-    fn preempted(self, contract_id: Identifier, source: SdkError) -> TaskError {
-        let source_error = Box::new(source);
-        match self {
-            Self::Contract => TaskError::ContractRegistrationPreempted {
-                contract_id,
-                source_error,
-            },
-            Self::Token => TaskError::TokenRegistrationPreempted {
-                contract_id,
-                source_error,
-            },
-        }
-    }
-
-    fn modified_since(self, contract_id: Identifier, source: SdkError) -> TaskError {
-        let source_error = Box::new(source);
-        match self {
-            Self::Contract => TaskError::ContractRegistrationModifiedSince {
-                contract_id,
-                source_error,
-            },
-            Self::Token => TaskError::TokenRegistrationModifiedSince {
-                contract_id,
-                source_error,
-            },
-        }
-    }
-
-    fn identity_changed(
-        self,
-        contract_id: Identifier,
-        identity_id: Identifier,
-        network: dash_sdk::dpp::dashcore::Network,
-        source: SdkError,
-    ) -> TaskError {
-        let source_error = Box::new(source);
-        match self {
-            Self::Contract => TaskError::ContractRegistrationIdentityChanged {
-                contract_id,
-                identity_id,
-                network,
-                source_error,
-            },
-            Self::Token => TaskError::TokenRegistrationIdentityChanged {
-                contract_id,
-                identity_id,
-                network,
-                source_error,
-            },
-        }
-    }
-
-    fn unconfirmed(self, contract_id: Identifier, source: SdkError) -> TaskError {
-        let source_error = Box::new(source);
-        match self {
-            Self::Contract => TaskError::ContractRegistrationUnconfirmed {
-                contract_id,
-                source_error,
-            },
-            Self::Token => TaskError::TokenRegistrationUnconfirmed {
-                contract_id,
-                source_error,
-            },
-        }
-    }
-}
-
 impl AppContext {
     /// Registers `data_contract` on Platform. The transition is built here, so
     /// the contract ID Platform assigns (from the owner and identity nonce) is
     /// known even when the result cannot be read, and the contract is then
     /// looked up under that ID.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the registration's inputs plus the SDK and the frame-loop sender"
-    )]
     pub async fn register_data_contract(
         &self,
         data_contract: DataContract,
         alias: String,
         identity: QualifiedIdentity,
         signing_key: IdentityPublicKey,
-        kind: RegistrationKind,
         sdk: &Sdk,
         sender: crate::utils::egui_mpsc::SenderAsync<TaskResult>,
     ) -> Result<BackendTaskSuccessResult, TaskError> {
@@ -275,7 +138,6 @@ impl AppContext {
             },
             sdk.version(),
             alias.as_deref(),
-            kind,
             |transition| async move {
                 transition
                     .broadcast_and_wait::<DataContract>(sdk, None)
@@ -318,7 +180,6 @@ impl AppContext {
         prepare: impl FnOnce(DataContract, IdentityNonce, Ready) -> Prepared,
         platform_version: &PlatformVersion,
         alias: Option<&str>,
-        kind: RegistrationKind,
         submit: impl FnOnce(StateTransition) -> Submitted,
         find: impl FnOnce(Identifier) -> Found,
         check_outcome: impl FnOnce(StateTransition) -> Checked,
@@ -357,7 +218,6 @@ impl AppContext {
         // Reserved before anything is sent, so a cancelled send still counts.
         let attempt = SentAttempt {
             contract: submitted,
-            kind,
             alias: alias.map(str::to_owned),
         };
         self.pending_registrations()
@@ -373,7 +233,7 @@ impl AppContext {
             Ok(contract) => {
                 self.settle_pending_contract_registration(owner_id, pending);
                 return Ok(self
-                    .finish_confirmed_registration(&contract, alias, fee_result, kind, false)
+                    .finish_confirmed_registration(&contract, alias, fee_result, false)
                     .await);
             }
             Err(error) => error,
@@ -405,7 +265,10 @@ impl AppContext {
                         "A contract updated since its creation was found under a registration's assigned ID"
                     );
                     self.settle_pending_contract_registration(owner_id, pending);
-                    return Err(kind.modified_since(contract_id, error));
+                    return Err(TaskError::ContractRegistrationModifiedSince {
+                        contract_id,
+                        source_error: Box::new(error),
+                    });
                 }
                 Ok((Some(registered), _)) => {
                     let found =
@@ -417,14 +280,10 @@ impl AppContext {
                                 &registered,
                                 alias,
                                 fee_result,
-                                kind,
                                 earlier_version,
                             )
                             .await),
-                        FoundRegistration::EarlierRequest {
-                            kind: earlier_kind,
-                            alias,
-                        } => {
+                        FoundRegistration::EarlierRequest { alias } => {
                             let saved = self
                                 .save_registered_contract(&registered, alias.as_deref())
                                 .await;
@@ -434,9 +293,15 @@ impl AppContext {
                                     %contract_id,
                                     "An earlier request's registered contract could not be saved locally"
                                 );
-                                earlier_kind.save_warning(registered.id(), source)
+                                ContractSaveWarning {
+                                    contract_id: registered.id(),
+                                    source: Arc::new(source),
+                                }
                             });
-                            Err(kind.replaced_by_earlier(contract_id, unsaved))
+                            Err(TaskError::ContractRegistrationReplacedByEarlier {
+                                contract_id,
+                                unsaved,
+                            })
                         }
                         // The identity registered it elsewhere with the same
                         // nonce, so this registration cannot run.
@@ -445,7 +310,10 @@ impl AppContext {
                                 %contract_id,
                                 "A contract this app did not send was found under a registration's assigned ID"
                             );
-                            Err(kind.preempted(contract_id, error))
+                            Err(TaskError::ContractRegistrationPreempted {
+                                contract_id,
+                                source_error: Box::new(error),
+                            })
                         }
                     };
                 }
@@ -455,12 +323,12 @@ impl AppContext {
                             consumed_by_height,
                         })) if read_height >= consumed_by_height => {
                             self.settle_pending_contract_registration(owner_id, pending);
-                            return Err(kind.identity_changed(
+                            return Err(TaskError::ContractRegistrationIdentityChanged {
                                 contract_id,
-                                owner_id,
-                                self.network(),
-                                error,
-                            ));
+                                identity_id: owner_id,
+                                network: self.network(),
+                                source_error: Box::new(error),
+                            });
                         }
                         Some(Err(outcome_error)) => tracing::warn!(
                             ?outcome_error, %contract_id,
@@ -477,7 +345,10 @@ impl AppContext {
                         %contract_id,
                         "Could not look up a contract registration with an unknown result"
                     );
-                    return Err(kind.unconfirmed(contract_id, error));
+                    return Err(TaskError::ContractRegistrationUnconfirmed {
+                        contract_id,
+                        source_error: Box::new(error),
+                    });
                 }
             }
         }
@@ -493,7 +364,10 @@ impl AppContext {
             }
             // An absent contract stays pending until its absence is proved
             // at or above the height where the nonce was consumed.
-            _ if look_up => Err(kind.unconfirmed(contract_id, error)),
+            _ if look_up => Err(TaskError::ContractRegistrationUnconfirmed {
+                contract_id,
+                source_error: Box::new(error),
+            }),
             // Refused, with no attempt left that may run: nothing is pending.
             Some(_) => Err(TaskError::RegistrationNonceRefused {
                 source_error: Box::new(error),
@@ -512,7 +386,6 @@ impl AppContext {
         contract: &DataContract,
         alias: Option<&str>,
         fee_result: FeeResult,
-        kind: RegistrationKind,
         earlier_version: bool,
     ) -> BackendTaskSuccessResult {
         let saved = self.save_registered_contract(contract, alias).await;
@@ -522,9 +395,16 @@ impl AppContext {
                 contract_id = %contract.id(),
                 "Contract registered on Platform could not be saved locally"
             );
-            kind.save_warning(contract.id(), source)
+            ContractSaveWarning {
+                contract_id: contract.id(),
+                source: Arc::new(source),
+            }
         });
-        kind.registered(fee_result, save_warning, earlier_version)
+        BackendTaskSuccessResult::RegisteredContract {
+            fee_result,
+            save_warning,
+            earlier_version,
+        }
     }
 
     /// `owner`'s registration sent but not settled, if any.
@@ -598,17 +478,13 @@ impl AppContext {
             .iter()
             .filter(|sent| is_submitted_contract(&sent.contract, registered, platform_version))
             .collect();
-        if matching
-            .iter()
-            .any(|sent| sent.kind == current.kind && sent.alias == current.alias)
-        {
+        if matching.iter().any(|sent| sent.alias == current.alias) {
             return FoundRegistration::ThisRequest {
                 earlier_version: true,
             };
         }
         match matching.first() {
             Some(sent) => FoundRegistration::EarlierRequest {
-                kind: sent.kind,
                 alias: sent.alias.clone(),
             },
             None => FoundRegistration::Elsewhere,
@@ -926,29 +802,27 @@ mod tests {
         fresh_nonce_read: bool,
     }
 
-    /// Drives [`AppContext::register_signed_contract`] for the DPNS contract
-    /// as `kind`, offering `fresh_nonce` as the owner's next nonce and
+    /// Drives [`AppContext::register_signed_contract`] for the DPNS contract,
+    /// offering `fresh_nonce` as the owner's next nonce and
     /// `submitted` as the network's answer; the lookup answers `found`.
     async fn attempt(
         ctx: &AppContext,
-        kind: RegistrationKind,
         fresh_nonce: IdentityNonce,
         submitted: Result<DataContract, SdkError>,
         found: Option<DataContract>,
     ) -> Attempt {
-        attempt_with_lookup(ctx, kind, fresh_nonce, submitted, Ok(found)).await
+        attempt_with_lookup(ctx, fresh_nonce, submitted, Ok(found)).await
     }
 
     /// [`attempt`] whose lookup answers `lookup`, which may be a failure.
     async fn attempt_with_lookup(
         ctx: &AppContext,
-        kind: RegistrationKind,
         fresh_nonce: IdentityNonce,
         submitted: Result<DataContract, SdkError>,
         lookup: Result<Option<DataContract>, TaskError>,
     ) -> Attempt {
         let contract = as_created(&ctx.dpns_contract());
-        attempt_registering(ctx, contract, None, kind, fresh_nonce, submitted, lookup).await
+        attempt_registering(ctx, contract, None, fresh_nonce, submitted, lookup).await
     }
 
     /// [`attempt_with_lookup`] registering `contract`.
@@ -956,7 +830,6 @@ mod tests {
         ctx: &AppContext,
         contract: DataContract,
         alias: Option<&str>,
-        kind: RegistrationKind,
         fresh_nonce: IdentityNonce,
         submitted: Result<DataContract, SdkError>,
         lookup: Result<Option<DataContract>, TaskError>,
@@ -965,7 +838,6 @@ mod tests {
             ctx,
             contract,
             alias,
-            kind,
             fresh_nonce,
             submitted,
             lookup,
@@ -979,15 +851,10 @@ mod tests {
         .await
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "registration inputs plus recovery evidence"
-    )]
     async fn attempt_registering_with_evidence(
         ctx: &AppContext,
         contract: DataContract,
         alias: Option<&str>,
-        kind: RegistrationKind,
         fresh_nonce: IdentityNonce,
         submitted: Result<DataContract, SdkError>,
         lookup: Result<Option<DataContract>, TaskError>,
@@ -1015,7 +882,6 @@ mod tests {
                 },
                 ctx.platform_version(),
                 alias,
-                kind,
                 |transition| {
                     if let StateTransition::DataContractCreate(create) = &transition {
                         sent_nonce.set(Some(create.identity_nonce()));
@@ -1046,7 +912,7 @@ mod tests {
         Result<BackendTaskSuccessResult, TaskError>,
         Option<Identifier>,
     ) {
-        let done = attempt(ctx, RegistrationKind::Contract, 5, submitted, found).await;
+        let done = attempt(ctx, 5, submitted, found).await;
         (done.outcome, done.asked)
     }
 
@@ -1076,7 +942,7 @@ mod tests {
         let ctx = test_app_context(dir.path());
         let owner = ctx.dpns_contract().owner_id();
 
-        let first = attempt(&ctx, RegistrationKind::Contract, 5, Err(unread()), None).await;
+        let first = attempt(&ctx, 5, Err(unread()), None).await;
         assert!(first.fresh_nonce_read);
         assert_eq!(first.sent_nonce, Some(5));
         assert_eq!(
@@ -1087,7 +953,7 @@ mod tests {
             })
         );
 
-        let retry = attempt(&ctx, RegistrationKind::Contract, 6, Err(unread()), None).await;
+        let retry = attempt(&ctx, 6, Err(unread()), None).await;
         assert!(!retry.fresh_nonce_read);
         assert_eq!(retry.sent_nonce, Some(5));
         assert_eq!(retry.asked, Some(assigned_id(&ctx, 5)));
@@ -1106,16 +972,9 @@ mod tests {
             MergeIdentityNonceResult::NonceAlreadyPresentAtTip,
             MergeIdentityNonceResult::NonceAlreadyPresentInPast(2),
         ] {
-            attempt(&ctx, RegistrationKind::Contract, 5, Err(unread()), None).await;
+            attempt(&ctx, 5, Err(unread()), None).await;
             let earlier = as_created(&ctx.dpns_contract());
-            let retry = attempt(
-                &ctx,
-                RegistrationKind::Contract,
-                6,
-                Err(nonce_refused(used)),
-                Some(earlier),
-            )
-            .await;
+            let retry = attempt(&ctx, 6, Err(nonce_refused(used)), Some(earlier)).await;
 
             assert_eq!(retry.asked, Some(assigned_id(&ctx, 5)));
             assert!(
@@ -1138,14 +997,14 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = test_app_context(dir.path());
-        attempt(&ctx, RegistrationKind::Contract, 5, Err(unread()), None).await;
+        attempt(&ctx, 5, Err(unread()), None).await;
         let present = SdkError::Protocol(dash_sdk::dpp::ProtocolError::ConsensusError(Box::new(
             ConsensusError::StateError(StateError::DataContractAlreadyPresentError(
                 DataContractAlreadyPresentError::new(assigned_id(&ctx, 5)),
             )),
         )));
 
-        let retry = attempt(&ctx, RegistrationKind::Contract, 6, Err(present), None).await;
+        let retry = attempt(&ctx, 6, Err(present), None).await;
 
         assert_eq!(retry.asked, Some(assigned_id(&ctx, 5)));
         // Platform says the contract exists, so a miss is a lagging node: the
@@ -1174,55 +1033,34 @@ mod tests {
         let ctx = test_app_context(dir.path());
         let owner = ctx.dpns_contract().owner_id();
 
-        for (kind, used, nonce) in [
-            (
-                RegistrationKind::Contract,
-                MergeIdentityNonceResult::NonceAlreadyPresentAtTip,
-                5,
-            ),
-            (
-                RegistrationKind::Token,
-                MergeIdentityNonceResult::NonceAlreadyPresentInPast(2),
-                7,
-            ),
+        for (used, nonce) in [
+            (MergeIdentityNonceResult::NonceAlreadyPresentAtTip, 5),
+            (MergeIdentityNonceResult::NonceAlreadyPresentInPast(2), 7),
         ] {
-            attempt(&ctx, kind, nonce, Err(unread()), None).await;
+            attempt(&ctx, nonce, Err(unread()), None).await;
 
-            let retry = attempt(&ctx, kind, nonce + 1, Err(nonce_refused(used)), None).await;
+            let retry = attempt(&ctx, nonce + 1, Err(nonce_refused(used)), None).await;
 
             assert_eq!(retry.sent_nonce, Some(nonce));
             assert_eq!(retry.asked, Some(assigned_id(&ctx, nonce)));
             assert!(
-                match (kind, &retry.outcome) {
-                    (
-                        RegistrationKind::Contract,
-                        Err(TaskError::ContractRegistrationIdentityChanged {
-                            contract_id,
-                            identity_id,
-                            network,
-                            ..
-                        }),
-                    )
-                    | (
-                        RegistrationKind::Token,
-                        Err(TaskError::TokenRegistrationIdentityChanged {
-                            contract_id,
-                            identity_id,
-                            network,
-                            ..
-                        }),
-                    ) =>
-                        *contract_id == assigned_id(&ctx, nonce)
-                            && *identity_id == owner
-                            && *network == ctx.network(),
-                    _ => false,
-                },
+                matches!(
+                    &retry.outcome,
+                    Err(TaskError::ContractRegistrationIdentityChanged {
+                        contract_id,
+                        identity_id,
+                        network,
+                        ..
+                    }) if *contract_id == assigned_id(&ctx, nonce)
+                        && *identity_id == owner
+                        && *network == ctx.network()
+                ),
                 "{:?}",
                 retry.outcome
             );
             assert_eq!(ctx.pending_contract_registration(&owner), None);
         }
-        let next = attempt(&ctx, RegistrationKind::Contract, 9, Err(unread()), None).await;
+        let next = attempt(&ctx, 9, Err(unread()), None).await;
         assert!(next.fresh_nonce_read);
         assert_eq!(next.sent_nonce, Some(9));
     }
@@ -1232,52 +1070,45 @@ mod tests {
         outcome: impl Fn() -> Result<TransitionOutcome, Box<SdkError>>,
         keeps_reservation: bool,
     ) {
-        for kind in [RegistrationKind::Contract, RegistrationKind::Token] {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let ctx = test_app_context(dir.path());
-            let owner = ctx.dpns_contract().owner_id();
-            attempt(&ctx, kind, 5, Err(unread()), None).await;
-            let retry = attempt_registering_with_evidence(
-                &ctx,
-                as_created(&ctx.dpns_contract()),
-                None,
-                kind,
-                6,
-                Err(nonce_refused(
-                    MergeIdentityNonceResult::NonceAlreadyPresentAtTip,
-                )),
-                Ok(None),
-                (read_height, outcome().map_err(|error| *error)),
-            )
-            .await;
-            assert_eq!(retry.sent_nonce, Some(5));
-            assert_eq!(retry.asked, Some(assigned_id(&ctx, 5)));
-            assert_eq!(
-                ctx.pending_contract_registration(&owner).is_some(),
-                keeps_reservation,
-                "{kind:?}: {:?}",
-                retry.outcome
-            );
-            assert!(
-                matches!(
-                    (&retry.outcome, keeps_reservation),
-                    (
-                        Err(TaskError::ContractRegistrationUnconfirmed { .. }
-                            | TaskError::TokenRegistrationUnconfirmed { .. }),
-                        true
-                    ) | (
-                        Err(TaskError::ContractRegistrationIdentityChanged { .. }
-                            | TaskError::TokenRegistrationIdentityChanged { .. }),
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_app_context(dir.path());
+        let owner = ctx.dpns_contract().owner_id();
+        attempt(&ctx, 5, Err(unread()), None).await;
+        let retry = attempt_registering_with_evidence(
+            &ctx,
+            as_created(&ctx.dpns_contract()),
+            None,
+            6,
+            Err(nonce_refused(
+                MergeIdentityNonceResult::NonceAlreadyPresentAtTip,
+            )),
+            Ok(None),
+            (read_height, outcome().map_err(|error| *error)),
+        )
+        .await;
+        assert_eq!(retry.sent_nonce, Some(5));
+        assert_eq!(retry.asked, Some(assigned_id(&ctx, 5)));
+        assert_eq!(
+            ctx.pending_contract_registration(&owner).is_some(),
+            keeps_reservation,
+            "{:?}",
+            retry.outcome
+        );
+        assert!(
+            matches!(
+                (&retry.outcome, keeps_reservation),
+                (Err(TaskError::ContractRegistrationUnconfirmed { .. }), true)
+                    | (
+                        Err(TaskError::ContractRegistrationIdentityChanged { .. }),
                         false
                     )
-                ),
-                "{kind:?}: {:?}",
-                retry.outcome
-            );
-            let next = attempt(&ctx, kind, 6, Err(unread()), None).await;
-            assert_eq!(next.fresh_nonce_read, !keeps_reservation);
-            assert_eq!(next.sent_nonce, Some(if keeps_reservation { 5 } else { 6 }));
-        }
+            ),
+            "{:?}",
+            retry.outcome
+        );
+        let next = attempt(&ctx, 6, Err(unread()), None).await;
+        assert_eq!(next.fresh_nonce_read, !keeps_reservation);
+        assert_eq!(next.sent_nonce, Some(if keeps_reservation { 5 } else { 6 }));
     }
 
     #[tokio::test]
@@ -1338,11 +1169,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = test_app_context(dir.path());
         let owner = ctx.dpns_contract().owner_id();
-        attempt(&ctx, RegistrationKind::Contract, 5, Err(unread()), None).await;
+        attempt(&ctx, 5, Err(unread()), None).await;
 
         let retry = attempt(
             &ctx,
-            RegistrationKind::Contract,
             6,
             Err(nonce_refused(MergeIdentityNonceResult::NonceTooFarInPast)),
             None,
@@ -1359,7 +1189,7 @@ mod tests {
             retry.outcome
         );
         assert_eq!(ctx.pending_contract_registration(&owner), None);
-        let next = attempt(&ctx, RegistrationKind::Contract, 7, Err(unread()), None).await;
+        let next = attempt(&ctx, 7, Err(unread()), None).await;
         assert_eq!(next.sent_nonce, Some(7));
     }
 
@@ -1376,14 +1206,8 @@ mod tests {
             contract_id: assigned_id(&ctx, 5),
         });
 
-        let first = attempt_with_lookup(
-            &ctx,
-            RegistrationKind::Contract,
-            5,
-            Err(unread()),
-            Err(TaskError::InternalSendError),
-        )
-        .await;
+        let first =
+            attempt_with_lookup(&ctx, 5, Err(unread()), Err(TaskError::InternalSendError)).await;
         assert_eq!(first.asked, Some(assigned_id(&ctx, 5)));
         assert!(
             matches!(
@@ -1397,7 +1221,6 @@ mod tests {
 
         let retry = attempt_with_lookup(
             &ctx,
-            RegistrationKind::Token,
             6,
             Err(nonce_refused(MergeIdentityNonceResult::NonceTooFarInPast)),
             Err(TaskError::InternalSendError),
@@ -1407,7 +1230,7 @@ mod tests {
         assert!(
             matches!(
                 retry.outcome,
-                Err(TaskError::TokenRegistrationUnconfirmed { .. })
+                Err(TaskError::ContractRegistrationUnconfirmed { .. })
             ),
             "{:?}",
             retry.outcome
@@ -1429,21 +1252,15 @@ mod tests {
         let owner = ctx.dpns_contract().owner_id();
         // Found by the first lookup, or by the lookup after a retry with the
         // reserved nonce is refused as already used.
-        for (kind, nonce, after_refused_retry) in [
-            (RegistrationKind::Contract, 5, false),
-            (RegistrationKind::Token, 6, false),
-            (RegistrationKind::Contract, 7, true),
-            (RegistrationKind::Token, 8, true),
-        ] {
+        for (nonce, after_refused_retry) in [(5, false), (7, true)] {
             let mut updated = as_created(&ctx.dashpay_contract());
             updated.set_version(2);
             updated.set_id(assigned_id(&ctx, nonce));
             let found = if after_refused_retry {
-                let first = attempt(&ctx, kind, nonce, Err(unread()), None).await;
+                let first = attempt(&ctx, nonce, Err(unread()), None).await;
                 assert_eq!(first.sent_nonce, Some(nonce));
                 attempt(
                     &ctx,
-                    kind,
                     nonce + 100,
                     Err(nonce_refused(
                         MergeIdentityNonceResult::NonceAlreadyPresentAtTip,
@@ -1452,22 +1269,15 @@ mod tests {
                 )
                 .await
             } else {
-                attempt(&ctx, kind, nonce, Err(unread()), Some(updated)).await
+                attempt(&ctx, nonce, Err(unread()), Some(updated)).await
             };
-            assert_eq!(found.sent_nonce, Some(nonce), "{kind:?}");
-            assert_eq!(found.asked, Some(assigned_id(&ctx, nonce)), "{kind:?}");
+            assert_eq!(found.sent_nonce, Some(nonce), "nonce {nonce}");
+            assert_eq!(found.asked, Some(assigned_id(&ctx, nonce)), "nonce {nonce}");
             let reported = match &found.outcome {
-                Err(TaskError::ContractRegistrationModifiedSince { contract_id, .. })
-                    if kind == RegistrationKind::Contract =>
-                {
+                Err(TaskError::ContractRegistrationModifiedSince { contract_id, .. }) => {
                     *contract_id
                 }
-                Err(TaskError::TokenRegistrationModifiedSince { contract_id, .. })
-                    if kind == RegistrationKind::Token =>
-                {
-                    *contract_id
-                }
-                other => panic!("{kind:?}: {other:?}"),
+                other => panic!("nonce {nonce}: {other:?}"),
             };
             assert_eq!(reported, assigned_id(&ctx, nonce));
             assert_eq!(ctx.pending_contract_registration(&owner), None);
@@ -1475,11 +1285,11 @@ mod tests {
                 ctx.get_contract_by_id(&assigned_id(&ctx, nonce))
                     .expect("read saved contract")
                     .is_none(),
-                "{kind:?}: not saved as this request's contract"
+                "nonce {nonce}: not saved as this request's contract"
             );
         }
 
-        let next = attempt(&ctx, RegistrationKind::Contract, 9, Err(unread()), None).await;
+        let next = attempt(&ctx, 9, Err(unread()), None).await;
         assert!(next.fresh_nonce_read);
         assert_eq!(next.sent_nonce, Some(9));
     }
@@ -1495,11 +1305,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = test_app_context(dir.path());
         let owner = ctx.dpns_contract().owner_id();
-        attempt(&ctx, RegistrationKind::Contract, 5, Err(unread()), None).await;
+        attempt(&ctx, 5, Err(unread()), None).await;
 
         let retry = attempt(
             &ctx,
-            RegistrationKind::Contract,
             6,
             Err(SdkError::DapiClientError(
                 DapiClientError::NoAvailableAddresses,
@@ -1525,109 +1334,106 @@ mod tests {
         );
     }
 
-    /// A token request that reused the nonce of an earlier, unresolved plain
-    /// contract registration and finds that plain contract under the shared
-    /// ID completes the plain registration under its own name, not as the
-    /// token: the token request is told so, nothing stays pending, and the
-    /// next attempt reads a fresh nonce.
+    /// A request that reused the nonce of another, unresolved registration
+    /// and finds that one's contract under the shared ID completes it under
+    /// its own name, not as the current request: the current request is told
+    /// so, nothing stays pending, and the next attempt reads a fresh nonce.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_token_request_finding_an_earlier_contract_completes_that_contract() {
+    async fn a_request_finding_an_earlier_request_completes_that_contract() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = wired_test_app_context(dir.path()).await;
         let owner = ctx.dpns_contract().owner_id();
-        let plain = as_created(&ctx.dpns_contract());
-        let mut token_contract = as_created(&ctx.dashpay_contract());
-        token_contract.set_owner_id(owner);
+        let earlier = as_created(&ctx.dpns_contract());
+        let mut current = as_created(&ctx.dashpay_contract());
+        current.set_owner_id(owner);
 
         attempt_registering(
             &ctx,
-            plain.clone(),
-            Some("plain"),
-            RegistrationKind::Contract,
+            earlier.clone(),
+            Some("earlier"),
             5,
             Err(unread()),
             Ok(None),
         )
         .await;
-        let token = attempt_registering(
+        let retry = attempt_registering(
             &ctx,
-            token_contract,
-            Some("MyToken"),
-            RegistrationKind::Token,
+            current,
+            Some("current"),
             6,
             Err(unread()),
-            Ok(Some(plain.clone())),
+            Ok(Some(earlier.clone())),
         )
         .await;
 
-        assert_eq!(token.sent_nonce, Some(5));
+        assert_eq!(retry.sent_nonce, Some(5));
         assert!(
             matches!(
-                &token.outcome,
-                Err(TaskError::TokenRegistrationReplacedByEarlier { contract_id, unsaved: None })
+                &retry.outcome,
+                Err(TaskError::ContractRegistrationReplacedByEarlier { contract_id, unsaved: None })
                     if *contract_id == assigned_id(&ctx, 5)
             ),
             "{:?}",
-            token.outcome
+            retry.outcome
         );
         assert_eq!(ctx.pending_contract_registration(&owner), None);
         let saved = ctx
-            .get_contract_by_id(&plain.id())
+            .get_contract_by_id(&earlier.id())
             .expect("read saved contract")
-            .expect("the plain contract is saved");
-        assert_eq!(saved.alias.as_deref(), Some("plain"));
+            .expect("the earlier contract is saved");
+        assert_eq!(saved.alias.as_deref(), Some("earlier"));
 
-        let next = attempt(&ctx, RegistrationKind::Token, 7, Err(unread()), None).await;
+        let next = attempt(&ctx, 7, Err(unread()), None).await;
         assert_eq!(next.sent_nonce, Some(7));
     }
 
     /// An earlier request's contract found under the shared ID that cannot be
     /// saved here is still reported to the current request, with how to add
-    /// it in the words of what it is: here, an earlier plain contract.
+    /// it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_earlier_request_that_cannot_be_saved_says_how_to_add_it() {
         let dir = tempfile::tempdir().expect("tempdir");
         // No wallet backend is wired, so every local save fails.
         let ctx = test_app_context(dir.path());
         let owner = ctx.dpns_contract().owner_id();
-        let plain = as_created(&ctx.dpns_contract());
-        let mut token_contract = as_created(&ctx.dashpay_contract());
-        token_contract.set_owner_id(owner);
-        // Platform keeps the plain contract under the ID it assigned.
+        let earlier = as_created(&ctx.dpns_contract());
+        let mut current = as_created(&ctx.dashpay_contract());
+        current.set_owner_id(owner);
+        // Platform keeps the earlier contract under the ID it assigned.
         let registered_id = assigned_id(&ctx, 5);
-        let mut registered = plain.clone();
+        let mut registered = earlier.clone();
         registered.set_id(registered_id);
-        assert_ne!(registered_id, plain.id());
+        assert_ne!(registered_id, earlier.id());
 
         attempt_registering(
             &ctx,
-            plain.clone(),
-            Some("plain"),
-            RegistrationKind::Contract,
+            earlier.clone(),
+            Some("earlier"),
             5,
             Err(unread()),
             Ok(None),
         )
         .await;
-        let token = attempt_registering(
+        let retry = attempt_registering(
             &ctx,
-            token_contract,
-            Some("MyToken"),
-            RegistrationKind::Token,
+            current,
+            Some("current"),
             6,
             Err(unread()),
             Ok(Some(registered)),
         )
         .await;
 
-        assert_eq!(token.asked, Some(registered_id));
-        let error = token.outcome.expect_err("the token was not created");
+        assert_eq!(retry.asked, Some(registered_id));
+        let error = retry
+            .outcome
+            .expect_err("the current contract was not registered");
         assert!(
             matches!(
                 &error,
-                TaskError::TokenRegistrationReplacedByEarlier {
+                TaskError::ContractRegistrationReplacedByEarlier {
                     contract_id: replaced_id,
-                    unsaved: Some(ContractSaveWarning::Contract { contract_id, .. }),
+                    unsaved: Some(ContractSaveWarning { contract_id, .. }),
                 } if *contract_id == registered_id && *replaced_id == registered_id
             ),
             "{error:?}"
@@ -1635,7 +1441,10 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("Load Contracts"), "{message}");
         assert!(message.contains(&format!("{registered_id}")), "{message}");
-        assert!(message.contains("Create this token again"), "{message}");
+        assert!(
+            message.contains("Register this contract again"),
+            "{message}"
+        );
         assert_eq!(ctx.pending_contract_registration(&owner), None);
     }
 
@@ -1647,11 +1456,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = test_app_context(dir.path());
         let owner = ctx.dpns_contract().owner_id();
-        attempt(&ctx, RegistrationKind::Contract, 5, Err(unread()), None).await;
+        attempt(&ctx, 5, Err(unread()), None).await;
 
         let retry = attempt(
             &ctx,
-            RegistrationKind::Contract,
             6,
             Err(nonce_refused(MergeIdentityNonceResult::NonceTooFarInFuture)),
             None,
@@ -1702,7 +1510,7 @@ mod tests {
                 SdkError::DapiClientError(DapiClientError::NoAvailableAddresses),
             ),
         ] {
-            let first = attempt(&ctx, RegistrationKind::Contract, nonce, Err(error), None).await;
+            let first = attempt(&ctx, nonce, Err(error), None).await;
             assert!(first.fresh_nonce_read, "nonce {nonce}");
             assert_eq!(first.asked, None, "nonce {nonce}");
             assert!(
@@ -1732,13 +1540,12 @@ mod tests {
         let owner = ctx.dpns_contract().owner_id();
         let mut unsent = as_created(&ctx.dashpay_contract());
         unsent.set_owner_id(owner);
-        attempt(&ctx, RegistrationKind::Contract, 5, Err(unread()), None).await;
+        attempt(&ctx, 5, Err(unread()), None).await;
 
         let never_sent = attempt_registering(
             &ctx,
             unsent.clone(),
             None,
-            RegistrationKind::Contract,
             6,
             Err(SdkError::DapiClientError(
                 DapiClientError::NoAvailableAddresses,
@@ -1755,14 +1562,7 @@ mod tests {
             never_sent.outcome
         );
 
-        let retry = attempt(
-            &ctx,
-            RegistrationKind::Contract,
-            7,
-            Err(unread()),
-            Some(unsent),
-        )
-        .await;
+        let retry = attempt(&ctx, 7, Err(unread()), Some(unsent)).await;
         assert!(
             matches!(
                 retry.outcome,
@@ -1780,12 +1580,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = wired_test_app_context(dir.path()).await;
         let owner = ctx.dpns_contract().owner_id();
-        attempt(&ctx, RegistrationKind::Contract, 5, Err(unread()), None).await;
+        attempt(&ctx, 5, Err(unread()), None).await;
 
         let earlier = as_created(&ctx.dpns_contract());
         let retry = attempt(
             &ctx,
-            RegistrationKind::Contract,
             6,
             Err(nonce_refused(MergeIdentityNonceResult::NonceTooFarInPast)),
             Some(earlier),
@@ -1829,14 +1628,7 @@ mod tests {
             present,
         ] {
             let other = as_created(&ctx.dashpay_contract());
-            let first = attempt(
-                &ctx,
-                RegistrationKind::Contract,
-                5,
-                Err(refusal),
-                Some(other),
-            )
-            .await;
+            let first = attempt(&ctx, 5, Err(refusal), Some(other)).await;
 
             assert!(first.fresh_nonce_read);
             assert_eq!(first.asked, None);
@@ -1884,7 +1676,6 @@ mod tests {
                     },
                     ctx.platform_version(),
                     None,
-                    RegistrationKind::Contract,
                     |_| async move {
                         submits.set(submits.get() + 1);
                         Ok(as_created(&ctx.dpns_contract()))
@@ -1914,7 +1705,7 @@ mod tests {
     async fn absence_is_read_after_nonce_consumption_proof() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = test_app_context(dir.path());
-        attempt(&ctx, RegistrationKind::Contract, 5, Err(unread()), None).await;
+        attempt(&ctx, 5, Err(unread()), None).await;
         let height = std::cell::Cell::new(10);
         let result = ctx
             .register_signed_contract(
@@ -1932,7 +1723,6 @@ mod tests {
                 },
                 ctx.platform_version(),
                 None,
-                RegistrationKind::Contract,
                 |_| {
                     std::future::ready(Err(nonce_refused(
                         MergeIdentityNonceResult::NonceAlreadyPresentAtTip,
@@ -1986,7 +1776,6 @@ mod tests {
             },
             ctx.platform_version(),
             None,
-            RegistrationKind::Contract,
             move |_transition| async move {
                 let _ = reached_tx.send(());
                 let _ = release_rx.await;
@@ -1997,7 +1786,7 @@ mod tests {
         );
         let second = async {
             reached_rx.await.expect("the first registration is sent");
-            let second = attempt(&ctx, RegistrationKind::Token, 9, Err(unread()), None).await;
+            let second = attempt(&ctx, 9, Err(unread()), None).await;
             let _ = release_tx.send(());
             second
         };
@@ -2028,11 +1817,11 @@ mod tests {
             })
         );
 
-        let after = attempt(&ctx, RegistrationKind::Contract, 9, Err(unread()), None).await;
+        let after = attempt(&ctx, 9, Err(unread()), None).await;
         assert_eq!(after.sent_nonce, Some(5));
     }
 
-    /// A system contract with `keywords`, as the token creator builds it.
+    /// A system contract with `keywords`.
     fn contract_with_keywords(ctx: &AppContext, keywords: &[&str]) -> DataContract {
         let mut contract = as_created(&ctx.dpns_contract());
         contract.set_keywords(keywords.iter().map(|k| k.to_string()).collect());
@@ -2082,10 +1871,10 @@ mod tests {
         ));
     }
 
-    /// A token contract as the token creator builds it, with a capitalised
-    /// keyword, a searchable name and a description, sent in a create
-    /// transition, read the way Drive executes it (fully validated, with the
-    /// creation fields set) and fetched back, is the contract that was sent.
+    /// A contract with a token, a capitalised keyword, a searchable name and
+    /// a description, sent in a create transition, read the way Drive
+    /// executes it (fully validated, with the creation fields set) and
+    /// fetched back, is the contract that was sent.
     #[tokio::test]
     async fn a_token_contract_as_drive_stores_it_is_the_submitted_contract() {
         use crate::backend_task::tokens::TokenContractParams;
@@ -2108,8 +1897,7 @@ mod tests {
                 "MyTokens".to_string(),
                 "en".to_string(),
             )],
-            // The searchable name, as the token creator adds it, and a
-            // capitalised keyword.
+            // A searchable name and a capitalised keyword.
             contract_keywords: vec!["MyToken".to_string(), "Payments".to_string()],
             token_description: Some("A token for paying in the shop.".to_string()),
             should_capitalize: true,
@@ -2213,13 +2001,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = test_app_context(dir.path());
         let owner = ctx.dpns_contract().owner_id();
-        attempt(&ctx, RegistrationKind::Contract, 5, Err(unread()), None).await;
+        attempt(&ctx, 5, Err(unread()), None).await;
 
         let confirmed = as_created(&ctx.dpns_contract());
-        attempt(&ctx, RegistrationKind::Contract, 6, Ok(confirmed), None).await;
+        attempt(&ctx, 6, Ok(confirmed), None).await;
         assert_eq!(ctx.pending_contract_registration(&owner), None);
 
-        let next = attempt(&ctx, RegistrationKind::Contract, 7, Err(unread()), None).await;
+        let next = attempt(&ctx, 7, Err(unread()), None).await;
         assert!(next.fresh_nonce_read);
         assert_eq!(next.sent_nonce, Some(7));
     }
@@ -2329,23 +2117,16 @@ mod tests {
         )));
     }
 
-    /// A registration found under its assigned ID after an unread result is
-    /// confirmed, saved, and reported as done, for both kinds; found as it
-    /// was submitted, it is not an earlier version.
+    /// A registration found under its assigned ID after an unread result or a
+    /// proof error is confirmed, saved, and reported as done; found as it was
+    /// submitted, it is not an earlier version.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_registration_found_after_an_unread_result_is_confirmed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = wired_test_app_context(dir.path()).await;
         let registered = as_created(&ctx.dpns_contract());
 
-        let contract = attempt(
-            &ctx,
-            RegistrationKind::Contract,
-            5,
-            Err(unread()),
-            Some(registered.clone()),
-        )
-        .await;
+        let contract = attempt(&ctx, 5, Err(unread()), Some(registered.clone())).await;
         assert!(
             matches!(
                 contract.outcome,
@@ -2364,24 +2145,18 @@ mod tests {
                 .is_some()
         );
 
-        let token = attempt(
-            &ctx,
-            RegistrationKind::Token,
-            6,
-            Err(proof_error()),
-            Some(registered),
-        )
-        .await;
+        let after_proof_error = attempt(&ctx, 6, Err(proof_error()), Some(registered)).await;
         assert!(
             matches!(
-                token.outcome,
-                Ok(BackendTaskSuccessResult::RegisteredTokenContract {
+                after_proof_error.outcome,
+                Ok(BackendTaskSuccessResult::RegisteredContract {
                     save_warning: None,
                     earlier_version: false,
+                    ..
                 })
             ),
             "{:?}",
-            token.outcome
+            after_proof_error.outcome
         );
     }
 
@@ -2395,33 +2170,19 @@ mod tests {
         let mut earlier = as_created(&ctx.dashpay_contract());
         earlier.set_owner_id(ctx.dpns_contract().owner_id());
 
-        for kind in [RegistrationKind::Contract, RegistrationKind::Token] {
-            attempt_registering(
-                &ctx,
-                earlier.clone(),
-                None,
-                kind,
-                5,
-                Err(unread()),
-                Ok(None),
-            )
-            .await;
-            let done = attempt(&ctx, kind, 6, Err(unread()), Some(earlier.clone())).await;
-            assert!(
-                matches!(
-                    done.outcome,
-                    Ok(BackendTaskSuccessResult::RegisteredContract {
-                        earlier_version: true,
-                        ..
-                    }) | Ok(BackendTaskSuccessResult::RegisteredTokenContract {
-                        earlier_version: true,
-                        ..
-                    })
-                ),
-                "{kind:?}: {:?}",
-                done.outcome
-            );
-        }
+        attempt_registering(&ctx, earlier.clone(), None, 5, Err(unread()), Ok(None)).await;
+        let done = attempt(&ctx, 6, Err(unread()), Some(earlier.clone())).await;
+        assert!(
+            matches!(
+                done.outcome,
+                Ok(BackendTaskSuccessResult::RegisteredContract {
+                    earlier_version: true,
+                    ..
+                })
+            ),
+            "{:?}",
+            done.outcome
+        );
         assert!(
             ctx.get_contract_by_id(&earlier.id())
                 .expect("read saved contract")
@@ -2432,8 +2193,8 @@ mod tests {
     /// A contract found under the assigned ID that this app never sent there
     /// was registered elsewhere by the same identity: the registration is not
     /// done and no longer pending, so the next
-    /// attempt reads a fresh nonce and gets a new ID. For both kinds, on a
-    /// first attempt and on a retry.
+    /// attempt reads a fresh nonce and gets a new ID. On a first attempt and
+    /// on a retry.
     #[tokio::test]
     async fn a_different_contract_under_the_assigned_id_is_not_reported_as_done() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2441,50 +2202,37 @@ mod tests {
         let owner = ctx.dpns_contract().owner_id();
         let other = as_created(&ctx.dashpay_contract());
 
-        for kind in [RegistrationKind::Contract, RegistrationKind::Token] {
-            let first = attempt(&ctx, kind, 5, Err(unread()), Some(other.clone())).await;
-            let preempted_id = match (&first.outcome, kind) {
-                (
-                    Err(TaskError::ContractRegistrationPreempted { contract_id, .. }),
-                    RegistrationKind::Contract,
-                )
-                | (
-                    Err(TaskError::TokenRegistrationPreempted { contract_id, .. }),
-                    RegistrationKind::Token,
-                ) => *contract_id,
-                (outcome, _) => {
-                    panic!("{kind:?}: expected a preempted registration, got {outcome:?}")
-                }
-            };
-            assert_eq!(preempted_id, assigned_id(&ctx, 5));
-            assert_eq!(ctx.pending_contract_registration(&owner), None);
+        let first = attempt(&ctx, 5, Err(unread()), Some(other.clone())).await;
+        let preempted_id = match &first.outcome {
+            Err(TaskError::ContractRegistrationPreempted { contract_id, .. }) => *contract_id,
+            outcome => panic!("expected a preempted registration, got {outcome:?}"),
+        };
+        assert_eq!(preempted_id, assigned_id(&ctx, 5));
+        assert_eq!(ctx.pending_contract_registration(&owner), None);
 
-            let next = attempt(&ctx, kind, 7, Err(unread()), None).await;
-            assert!(next.fresh_nonce_read);
-            assert_eq!(next.sent_nonce, Some(7));
+        let next = attempt(&ctx, 7, Err(unread()), None).await;
+        assert!(next.fresh_nonce_read);
+        assert_eq!(next.sent_nonce, Some(7));
 
-            let retry = attempt(
-                &ctx,
-                kind,
-                8,
-                Err(nonce_refused(
-                    MergeIdentityNonceResult::NonceAlreadyPresentAtTip,
-                )),
-                Some(other.clone()),
-            )
-            .await;
-            assert_eq!(retry.sent_nonce, Some(7));
-            assert!(
-                matches!(
-                    retry.outcome,
-                    Err(TaskError::ContractRegistrationPreempted { .. })
-                        | Err(TaskError::TokenRegistrationPreempted { .. })
-                ),
-                "{kind:?}: {:?}",
-                retry.outcome
-            );
-            assert_eq!(ctx.pending_contract_registration(&owner), None);
-        }
+        let retry = attempt(
+            &ctx,
+            8,
+            Err(nonce_refused(
+                MergeIdentityNonceResult::NonceAlreadyPresentAtTip,
+            )),
+            Some(other),
+        )
+        .await;
+        assert_eq!(retry.sent_nonce, Some(7));
+        assert!(
+            matches!(
+                retry.outcome,
+                Err(TaskError::ContractRegistrationPreempted { .. })
+            ),
+            "{:?}",
+            retry.outcome
+        );
+        assert_eq!(ctx.pending_contract_registration(&owner), None);
     }
 
     /// A registration not found after an unread result stays unresolved: the
@@ -2497,33 +2245,22 @@ mod tests {
         let ctx = test_app_context(dir.path());
         let assigned = assigned_id(&ctx, 5);
 
-        for kind in [RegistrationKind::Contract, RegistrationKind::Token] {
-            let error = attempt(&ctx, kind, 5, Err(unread()), None)
-                .await
-                .outcome
-                .expect_err("an unresolved registration is not a success");
-            let named_id = match (&error, kind) {
-                (
-                    TaskError::ContractRegistrationUnconfirmed { contract_id, .. },
-                    RegistrationKind::Contract,
-                )
-                | (
-                    TaskError::TokenRegistrationUnconfirmed { contract_id, .. },
-                    RegistrationKind::Token,
-                ) => *contract_id,
-                _ => panic!("{kind:?}: expected an unconfirmed registration, got {error:?}"),
-            };
-            assert_eq!(named_id, assigned);
-            let message = error.to_string();
-            assert!(message.contains(&format!("{assigned}")), "{message}");
-            assert!(message.contains("before closing the app"), "{message}");
-            assert!(!message.contains("try again"), "{message}");
-        }
+        let error = attempt(&ctx, 5, Err(unread()), None)
+            .await
+            .outcome
+            .expect_err("an unresolved registration is not a success");
+        let TaskError::ContractRegistrationUnconfirmed { contract_id, .. } = &error else {
+            panic!("expected an unconfirmed registration, got {error:?}");
+        };
+        assert_eq!(*contract_id, assigned);
+        let message = error.to_string();
+        assert!(message.contains(&format!("{assigned}")), "{message}");
+        assert!(message.contains("before closing the app"), "{message}");
+        assert!(!message.contains("try again"), "{message}");
     }
 
     /// Platform confirmed the registration, but the contract cannot be saved
-    /// here: the task still succeeds, with a warning naming the contract in
-    /// the words of what was registered.
+    /// here: the task still succeeds, with a warning naming the contract.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_confirmed_registration_succeeds_even_when_it_cannot_be_saved() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2536,38 +2273,20 @@ mod tests {
                 &contract,
                 Some("alias"),
                 FeeResult::estimated_only(7),
-                RegistrationKind::Contract,
                 false,
             )
             .await;
         let BackendTaskSuccessResult::RegisteredContract {
             fee_result,
-            save_warning: Some(ContractSaveWarning::Contract { contract_id, .. }),
+            save_warning: Some(warning),
             ..
         } = result
         else {
             panic!("expected a registered contract with a save warning, got {result:?}");
         };
-        assert_eq!(contract_id, contract.id());
+        assert_eq!(warning.contract_id, contract.id());
+        assert!(warning.to_string().contains("Load Contracts"), "{warning}");
         assert_eq!(fee_result.estimated_fee, 7);
-
-        let result = ctx
-            .finish_confirmed_registration(
-                &contract,
-                None,
-                FeeResult::estimated_only(7),
-                RegistrationKind::Token,
-                false,
-            )
-            .await;
-        let BackendTaskSuccessResult::RegisteredTokenContract {
-            save_warning: Some(warning @ ContractSaveWarning::Token { .. }),
-            ..
-        } = result
-        else {
-            panic!("expected a registered token with a save warning, got {result:?}");
-        };
-        assert!(warning.to_string().contains("Import Token"), "{warning}");
     }
 
     /// A confirmed registration is saved here, with its alias, and reports
@@ -2583,7 +2302,6 @@ mod tests {
                 &contract,
                 Some("alias"),
                 FeeResult::estimated_only(7),
-                RegistrationKind::Contract,
                 false,
             )
             .await;
@@ -2958,15 +2676,7 @@ mod signing_tests {
         let sender = crate::utils::egui_mpsc::SenderAsync::new(tx, context.egui_ctx().clone());
 
         let result = context
-            .register_data_contract(
-                contract,
-                String::new(),
-                identity,
-                key,
-                RegistrationKind::Contract,
-                &sdk,
-                sender,
-            )
+            .register_data_contract(contract, String::new(), identity, key, &sdk, sender)
             .await;
 
         assert!(

@@ -22,7 +22,7 @@ impl DomainFeedback for ContractsFeedback {
         {
             match (save_warning, earlier_version) {
                 (Some(warning), true) => {
-                    let contract_id = warning.contract_id();
+                    let contract_id = warning.contract_id;
                     let banner = MessageBanner::set_global(
                         feedback.ctx,
                         format!(
@@ -60,7 +60,7 @@ impl DomainFeedback for ContractsFeedback {
 
 /// Tell the user a confirmed registration could not be saved on this device.
 /// Stays until dismissed: it carries the contract ID needed to add it here.
-pub(crate) fn show_contract_save_warning(ctx: &egui::Context, warning: &ContractSaveWarning) {
+fn show_contract_save_warning(ctx: &egui::Context, warning: &ContractSaveWarning) {
     let banner = MessageBanner::set_global(ctx, warning, MessageType::Warning);
     banner.with_details(warning);
     banner.disable_auto_dismiss();
@@ -109,7 +109,7 @@ mod tests {
             &ctx,
             &BackendTaskSuccessResult::RegisteredContract {
                 fee_result: FeeResult::estimated_only(1),
-                save_warning: Some(ContractSaveWarning::Contract {
+                save_warning: Some(ContractSaveWarning {
                     contract_id,
                     source: std::sync::Arc::new(TaskError::WalletBackendNotYetWired),
                 }),
@@ -155,7 +155,7 @@ mod tests {
             &ctx,
             &BackendTaskSuccessResult::RegisteredContract {
                 fee_result: FeeResult::estimated_only(1),
-                save_warning: Some(ContractSaveWarning::Contract {
+                save_warning: Some(ContractSaveWarning {
                     contract_id,
                     source: std::sync::Arc::new(TaskError::WalletBackendNotYetWired),
                 }),

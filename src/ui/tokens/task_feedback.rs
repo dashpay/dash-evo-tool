@@ -54,13 +54,6 @@ impl DomainFeedback for TokensFeedback {
         _context: &BackendTaskContext,
         result: &BackendTaskSuccessResult,
     ) -> Vec<CacheUpdate> {
-        if let BackendTaskSuccessResult::TokenBalanceRefreshAlreadyInFlight = result {
-            MessageBanner::set_global(
-                feedback.ctx,
-                "Token balances are already refreshing. Wait a moment before refreshing again.",
-                MessageType::Info,
-            );
-        }
         if let BackendTaskSuccessResult::TokenCreationPrepared(prepared) = result {
             clear_draft_banner(
                 feedback.ctx,
@@ -120,6 +113,13 @@ impl DomainFeedback for TokensFeedback {
         context: &BackendTaskContext,
         error: &TaskError,
     ) -> bool {
+        if *context.operation() == BackendTaskContext::TokenBalanceRefreshAfterOperation {
+            tracing::debug!(
+                ?error,
+                "Token balance refresh after a token operation failed; the next refresh reads the balances"
+            );
+            return true;
+        }
         match error {
             TaskError::TokenCreatorRejected {
                 network,
@@ -186,10 +186,6 @@ mod tests {
     use crate::ui::components::message_banner::global_banner_texts;
     use crate::ui::task_feedback::ResultDelivery;
 
-    fn react(ctx: &egui::Context, result: &BackendTaskSuccessResult) {
-        react_with(ctx, false, result);
-    }
-
     fn react_with(ctx: &egui::Context, sender_gone: bool, result: &BackendTaskSuccessResult) {
         let contexts = std::collections::BTreeMap::new();
         let feedback = Feedback {
@@ -217,18 +213,37 @@ mod tests {
         let texts = global_banner_texts(&ctx);
         assert_eq!(texts, vec!["Tokens sent successfully.".to_string()]);
     }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    use crate::backend_task::BackendTask;
+    use crate::backend_task::tokens::TokenTask;
+    use crate::ui::task_feedback::ResultDelivery;
+
+    fn quiet(task: TokenTask) -> bool {
+        let ctx = egui::Context::default();
+        let feedback = Feedback {
+            ctx: &ctx,
+            active_network: dash_sdk::dpp::dashcore::Network::Testnet,
+            contexts: &Default::default(),
+            delivery: ResultDelivery {
+                sender_in_view: true,
+                sender_gone: false,
+            },
+        };
+        let context = BackendTaskContext::from(&BackendTask::TokenTask(Box::new(task)));
+        TokensFeedback.on_error(
+            &feedback,
+            &context,
+            &TaskError::TokenBalanceRefreshInProgress,
+        )
+    }
 
     #[test]
-    fn a_refresh_already_running_is_reported_once() {
-        let ctx = egui::Context::default();
-        react(&ctx, &BackendTaskSuccessResult::FetchedTokenBalances);
-        assert!(global_banner_texts(&ctx).is_empty());
-        react(
-            &ctx,
-            &BackendTaskSuccessResult::TokenBalanceRefreshAlreadyInFlight,
-        );
-        let texts = global_banner_texts(&ctx);
-        assert_eq!(texts.len(), 1, "{texts:?}");
-        assert!(texts[0].contains("already refreshing"));
+    fn only_the_refresh_after_an_operation_fails_quietly() {
+        assert!(quiet(TokenTask::RefreshBalancesAfterOperation));
+        assert!(!quiet(TokenTask::QueryMyTokenBalances));
     }
 }

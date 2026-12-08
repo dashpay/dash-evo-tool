@@ -412,10 +412,10 @@ fn field(
     }
     let rect = shown.response.rect;
     if let Some(id) = ui.memory(|memory| memory.focused())
-        && ui
-            .ctx()
-            .read_response(id)
-            .is_some_and(|input| rect.contains_rect(input.rect))
+        && ui.ctx().read_response(id).is_some_and(|input| {
+            // A dialog or overlay drawn above the field is not its input.
+            input.layer_id == ui.layer_id() && rect.contains_rect(input.rect)
+        })
     {
         state.problems.focused(fields[0], id);
     }

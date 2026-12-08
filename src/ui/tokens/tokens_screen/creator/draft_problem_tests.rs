@@ -259,3 +259,53 @@ fn a_step_marked_on_leaving_stays_in_view_in_a_narrow_window() {
         "the newly marked step is scrolled into view"
     );
 }
+
+/// A focused widget of another layer drawn over a field, such as the
+/// progress overlay's button, is not that field's input.
+#[test]
+fn an_overlay_above_a_field_does_not_check_the_field() {
+    let dir = tempfile::tempdir().expect("test tmpdir");
+    let context = crate::context::test_support::test_app_context(dir.path());
+    let mut screen = TokensScreen::new(&context, TokensSubscreen::TokenCreator);
+    screen.creator_workspace.draft.names[0].singular.clear();
+    screen.creator_workspace.draft.names[0].plural.clear();
+    // Where the overlay's button is, and its step: each step's button is new.
+    let overlay = std::rc::Rc::new(std::cell::Cell::new(None::<(egui::Pos2, u8)>));
+    let at = overlay.clone();
+    let mut harness = crate::test_support::harness_builder_with_app_fonts()
+        .with_size(egui::vec2(1260.0, 780.0))
+        .build_ui_state(
+            move |ui, screen: &mut TokensScreen| {
+                let _ = screen.render_token_workspace(&ui.ctx().clone(), ui);
+                if let Some((position, step)) = at.get() {
+                    egui::Area::new(egui::Id::unique("overlay"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(position)
+                        .show(ui.ctx(), |ui| {
+                            ui.push_id(step, |ui| ui.button("Cancel").request_focus())
+                        });
+                }
+            },
+            screen,
+        );
+    harness.run();
+    let position = token_name(&harness).rect().center();
+    for step in 1..=2 {
+        overlay.set(Some((position, step)));
+        harness.run();
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Cancel")
+                .is_focused()
+        );
+    }
+    overlay.set(None);
+    harness.run();
+    assert!(
+        harness
+            .query_by_label("Enter both the singular and plural token names.")
+            .is_none(),
+        "the untouched names stay quiet"
+    );
+    harness.get_by_label("1  Basics");
+}

@@ -212,6 +212,16 @@ fn reward_status(row: &TokenRow, view_only: bool) -> RowStatus {
     }
 }
 
+/// The order the list uses: the remembered sort applies only while its
+/// control is shown, like the filter.
+pub fn listed_sort(prefs: &IdentityTokensViewPrefs, filter_shown: bool) -> TokenListSort {
+    if filter_shown {
+        prefs.sort
+    } else {
+        TokenListSort::default()
+    }
+}
+
 /// Order `rows` per `sort`. Zero balances always come last; unknown balances
 /// sit between known ones and zeros, so a pending check never looks like a
 /// zero. Ties break on name.
@@ -1385,6 +1395,16 @@ mod tests {
         assert!(row_is_listed(&grit, &prefs, false));
         assert!(!row_is_listed(&grit, &prefs, true));
         assert!(row_is_listed(&row("DashCoffee", Some(1)), &prefs, true));
+    }
+
+    #[test]
+    fn the_sort_applies_only_while_its_control_is_shown() {
+        let prefs = IdentityTokensViewPrefs {
+            sort: TokenListSort::NameAToZ,
+            ..Default::default()
+        };
+        assert_eq!(listed_sort(&prefs, true), TokenListSort::NameAToZ);
+        assert_eq!(listed_sort(&prefs, false), TokenListSort::default());
     }
 
     #[test]

@@ -22,8 +22,8 @@ use crate::ui::components::message_banner::MessageBanner;
 use crate::ui::components::pill::accent_pill;
 use crate::ui::identity::identity_hero_card::HeroIdentityKind;
 use crate::ui::state::identity_tokens::{
-    IdentityTokensState, RowStatus, TokenRow, filter_shown, reward_beside_balance, row_is_listed,
-    sort_rows,
+    IdentityTokensState, RowStatus, TokenRow, filter_shown, listed_sort, reward_beside_balance,
+    row_is_listed, sort_rows,
 };
 use crate::ui::theme::{ComponentStyles, DashColors, ResponseExt, Spacing, Typography};
 use crate::ui::{MessageType, RootScreenType, ScreenType};
@@ -367,7 +367,7 @@ fn render_list(
         .iter()
         .filter(|row| row_is_listed(row, &prefs, filter_shown))
         .collect();
-    sort_rows(&mut listed, prefs.sort);
+    sort_rows(&mut listed, listed_sort(&prefs, filter_shown));
     let mut action = AppAction::None;
     let dark = ui.visuals().dark_mode;
     let context = RowContext::new(app_context, identity);

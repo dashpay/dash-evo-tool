@@ -260,6 +260,43 @@ mod tests {
         );
     }
 
+    /// An empty wallet search never reaches the app's banner: an open form
+    /// shows it in place, and a closed form's result is not shown at all.
+    #[test]
+    fn an_empty_wallet_search_stays_off_the_banner_whether_its_form_is_open_or_closed() {
+        use crate::ui::components::message_banner::global_banner_texts;
+        use crate::ui::task_feedback::{self, Feedback, ResultDelivery};
+        for error in [
+            TaskError::WalletIdentityNotFound {
+                identity_index: 7,
+                auth_key_count: 12,
+                wallet_seed_hash: [1; 32],
+            },
+            TaskError::NoWalletIdentitiesFound {
+                max_index: 5,
+                wallet_seed_hash: [1; 32],
+            },
+        ] {
+            for (sender_in_view, sender_gone) in [(true, false), (false, false), (false, true)] {
+                let ctx = egui::Context::default();
+                let feedback = Feedback {
+                    ctx: &ctx,
+                    active_network: Network::Testnet,
+                    contexts: &Default::default(),
+                    delivery: ResultDelivery {
+                        sender_in_view,
+                        sender_gone,
+                    },
+                };
+                assert!(
+                    task_feedback::on_error(&feedback, &BackendTaskContext::Unknown, &error),
+                    "{error:?} raised the app's error banner (sender_gone: {sender_gone})"
+                );
+                assert!(global_banner_texts(&ctx).is_empty(), "{error:?}");
+            }
+        }
+    }
+
     #[test]
     fn profile_update_error_clears_only_its_saving_banner() {
         let ctx = egui::Context::default();

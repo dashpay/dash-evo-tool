@@ -1063,8 +1063,9 @@ impl AppContext {
     /// Populate each wallet's `platform_address_info` from a coordinator-push batch.
     ///
     /// Called by `AppState` when a [`BackendTaskSuccessResult::PlatformAddressSyncPushed`]
-    /// result arrives. Overwrites each address's cached info via
-    /// [`Wallet::set_platform_address_info`], keeping the per-address tab
+    /// result arrives, and by Platform-address transfers and withdrawals with
+    /// the entries platform-wallet committed from their proof. Overwrites each
+    /// address's cached info via [`Wallet::set_platform_address_info`], keeping the per-address tab
     /// consistent with the coordinator-push total balance without requiring a
     /// manual Refresh on cold start.
     pub fn apply_platform_address_push(&self, updates: PlatformAddressUpdates) {

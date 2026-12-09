@@ -2690,6 +2690,26 @@ pub enum TaskError {
     #[error("This wallet cannot fund that type of Platform address. Keep the funds in your Core wallet or choose another destination.")]
     PlatformFundingAddressUnsupported,
 
+    /// Extending a Platform payment account's public address pool, so
+    /// platform-wallet can record a spend's balances, failed before signing.
+    #[error("Your wallet addresses could not be prepared. Refresh the wallet and try again.")]
+    PlatformAddressPoolPreparationFailed {
+        #[source]
+        source: dash_sdk::dpp::key_wallet::Error,
+    },
+
+    /// Platform rejected a Platform-address transfer or withdrawal because an
+    /// input address's nonce was stale (upstream
+    /// `PlatformWalletError::AddressNonceMismatch`). Upstream classes it as
+    /// possibly sent: an earlier submission may have used that nonce.
+    #[error(
+        "Your Platform address balances changed while this payment was being sent. Refresh the wallet and check your balance before you send it again."
+    )]
+    PlatformAddressNonceMismatch {
+        #[source]
+        source: Box<platform_wallet::error::PlatformWalletError>,
+    },
+
     /// Overflow while converting duffs to platform credits.
     #[error("The amount is too large to process. Please use a smaller amount.")]
     CreditCalculationOverflow { amount: u64, credits_per_duff: u64 },

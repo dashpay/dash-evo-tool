@@ -617,7 +617,7 @@ mod tests {
     #[test]
     fn detect_core_address() {
         use dash_sdk::dashcore_rpc::dashcore::{PrivateKey, PublicKey};
-        use dash_sdk::dpp::secp256k1::SecretKey;
+        use secp256k1::SecretKey;
 
         let sk = SecretKey::from_secret_bytes(crate::test_support::keys::secret_bytes()).unwrap();
         let privkey = PrivateKey::from_byte_array(sk.as_secret_bytes(), Network::Testnet)

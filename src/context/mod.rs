@@ -2079,14 +2079,14 @@ mod tests {
 
     fn seed_app_database_with_pending_migration(data_dir: &Path) {
         drop(AppContext::open_app_kv(data_dir).expect("create the app database"));
-        // Rewind the additive Platform V023 migration to leave a valid V022 schema.
+        // Rewind the additive Platform V025 migration to leave a valid V024 schema.
         rusqlite::Connection::open(app_database_path(data_dir))
             .expect("open the app database")
             .execute_batch(
-                "DROP TABLE core_locked_outpoints;
-                 DELETE FROM refinery_schema_history WHERE version = 23;",
+                "DROP TABLE platform_p2pqkh_addresses;
+                 DELETE FROM refinery_schema_history WHERE version = 25;",
             )
-            .expect("rewind migration V023");
+            .expect("rewind migration V025");
     }
 
     fn seed_current_network_store(store: &Path) {
@@ -2129,12 +2129,12 @@ mod tests {
         let version: i64 = rusqlite::Connection::open(app_database_path(dir.path()))
             .expect("open the migrated database")
             .query_row(
-                "SELECT version FROM refinery_schema_history WHERE version = 23",
+                "SELECT version FROM refinery_schema_history WHERE version = 25",
                 [],
                 |row| row.get(0),
             )
-            .expect("migration V023 was applied");
-        assert_eq!(version, 23);
+            .expect("migration V025 was applied");
+        assert_eq!(version, 25);
     }
 
     #[test]

@@ -819,10 +819,8 @@ impl AppContext {
         for (platform_addr, maybe_info) in address_infos.iter() {
             if owned_addresses.contains(platform_addr)
                 && let Some(info) = maybe_info
+                && let Some(core_addr) = platform_addr.to_address_with_network(self.network)
             {
-                // Convert PlatformAddress to core Address using the network
-                let core_addr = platform_addr.to_address_with_network(self.network);
-
                 wallet.set_platform_address_info(core_addr.clone(), info.balance, info.nonce);
 
                 tracing::debug!(

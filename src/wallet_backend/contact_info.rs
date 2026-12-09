@@ -891,6 +891,13 @@ fn foreign_root() -> PlatformWalletError {
     )
 }
 
+fn fallback_cancelled() -> PlatformWalletError {
+    PlatformWalletError::KeyDerivation(
+        "contactInfo keys were not derived: the password prompt failed earlier in this save"
+            .to_string(),
+    )
+}
+
 /// The provider serves `contactInfo` only; contact requests, invitations and
 /// auto-accept keys go through their own paths.
 fn not_contact_info() -> PlatformWalletError {
@@ -957,6 +964,10 @@ impl ContactCryptoProvider for ContactInfoCrypto {
         private_data_plaintext: &[u8],
         private_data_iv: &[u8; 16],
     ) -> Result<ContactInfoSealed, PlatformWalletError> {
+        // An open the cancel skipped may have been the contact's document.
+        if self.fallback_failed.load(Ordering::Relaxed) {
+            return Err(fallback_cancelled());
+        }
         let keys = self.keys(root_path, derivation_index).await?;
         Ok(ContactInfoSealed {
             enc_to_user_id: platform_encryption::encrypt_enc_to_user_id(
@@ -1469,10 +1480,14 @@ mod tests {
             }
         }
 
-        /// A save's crypto with no keys derived up front, so every request
-        /// goes to the fallback session.
-        fn empty_crypto(&self) -> ContactInfoCrypto {
-            ContactInfoCrypto::derive(&[0; 64], NETWORK, IDENTITY_INDEX, [])
+        /// A save's crypto with the keys of `coordinates` derived up front
+        /// from `seed`; any other request goes to the fallback session.
+        fn crypto(
+            &self,
+            seed: &[u8; 64],
+            coordinates: impl IntoIterator<Item = (u32, u32)>,
+        ) -> ContactInfoCrypto {
+            ContactInfoCrypto::derive(seed, NETWORK, IDENTITY_INDEX, coordinates)
                 .with_fallback(Some((self.backend.secret_access().clone(), self.seed_hash)))
         }
     }
@@ -1490,7 +1505,7 @@ mod tests {
             std::iter::repeat_with(|| ScriptedAnswer::once(PASSWORD)).take(4),
         )
         .await;
-        let crypto = wallet.empty_crypto();
+        let crypto = wallet.crypto(&seed, []);
         let asked_before = wallet.prompt.ask_count();
 
         let stored = crypto
@@ -1523,7 +1538,7 @@ mod tests {
         let seed = crate::test_support::keys::seed();
         let answers = [ScriptedAnswer::Cancel, ScriptedAnswer::once(PASSWORD)];
         let wallet = ProtectedWallet::new(dir.path(), seed, answers).await;
-        let crypto = wallet.empty_crypto();
+        let crypto = wallet.crypto(&seed, []);
         let asked_before = wallet.prompt.ask_count();
 
         let opened = crypto
@@ -1535,6 +1550,27 @@ mod tests {
 
         assert!(opened.is_err() && sealed.is_err());
         assert_eq!(wallet.prompt.ask_count() - asked_before, 1);
+    }
+
+    /// After a cancelled fallback, not even a slot derived up front is
+    /// sealed: the document platform-wallet could not open may be the
+    /// contact's, and sealing would give the contact a second one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nothing_is_sealed_after_a_cancelled_fallback() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let seed = crate::test_support::keys::seed();
+        let wallet = ProtectedWallet::new(dir.path(), seed, [ScriptedAnswer::Cancel]).await;
+        let crypto = wallet.crypto(&seed, [(2, 0)]);
+
+        let opened = crypto
+            .contact_info_open(&root(IDENTITY_INDEX, 3), 0, &[0; 32], &[0; 48])
+            .await;
+        let sealed = crypto
+            .contact_info_seal(&root(IDENTITY_INDEX, 2), 0, &[8; 32], b"", &[0; 16])
+            .await;
+
+        assert!(opened.is_err());
+        assert!(sealed.is_err(), "sealed a second document after a cancel");
     }
 
     /// A save's read prepares, in the managing wallet's one session, the keys

@@ -1016,8 +1016,6 @@ mod tests {
         );
     }
 
-    /// A shield from the Core wallet whose amount is not known still reads as
-    /// a success, and names no figure.
     /// The checked-note count is drawn beside the progress bar, never on its
     /// fill, so it stays readable at every progress value.
     #[test]
@@ -1050,6 +1048,8 @@ mod tests {
         );
     }
 
+    /// A shield from the Core wallet whose amount is not known still reads as
+    /// a success, and names no figure.
     #[test]
     fn shield_from_core_without_an_amount_is_a_success_without_a_figure() {
         use crate::backend_task::BackendTaskSuccessResult;

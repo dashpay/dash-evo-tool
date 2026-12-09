@@ -364,6 +364,40 @@ class FixtureRefundTests(unittest.TestCase):
                 if failure in ("identity-list", "core-balances-get"):
                     self.assertEqual(saved["refund"], "sent")
 
+    def test_startup_wire_loss_uses_the_single_verified_replacement(self):
+        for failed_starts, expected_writes, refund in (
+            (1, ["core", FIRST, SECOND], "sent"),
+            (2, [], "unknown"),
+        ):
+            with self.subTest(failed_starts=failed_starts):
+                events = []
+                opens = 0
+                self.writes.clear()
+                self.observed.clear()
+
+                @contextmanager
+                def open_session(*_):
+                    nonlocal opens
+                    opens += 1
+                    index = opens
+                    if index <= failed_starts:
+                        raise ConnectionError("initialize reply lost")
+
+                    def call(tool, **params):
+                        events.append(tool)
+                        return self.det(tool, **params)
+
+                    yield call
+
+                with patch.object(wallet, "refund_session", side_effect=open_session):
+                    saved = self.run_post()
+                self.assertEqual(opens, 2)
+                self.assertEqual(
+                    events[:1], [] if failed_starts == 2 else ["core-wallets-list"]
+                )
+                self.assertEqual(self.writes, expected_writes)
+                self.assertEqual(saved["refund"], refund)
+
     def test_second_wire_loss_cannot_create_an_unattempted_refund(self):
         def lose_reply(key):
             raise ConnectionError("wire closed")

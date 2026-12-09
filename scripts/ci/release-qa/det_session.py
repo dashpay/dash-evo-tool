@@ -138,7 +138,10 @@ def session(root, deadline):
 def refund_calls(root, wallet_id, deadline, open_session):
     """After wire loss, permit one fresh burner-bound connection for independent requests."""
     with ExitStack() as stack:
-        client = stack.enter_context(open_session(root, deadline))
+        try:
+            client = stack.enter_context(open_session(root, deadline))
+        except ConnectionError:
+            client = None  # Only initialize was lost; ready() opens the replacement.
         replaced = False
 
         def ready(timeout):

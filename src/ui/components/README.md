@@ -86,7 +86,8 @@ directory.
 | `styled_text_edit_singleline()` / `styled_text_edit_multiline()` | Text edits with the input tokens (height, margin); use them for every text field |
 | `muted_label()` | Secondary explanatory copy in the secondary text colour |
 | `hint_label()` | Compact hint text (`Typography::hint()`) in the secondary text colour |
-| `ComponentStyles::spinner(ui)` (`ui/theme.rs`) | Spinner in the accent colour; use it instead of a bare `egui::Spinner` |
+| `ComponentStyles::spinner(ui)` (`ui/theme.rs`) | Spinner in the accent colour; use it for every accent-coloured spinner instead of setting `info_color` by hand (a plain `egui::Spinner` follows the text colour) |
+| `ActionButton` (`ui/theme.rs`) | A shared action button that rings keyboard focus and shows the pointing hand however it is added. The `ComponentStyles` builders and `nav_button` return one; `ActionButton::new(button)` wraps any button with its own fill or stroke. Builders: `min_size`, `stroke`, `selected` |
 | `StyledCheckbox` | Themed checkbox |
 | `GradientButton` | Animated gradient button |
 
@@ -101,7 +102,7 @@ directory.
 | `add_top_panel_with_global_nav_capturing()` | `top_panel.rs` | Same, but also returns the (already-applied) `GlobalNavEffect` so a page that *consumes* a selection can mirror it into its own state (two-way binding). Used by Wallets (`wallet_only_spec` → mirrors `SwitchWallet` into the page's cached wallet) and Masternodes (`masternodes_page_nav_spec` → mirrors `SelectPageObject` by opening that node) |
 | `add_left_panel()` | `left_panel.rs` | Main icon navigation sidebar |
 | `load_icon()` / `load_svg_icon()` | `icons.rs` | Load & cache embedded raster/SVG icons from `icons/` |
-| Subscreen panels | `*_subscreen_chooser_panel.rs` | Tab navigation for DPNS, DashPay, Tokens, Tools |
+| Subscreen panels | `*_subscreen_chooser_panel.rs` | Tab navigation for DPNS, DashPay, Tokens, Tools. `nav_button(label, is_active, dark_mode)` styles an item but does not mark it selected: callers that expose selection add `.selected(is_active)` (the chooser panels and token creator steps); the identity hub tab bar intentionally does not |
 | `ContractChooserState` | `contract_chooser_panel.rs` | Hierarchical contract tree view |
 
 ## Utility

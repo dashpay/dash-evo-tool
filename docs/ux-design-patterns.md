@@ -95,7 +95,7 @@ See `ComponentStyles` and `Spacing` for fill/stroke/padding/font and target-size
 - Disabled fill: `ComponentStyles::button_disabled_fill(dark_mode)` with `button_disabled_text(dark_mode)`
 - Hover: pointing hand cursor
 - Min click target: WCAG AA compliant (`Spacing::CONTROL_HEIGHT`)
-- Keyboard focus: the shared actions and builders ring focus with `ComponentStyles::paint_focus_ring`; ordinary buttons take the theme's focus outline unless they set their own `.stroke()`, in which case call `paint_focus_ring` after adding them
+- Keyboard focus: the shared actions, the builders and `nav_button` return or use `ActionButton`, which rings focus with `ComponentStyles::paint_focus_ring`; ordinary buttons take the theme's focus outline unless they set their own `.fill()` with `.stroke()`, in which case wrap them in `ActionButton::new(button)` instead of painting the ring by hand
 - **Styling**: Use `ComponentStyles` helpers -- `primary_button_fill()`, `primary_button_text()`, `primary_button_stroke()`, `secondary_button_fill()`, `secondary_button_text()`, `secondary_button_stroke()`, `danger_button_fill()`, `danger_button_text()`. Never style buttons ad-hoc at call sites.
 
 ## 4. Dialogs and Modals

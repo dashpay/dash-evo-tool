@@ -336,6 +336,16 @@ pub(super) async fn stored_contact_details(
     sdk: &Sdk,
     identity: &QualifiedIdentity,
 ) -> Result<StoredContactDetails, TaskError> {
+    let documents = owner_contact_info_documents(app_context, sdk, identity).await?;
+    Ok(stored_details_of(app_context, identity, &documents).await)
+}
+
+/// Every page of `identity`'s own `contactInfo` documents, oldest first.
+pub(super) async fn owner_contact_info_documents(
+    app_context: &Arc<AppContext>,
+    sdk: &Sdk,
+    identity: &QualifiedIdentity,
+) -> Result<Vec<Document>, TaskError> {
     let query = DocumentQuery::new(app_context.dashpay_contract(), "contactInfo")
         .map_err(|e| DashPayError::QueryCreation {
             query_target: "DashPay contactInfo",
@@ -346,16 +356,24 @@ pub(super) async fn stored_contact_details(
             operator: WhereOperator::Equal,
             value: Value::Identifier(identity.identity.id().to_buffer()),
         });
-    let documents = fetch_contact_info_documents(query, |query| async move {
+    fetch_contact_info_documents(query, |query| async move {
         Document::fetch_many(sdk, query)
             .await
             .map_err(TaskError::from)
     })
-    .await?;
+    .await
+}
+
+/// [`stored_contact_details`] of the owner's `documents`, oldest first.
+pub(super) async fn stored_details_of(
+    app_context: &Arc<AppContext>,
+    identity: &QualifiedIdentity,
+    documents: &[Document],
+) -> StoredContactDetails {
     let (published, owner_wallet) = match app_context.wallet_backend() {
         Ok(backend) => (
             backend
-                .dashpay_open_contact_infos(identity, &documents)
+                .dashpay_open_contact_infos(identity, documents)
                 .await,
             backend
                 .dashpay_identity_wallet_seed_hash(identity)
@@ -370,14 +388,14 @@ pub(super) async fn stored_contact_details(
     };
     // Without a wallet seed no legacy key exists, so no document opens.
     let legacy = legacy_details_across(
-        &documents,
+        documents,
         &legacy_key_wallets(owner_wallet, identity.dashpay_wallet_seed_hash()),
         |seed_hash, derivation_index| {
             derive_contact_info_keys(app_context, identity, seed_hash, derivation_index)
         },
     )
     .await;
-    Ok(StoredContactDetails { published, legacy })
+    StoredContactDetails { published, legacy }
 }
 
 /// The wallets whose seed may have sealed legacy-key documents: the one that

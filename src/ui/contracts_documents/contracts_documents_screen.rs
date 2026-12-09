@@ -60,6 +60,8 @@ pub struct DocumentQueryScreen {
     selected_document_type: DocumentType,
     selected_index: Option<Index>,
     pub matching_documents: Vec<Document>,
+    /// The document type of the query whose results are shown.
+    results_document_type: Option<DocumentType>,
     document_query_status: DocumentQueryStatus,
     confirmation_dialog: Option<ConfirmationDialog>,
     contract_to_remove: Option<Identifier>,
@@ -155,6 +157,7 @@ impl DocumentQueryScreen {
             selected_document_type,
             selected_index: None,
             matching_documents: vec![],
+            results_document_type: None,
             document_query_status: DocumentQueryStatus::NotStarted,
             confirmation_dialog: None,
             contract_to_remove: None,
@@ -299,7 +302,12 @@ impl DocumentQueryScreen {
         ui.separator();
         ui.add_space(10.0);
 
-        if let Some(notice) = index_only_results_notice(&self.selected_document_type) {
+        if let Some(notice) = self
+            .results_document_type
+            .as_ref()
+            .filter(|_| self.document_query_status == DocumentQueryStatus::Complete)
+            .and_then(index_only_results_notice)
+        {
             ui.label(
                 egui::RichText::new(notice)
                     .color(DashColors::text_secondary(ui.visuals().dark_mode)),
@@ -618,6 +626,7 @@ impl ScreenLike for DocumentQueryScreen {
         self.document_query.clear();
         self.document_query_status = DocumentQueryStatus::NotStarted;
         self.matching_documents.clear();
+        self.results_document_type = None;
         self.current_page = 1;
         self.next_cursors.clear();
         self.has_next_page = false;
@@ -675,6 +684,7 @@ impl ScreenLike for DocumentQueryScreen {
                     .iter()
                     .filter_map(|(_, doc)| doc.clone())
                     .collect();
+                self.results_document_type = fetched_document_type(context);
             }
             BackendTaskSuccessResult::PageDocuments(page_docs, next_cursor)
                 if context.is_fetch_documents_page()
@@ -689,6 +699,7 @@ impl ScreenLike for DocumentQueryScreen {
                     .iter()
                     .filter_map(|(_, doc)| doc.clone())
                     .collect();
+                self.results_document_type = fetched_document_type(context);
                 self.has_next_page = next_cursor.is_some();
                 if let Some(cursor) = next_cursor {
                     self.next_cursors.push(cursor.clone());
@@ -872,6 +883,19 @@ impl ScreenLike for DocumentQueryScreen {
     }
 }
 
+/// The document type a document fetch queried.
+fn fetched_document_type(context: &BackendTaskContext) -> Option<DocumentType> {
+    let (BackendTaskContext::FetchDocuments(query) | BackendTaskContext::FetchDocumentsPage(query)) =
+        context.operation()
+    else {
+        return None;
+    };
+    query
+        .data_contract
+        .document_type_cloned_for_name(&query.document_type_name)
+        .ok()
+}
+
 /// The notice shown above the results of an indexOnly document type, whose
 /// rows are rebuilt from the network's indexes.
 fn index_only_results_notice(document_type: &DocumentType) -> Option<&'static str> {
@@ -955,6 +979,51 @@ mod tests {
         let mut query = DocumentQuery::new(Arc::new(contract), "domain").expect("domain query");
         query.limit = limit;
         query
+    }
+
+    /// The read-only notice follows the type whose results are shown, not
+    /// the type selected in the chooser since.
+    #[test]
+    fn index_only_notice_follows_the_displayed_results() {
+        use egui_kittest::kittest::Queryable;
+        const NOTICE: &str = "rebuilt from the network's indexes";
+        let like_contract = crate::model::index_only_document::test_fixtures::index_only_contract();
+        let like_type = like_contract
+            .document_type_cloned_for_name("like")
+            .expect("like type");
+        let like_query = DocumentQuery::new(Arc::new(like_contract), "like").expect("like query");
+        let cases = [
+            (like_query, None, true),
+            (query(10), Some(like_type), false),
+        ];
+        for (fetched, selected_since, notice_expected) in cases {
+            let tmp = tempfile::tempdir().expect("temp data dir");
+            let ctx = crate::context::test_support::test_app_context(tmp.path());
+            let mut screen = DocumentQueryScreen::new(&ctx);
+            let context = BackendTaskContext::FetchDocumentsPage(Box::new(fetched));
+            screen.document_query_status = DocumentQueryStatus::WaitingForResult;
+            screen.pending_fetch_context.track(context.clone());
+            screen.display_backend_task_result(
+                &context,
+                BackendTaskSuccessResult::PageDocuments(Default::default(), None),
+            );
+            if let Some(selected) = selected_since {
+                screen.selected_document_type = selected;
+            }
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(1280.0, 900.0))
+                .build_ui_state(
+                    |ui, screen: &mut DocumentQueryScreen| {
+                        screen.show_output(ui);
+                    },
+                    screen,
+                );
+            harness.run();
+            assert_eq!(
+                harness.query_by_label_contains(NOTICE).is_some(),
+                notice_expected
+            );
+        }
     }
 
     #[test]

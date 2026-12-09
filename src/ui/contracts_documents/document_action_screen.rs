@@ -346,6 +346,8 @@ impl DocumentActionScreen {
     /// fetched before it can be sent while it runs or after it fails.
     fn dispatch_fetch(&mut self, query: DocumentQuery) -> AppAction {
         self.clear_fetched_document_state();
+        self.no_documents_found = false;
+        self.fetched_documents.clear();
         self.broadcast_status = BroadcastStatus::Fetching;
         let task = BackendTask::DocumentTask(Box::new(DocumentTask::FetchDocuments(query)));
         self.pending_fetch.dispatch_with(task, ())
@@ -841,6 +843,9 @@ impl DocumentActionScreen {
                     self.set_fetching_banner(ui.ctx(), "Fetching your entries...");
                     action = self.dispatch_fetch(query);
                 }
+            }
+            None if self.selected_identity.is_none() => {
+                ui.label("Select an identity to fetch your entries.");
             }
             None => {
                 ui.label("Your entries cannot be fetched: this document type has no index that starts with the owner.");
@@ -4050,6 +4055,52 @@ mod tests {
                 .to_string()
                 .contains("if this type and network support deletion by values")
         );
+    }
+
+    /// Without an identity the form asks for one; the missing-index message
+    /// is kept for types that have no owner index.
+    #[test]
+    fn index_only_delete_asks_for_an_identity_before_fetching() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let (_dir, mut screen) = index_only_screen(DocumentActionType::Delete, 14);
+        screen.selected_identity = None;
+        let mut harness = Harness::builder().build_ui_state(
+            |ui, screen: &mut DocumentActionScreen| {
+                screen.render_index_only_delete_inputs(ui);
+            },
+            screen,
+        );
+        harness.run();
+        assert!(
+            harness
+                .query_by_label_contains("Select an identity to fetch your entries")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label_contains("no index that starts with the owner")
+                .is_none()
+        );
+        assert!(harness.query_by_label("Fetch My Entries").is_none());
+    }
+
+    /// Fetching again drops the entries listed before, so a failed refetch
+    /// leaves no old entry to select and delete.
+    #[test]
+    fn index_only_refetch_drops_the_previous_entries() {
+        let (_dir, mut screen) = index_only_screen(DocumentActionType::Delete, 14);
+        let entry = like_entry();
+        screen.fetched_documents.insert(entry.id(), Some(entry));
+        screen.no_documents_found = true;
+        let query = screen.owned_documents_query().expect("owner query");
+
+        let context = dispatched_context(screen.dispatch_fetch(query));
+
+        assert!(screen.fetched_documents.is_empty());
+        assert!(!screen.no_documents_found);
+        screen.display_backend_task_error(&context, &TaskError::IndexOnlyDocumentReadOnly);
+        assert!(screen.fetched_documents.is_empty());
+        assert!(screen.broadcast_status == BroadcastStatus::NotBroadcasted);
     }
 
     #[test]

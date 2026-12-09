@@ -1539,6 +1539,7 @@ As a developer working with a contract whose document type keeps only index entr
 - Selecting a fetched entry prefills its values as editable JSON. Before sending, the form explains invalid JSON, unknown fields, missing required values and missing or invalid `$createdAt` when required by the index.
 - The confirmation explains that the network deletes the entry matching the supplied values and still charges the fee when no entry matches.
 - Deletion is available for a type that permits it once the app verifies a network version it supports with deletion by values (introduced in protocol 14). The form asks the user to wait for verification, update the app for a newer network, or wait for a network upgrade when an older version lacks deletion.
+- The user's entries can be fetched, and so deleted, only when the type has an index that starts with the owner (`$ownerId`). Otherwise the form says so; without a selected identity it asks the user to select one.
 
 ---
 

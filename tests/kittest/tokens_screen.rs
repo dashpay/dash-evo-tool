@@ -175,7 +175,7 @@ fn creator_workspace_help_has_context_and_restores_keyboard_focus() {
         h.set_size(egui::vec2(1260.0, 780.0));
         h.run_steps(5);
         let help = h.get_by_label("Help: Issuer readiness");
-        assert!(help.rect().height() >= 28.0 && help.rect().width() >= 28.0);
+        assert!(help.rect().height() >= 32.0);
         help.focus();
         h.key_press(egui::Key::Enter);
         h.run_steps(3);

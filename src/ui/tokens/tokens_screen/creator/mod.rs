@@ -306,14 +306,17 @@ fn card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
 
 const HELP_OPENER: &str = "creator_help_opener";
 
+/// Side of the round contextual help button.
+const HELP_BUTTON_SIZE: f32 = 32.0;
+
 fn help(ui: &mut Ui, topic: &mut Option<String>, key: &str) {
     let name = format!("Help: {}", dialogs::topic_title(key));
     let response = ui
         .scope(|ui| {
             ui.spacing_mut().button_padding = egui::Vec2::ZERO;
-            ui.spacing_mut().interact_size = egui::vec2(28.0, 28.0);
+            ui.spacing_mut().interact_size = egui::Vec2::splat(HELP_BUTTON_SIZE);
             ui.add_sized(
-                egui::vec2(28.0, 28.0),
+                egui::Vec2::splat(HELP_BUTTON_SIZE),
                 egui::Button::new(
                     RichText::new("?")
                         .size(15.0)
@@ -382,7 +385,7 @@ fn label_with_help(
     topic: &mut Option<String>,
 ) -> egui::Response {
     ui.scope(|ui| {
-        ui.spacing_mut().interact_size.y = 28.0;
+        ui.spacing_mut().interact_size.y = HELP_BUTTON_SIZE;
         ui.horizontal_wrapped(|ui| {
             let response = ui.label(text);
             help(ui, topic, key);

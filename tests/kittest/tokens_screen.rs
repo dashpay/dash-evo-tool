@@ -2202,6 +2202,11 @@ fn island_screens_keep_their_primary_action_reachable_in_a_small_window() {
             .scroll_to_me();
         harness.run_steps(3);
         let rect = find(harness).expect("primary action after scrolling");
+        // A control in the top bar would pass without measuring the screen's content.
+        assert!(
+            rect.top() >= 60.0,
+            "{screen}: {label:?} must be in the content, not the top bar"
+        );
         (!harness.ctx.content_rect().contains_rect(rect)).then(|| format!("{screen} at {rect:?}"))
     }
 
@@ -2301,7 +2306,7 @@ fn island_screens_keep_their_primary_action_reachable_in_a_small_window() {
             &mut dashpay,
             "DashPay",
             Role::Button,
-            Some("Refresh"),
+            Some("Load Identity"),
         ));
     });
     assert!(

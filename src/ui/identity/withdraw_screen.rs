@@ -435,6 +435,8 @@ impl ScreenLike for WithdrawalScreen {
         );
 
         action |= island_central_panel(ui, |ui| {
+            // A tall form scrolls so the Withdraw action stays reachable.
+            egui::ScrollArea::vertical().show(ui, |ui| {
             let mut inner_action = AppAction::None;
 
             // Show the success screen if the withdrawal was successful
@@ -644,6 +646,8 @@ impl ScreenLike for WithdrawalScreen {
             }
 
             inner_action
+            })
+            .inner
         });
 
         // Show wallet unlock popup if open

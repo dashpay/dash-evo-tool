@@ -5,7 +5,6 @@ use crate::ui::tokens::tokens_screen::{IdentityTokenIdentifier, IdentityTokenInf
 use crate::wallet_backend::{TokenActionCommon, TokenActor};
 use crate::{app::TaskResult, context::AppContext, model::qualified_identity::QualifiedIdentity};
 use dash_sdk::dpp::balances::credits::TokenAmount;
-use dash_sdk::dpp::data_contract::GroupContractPosition;
 use dash_sdk::dpp::data_contract::associated_token::token_configuration_item::TokenConfigurationChangeItem;
 use dash_sdk::dpp::fee::Credits;
 use dash_sdk::dpp::group::GroupStateTransitionInfoStatus;
@@ -25,18 +24,12 @@ use dash_sdk::{
                     TokenConfigurationLocalization, v0::TokenConfigurationLocalizationV0,
                 },
                 token_distribution_key::TokenDistributionType,
-                token_distribution_rules::TokenDistributionRules,
-                token_keeps_history_rules::TokenKeepsHistoryRules,
                 token_marketplace_rules::{
                     TokenMarketplaceRules,
                     v0::{TokenMarketplaceRulesV0, TokenTradeMode},
                 },
             },
-            change_control_rules::{
-                ChangeControlRules, authorized_action_takers::AuthorizedActionTakers,
-            },
             config::DataContractConfig,
-            group::Group,
             v1::DataContractV1,
         },
         identity::accessors::IdentityGettersV0,
@@ -51,12 +44,14 @@ use std::{collections::BTreeMap, sync::Arc};
 
 mod burn_tokens;
 mod claim_tokens;
+mod creator_registration;
 mod destroy_frozen_funds;
 mod freeze_tokens;
 mod mint_tokens;
 mod pause_tokens;
 mod purchase_tokens;
 mod query_my_token_balances;
+pub(crate) use query_my_token_balances::TokenBalanceRefreshScope;
 mod query_token_non_claimed_perpetual_distribution_rewards;
 mod query_token_pricing;
 mod query_tokens;
@@ -66,53 +61,39 @@ mod transfer_tokens;
 mod unfreeze_tokens;
 mod update_token_config;
 
-/// All token-configuration inputs for
-/// [`AppContext::build_data_contract_v1_with_one_token`], grouped to keep the
-/// builder and its task variant from carrying two dozen positional fields.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TokenContractParams {
-    pub token_names: Vec<(String, String, String)>,
-    pub contract_keywords: Vec<String>,
-    pub token_description: Option<String>,
-    pub should_capitalize: bool,
-    pub decimals: u8,
-    pub base_supply: TokenAmount,
-    pub max_supply: Option<TokenAmount>,
-    pub start_paused: bool,
-    pub allow_transfers_to_frozen_identities: bool,
-    pub keeps_history: TokenKeepsHistoryRules,
-    pub main_control_group: Option<GroupContractPosition>,
-
-    pub manual_minting_rules: ChangeControlRules,
-    pub manual_burning_rules: ChangeControlRules,
-    pub freeze_rules: ChangeControlRules,
-    pub unfreeze_rules: ChangeControlRules,
-    pub destroy_frozen_funds_rules: ChangeControlRules,
-    pub emergency_action_rules: ChangeControlRules,
-    pub max_supply_change_rules: ChangeControlRules,
-    pub conventions_change_rules: ChangeControlRules,
-
-    pub main_control_group_change_authorized: AuthorizedActionTakers,
-
-    pub distribution_rules: TokenDistributionRules,
-    pub groups: BTreeMap<GroupContractPosition, Group>,
-    pub document_schemas: Option<BTreeMap<String, serde_json::Value>>,
-    pub marketplace_rules: ChangeControlRules,
-    /// Whether holders may move the token to another identity. `false` needs
-    /// a version 1 token configuration (protocol version 14).
-    pub transferable: bool,
-}
+pub use crate::model::token_creator::TokenContractParams;
+pub(crate) use creator_registration::TokenCreationAcceptance;
 
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum TokenTask {
+    PrepareTokenCreation {
+        draft: Box<crate::model::token_creator::TokenDraft>,
+        owner: Identifier,
+        signing_key: Box<IdentityPublicKey>,
+    },
+    SubmitTokenCreation {
+        prepared: Box<crate::model::token_creator::registration::PreparedRegistration>,
+    },
+    CheckTokenCreation,
+    /// Retry a receipt save; the backend requires retained or durably saved acceptance.
+    SaveConfirmedTokenCreation {
+        record: Box<crate::model::token_creator::registration::RegistrationRecord>,
+    },
+
     RegisterTokenContract {
         identity: QualifiedIdentity,
         signing_key: Box<IdentityPublicKey>,
         params: Box<TokenContractParams>,
     },
     QueryMyTokenBalances,
-    QueryIdentityTokenBalance(IdentityTokenIdentifier),
+    /// [`Self::QueryMyTokenBalances`] after a token operation that already
+    /// published its proof-derived balance. Its failure is not reported.
+    RefreshBalancesAfterOperation,
+    /// Track these `(identity, token)` balances again after a "stop tracking":
+    /// forget every dismissal, then refresh the identities' balances in one
+    /// pass under the app-wide refresh guard.
+    TrackTokenBalancesAgain(Vec<IdentityTokenIdentifier>),
     /// Stop tracking one `(identity, token)` balance: un-watch it upstream so
     /// the background sync stops fetching it, drop it from the My Tokens
     /// ordering so the row disappears, and record the dismissal so later
@@ -289,38 +270,6 @@ impl AppContext {
         Ok(make_success(FeeResult::estimated_only(estimated_fee)))
     }
 
-    /// Version 1 distribution rules (a once-per-identity distribution) only
-    /// decode on networks that accept them; refuse them elsewhere before
-    /// anything is signed.
-    fn ensure_distribution_rules_supported(
-        &self,
-        rules: &TokenDistributionRules,
-    ) -> Result<(), TaskError> {
-        match rules {
-            TokenDistributionRules::V0(_) => Ok(()),
-            TokenDistributionRules::V1(_)
-                if crate::context::feature_gate::FeatureGate::TokenOncePerIdentityDistribution
-                    .is_available(self) =>
-            {
-                Ok(())
-            }
-            TokenDistributionRules::V1(_) => Err(TaskError::TokenOncePerIdentityNotSupported),
-        }
-    }
-
-    /// A token that cannot be transferred needs a version 1 token
-    /// configuration, which only decodes on networks that accept it; refuse it
-    /// elsewhere before anything is signed.
-    fn ensure_transferability_supported(&self, transferable: bool) -> Result<(), TaskError> {
-        if transferable
-            || crate::context::feature_gate::FeatureGate::NonTransferableTokens.is_available(self)
-        {
-            Ok(())
-        } else {
-            Err(TaskError::NonTransferableTokenNotSupported)
-        }
-    }
-
     pub async fn run_token_task(
         self: &Arc<Self>,
         task: TokenTask,
@@ -328,13 +277,31 @@ impl AppContext {
         sender: crate::utils::egui_mpsc::SenderAsync<TaskResult>,
     ) -> Result<BackendTaskSuccessResult, TaskError> {
         match task {
+            TokenTask::PrepareTokenCreation {
+                draft,
+                owner,
+                signing_key,
+            } => {
+                self.prepare_token_creation(sdk, *draft, owner, *signing_key)
+                    .await
+            }
+            TokenTask::SubmitTokenCreation { prepared } => {
+                let result = self.submit_token_creation(sdk, *prepared).await;
+                self.finish_token_creation(result, sender)
+            }
+            TokenTask::CheckTokenCreation => {
+                let result = self.check_token_creation(sdk).await;
+                self.finish_token_creation(result, sender)
+            }
+            TokenTask::SaveConfirmedTokenCreation { record } => {
+                let result = self.save_confirmed_token_creation(*record);
+                self.finish_token_creation(result, sender)
+            }
             TokenTask::RegisterTokenContract {
                 identity,
                 signing_key,
                 params,
             } => {
-                self.ensure_distribution_rules_supported(&params.distribution_rules)?;
-                self.ensure_transferability_supported(params.transferable)?;
                 params
                     .contract_keywords
                     .iter()
@@ -356,7 +323,9 @@ impl AppContext {
                 .await
                 .map(|_| BackendTaskSuccessResult::RegisteredTokenContract)
             }
-            TokenTask::QueryMyTokenBalances => self.query_my_token_balances(sdk, sender).await,
+            TokenTask::QueryMyTokenBalances | TokenTask::RefreshBalancesAfterOperation => {
+                self.query_my_token_balances(sender).await
+            }
             TokenTask::MintTokens {
                 sending_identity,
                 data_contract,
@@ -556,9 +525,8 @@ impl AppContext {
                 )
                 .await
             }
-            TokenTask::QueryIdentityTokenBalance(identity_token_pair) => {
-                self.query_token_balance(sdk, identity_token_pair, sender)
-                    .await
+            TokenTask::TrackTokenBalancesAgain(pairs) => {
+                self.track_token_balances_again(sdk, pairs, sender).await
             }
             TokenTask::StopTrackingTokenBalance(identity_token_pair) => {
                 self.stop_tracking_token_balance(identity_token_pair, sender)
@@ -860,49 +828,6 @@ impl AppContext {
 mod tests {
     use super::*;
 
-    /// Once-per-identity rules are refused until the network accepts them;
-    /// version 0 rules always pass.
-    #[test]
-    fn once_per_identity_rules_need_a_network_that_accepts_them() {
-        use dash_sdk::dpp::data_contract::associated_token::token_configuration::v0::TokenConfigurationV0;
-        let temp_dir = tempfile::tempdir().expect("tempdir");
-        let ctx = crate::context::test_support::test_app_context(temp_dir.path());
-        let TokenDistributionRules::V0(v0) =
-            TokenConfigurationV0::default_most_restrictive().distribution_rules
-        else {
-            panic!("the default rules are version 0");
-        };
-        let v1 =
-            crate::model::token::distribution_rules_with_once_per_identity(v0.clone(), Some(5));
-        let v0 = TokenDistributionRules::V0(v0);
-
-        crate::context::test_support::prove_protocol_version(&ctx, 13);
-        assert!(ctx.ensure_distribution_rules_supported(&v0).is_ok());
-        assert!(matches!(
-            ctx.ensure_distribution_rules_supported(&v1),
-            Err(TaskError::TokenOncePerIdentityNotSupported)
-        ));
-        crate::context::test_support::prove_protocol_version(&ctx, 14);
-        assert!(ctx.ensure_distribution_rules_supported(&v1).is_ok());
-    }
-
-    /// A token that cannot be transferred is refused until the network
-    /// accepts one; a transferable token always passes.
-    #[test]
-    fn non_transferable_tokens_need_a_network_that_accepts_them() {
-        let temp_dir = tempfile::tempdir().expect("tempdir");
-        let ctx = crate::context::test_support::test_app_context(temp_dir.path());
-
-        crate::context::test_support::prove_protocol_version(&ctx, 13);
-        assert!(ctx.ensure_transferability_supported(true).is_ok());
-        assert!(matches!(
-            ctx.ensure_transferability_supported(false),
-            Err(TaskError::NonTransferableTokenNotSupported)
-        ));
-        crate::context::test_support::prove_protocol_version(&ctx, 14);
-        assert!(ctx.ensure_transferability_supported(false).is_ok());
-    }
-
     #[tokio::test]
     async fn token_lookup_timeout_is_typed_and_actionable() {
         let error = crate::backend_task::await_network_request_with_timeout(
@@ -928,7 +853,7 @@ mod tests {
             error,
             TaskError::TokenBalanceRefreshTimeout { .. }
         ));
-        assert!(error.to_string().contains("refresh the Tokens screen"));
+        assert!(error.to_string().contains("refresh the balances"));
     }
 
     #[tokio::test]
@@ -962,6 +887,120 @@ mod tests {
             .await
             .expect("the managed request must keep running")
             .expect("the managed request must report completion");
+    }
+    #[tokio::test]
+    async fn prepared_token_contract_is_the_exact_payload_signed_by_sdk() {
+        use dash_sdk::dpp::address_funds::AddressWitness;
+        use dash_sdk::dpp::data_contract::accessors::v0::DataContractV0Setters;
+        use dash_sdk::dpp::data_contract::serialized_version::DataContractInSerializationFormat;
+        use dash_sdk::dpp::identity::{
+            PartialIdentity, Purpose, SecurityLevel, identity_public_key::v0::IdentityPublicKeyV0,
+            signer::Signer,
+        };
+        use dash_sdk::dpp::platform_value::BinaryData;
+        use dash_sdk::dpp::state_transition::{
+            StateTransition,
+            data_contract_create_transition::{
+                DataContractCreateTransition, accessors::DataContractCreateTransitionAccessorsV0,
+                methods::DataContractCreateTransitionMethodsV0,
+            },
+        };
+        use dash_sdk::dpp::version::PlatformVersion;
+        #[derive(Debug)]
+        struct RecordingSigner;
+        #[async_trait::async_trait]
+        impl Signer<IdentityPublicKey> for RecordingSigner {
+            async fn sign(
+                &self,
+                _key: &IdentityPublicKey,
+                _data: &[u8],
+            ) -> Result<BinaryData, ProtocolError> {
+                Ok(vec![7; 65].into())
+            }
+            async fn sign_create_witness(
+                &self,
+                _key: &IdentityPublicKey,
+                _data: &[u8],
+            ) -> Result<AddressWitness, ProtocolError> {
+                Err(ProtocolError::CorruptedCodeExecution(
+                    "not an address signing test".into(),
+                ))
+            }
+            fn can_sign_with(&self, _key: &IdentityPublicKey) -> bool {
+                true
+            }
+        }
+        let owner = Identifier::from([7; 32]);
+        let nonce = 17;
+        let key = IdentityPublicKey::V0(IdentityPublicKeyV0 {
+            id: 1,
+            purpose: Purpose::AUTHENTICATION,
+            security_level: SecurityLevel::HIGH,
+            data: vec![2; 33].into(),
+            ..Default::default()
+        });
+        let partial = PartialIdentity {
+            id: owner,
+            loaded_public_keys: BTreeMap::from([(1, key)]),
+            balance: None,
+            revision: None,
+            not_found_public_keys: Default::default(),
+        };
+        for protocol in [15, 16] {
+            let version = PlatformVersion::get(protocol).expect("known protocol version");
+            let params = crate::model::token_creator::TokenDraft::example(false)
+                .parse(
+                    owner,
+                    dash_sdk::dpp::dashcore::Network::Testnet,
+                    version,
+                    1000,
+                )
+                .unwrap();
+            let mut reviewed = crate::model::token_creator::contract::canonical_contract(
+                owner, nonce, params, version,
+            )
+            .unwrap();
+            let reviewed_json =
+                crate::model::token_creator::registration::review_json(&reviewed, version).unwrap();
+            let expected: DataContractInSerializationFormat = serde_json::from_str(&reviewed_json)
+                .expect("the complete review JSON is a platform contract");
+            let transition = DataContractCreateTransition::new_from_data_contract(
+                reviewed.clone(),
+                nonce,
+                &partial,
+                1,
+                &RecordingSigner,
+                version,
+                None,
+            )
+            .await
+            .unwrap();
+            creator_registration::ensure_signed_contract_matches_review(
+                &transition,
+                &reviewed,
+                version,
+            )
+            .unwrap_or_else(|error| {
+                panic!("the submission guard rejected protocol {protocol}: {error:?}")
+            });
+            reviewed.set_id(Identifier::from([9; 32]));
+            assert!(matches!(
+                creator_registration::ensure_signed_contract_matches_review(
+                    &transition,
+                    &reviewed,
+                    version
+                ),
+                Err(TaskError::TokenCreatorChanged)
+            ));
+            let StateTransition::DataContractCreate(creation) = transition else {
+                panic!("wrong transition family")
+            };
+            assert_eq!(
+                creation.data_contract(),
+                &expected,
+                "SDK signing must not replace the reviewed ID or any reviewed field"
+            );
+        }
     }
 }
 

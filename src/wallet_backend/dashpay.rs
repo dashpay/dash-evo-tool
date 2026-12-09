@@ -30,6 +30,7 @@
 //!   DashPay profile, a contact request's `to_username` from DPNS) come
 //!   through as `None`; those joins live outside this adapter.
 
+use dash_sdk::dpp::key_wallet::ChildIndex;
 use std::sync::Arc;
 
 use dash_sdk::dpp::dashcore::Network;
@@ -167,18 +168,20 @@ pub(crate) fn derive_contact_info_encryption_keys(
 
     let root = master_xprv.derive_priv(&root_path).map_err(derive_err)?;
 
+    let child = ChildNumber::Hardened(ChildIndex::new(derivation_index).map_err(derive_err)?);
+
     // Key1 (encToUserId): root/(2^16)'/index'
     let key1 = root
-        .derive_priv(&[ChildNumber::from_hardened_idx(65536).map_err(derive_err)?])
+        .derive_priv(&[ChildNumber::Hardened(ChildIndex::new_const(65536))])
         .map_err(derive_err)?
-        .derive_priv(&[ChildNumber::from_hardened_idx(derivation_index).map_err(derive_err)?])
+        .derive_priv(&[child])
         .map_err(derive_err)?;
 
     // Key2 (privateData): root/(2^16 + 1)'/index'
     let key2 = root
-        .derive_priv(&[ChildNumber::from_hardened_idx(65537).map_err(derive_err)?])
+        .derive_priv(&[ChildNumber::Hardened(ChildIndex::new_const(65537))])
         .map_err(derive_err)?
-        .derive_priv(&[ChildNumber::from_hardened_idx(derivation_index).map_err(derive_err)?])
+        .derive_priv(&[child])
         .map_err(derive_err)?;
 
     Ok((key1.private_key.to_bytes(), key2.private_key.to_bytes()))
@@ -1008,20 +1011,12 @@ impl WalletBackend {
                 .ok_or(DashPayError::ProfileWalletRequired)?;
             ensure_profile_signing_key(&managed.identity, identity)?;
         }
-        let identity_wallet = wallet.identity();
-        let dashpay = identity_wallet.dashpay();
-        let result = if create {
-            dashpay
-                .create_profile_with_external_signer(&owner, input, identity)
-                .await
-        } else {
-            dashpay
-                .update_profile_with_external_signer(&owner, input, identity)
-                .await
-        };
-        result.map_err(|source| DashPayError::ProfileWriteFailed {
-            source: Arc::new(source),
-        })?;
+        wallet
+            .write_dashpay_profile(&owner, input, identity, create)
+            .await
+            .map_err(|source| DashPayError::ProfileWriteFailed {
+                source: Arc::new(source),
+            })?;
 
         let now = chrono::Utc::now().timestamp_millis().max(0);
         let created_at = self
@@ -1959,6 +1954,7 @@ mod tests {
             avatar_hash: Some([7u8; 32]),
             avatar_fingerprint: Some([3u8; 8]),
             public_message: Some("Public!".into()),
+            ..Default::default()
         };
 
         let det = profile_to_det(&owner, &profile, 11, 22);

@@ -53,6 +53,7 @@ mod payments;
 pub(crate) mod persist_fault_test_support;
 pub mod platform_compatibility;
 pub(crate) mod poison;
+mod protocol_refresh;
 pub mod secret_access;
 pub mod secret_prompt;
 pub mod secret_seam;
@@ -103,7 +104,9 @@ pub use secret_seam::SecretSeam;
 pub(crate) use tokens::{TokenActionCommon, TokenActor};
 
 use coordinator_gate::CoordinatorGate;
+use dash_sdk::dpp::key_wallet::ChildIndex;
 use identity_ops::Funding;
+pub(crate) use identity_ops::fold_fetched_identity;
 
 pub use auth_pubkey_cache::AuthPubkeyCacheView;
 pub use avatar_cache::AvatarCacheView;
@@ -166,43 +169,168 @@ impl Drop for ProvisionOverlapGuard<'_> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TokenBalanceSyncOutcome {
-    Performed,
-    AlreadyInFlight,
+/// Why a requested token-balance sync ended without a fresh pass.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TokenBalanceSyncError {
+    /// Chain sync is not running or stopped during the call, so upstream may
+    /// have skipped the pass.
+    SyncStopped,
+    /// This backend's masternode list has not synced, so a proof-verifying
+    /// read would fail and get the queried node banned.
+    MasternodesNotReady,
+    /// Upstream's own pass outlasted the wait for it.
+    UpstreamPassStillRunning,
+    /// The pass finished with a mix of read and unread watch sets.
+    NotRead {
+        unread: Vec<dash_sdk::platform::Identifier>,
+        read: Vec<dash_sdk::platform::Identifier>,
+    },
 }
 
-async fn run_token_balance_sync_if_idle<IsSyncing, SyncNow, SyncFuture>(
+/// Whether DET's stops left upstream identity sync admitting passes: even
+/// means open, odd means a stop closed it. Every stop raises the value, so a
+/// refresh sees a stop that began and ended during its call. Callers hold the
+/// start/stop lifecycle lock.
+#[derive(Debug, Default)]
+pub(crate) struct TokenSyncAdmission {
+    state: AtomicU64,
+    /// Shutdown seals upstream identity sync for good.
+    sealed: AtomicBool,
+    /// A stop left identity sync draining: reopen once it has drained.
+    reopen_deferred: AtomicBool,
+}
+
+impl TokenSyncAdmission {
+    fn close(&self) {
+        self.reopen_deferred.store(false, Ordering::SeqCst);
+        self.state.fetch_or(1, Ordering::SeqCst);
+        self.state.fetch_add(2, Ordering::SeqCst);
+    }
+
+    fn seal(&self) {
+        self.sealed.store(true, Ordering::SeqCst);
+        self.close();
+    }
+
+    /// Call only after identity sync drained, which reopens upstream's gate
+    /// unless shutdown sealed it.
+    fn reopen(&self) {
+        if !self.sealed.load(Ordering::SeqCst) {
+            self.state.fetch_and(!1, Ordering::SeqCst);
+        }
+    }
+
+    fn current(&self) -> u64 {
+        self.state.load(Ordering::SeqCst)
+    }
+
+    fn defer_reopen(&self) {
+        self.reopen_deferred.store(true, Ordering::SeqCst);
+    }
+
+    /// Reopen after a stop whose identity sync drained only later. Callers
+    /// hold the start/stop lifecycle lock.
+    fn reopen_if_deferred(&self, drained: bool) {
+        if drained && self.reopen_deferred.swap(false, Ordering::SeqCst) {
+            self.reopen();
+        }
+    }
+}
+
+async fn read_token_snapshot_if_admitted<T>(
+    admission: &TokenSyncAdmission,
+    admitted: u64,
+    read: impl std::future::Future<Output = T>,
+) -> Result<T, TokenBalanceSyncError> {
+    let snapshot = read.await;
+    if admitted & 1 == 1 || admission.current() != admitted {
+        return Err(TokenBalanceSyncError::SyncStopped);
+    }
+    Ok(snapshot)
+}
+
+/// How often a refresh checks whether upstream's own pass has finished.
+const UPSTREAM_PASS_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How long a refresh waits for upstream's own pass; shorter than the
+/// request timeout, so an abandoned refresh stops polling on its own.
+const UPSTREAM_PASS_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Run one upstream token-balance pass (`sync_now`) that sees the current
+/// watch lists, first waiting out any pass upstream's own loop is running,
+/// unless a DET stop closes identity sync before or during the call. Waits at
+/// most `wait_limit`. Returns the `baseline` read right before the pass that ran.
+async fn run_token_balance_sync_if_idle<
+    IsSyncing,
+    Baseline,
+    BaselineFuture,
+    T,
+    SyncNow,
+    SyncFuture,
+    R,
+>(
     mut is_syncing: IsSyncing,
-    sync_now: SyncNow,
-) -> TokenBalanceSyncOutcome
+    mut baseline: Baseline,
+    mut sync_now: SyncNow,
+    pass_ran: impl Fn(&R) -> bool,
+    admission: &TokenSyncAdmission,
+    wait_limit: std::time::Duration,
+) -> Result<(T, R), TokenBalanceSyncError>
 where
     IsSyncing: FnMut() -> bool,
-    SyncNow: FnOnce() -> SyncFuture,
-    SyncFuture: std::future::Future<Output = ()>,
+    Baseline: FnMut() -> BaselineFuture,
+    BaselineFuture: std::future::Future<Output = T>,
+    SyncNow: FnMut() -> SyncFuture,
+    SyncFuture: std::future::Future<Output = R>,
 {
-    // TODO: Upstream `IdentitySyncManager::sync_now()` should return a performed/skipped
-    // outcome or completion generation; before/after `is_syncing()` samples are racy.
-    if is_syncing() {
-        return TokenBalanceSyncOutcome::AlreadyInFlight;
+    let admitted = admission.current();
+    let stopped = || admission.current() != admitted;
+    if admitted & 1 == 1 {
+        return Err(TokenBalanceSyncError::SyncStopped);
     }
-    sync_now().await;
-    if is_syncing() {
-        TokenBalanceSyncOutcome::AlreadyInFlight
-    } else {
-        TokenBalanceSyncOutcome::Performed
+    let deadline = tokio::time::Instant::now() + wait_limit;
+    // A concurrent upstream pass may take the slot after the idle check.
+    // Retry while it is busy; admission also covers DET's stops.
+    loop {
+        while is_syncing() {
+            if stopped() {
+                return Err(TokenBalanceSyncError::SyncStopped);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(TokenBalanceSyncError::UpstreamPassStillRunning);
+            }
+            tokio::time::sleep(UPSTREAM_PASS_POLL).await;
+        }
+        if stopped() {
+            return Err(TokenBalanceSyncError::SyncStopped);
+        }
+        let read = baseline().await;
+        if stopped() {
+            return Err(TokenBalanceSyncError::SyncStopped);
+        }
+        let summary = sync_now().await;
+        if stopped() {
+            return Err(TokenBalanceSyncError::SyncStopped);
+        }
+        if pass_ran(&summary) {
+            return Ok((read, summary));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(TokenBalanceSyncError::UpstreamPassStillRunning);
+        }
+        tokio::time::sleep(UPSTREAM_PASS_POLL).await;
     }
 }
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use dash_async::{ShutdownReport, WorkerStatus};
 use dash_sdk::Sdk;
-use dash_sdk::dash_spv::ClientConfig;
 use dash_sdk::dash_spv::client::config::MempoolStrategy;
 use dash_sdk::dash_spv::types::ValidationMode;
+use dash_sdk::dash_spv::{ClientConfig, DevnetConfig};
 use dash_sdk::dpp::dashcore::Network;
 use platform_wallet::error::PlatformWalletError;
 use platform_wallet::manager::{PlatformWalletManager, WalletWorker};
@@ -394,18 +522,37 @@ struct Inner {
     /// UI thread from the upstream `IdentitySyncManager` and read on the
     /// frame thread via [`Self::token_balances`]. See [`token_balance`].
     token_balances: Arc<TokenBalanceStore>,
+    token_sync_admission: TokenSyncAdmission,
     /// `WalletSeedHash` → upstream `WalletId`. See [`WalletId`].
     id_map: std::sync::RwLock<std::collections::BTreeMap<WalletSeedHash, WalletId>>,
+    /// Wallet unlocks, bootstraps, shielded binds and payments hold shared access.
+    /// Clear Database holds exclusive access from before the shielded reset
+    /// until it finishes deleting keys and wallets.
+    shielded_lifecycle: tokio::sync::RwLock<()>,
+    #[cfg(test)]
+    shielded_bind_test_barrier: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
     registration_attempts: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
+    node_import_fixture: std::sync::Mutex<Option<(bool, dash_sdk::platform::Identifier, bool)>>,
+    #[cfg(test)]
     registration_test_barrier: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    #[cfg(test)]
+    registration_test_pause: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    #[cfg(test)]
+    clear_test_pause: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    #[cfg(test)]
+    shielded_admission_requests: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     registration_test_failure: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     bounded_shutdowns: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
-    clear_shielded_test_failure: std::sync::atomic::AtomicBool,
+    clear_shielded_test_error: std::sync::Mutex<Option<PlatformWalletError>>,
+    #[cfg(test)]
+    clear_shielded_test_coordinator_missing: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    clear_shielded_test_refusal: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     forget_wallet_local_state_test_failure: std::sync::atomic::AtomicBool,
     /// Runs once at the end of [`WalletBackend::forget_all_wallets_local`],
@@ -462,6 +609,9 @@ struct Inner {
     /// Optional peer `host:port` for Devnet/Regtest or a user-selected local
     /// node. `None` ⇒ DNS-seed discovery (Mainnet/Testnet default).
     peer: Option<std::net::SocketAddr>,
+    /// Devnet name dash-spv requires at startup and puts in its user agent;
+    /// `None` off Devnet. Genesis and quorum settings do not depend on it.
+    devnet_name: Option<String>,
     network: Network,
     /// Disposable per-network chain cache: `<data_dir>/spv/<network>/`.
     spv_storage_dir: std::path::PathBuf,
@@ -510,6 +660,8 @@ struct Inner {
     /// Shared with the `EventBridge`: `start` arms it, the bridge fires it when
     /// the masternode list reaches `Synced`. See [`CoordinatorGate`].
     coordinator_gate: Arc<CoordinatorGate>,
+    protocol_refresh: protocol_refresh::ProtocolRefresh,
+    app_context: std::sync::Weak<AppContext>,
     /// Frame-loop result channel, used by [`WalletBackend::start`] to nudge
     /// `AppState` to run the all-wallets identity sweep once Platform is ready.
     /// A cheap owned clone of the same sender the `EventBridge` holds.
@@ -608,11 +760,44 @@ pub(crate) fn spv_storage_dir(data_dir: &Path, network: Network) -> std::path::P
     spv_root_dir(data_dir).join(network_prefix(network))
 }
 
+/// The devnet name dash-spv needs, from the configured `devnet_name`: `None`
+/// off Devnet or when unset, and without Core's `devnet-` datadir prefix.
+fn spv_devnet_name_from(network: Network, configured: Option<&str>) -> Option<String> {
+    if network != Network::Devnet {
+        return None;
+    }
+    let name = configured?.trim();
+    let name = name.strip_prefix("devnet-").unwrap_or(name);
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Attach the `DevnetConfig` dash-spv requires before it connects, and the
+/// user agent with the `devnet.devnet-<name>` suffix Dash Core peers check
+/// during the handshake. The name selects no chain parameters: genesis comes
+/// from the network, and no quorum override is set. No change when
+/// `devnet_name` is `None`.
+fn with_devnet_identity(config: ClientConfig, devnet_name: Option<&str>) -> ClientConfig {
+    let Some(name) = devnet_name else {
+        return config;
+    };
+    let devnet = DevnetConfig::new(name.to_string());
+    let user_agent = devnet.user_agent(dash_sdk::dash_spv::VERSION);
+    config.with_devnet(devnet).with_user_agent(user_agent)
+}
+
 /// The upstream shielded coordinator's store,
 /// `<data_dir>/det-<network>-shielded.sqlite` — the sibling of
 /// [`wallet_database_path`] holding all Orchard state.
 pub(crate) fn shielded_database_path(data_dir: &Path, network: Network) -> std::path::PathBuf {
     data_dir.join(format!("det-{}-shielded.sqlite", network_prefix(network)))
+}
+
+fn protocol_refresh_action(context: std::sync::Weak<AppContext>) -> impl Fn() + Send + Sync {
+    move || {
+        if let Some(ctx) = context.upgrade() {
+            ctx.queue_platform_protocol_refresh();
+        }
+    }
 }
 
 impl WalletBackend {
@@ -686,6 +871,7 @@ impl WalletBackend {
         let pwm = PlatformWalletManager::new(sdk, Arc::clone(&persister), bridge);
 
         let peer = Self::spv_primary_peer_socket(ctx, network);
+        let devnet_name = Self::spv_devnet_name(ctx, network);
 
         let app_kv = ctx.app_kv();
 
@@ -707,17 +893,33 @@ impl WalletBackend {
                 wallet_persister: persister,
                 snapshots,
                 token_balances: Arc::new(TokenBalanceStore::new()),
+                token_sync_admission: TokenSyncAdmission::default(),
                 id_map: std::sync::RwLock::new(std::collections::BTreeMap::new()),
+                shielded_lifecycle: tokio::sync::RwLock::new(()),
+                #[cfg(test)]
+                shielded_bind_test_barrier: std::sync::Mutex::new(None),
                 #[cfg(test)]
                 registration_attempts: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
+                node_import_fixture: std::sync::Mutex::new(None),
+                #[cfg(test)]
                 registration_test_barrier: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                registration_test_pause: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                clear_test_pause: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                shielded_admission_requests: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
                 registration_test_failure: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 bounded_shutdowns: Arc::clone(&ctx.test_wallet_backend_hooks.bounded_shutdowns),
                 #[cfg(test)]
-                clear_shielded_test_failure: std::sync::atomic::AtomicBool::new(false),
+                clear_shielded_test_error: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                clear_shielded_test_coordinator_missing: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                clear_shielded_test_refusal: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 forget_wallet_local_state_test_failure: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
@@ -741,6 +943,7 @@ impl WalletBackend {
                 profile_timestamps: dashpay::ProfileTimestamps::default(),
                 wallets: std::sync::RwLock::new(std::collections::BTreeMap::new()),
                 peer,
+                devnet_name,
                 network,
                 spv_storage_dir,
                 wallet_database_path,
@@ -752,6 +955,8 @@ impl WalletBackend {
                 secret_access,
                 start_latch: StartLatch::default(),
                 coordinator_gate,
+                protocol_refresh: protocol_refresh::ProtocolRefresh::default(),
+                app_context: Arc::downgrade(ctx),
                 task_result_sender,
                 spend_activity: Arc::default(),
                 platform_shield_activity: Arc::default(),
@@ -779,13 +984,15 @@ impl WalletBackend {
             // all Orchard state. The coordinator starts empty — no wallets are bound
             // until `ensure_shielded_bound` runs (on wallet unlock). Subsequent
             // calls with the same path are idempotent (upstream no-ops).
+            let path = shielded_database_path(ctx.data_dir(), network);
             backend
                 .inner
                 .pwm
-                .configure_shielded(shielded_database_path(ctx.data_dir(), network))
+                .configure_shielded(&path)
                 .await
-                .map_err(|e| TaskError::WalletBackend {
-                    source: Arc::new(e),
+                .map_err(|source| TaskError::ShieldedStoreOpenFailed {
+                    path: std::path::absolute(&path).unwrap_or(path),
+                    source: Arc::new(source),
                 })?;
 
             // T-W-01 cold-boot: rebuild the wallet context's HD registry from the wallet-meta +
@@ -1237,6 +1444,18 @@ impl WalletBackend {
         if let Some(barrier) = registration_test_barrier {
             barrier.wait().await;
         }
+        #[cfg(test)]
+        let registration_test_pause = self
+            .inner
+            .registration_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        #[cfg(test)]
+        if let Some(pause) = registration_test_pause {
+            pause.wait().await;
+            pause.wait().await;
+        }
         let outcome = flight
             .outcome
             .get_or_init(|| async {
@@ -1336,6 +1555,107 @@ impl WalletBackend {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Admission for a shielded bind or payment, held for its whole run. Waits
+    /// while Clear Database runs, so an operation that started behind it finds
+    /// the wallet already gone.
+    pub(crate) async fn shielded_operation_admission(
+        &self,
+    ) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        #[cfg(test)]
+        self.inner
+            .shielded_admission_requests
+            .fetch_add(1, Ordering::SeqCst);
+        self.inner.shielded_lifecycle.read().await
+    }
+
+    /// Admit a password unlock without blocking the GUI thread during a clear.
+    pub(crate) fn try_admit_wallet_unlock(
+        &self,
+    ) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, TaskError> {
+        self.inner
+            .shielded_lifecycle
+            .try_read()
+            .map_err(|_| TaskError::WalletUnlockDuringClear)
+    }
+
+    /// How many shielded operation admissions were requested, granted or not.
+    #[cfg(test)]
+    pub(crate) fn shielded_admission_requests(&self) -> usize {
+        self.inner
+            .shielded_admission_requests
+            .load(Ordering::SeqCst)
+    }
+
+    /// Pause the next Clear Database twice on a two-party barrier, once it
+    /// excludes shielded operations and before it deletes anything.
+    #[cfg(test)]
+    pub(crate) fn set_clear_test_pause(&self) -> Arc<tokio::sync::Barrier> {
+        let pause = Arc::new(tokio::sync::Barrier::new(2));
+        *self
+            .inner
+            .clear_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&pause));
+        pause
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn clear_test_pause_point(&self) {
+        let pause = self
+            .inner
+            .clear_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(pause) = pause {
+            pause.wait().await;
+            pause.wait().await;
+        }
+    }
+
+    /// Admit Clear Database only when no wallet unlock, bootstrap, shielded
+    /// bind or payment holds shared access. The clear never queues.
+    pub(crate) fn try_exclude_shielded_operations(
+        &self,
+    ) -> Result<tokio::sync::RwLockWriteGuard<'_, ()>, TaskError> {
+        self.inner
+            .shielded_lifecycle
+            .try_write()
+            .map_err(|_| TaskError::WalletDataClearShieldedBusy { source: None })
+    }
+
+    /// Wallet ids the upstream manager holds, including loaded wallets no DET
+    /// wallet matches.
+    pub(crate) async fn upstream_wallet_ids(&self) -> Vec<WalletId> {
+        self.inner.pwm.wallet_ids().await
+    }
+
+    /// Pause the next shielded bind twice on a two-party barrier, once it holds
+    /// its wallet handle: when it gets there, and before it binds.
+    #[cfg(test)]
+    pub(crate) fn set_shielded_bind_test_barrier(&self) -> Arc<tokio::sync::Barrier> {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        *self
+            .inner
+            .shielded_bind_test_barrier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&barrier));
+        barrier
+    }
+
+    /// Pause the next W2 registration twice on a two-party barrier, before it
+    /// publishes the wallet: when it gets there, and before it registers.
+    #[cfg(test)]
+    pub(crate) fn set_registration_test_pause(&self) -> Arc<tokio::sync::Barrier> {
+        let pause = Arc::new(tokio::sync::Barrier::new(2));
+        *self
+            .inner
+            .registration_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&pause));
+        pause
+    }
+
     #[cfg(test)]
     pub(crate) fn set_registration_test_barrier(&self, parties: usize) {
         *self
@@ -1374,11 +1694,32 @@ impl WalletBackend {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Make the next shielded clear fail with `error` in place of upstream's
+    /// own result.
     #[cfg(test)]
-    pub(crate) fn set_clear_shielded_test_failure(&self, fail: bool) {
+    pub(crate) fn set_clear_shielded_test_error(&self, error: PlatformWalletError) {
+        *self
+            .inner
+            .clear_shielded_test_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error);
+    }
+
+    /// Make the shielded clear find no shielded coordinator configured.
+    #[cfg(test)]
+    pub(crate) fn set_clear_shielded_test_coordinator_missing(&self) {
         self.inner
-            .clear_shielded_test_failure
-            .store(fail, std::sync::atomic::Ordering::Relaxed);
+            .clear_shielded_test_coordinator_missing
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Make the shielded clear return upstream's refusal for an operation in
+    /// flight, as `clear_shielded` gets it while a shielded payment runs.
+    #[cfg(test)]
+    pub(crate) fn set_clear_shielded_test_refusal(&self, refuse: bool) {
+        self.inner
+            .clear_shielded_test_refusal
+            .store(refuse, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -1840,26 +2181,44 @@ impl WalletBackend {
 
     /// Reset the upstream shielded coordinator for this network: quiesces the
     /// 60-second sync loop and empties the coordinator's per-subwallet store so
-    /// the next bind cold-resyncs from index 0. Idempotent and a no-op when
-    /// shielded support was never configured. Used by the "delete all local
-    /// data" sweep.
-    pub(crate) async fn clear_shielded(&self) -> Result<(), TaskError> {
+    /// the next bind cold-resyncs from index 0. Used by the "delete all local
+    /// data" sweep, which must keep its own data when this fails.
+    pub(crate) async fn clear_shielded(&self, data_dir: &Path) -> Result<(), TaskError> {
+        let path = shielded_database_path(data_dir, self.inner.network);
+        let path = std::path::absolute(&path).unwrap_or(path);
+        // Upstream reports a missing coordinator as a store error, like a
+        // failed reset; asked first, it is known to have cleared nothing.
+        let coordinator_missing = self.inner.pwm.shielded_coordinator().await.is_none();
+        #[cfg(test)]
+        let coordinator_missing = coordinator_missing
+            || self
+                .inner
+                .clear_shielded_test_coordinator_missing
+                .load(std::sync::atomic::Ordering::Relaxed);
+        if coordinator_missing {
+            return Err(TaskError::WalletDataClearShieldedUnavailable { path });
+        }
+        let map_error = |error| shielded_clear_error(error, path);
+        #[cfg(test)]
+        if let Some(error) = self
+            .inner
+            .clear_shielded_test_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            return Err(map_error(error));
+        }
         #[cfg(test)]
         if self
             .inner
-            .clear_shielded_test_failure
+            .clear_shielded_test_refusal
             .load(std::sync::atomic::Ordering::Relaxed)
         {
-            return Err(TaskError::WalletDataClearUnavailable);
+            return Err(map_error(PlatformWalletError::ShieldedOperationInProgress));
         }
 
-        self.inner
-            .pwm
-            .clear_shielded()
-            .await
-            .map_err(|e| TaskError::WalletBackend {
-                source: Arc::new(e),
-            })
+        self.inner.pwm.clear_shielded().await.map_err(map_error)
     }
 
     /// Remove a wallet from the upstream `det-<network>.sqlite` persistor
@@ -2076,6 +2435,7 @@ impl WalletBackend {
         reason = "PlatformWalletError is an upstream type we cannot shrink"
     )]
     async fn start_once(&self) -> Result<(), PlatformWalletError> {
+        self.inner.protocol_refresh.stop().await;
         let config = self.build_client_config();
 
         // New API: `start(config)` (async, initializes the SPV client) is called first,
@@ -2083,6 +2443,10 @@ impl WalletBackend {
         // The old `spawn_in_background(config)` combined both steps.
         let spv = self.inner.pwm.spv_arc();
         spv.start(config).await?;
+        self.inner.protocol_refresh.start(
+            self.inner.app_context.clone(),
+            Arc::clone(&self.inner.coordinator_gate),
+        );
         spv.spawn_run_loop();
 
         // Defer the coordinator starts behind the quorum-readiness gate. The
@@ -2104,11 +2468,12 @@ impl WalletBackend {
         // Owned clone of the frame-loop sender: the gate closure fires exactly
         // once per session (single-winner `fired`), so this nudges `AppState` to
         // run the all-wallets identity sweep at most once, right when Platform
-        // is provably reachable. Cloning the sender avoids capturing any
-        // `Weak<AppContext>` in this run-loop closure.
+        // is provably reachable.
         let task_result_sender = self.inner.task_result_sender.clone();
         let network = self.inner.network;
+        let refresh_protocol = protocol_refresh_action(self.inner.app_context.clone());
         self.inner.coordinator_gate.arm(Box::new(move || {
+            refresh_protocol();
             match platform_address_sync.upgrade() {
                 Some(coordinator) => coordinator.start(),
                 None => tracing::warn!(
@@ -2144,6 +2509,22 @@ impl WalletBackend {
         Ok(())
     }
 
+    /// Whether this backend's SPV session has the masternode list needed for proofs.
+    pub(crate) fn quorum_keys_ready(&self) -> bool {
+        self.inner.coordinator_gate.masternodes_ready()
+    }
+
+    /// Report the masternode list synced, as the SPV event bridge does.
+    #[cfg(test)]
+    pub(crate) fn mark_quorum_keys_ready_for_test(&self) {
+        self.inner.coordinator_gate.on_masternodes_ready();
+    }
+
+    /// Schedule a metadata probe within the running, quorum-ready SPV session.
+    pub(crate) fn queue_platform_protocol_refresh(&self) {
+        self.inner.protocol_refresh.queue();
+    }
+
     /// Whether chain sync has been started on this backend.
     ///
     /// Reflects the latch set by [`Self::start`]; used by tests and by callers
@@ -2154,8 +2535,8 @@ impl WalletBackend {
 
     /// Stop all upstream background tasks. Idempotent.
     ///
-    /// Stops the SPV run-loop task **first**, then quiesces the sync-manager
-    /// coordinators.  Ordering matters for the platform-open registry:
+    /// Drains metadata probes, stops the SPV run-loop task, then quiesces the
+    /// sync-manager coordinators. Ordering matters for the platform-open registry:
     ///
     /// The spawned SPV background task holds `Arc<SpvRuntime>`, which
     /// transitively keeps `Arc<SqlitePersister>` alive via the chain
@@ -2179,6 +2560,10 @@ impl WalletBackend {
     /// *consumers* is safe — no new events can arrive, and any in-flight
     /// `sync_now` pass will complete before the subsequent `quiesce()` returns.
     pub async fn shutdown(&self) {
+        let _lifecycle = self.inner.start_latch.lifecycle.lock().await;
+        self.inner.coordinator_gate.disarm();
+        self.inner.token_sync_admission.seal();
+        self.inner.protocol_refresh.stop().await;
         // Stop the SPV run-loop first: joins/aborts the background task so the
         // transitive Arc<SqlitePersister> it holds is released before the
         // manager tears down its coordinators.  Errors here are non-fatal —
@@ -2207,7 +2592,8 @@ impl WalletBackend {
     /// Unlike [`Self::shutdown`], this deliberately does **not** call
     /// `pwm.shutdown()`: that cancels and joins the wallet-event adapter task,
     /// which has no re-create path, so a subsequent restart would lose event
-    /// processing. Instead it stops the restartable pieces only:
+    /// processing. Metadata probes are cancelled and drained before the SPV
+    /// session loses its quorum keys. The restartable pieces stop in order:
     ///
     /// 1. `pwm.spv().stop()` — stops/joins the SPV run loop (releasing the SPV
     ///    storage advisory lock) while leaving the `SpvRuntime` and its
@@ -2235,6 +2621,9 @@ impl WalletBackend {
     /// generation and stand down.
     pub async fn stop_in_place(&self) {
         let _lifecycle = self.inner.start_latch.lifecycle.lock().await;
+        self.inner.coordinator_gate.disarm();
+        self.inner.token_sync_admission.close();
+        self.inner.protocol_refresh.stop().await;
         // 1. Stop the SPV run loop first (producer), keeping the SpvRuntime.
         if let Err(e) = self.inner.pwm.spv().stop().await {
             tracing::warn!(
@@ -2253,7 +2642,8 @@ impl WalletBackend {
                 "Platform address sync did not drain during disconnect; it stays inactive until a later stop drains it"
             );
         }
-        if !self.inner.pwm.identity_sync_arc().quiesce().await {
+        let identity_sync_drained = self.inner.pwm.identity_sync_arc().quiesce().await;
+        if !identity_sync_drained {
             tracing::warn!(
                 "Identity sync did not drain during disconnect; it stays inactive until a later stop drains it"
             );
@@ -2266,6 +2656,46 @@ impl WalletBackend {
         // 3. Re-arm the DET start gates for the next start() on this backend.
         self.inner.start_latch.reset();
         self.inner.coordinator_gate.reset();
+        // Reopen only now, so a refresh admitted from here on sees this
+        // backend as not started rather than reading mid-disconnect. A slow
+        // pass reopens it on the first read after it drains.
+        if identity_sync_drained {
+            self.inner.token_sync_admission.reopen();
+        } else {
+            self.inner.token_sync_admission.defer_reopen();
+        }
+    }
+
+    /// Whether this backend's own sync session takes a token balance read now:
+    /// no stop has closed token sync and its masternode list has synced. The
+    /// shared connection status can still report a previous session.
+    pub(crate) fn admit_token_balance_read(&self) -> Result<(), TokenBalanceSyncError> {
+        // No start or stop is running while the lifecycle lock is free.
+        if let Ok(_lifecycle) = self.inner.start_latch.lifecycle.try_lock() {
+            let drained = !self.inner.pwm.identity_sync().is_syncing();
+            self.inner.token_sync_admission.reopen_if_deferred(drained);
+        }
+        if self.inner.token_sync_admission.current() & 1 == 1 {
+            Err(TokenBalanceSyncError::SyncStopped)
+        } else if !self.inner.coordinator_gate.masternodes_ready() {
+            Err(if self.is_started() {
+                TokenBalanceSyncError::MasternodesNotReady
+            } else {
+                TokenBalanceSyncError::SyncStopped
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Mark chain sync as started, as [`Self::start`] does.
+    #[cfg(test)]
+    pub(crate) fn mark_started_for_test(&self) {
+        self.inner
+            .start_latch
+            .flight()
+            .begun
+            .store(true, Ordering::SeqCst);
     }
 
     /// Hold starts and stops pending, so tests can join multiple callers to
@@ -2342,7 +2772,7 @@ impl WalletBackend {
     }
 
     /// Per-`(identity, token)` balance view (T6 seam). Reads the lock-free
-    /// snapshot last published by [`Self::refresh_token_balances`] off the
+    /// snapshot published after a requested sync pass off the
     /// upstream `IdentitySyncManager`. Infallible, frame-safe. See
     /// [`token_balance`] for the syncing-vs-zero contract.
     pub fn token_balances(&self) -> UpstreamTokenBalances {
@@ -2465,7 +2895,7 @@ impl WalletBackend {
         &self,
         address: &str,
         msg: &[u8; 32],
-    ) -> Result<dash_sdk::dpp::secp256k1::ecdsa::Signature, TaskError> {
+    ) -> Result<secp256k1::ecdsa::Signature, TaskError> {
         let scope = SecretScope::SingleKey {
             address: address.to_string(),
         };
@@ -2502,15 +2932,18 @@ impl WalletBackend {
         IdentityMetaView::new(&self.inner.app_kv)
     }
 
-    /// Replace the JIT chokepoint's identity prompt-copy index from the loaded
-    /// identities (alias) and their persisted hints ([`Self::identity_meta`]).
-    /// Display-only: it never decides whether to prompt (the vault scheme
-    /// does). Best-effort — a missing hint degrades to "no hint", never an
-    /// error. Called whenever identities are (re)loaded so the sign-time prompt
-    /// for an opted-in identity shows its label and hint.
+    /// Refresh the JIT chokepoint's identity prompt-copy index with the loaded
+    /// identities (alias) and their persisted hints ([`Self::identity_meta`]),
+    /// keeping the entries of other identities still in `roster` and dropping
+    /// the rest. Display-only: it never decides whether to prompt (the vault
+    /// scheme does). Best-effort — a missing hint degrades to "no hint", never
+    /// an error. Called whenever identities are (re)loaded so the sign-time
+    /// prompt for an opted-in identity shows its label and hint.
+    /// `roster` must be sorted by identity ID.
     pub fn seed_identity_prompt_index(
         &self,
         identities: &[crate::model::qualified_identity::QualifiedIdentity],
+        roster: &[[u8; 32]],
     ) {
         use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
         let network = self.inner.network;
@@ -2535,7 +2968,9 @@ impl WalletBackend {
                 )
             })
             .collect();
-        self.inner.secret_access.set_identity_prompt_index(index);
+        self.inner
+            .secret_access
+            .merge_identity_prompt_index(roster, index);
     }
 
     /// View over the DET-owned identity-authentication public-key cache
@@ -2658,8 +3093,57 @@ impl WalletBackend {
     pub async fn masternode_list_membership(
         &self,
     ) -> Option<std::collections::BTreeMap<dash_sdk::platform::Identifier, bool>> {
+        #[cfg(test)]
+        if let Some((_, id, evonode)) = *self.inner.node_import_fixture.lock().unwrap() {
+            return Some(std::collections::BTreeMap::from([(id, evonode)]));
+        }
         let summaries = self.inner.pwm.spv().masternode_list_summaries().await?;
         Some(membership_from_summaries(summaries))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_node_import_fixture(&self, ready: bool, id: dash_sdk::platform::Identifier) {
+        *self.inner.node_import_fixture.lock().unwrap() = Some((ready, id, true));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_node_import_type_fixture(
+        &self,
+        ready: bool,
+        id: dash_sdk::platform::Identifier,
+        evonode: bool,
+    ) {
+        *self.inner.node_import_fixture.lock().unwrap() = Some((ready, id, evonode));
+    }
+
+    /// Classify membership only across an unchanged, fully current SPV session.
+    pub(crate) async fn node_import_membership(
+        &self,
+        identity_id: dash_sdk::platform::Identifier,
+    ) -> NodeImportMembership {
+        #[cfg(test)]
+        if let Some((ready, id, evonode)) = *self.inner.node_import_fixture.lock().unwrap() {
+            return if !ready {
+                NodeImportMembership::Unknown
+            } else if id == identity_id {
+                NodeImportMembership::Confirmed(evonode)
+            } else {
+                NodeImportMembership::NotListed
+            };
+        }
+        let spv = self.inner.pwm.spv();
+        let session = spv.run_session();
+        let running = spv.is_running();
+        let before = node_import_tip(spv.sync_progress().await.as_ref());
+        let membership = self.masternode_list_membership().await;
+        let after = node_import_tip(spv.sync_progress().await.as_ref());
+        stable_node_import_membership(
+            (session, running, before),
+            (spv.run_session(), spv.is_running(), after),
+            membership
+                .as_ref()
+                .map(|list| list.get(&identity_id).copied()),
+        )
     }
 
     /// Whether chain sync has not yet reached the tip.
@@ -2753,7 +3237,7 @@ impl WalletBackend {
         let wallet_id = self.inner.id_map.read()?.get(seed_hash).copied();
         let wallet_id = wallet_id.ok_or_else(|| self.wallet_not_loaded(seed_hash))?;
         let standard = AccountType::Standard {
-            index: DEFAULT_BIP44_ACCOUNT,
+            index: ChildIndex::new_const(DEFAULT_BIP44_ACCOUNT),
             standard_account_type: StandardAccountType::BIP44Account,
         };
         let addresses = self
@@ -2821,17 +3305,11 @@ impl WalletBackend {
             // Account 0': upstream `DashpayReceivingFunds` hardcodes account 0'
             // and every DET caller has only ever used account 0.
             let account_type = AccountType::DashpayReceivingFunds {
-                index: 0,
+                index: ChildIndex::ZERO,
                 user_identity_id: owner.to_buffer(),
                 friend_identity_id: contact.to_buffer(),
             };
-            let path = match account_type.derivation_path(network) {
-                Ok(path) => path,
-                Err(error) => {
-                    tracing::debug!(%error, "Skipping contact account: derivation path failed");
-                    continue;
-                }
-            };
+            let path = account_type.derivation_path(network);
             match seed_wallet.derive_extended_public_key(&path) {
                 Ok(account_xpub) => accounts.push((account_type, account_xpub)),
                 Err(error) => {
@@ -3172,6 +3650,21 @@ impl WalletBackend {
             .clone()
     }
 
+    /// Address paths belonging to this wallet, excluding contact accounts.
+    pub fn owned_address_paths(
+        &self,
+        seed_hash: &WalletSeedHash,
+    ) -> std::collections::BTreeMap<
+        dash_sdk::dpp::dashcore::Address,
+        dash_sdk::dpp::key_wallet::bip32::DerivationPath,
+    > {
+        self.inner
+            .snapshots
+            .snapshot(seed_hash)
+            .owned_address_paths
+            .clone()
+    }
+
     /// The SPV-watched BIP-44 external (receive) addresses from the lock-free
     /// display snapshot, as strings.
     ///
@@ -3230,7 +3723,7 @@ impl WalletBackend {
     /// `last_sync_unix` and per-token balances rather than resetting them to
     /// "syncing". Pass the full set of tokens DET tracks for the identity;
     /// passing an empty set clears the watch list.
-    pub async fn register_identity_tokens(
+    async fn register_identity_tokens(
         &self,
         identity_id: dash_sdk::platform::Identifier,
         token_ids: Vec<dash_sdk::platform::Identifier>,
@@ -3258,74 +3751,120 @@ impl WalletBackend {
     /// Reads the identity's current watched-token set, removes `token_id`, and
     /// replaces the set via `update_watched_tokens` — which preserves the
     /// remaining tokens' cached balances. A no-op if the identity isn't
-    /// registered or wasn't watching the token. Upstream `Identifier` types
-    /// stay inside this seam; callers pass and receive DET-side identifiers.
+    /// registered or wasn't watching the token. Remove the local pair even
+    /// when a transaction supplied a balance before watch registration.
     pub async fn unwatch_identity_token(
         &self,
         identity_id: dash_sdk::platform::Identifier,
         token_id: dash_sdk::platform::Identifier,
     ) {
         let identity_sync = self.inner.pwm.identity_sync();
-        let Some(state) = identity_sync.state_for_identity(&identity_id).await else {
-            return;
-        };
-        let remaining: Vec<dash_sdk::platform::Identifier> = state
-            .tokens
-            .iter()
-            .map(|info| info.token_id)
-            .filter(|t| *t != token_id)
-            .collect();
-        if remaining.len() == state.tokens.len() {
-            return;
-        }
-        identity_sync
-            .update_watched_tokens(identity_id, remaining)
-            .await;
-        self.refresh_token_balances().await;
-    }
-
-    /// Force one immediate upstream token-balance sync pass, then republish
-    /// DET's snapshot. Reports when upstream skipped the request because
-    /// another pass already owns its single-flight slot.
-    pub(crate) async fn sync_token_balances_now(&self) -> TokenBalanceSyncOutcome {
-        let identity_sync = self.inner.pwm.identity_sync();
-        let outcome = run_token_balance_sync_if_idle(
-            || identity_sync.is_syncing(),
-            || identity_sync.sync_now(),
-        )
-        .await;
-        if outcome == TokenBalanceSyncOutcome::Performed {
-            self.refresh_token_balances().await;
-        }
-        outcome
-    }
-
-    /// Republish the lock-free token-balance snapshot from the upstream
-    /// `IdentitySyncManager`'s current state. Async — call from a backend
-    /// task, never the egui frame; the frame reads the published snapshot via
-    /// [`Self::token_balances`].
-    ///
-    /// Only identities that have completed at least one sync pass
-    /// (`last_sync_unix != 0`) contribute rows; an unsynced identity is
-    /// omitted so the UI renders it as "syncing", not a zero balance. Upstream
-    /// `IdentityTokenSyncState` / `IdentityTokenSyncInfo` / `TokenAmount` are
-    /// converted to DET types here so they never cross the seam.
-    pub async fn refresh_token_balances(&self) {
-        let all_state = self.inner.pwm.identity_sync().all_state().await;
-        let synced = all_state.into_values().filter_map(|state| {
-            if state.last_sync_unix == 0 {
-                return None;
-            }
-            let balances = state
+        if let Some(state) = identity_sync.state_for_identity(&identity_id).await {
+            let remaining: Vec<dash_sdk::platform::Identifier> = state
                 .tokens
-                .into_iter()
-                .map(|info| (info.token_id, info.balance))
-                .collect::<std::collections::BTreeMap<_, _>>();
-            Some((state.identity_id, balances))
-        });
-        self.inner
-            .token_balances
-            .publish(TokenBalanceStore::snapshot_from(synced));
+                .iter()
+                .map(|info| info.token_id)
+                .filter(|t| *t != token_id)
+                .collect();
+            if remaining.len() != state.tokens.len() {
+                identity_sync
+                    .update_watched_tokens(identity_id, remaining)
+                    .await;
+            }
+        }
+        self.inner.token_balances.remove(identity_id, token_id);
+    }
+
+    /// Observe the upstream slot and watch list in concurrency tests.
+    #[cfg(test)]
+    pub(crate) async fn token_sync_state_for_test(
+        &self,
+        identity: dash_sdk::platform::Identifier,
+    ) -> (bool, Vec<dash_sdk::platform::Identifier>) {
+        let sync = self.inner.pwm.identity_sync();
+        let tokens = sync
+            .state_for_identity(&identity)
+            .await
+            .map(|state| {
+                state
+                    .tokens
+                    .into_iter()
+                    .map(|token| token.token_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        (sync.is_syncing(), tokens)
+    }
+
+    /// Set the watch lists, run one upstream pass (after any pass upstream is
+    /// already running), and republish DET's snapshot. Fails instead of
+    /// reporting stale balances when a stop closes identity sync during the
+    /// call, and names the identities whose balances the pass did not read.
+    pub(crate) async fn sync_token_balances_now(
+        &self,
+        watch_sets: Vec<(
+            dash_sdk::platform::Identifier,
+            Vec<dash_sdk::platform::Identifier>,
+        )>,
+        wait_until: Option<tokio::time::Instant>,
+    ) -> Result<Vec<dash_sdk::platform::Identifier>, TokenBalanceSyncError> {
+        let store = &self.inner.token_balances;
+        let identity_sync = self.inner.pwm.identity_sync();
+        // Upstream reads only identities that watch a token.
+        let requested: std::collections::BTreeSet<_> = watch_sets
+            .iter()
+            .filter(|(_, token_ids)| !token_ids.is_empty())
+            .map(|(identity_id, _)| *identity_id)
+            .collect();
+        let admitted = self.inner.token_sync_admission.current();
+        let before = store.load();
+        let (_, synced) = store
+            .load_with(async {
+                for (identity_id, token_ids) in watch_sets {
+                    store.restore_tracking(identity_id, &token_ids, &before);
+                    self.register_identity_tokens(identity_id, token_ids).await;
+                }
+                // The baseline is read right before this refresh's own call,
+                // so a pass upstream ran first does not count as this one.
+                let wait_limit = match wait_until {
+                    Some(deadline) => deadline
+                        .checked_duration_since(tokio::time::Instant::now())
+                        .ok_or(TokenBalanceSyncError::UpstreamPassStillRunning)?,
+                    None => UPSTREAM_PASS_WAIT_LIMIT,
+                };
+                let (pre_pass, summary) = run_token_balance_sync_if_idle(
+                    || identity_sync.is_syncing(),
+                    || TokenBalanceStore::read_upstream(identity_sync),
+                    || identity_sync.sync_now(),
+                    platform_wallet::manager::identity_sync::IdentitySyncPassSummary::pass_ran,
+                    &self.inner.token_sync_admission,
+                    wait_limit,
+                )
+                .await?;
+                let incoming = read_token_snapshot_if_admitted(
+                    &self.inner.token_sync_admission,
+                    admitted,
+                    TokenBalanceStore::read_upstream(identity_sync),
+                )
+                .await?;
+                Ok((
+                    pre_pass,
+                    incoming,
+                    token_balance::refreshed_in_pass(&summary),
+                ))
+            })
+            .await;
+        let (pre_pass, incoming, refreshed) = synced?;
+        store.replace(incoming, &pre_pass, &before, &refreshed);
+        let unread: Vec<_> = requested.difference(&refreshed).copied().collect();
+        if unread.is_empty() {
+            Ok(requested.into_iter().collect())
+        } else {
+            Err(TokenBalanceSyncError::NotRead {
+                unread,
+                read: requested.intersection(&refreshed).copied().collect(),
+            })
+        }
     }
 
     /// The [`SecretScope`] that addresses the HD seed for `seed_hash`.
@@ -3346,7 +3885,13 @@ impl WalletBackend {
         if let Some(peer) = self.inner.peer {
             config.add_peer(peer);
         }
-        config
+        with_devnet_identity(config, self.inner.devnet_name.as_deref())
+    }
+
+    /// The configured devnet name for SPV, `None` off Devnet.
+    fn spv_devnet_name(ctx: &Arc<AppContext>, network: Network) -> Option<String> {
+        let cfg = ctx.config.read().ok()?;
+        spv_devnet_name_from(network, cfg.devnet_name.as_deref())
     }
 
     /// Resolve an explicit SPV peer for local networks. Devnet/Regtest have
@@ -3386,7 +3931,7 @@ impl WalletBackend {
     }
 }
 
-/// Registers contact accounts and bumps each newly inserted account's monitor revision.
+/// Registers contact accounts and returns how many were newly inserted.
 fn register_contact_accounts_in_managed_wallet(
     info: &mut dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::ManagedWalletInfo,
     accounts: impl IntoIterator<
@@ -3396,17 +3941,10 @@ fn register_contact_accounts_in_managed_wallet(
         ),
     >,
 ) -> usize {
-    use dash_sdk::dpp::key_wallet::managed_account::managed_account_trait::ManagedAccountTrait;
-
     let mut newly_inserted = 0;
     for (account_type, account_xpub) in accounts {
         match add_contact_receiving_account(info, account_type, account_xpub) {
-            Ok(Some(key)) => {
-                newly_inserted += 1;
-                if let Some(account) = info.accounts.dashpay_receival_accounts.get_mut(&key) {
-                    account.bump_monitor_revision();
-                }
-            }
+            Ok(Some(_)) => newly_inserted += 1,
             Ok(None) => {}
             Err(error) => {
                 tracing::debug!(%error, "Skipping contact account: managed insert failed");
@@ -3473,7 +4011,7 @@ fn bip44_account0_xpub<'a>(
             matches!(
                 a.account_type,
                 AccountType::Standard {
-                    index: 0,
+                    index: ChildIndex::ZERO,
                     standard_account_type: StandardAccountType::BIP44Account,
                 }
             )
@@ -3524,6 +4062,23 @@ fn shield_capacity_exceeded_error(
     }
 }
 
+/// Classify a failed shielded clear. Upstream refuses before clearing
+/// anything while a shielded operation holds its admission or a sync pass
+/// does not drain (that one after cancelling sync); every other failure may
+/// come after part of the reset.
+fn shielded_clear_error(e: PlatformWalletError, path: std::path::PathBuf) -> TaskError {
+    match e {
+        PlatformWalletError::ShieldedOperationInProgress
+        | PlatformWalletError::ShutdownIncomplete(_) => TaskError::WalletDataClearShieldedBusy {
+            source: Some(Arc::new(e)),
+        },
+        e => TaskError::WalletDataClearShieldedResetFailed {
+            path,
+            source: Arc::new(e),
+        },
+    }
+}
+
 /// Map a [`PlatformWalletError`] from any shielded operation to the correct
 /// [`TaskError`] variant.
 ///
@@ -3570,8 +4125,14 @@ fn map_shielded_op_error(e: platform_wallet::error::PlatformWalletError) -> Task
     // Exhaustive match — no `_` arm.
     match e {
         P::ShieldedNotBound => TaskError::ShieldedNotBound,
+        other @ P::ShieldedInsufficientBalance { available, required } => {
+            TaskError::ShieldedInsufficientBalance { available, required, source: Box::new(other) }
+        }
+        other @ P::ShieldedNoUnspentNotes => TaskError::ShieldedNoUnspentNotes {
+            source: Box::new(other),
+        },
 
-        other @ (P::AssetLockTooManyInputs { .. } | P::AssetLockFundsAwaitingFinality { .. }) => {
+        other @ (P::AssetLockTooManyInputs { .. } | P::AssetLockFundsAwaitingFinality { .. } | P::RefusedBeforeDispatch { .. } | P::PaymentAlreadyDispatched { .. }) => {
             payments::map_asset_lock_refusal_or(other, |other| TaskError::WalletBackend {
                 source: Arc::new(other),
             })
@@ -3589,7 +4150,7 @@ fn map_shielded_op_error(e: platform_wallet::error::PlatformWalletError) -> Task
         other @ (P::FinalityTimeout(_)
         | P::AssetLockProofWait(_)
         | P::AssetLockExpired(_)
-        | P::AssetLockNotChainLocked(_)) => TaskError::AssetLockFinalityTimeout {
+        | P::AssetLockNotChainLocked { .. }) => TaskError::AssetLockFinalityTimeout {
             source: Box::new(other),
         },
 
@@ -3604,7 +4165,7 @@ fn map_shielded_op_error(e: platform_wallet::error::PlatformWalletError) -> Task
         // The funding core transaction's broadcast outcome is ambiguous. Its
         // inputs stay reserved upstream, so the user must wait for a sync to
         // reconcile rather than follow the generic envelope's retry advice.
-        other @ P::TransactionBroadcastUnconfirmed(_) => {
+        other @ (P::TransactionBroadcastUnconfirmed(_) | P::ShieldedIdentityCreateInputsConsumed { .. }) => {
             TaskError::TransactionConfirmationUnknown {
                 // Upstream assembles and broadcasts the funding transaction
                 // internally and returns no id, so this outcome cannot be
@@ -3709,14 +4270,21 @@ fn map_shielded_op_error(e: platform_wallet::error::PlatformWalletError) -> Task
         | P::NoWalletsConfigured
         | P::SpvError(_)
         | P::TokenError(_)
-        | P::ShieldedNoUnspentNotes
-        | P::ShieldedInsufficientBalance { .. }
         | P::ShieldedBuildError(_)
         | P::ShieldedBroadcastFailed(_)
         | P::ShieldedBroadcastUnconfirmed { .. }
         | P::ShieldedNoRecordedAnchor(_)
         | P::ShieldedSyncFailed(_)
         | P::ShieldedTreeUpdateFailed(_)
+        | P::NoUsableSigningKey { .. }
+        | P::AssetLockFeeAboveCeiling { .. }
+        | P::NetworkProtocolVersionUnsupported { .. }
+        | P::MasternodeVotingKeyNotInWallet { .. }
+        | P::ShieldedPlanChanged { .. }
+        | P::ShieldedSpendTooManyNotes { .. }
+        | P::ShieldedWithdrawalAmountOutOfRange { .. }
+        | P::WithdrawalAmountOutOfRange { .. }
+        | P::PlatformAddressStateBusy
         | P::ShieldedStoreError(_)
         | P::ShieldedMerkleWitnessUnavailable(_)
         | P::ShieldedKeyDerivation(_)
@@ -3754,7 +4322,30 @@ fn map_shielded_op_error(e: platform_wallet::error::PlatformWalletError) -> Task
         | P::PrivateContactRequestPending(_)
         | P::PrivateContactStoreNotRead(_)
         | P::PublicContactRequestUnconfirmed(_)
-        | P::ShutdownIncomplete(_)) => TaskError::WalletBackend {
+        | P::ShutdownIncomplete(_)
+        // Variants introduced by Platform `v5.2-dev` d6556f98. None is a
+        // pending outcome DET can watch, so they take the generic envelope too.
+        | P::InvitationClaimedByThisWallet { .. }
+        | P::InvitationAlreadyClaimed { .. }
+        | P::InvitationKeysAlreadyRegistered { .. }
+        | P::InvitationNotReady(_)
+        | P::DashpayAccountBuild { .. }
+        | P::IdentityLookupFailed { .. }
+        | P::ContractNotFound { .. }
+        | P::DocumentNotFound { .. }
+        | P::BalanceHistoryInconsistentHeights { .. }
+        | P::ShieldedTipPending
+        | P::ShieldedBalanceBusy
+        | P::ShieldedTipRecipientMismatch { .. }
+        | P::ShieldedSpendNotExecuted { .. }
+        | P::ShieldedTooManyNotes { .. }
+        | P::ShieldedProtocolVersionMismatch { .. }
+        | P::TokenShieldedPoolDisabled { .. }
+        | P::TokenConfigurationUnavailable { .. }
+        | P::TokenShieldedInsufficientBalance { .. }
+        | P::TokenShieldedPoolSpendPending { .. }
+        | P::ShieldedOperationInProgress
+        ) => TaskError::WalletBackend {
             source: Arc::new(other),
         },
     }
@@ -3996,7 +4587,7 @@ fn identity_op_error_kind(e: &platform_wallet::error::PlatformWalletError) -> Id
         P::FinalityTimeout(_)
         | P::AssetLockProofWait(_)
         | P::AssetLockExpired(_)
-        | P::AssetLockNotChainLocked(_) => IdentityOpErrorKind::FinalityTimeout,
+        | P::AssetLockNotChainLocked { .. } => IdentityOpErrorKind::FinalityTimeout,
 
         // The identity is absent from the wallet's active set — a missing
         // manager registration, not a transient fault.
@@ -4007,12 +4598,13 @@ fn identity_op_error_kind(e: &platform_wallet::error::PlatformWalletError) -> Id
         // finality timeout. The upstream contract says the caller must not
         // re-submit (the next sync reconciles), so this must not reach the
         // generic envelope, whose message asks the user to retry.
-        P::TransactionBroadcastUnconfirmed(_) => IdentityOpErrorKind::ConfirmationUnknown,
+        P::TransactionBroadcastUnconfirmed(_) | P::PaymentAlreadyDispatched { .. } | P::ShieldedIdentityCreateInputsConsumed { .. } => IdentityOpErrorKind::ConfirmationUnknown,
 
         // Everything else — preconditions, wallet state, builder errors.
         // Asset-lock refusals never get here: callers classify them first via
         // `payments::map_asset_lock_refusal_or`.
         P::AssetLockTooManyInputs { .. }
+        | P::RefusedBeforeDispatch { .. }
         | P::AssetLockFundsAwaitingFinality { .. }
         | P::WalletCreation(_)
         | P::StaleReservation
@@ -4057,6 +4649,15 @@ fn identity_op_error_kind(e: &platform_wallet::error::PlatformWalletError) -> Id
         | P::ShieldedBroadcastFailed(_)
         | P::ShieldedSyncFailed(_)
         | P::ShieldedTreeUpdateFailed(_)
+        | P::NoUsableSigningKey { .. }
+        | P::AssetLockFeeAboveCeiling { .. }
+        | P::NetworkProtocolVersionUnsupported { .. }
+        | P::MasternodeVotingKeyNotInWallet { .. }
+        | P::ShieldedPlanChanged { .. }
+        | P::ShieldedSpendTooManyNotes { .. }
+        | P::ShieldedWithdrawalAmountOutOfRange { .. }
+        | P::WithdrawalAmountOutOfRange { .. }
+        | P::PlatformAddressStateBusy
         | P::ShieldedStoreError(_)
         | P::ShieldedMerkleWitnessUnavailable(_)
         | P::ShieldedKeyDerivation(_)
@@ -4134,7 +4735,30 @@ fn identity_op_error_kind(e: &platform_wallet::error::PlatformWalletError) -> Id
         | P::PublicContactRequestUnconfirmed(_)
         // Background sync failed to quiesce — a shutdown fault, unrelated to
         // whether this op reached Platform.
-        | P::ShutdownIncomplete(_) => IdentityOpErrorKind::Other,
+        | P::ShutdownIncomplete(_)
+        // Variants introduced by Platform `v5.2-dev` d6556f98. None is a
+        // Platform rejection of this op or a pending outcome DET can watch.
+        | P::InvitationClaimedByThisWallet { .. }
+        | P::InvitationAlreadyClaimed { .. }
+        | P::InvitationKeysAlreadyRegistered { .. }
+        | P::InvitationNotReady(_)
+        | P::DashpayAccountBuild { .. }
+        | P::IdentityLookupFailed { .. }
+        | P::ContractNotFound { .. }
+        | P::DocumentNotFound { .. }
+        | P::BalanceHistoryInconsistentHeights { .. }
+        | P::ShieldedTipPending
+        | P::ShieldedBalanceBusy
+        | P::ShieldedTipRecipientMismatch { .. }
+        | P::ShieldedSpendNotExecuted { .. }
+        | P::ShieldedTooManyNotes { .. }
+        | P::ShieldedProtocolVersionMismatch { .. }
+        | P::TokenShieldedPoolDisabled { .. }
+        | P::TokenConfigurationUnavailable { .. }
+        | P::TokenShieldedInsufficientBalance { .. }
+        | P::TokenShieldedPoolSpendPending { .. }
+        | P::ShieldedOperationInProgress
+        => IdentityOpErrorKind::Other,
     }
 }
 
@@ -4293,6 +4917,7 @@ mod tests {
 
         let identity_id = dash_sdk::platform::Identifier::from([1; 32]);
         let error = || P::AssetLockTooManyInputs {
+            resumed: false,
             count: 101,
             max: 100,
         };
@@ -4333,6 +4958,7 @@ mod tests {
                     .and_then(|source| source.downcast_ref::<Box<P>>())
                     .map(Box::as_ref),
                 Some(P::AssetLockTooManyInputs {
+                    resumed: false,
                     count: 101,
                     max: 100
                 })
@@ -4466,13 +5092,35 @@ mod tests {
         )
     }
 
-    /// Covers the managed-state seam after contact xpub derivation, including revision gating.
+    /// Upstream's two refusals of a shielded clear come before it clears
+    /// anything, so they are told apart from a reset that failed part-way.
+    #[test]
+    fn shielded_clear_refusals_are_busy_and_other_failures_are_not() {
+        let path = std::path::PathBuf::from("det-testnet-shielded.sqlite");
+        for refusal in [
+            PlatformWalletError::ShieldedOperationInProgress,
+            PlatformWalletError::ShutdownIncomplete("shielded sync pass did not drain".into()),
+        ] {
+            assert!(matches!(
+                shielded_clear_error(refusal, path.clone()),
+                TaskError::WalletDataClearShieldedBusy { .. }
+            ));
+        }
+        assert!(matches!(
+            shielded_clear_error(
+                PlatformWalletError::ShieldedStoreError("reset_commitment_tree failed".into()),
+                path,
+            ),
+            TaskError::WalletDataClearShieldedResetFailed { .. }
+        ));
+    }
+
+    /// Covers the managed-state seam after contact xpub derivation, including generation gating.
     /// Wallet resolution and manager-lock wiring still require backend-e2e infrastructure.
     #[test]
-    fn contact_registration_bumps_monitor_revision_only_for_new_keys() {
+    fn contact_registration_counts_only_new_keys() {
         use dash_sdk::dpp::key_wallet::account::AccountType;
         use dash_sdk::dpp::key_wallet::account::account_collection::DashpayAccountKey;
-        use dash_sdk::dpp::key_wallet::managed_account::managed_account_trait::ManagedAccountTrait;
         use dash_sdk::dpp::key_wallet::wallet::Wallet as UpstreamWallet;
         use dash_sdk::dpp::key_wallet::wallet::initialization::WalletAccountCreationOptions;
         use dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::ManagedWalletInfo;
@@ -4487,13 +5135,11 @@ mod tests {
         .expect("build seeded wallet");
         let contact_account = |friend_identity_id| {
             let account_type = AccountType::DashpayReceivingFunds {
-                index: 0,
+                index: ChildIndex::ZERO,
                 user_identity_id: [1u8; 32],
                 friend_identity_id,
             };
-            let path = account_type
-                .derivation_path(network)
-                .expect("derive contact account path");
+            let path = account_type.derivation_path(network);
             let account_xpub = wallet
                 .derive_extended_public_key(&path)
                 .expect("derive contact account xpub");
@@ -4502,25 +5148,24 @@ mod tests {
         let first_contact = contact_account([2u8; 32]);
         let second_contact = contact_account([3u8; 32]);
         let first_key = DashpayAccountKey {
-            index: 0,
+            index: ChildIndex::ZERO,
             user_identity_id: [1u8; 32],
             friend_identity_id: [2u8; 32],
         };
         let second_key = DashpayAccountKey {
-            index: 0,
+            index: ChildIndex::ZERO,
             user_identity_id: [1u8; 32],
             friend_identity_id: [3u8; 32],
         };
-        let max_monitor_revision = |info: &ManagedWalletInfo| {
-            info.accounts
-                .dashpay_receival_accounts
-                .values()
-                .map(ManagedAccountTrait::monitor_revision)
-                .max()
-                .unwrap_or_default()
-        };
         let mut info = ManagedWalletInfo::new(network, wallet.wallet_id);
         info.update_synced_height(500);
+        let contact_keys = |info: &ManagedWalletInfo| {
+            info.accounts
+                .dashpay_receival_accounts
+                .keys()
+                .copied()
+                .collect::<Vec<_>>()
+        };
 
         assert_eq!(
             register_contact_accounts_in_managed_wallet(&mut info, [first_contact]),
@@ -4528,11 +5173,7 @@ mod tests {
         );
         assert_eq!(info.account_generation(), 1);
         assert_eq!(info.synced_height(), 0);
-        assert_eq!(max_monitor_revision(&info), 1);
-        assert_eq!(
-            info.accounts.dashpay_receival_accounts[&first_key].monitor_revision(),
-            1
-        );
+        assert_eq!(contact_keys(&info), [first_key]);
 
         assert_eq!(
             register_contact_accounts_in_managed_wallet(&mut info, [first_contact]),
@@ -4540,34 +5181,14 @@ mod tests {
         );
         assert_eq!(info.account_generation(), 1);
         assert_eq!(info.synced_height(), 0);
-        assert_eq!(max_monitor_revision(&info), 1);
-        assert_eq!(
-            info.accounts.dashpay_receival_accounts[&first_key].monitor_revision(),
-            1
-        );
+        assert_eq!(contact_keys(&info), [first_key]);
 
         assert_eq!(
             register_contact_accounts_in_managed_wallet(&mut info, [first_contact, second_contact]),
             1
         );
         assert_eq!(info.account_generation(), 2);
-        assert_eq!(max_monitor_revision(&info), 1);
-        assert_eq!(
-            info.accounts.dashpay_receival_accounts[&first_key].monitor_revision(),
-            1
-        );
-        assert_eq!(
-            info.accounts.dashpay_receival_accounts[&second_key].monitor_revision(),
-            1
-        );
-        let mut revisions = info
-            .accounts
-            .dashpay_receival_accounts
-            .values()
-            .map(ManagedAccountTrait::monitor_revision)
-            .collect::<Vec<_>>();
-        revisions.sort_unstable();
-        assert_eq!(revisions, [1, 1]);
+        assert_eq!(contact_keys(&info), [first_key, second_key]);
     }
 
     /// The durable wallet databases are siblings of `det-app.sqlite` in the
@@ -4624,19 +5245,264 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn token_balance_sync_reports_an_already_running_upstream_pass() {
-        let sync_called = std::cell::Cell::new(false);
+    async fn token_snapshot_read_refuses_stop_during_read() {
+        let admission = TokenSyncAdmission::default();
+        let admitted = admission.current();
+        let result = read_token_snapshot_if_admitted(&admission, admitted, async {
+            admission.close();
+            admission.reopen();
+            42
+        })
+        .await;
+        assert_eq!(result, Err(TokenBalanceSyncError::SyncStopped));
+    }
 
+    /// A refresh that meets upstream's own pass, before or right after its
+    /// call, waits for that pass and then runs one that sees its watch lists.
+    #[tokio::test]
+    async fn token_balance_sync_waits_out_a_running_upstream_pass() {
+        let mut busy = [true, false].into_iter();
+        let sync_calls = std::cell::Cell::new(0);
         let outcome = run_token_balance_sync_if_idle(
-            || true,
+            || busy.next().unwrap_or(false),
+            || async {},
             || async {
-                sync_called.set(true);
+                sync_calls.set(sync_calls.get() + 1);
+                sync_calls.get() == 2
             },
+            |ran| *ran,
+            &TokenSyncAdmission::default(),
+            UPSTREAM_PASS_WAIT_LIMIT,
         )
         .await;
+        assert_eq!(outcome, Ok(((), true)));
+        assert_eq!(sync_calls.get(), 2);
+    }
 
-        assert_eq!(outcome, TokenBalanceSyncOutcome::AlreadyInFlight);
+    #[tokio::test]
+    async fn creator_refresh_retries_a_skipped_pass_even_when_upstream_looks_idle() {
+        let sync_calls = std::cell::Cell::new(0);
+        let outcome = run_token_balance_sync_if_idle(
+            || false,
+            || std::future::ready(sync_calls.get()),
+            || {
+                let calls = sync_calls.get() + 1;
+                sync_calls.set(calls);
+                std::future::ready(calls == 2)
+            },
+            |pass_ran| *pass_ran,
+            &TokenSyncAdmission::default(),
+            UPSTREAM_PASS_WAIT_LIMIT,
+        )
+        .await;
+        assert_eq!(outcome, Ok((1, true)));
+        assert_eq!(sync_calls.get(), 2);
+    }
+
+    /// A disconnect that closes upstream's gate during the call skips the
+    /// pass; the refresh must fail rather than publish old balances.
+    #[tokio::test]
+    async fn token_balance_sync_fails_when_a_disconnect_skips_the_pass() {
+        let admission = TokenSyncAdmission::default();
+        let outcome = run_token_balance_sync_if_idle(
+            || false,
+            || async {},
+            || {
+                admission.close();
+                admission.reopen();
+                std::future::ready(())
+            },
+            |_| true,
+            &admission,
+            UPSTREAM_PASS_WAIT_LIMIT,
+        )
+        .await;
+        assert_eq!(outcome, Err(TokenBalanceSyncError::SyncStopped));
+    }
+
+    /// A stop that left identity sync closed fails every later refresh.
+    #[tokio::test]
+    async fn token_balance_sync_fails_while_sync_is_stopped() {
+        let sync_called = std::cell::Cell::new(false);
+        let admission = TokenSyncAdmission::default();
+        admission.close();
+        let outcome = run_token_balance_sync_if_idle(
+            || false,
+            || async {},
+            || async { sync_called.set(true) },
+            |_| true,
+            &admission,
+            UPSTREAM_PASS_WAIT_LIMIT,
+        )
+        .await;
+        assert_eq!(outcome, Err(TokenBalanceSyncError::SyncStopped));
         assert!(!sync_called.get());
+    }
+
+    /// A disconnect during the wait for upstream's pass ends the refresh
+    /// before it runs a pass of its own.
+    #[tokio::test]
+    async fn the_wait_for_upstream_ends_when_a_stop_closes_token_sync() {
+        let admission = TokenSyncAdmission::default();
+        let polls = std::cell::Cell::new(0);
+        let pass_ran = std::cell::Cell::new(false);
+        let waited = run_token_balance_sync_if_idle(
+            || {
+                polls.set(polls.get() + 1);
+                if polls.get() == 3 {
+                    admission.close();
+                }
+                true
+            },
+            || async {},
+            || async { pass_ran.set(true) },
+            |_| true,
+            &admission,
+            UPSTREAM_PASS_WAIT_LIMIT,
+        );
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), waited)
+            .await
+            .expect("the wait ends");
+        assert_eq!(outcome, Err(TokenBalanceSyncError::SyncStopped));
+        assert!(!pass_ran.get());
+    }
+
+    /// A stop while the baseline is read
+    /// ends the refresh before upstream's pass runs.
+    #[tokio::test]
+    async fn a_stop_during_the_baseline_read_runs_no_pass() {
+        let admission = TokenSyncAdmission::default();
+        let sync_called = std::cell::Cell::new(false);
+        let outcome = run_token_balance_sync_if_idle(
+            || false,
+            || {
+                admission.close();
+                std::future::ready(())
+            },
+            || async { sync_called.set(true) },
+            |_| true,
+            &admission,
+            UPSTREAM_PASS_WAIT_LIMIT,
+        )
+        .await;
+        assert_eq!(outcome, Err(TokenBalanceSyncError::SyncStopped));
+        assert!(!sync_called.get());
+    }
+
+    /// The wait for upstream's pass has its own limit, so an abandoned
+    /// refresh stops polling.
+    #[tokio::test]
+    async fn the_wait_for_upstream_gives_up_at_its_limit() {
+        let admission = TokenSyncAdmission::default();
+        let waited = run_token_balance_sync_if_idle(
+            || true,
+            || async {},
+            || async {},
+            |_| true,
+            &admission,
+            std::time::Duration::from_millis(300),
+        );
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), waited)
+            .await
+            .expect("the wait ends");
+        assert_eq!(
+            outcome,
+            Err(TokenBalanceSyncError::UpstreamPassStillRunning)
+        );
+    }
+
+    /// A stop whose identity sync drained only later reopens token reads on
+    /// the first read after that, unless a later stop closed them again.
+    #[test]
+    fn a_deferred_reopen_waits_for_the_drain_and_yields_to_a_later_stop() {
+        let admission = TokenSyncAdmission::default();
+        admission.close();
+        admission.defer_reopen();
+        admission.reopen_if_deferred(false);
+        assert_eq!(admission.current() & 1, 1, "still draining");
+        admission.reopen_if_deferred(true);
+        assert_eq!(admission.current() & 1, 0, "drained");
+        admission.close();
+        admission.defer_reopen();
+        admission.close();
+        admission.reopen_if_deferred(true);
+        assert_eq!(admission.current() & 1, 1, "a later stop wins");
+    }
+
+    /// After a disconnect that did not drain, a reconnected session reads
+    /// token balances again once identity sync is idle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn token_reads_reopen_after_a_disconnect_that_did_not_drain() {
+        let directory = tempfile::tempdir().expect("app data directory");
+        let ctx = crate::context::test_support::test_app_context_for_network(
+            directory.path(),
+            Network::Regtest,
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        ctx.ensure_wallet_backend(SenderAsync::new(tx, ctx.egui_ctx().clone()))
+            .await
+            .expect("wallet backend");
+        let backend = ctx.wallet_backend().expect("wired wallet backend");
+        backend.inner.token_sync_admission.close();
+        backend.inner.token_sync_admission.defer_reopen();
+        backend.mark_started_for_test();
+        backend.mark_quorum_keys_ready_for_test();
+        let admitted = backend.admit_token_balance_read();
+        backend.shutdown().await;
+        assert_eq!(admitted, Ok(()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn manual_refresh_retries_when_upstream_skips_an_idle_pass() {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::wired_test_app_context(directory.path()).await;
+        let backend = ctx.wallet_backend().unwrap();
+        // A closed upstream gate deterministically returns the same skipped
+        // summary as losing the slot to a pass that finishes before we check.
+        assert!(backend.inner.pwm.shutdown().await.all_clean());
+        let sync = backend.inner.pwm.identity_sync();
+        assert!(!sync.sync_now().await.pass_ran());
+        assert!(!sync.is_syncing());
+        let refresh = backend.sync_token_balances_now(Vec::new(), None);
+        tokio::pin!(refresh);
+        let early = tokio::time::timeout(UPSTREAM_PASS_POLL * 2, &mut refresh).await;
+        assert!(
+            early.is_err(),
+            "a skipped pass completed the refresh: {early:?}"
+        );
+        backend.inner.token_sync_admission.close();
+        assert_eq!(refresh.await, Err(TokenBalanceSyncError::SyncStopped));
+    }
+
+    /// A drained disconnect reopens refreshes; after shutdown sealed upstream
+    /// identity sync, a later disconnect must not reopen them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stops_close_token_balance_refreshes_and_shutdown_keeps_them_closed() {
+        let directory = tempfile::tempdir().expect("app data directory");
+        let ctx = crate::context::test_support::test_app_context_for_network(
+            directory.path(),
+            Network::Regtest,
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        ctx.ensure_wallet_backend(SenderAsync::new(tx, ctx.egui_ctx().clone()))
+            .await
+            .expect("wallet backend");
+        let backend = ctx.wallet_backend().expect("wired wallet backend");
+        let refresh = || backend.sync_token_balances_now(Vec::new(), None);
+        let admission = &backend.inner.token_sync_admission;
+
+        let opened = admission.current();
+        backend.stop_in_place().await;
+        assert_eq!(admission.current(), opened + 2, "a drained stop reopens");
+        assert!(refresh().await.is_ok());
+
+        backend.shutdown().await;
+        assert_eq!(admission.current() & 1, 1, "shutdown closes");
+        backend.stop_in_place().await;
+        assert!(matches!(
+            refresh().await,
+            Err(TokenBalanceSyncError::SyncStopped)
+        ));
     }
 
     /// A completed start flight remains current, so repeated calls reuse its
@@ -5077,11 +5943,11 @@ mod tests {
         // testnet). The pool appends the non-hardened leaf, matching DET's
         // `platform_payment_path`.
         let account_path = DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 9 },
-            ChildNumber::Hardened { index: 1 },
-            ChildNumber::Hardened { index: 17 },
-            ChildNumber::Hardened { index: 0 },
-            ChildNumber::Hardened { index: 0 },
+            ChildNumber::Hardened(ChildIndex::new_const(9)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Hardened(ChildIndex::new_const(17)),
+            ChildNumber::Hardened(ChildIndex::ZERO),
+            ChildNumber::Hardened(ChildIndex::ZERO),
         ]);
         let account_xpub = account_path
             .derive_pub_ecdsa_for_master_seed(&seed, network)
@@ -5095,7 +5961,7 @@ mod tests {
             &KeySource::Public(account_xpub),
         )
         .expect("build pool");
-        let account = ManagedPlatformAccount::new(0, 0, pool, false);
+        let account = ManagedPlatformAccount::new(ChildIndex::ZERO, ChildIndex::ZERO, pool, false);
 
         // An address the pool actually generated is recognised as in-pool.
         let in_pool = *account
@@ -5254,7 +6120,7 @@ mod tests {
         use platform_wallet::changeset::AccountRegistrationEntry;
         let entry = AccountRegistrationEntry {
             account_type: AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             },
             account_xpub: a,
@@ -5614,6 +6480,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn funding_operations_preserve_the_wallets_dispatch_outcome() {
+        use platform_wallet::error::PlatformWalletError as P;
+        let mappers: [fn(P) -> TaskError; 6] = [
+            map_shielded_op_error,
+            map_identity_register_error,
+            |e| map_identity_top_up_error(dash_sdk::platform::Identifier::random(), e),
+            map_platform_address_fund_error,
+            |e| payments::map_core_broadcast_error(None, e),
+            payments::map_asset_lock_error,
+        ];
+        for map in mappers {
+            let refused = P::RefusedBeforeDispatch {
+                source: Box::new(broadcast_unconfirmed()),
+            };
+            assert!(matches!(
+                map(refused),
+                TaskError::WalletPaymentRefusedBeforeDispatch { .. }
+            ));
+
+            let held = dash_sdk::dpp::dashcore::OutPoint::null();
+            let dispatched = |held_lock| P::PaymentAlreadyDispatched {
+                held_lock,
+                source: Box::new(P::WalletLocked),
+            };
+            assert!(matches!(
+                map(dispatched(None)),
+                TaskError::TransactionConfirmationUnknown { .. }
+            ));
+            assert!(
+                matches!(map(dispatched(Some(held))), TaskError::WalletPaymentFundingLockHeld { source } if source.held_asset_lock() == Some(held))
+            );
+        }
+    }
+
     /// The two shapes the SDK reports a broadcast in whose result could not be
     /// read: directly, and wrapped once every server has been tried.
     fn unconfirmed_platform_results() -> [platform_wallet::error::PlatformWalletError; 2] {
@@ -5734,6 +6635,7 @@ mod masternode_membership_tests {
         let summary = platform_wallet::masternode::MasternodeListSummary {
             pro_tx_hash: wire,
             service_address: None,
+            service_addresses: Vec::new(),
             platform_http_port: None,
             operator_public_key: [0; 48],
             voting_key_id: [0; 20],
@@ -5741,8 +6643,218 @@ mod masternode_membership_tests {
             is_valid: true,
             is_evonode: true,
             has_extended_net_info: false,
+            operator_key_is_legacy: false,
         };
         let membership = membership_from_summaries([summary]);
         assert_eq!(membership.get(&loaded), Some(&true));
+    }
+}
+
+#[cfg(test)]
+mod spv_devnet_identity_tests {
+    use super::*;
+
+    /// Only Devnet gets a name; Core's `devnet-` datadir prefix and blank
+    /// values are normalised away.
+    #[test]
+    fn the_devnet_name_is_taken_only_on_devnet_without_its_prefix() {
+        let named = |network, configured| spv_devnet_name_from(network, configured);
+        assert_eq!(
+            named(Network::Devnet, Some("humid")).as_deref(),
+            Some("humid")
+        );
+        assert_eq!(
+            named(Network::Devnet, Some(" devnet-humid ")).as_deref(),
+            Some("humid")
+        );
+        assert_eq!(named(Network::Devnet, Some("devnet-")), None);
+        assert_eq!(named(Network::Devnet, Some("  ")), None);
+        assert_eq!(named(Network::Devnet, None), None);
+        for network in [Network::Mainnet, Network::Testnet, Network::Regtest] {
+            assert_eq!(named(network, Some("humid")), None, "{network:?}");
+        }
+    }
+
+    /// A devnet client carries the `DevnetConfig` dash-spv requires and the
+    /// user agent whose `devnet.devnet-<name>` suffix devnet peers require.
+    #[test]
+    fn a_devnet_client_identifies_itself_with_its_devnet_name() {
+        let config = with_devnet_identity(ClientConfig::new(Network::Devnet), Some("humid"));
+        assert_eq!(
+            config.devnet.as_ref().map(|d| d.name.as_str()),
+            Some("humid")
+        );
+        assert!(
+            config.user_agent.ends_with("(devnet.devnet-humid)/"),
+            "user agent: {}",
+            config.user_agent
+        );
+    }
+
+    /// The name configured for the app reaches the SPV client the wallet
+    /// backend builds, with Core's `devnet-` prefix dropped. Nothing connects.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_wallet_backend_gives_dash_spv_the_configured_devnet_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx =
+            crate::context::test_support::test_app_context_for_network(dir.path(), Network::Devnet);
+        ctx.config.write().expect("config").devnet_name = Some("devnet-humid".to_string());
+        let (tx, _events) = tokio::sync::mpsc::channel(32);
+        ctx.ensure_wallet_backend(crate::utils::egui_mpsc::SenderAsync::new(
+            tx,
+            ctx.egui_ctx().clone(),
+        ))
+        .await
+        .expect("wire the wallet backend offline");
+
+        let config = ctx
+            .wallet_backend()
+            .expect("wallet backend")
+            .build_client_config();
+
+        assert_eq!(
+            config.devnet.as_ref().map(|d| d.name.as_str()),
+            Some("humid")
+        );
+        assert!(
+            config.user_agent.ends_with("(devnet.devnet-humid)/"),
+            "user agent: {}",
+            config.user_agent
+        );
+    }
+
+    /// Without a devnet name the client config is left as it was.
+    #[test]
+    fn a_client_without_a_devnet_name_is_unchanged() {
+        let plain = ClientConfig::new(Network::Testnet);
+        let user_agent = plain.user_agent.clone();
+        let config = with_devnet_identity(plain, None);
+        assert!(config.devnet.is_none());
+        assert_eq!(config.user_agent, user_agent);
+    }
+}
+
+#[cfg(test)]
+mod permanent_shielded_error_tests {
+    use super::*;
+
+    #[test]
+    fn permanent_shielded_balance_error_names_amounts() {
+        let error = map_shielded_op_error(
+            platform_wallet::error::PlatformWalletError::ShieldedInsufficientBalance {
+                available: 12,
+                required: 34,
+            },
+        );
+        assert!(matches!(
+            error,
+            TaskError::ShieldedInsufficientBalance { .. }
+        ));
+        assert!(error.to_string().contains("12"));
+        assert!(error.to_string().contains("34"));
+        #[cfg(feature = "mcp")]
+        {
+            let message = error.to_string();
+            let wire: rmcp::ErrorData = crate::mcp::error::McpToolError::TaskFailed(error).into();
+            assert!(wire.message.contains(&message));
+            assert_eq!(wire.code.0, -32004);
+        }
+    }
+
+    #[test]
+    fn permanent_shielded_empty_notes_names_remedy() {
+        let error = map_shielded_op_error(
+            platform_wallet::error::PlatformWalletError::ShieldedNoUnspentNotes,
+        );
+        assert!(error.to_string().contains("shield some credits"));
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum NodeImportMembership {
+    Confirmed(bool),
+    NotListed,
+    Unknown,
+}
+
+fn node_import_tip(progress: Option<&dash_sdk::dash_spv::SyncProgress>) -> Option<u32> {
+    use dash_sdk::dash_spv::SyncState;
+    let progress = progress?;
+    let headers = progress.headers().ok()?;
+    let nodes = progress.masternodes().ok()?;
+    (headers.state() == SyncState::Synced
+        && nodes.state() == SyncState::Synced
+        && nodes.current_height() >= nodes.block_header_tip_height()
+        && nodes.current_height() >= headers.tip_height())
+    .then_some(headers.tip_height().max(nodes.block_header_tip_height()))
+}
+
+#[cfg(test)]
+mod node_import_freshness_tests {
+    use super::*;
+    use dash_sdk::dash_spv::{BlockHeadersProgress, MasternodesProgress, SyncProgress, SyncState};
+
+    #[test]
+    fn node_import_requires_zero_list_lag() {
+        for lag in 0..=3 {
+            let mut headers = BlockHeadersProgress::default();
+            headers.set_state(SyncState::Synced);
+            headers.update_tip_height(100 + lag);
+            let mut nodes = MasternodesProgress::default();
+            nodes.set_state(SyncState::Synced);
+            nodes.update_block_header_tip_height(100 + lag);
+            nodes.update_current_height(100);
+            let mut progress = SyncProgress::default();
+            progress.update_headers(headers);
+            progress.update_masternodes(nodes);
+            assert_eq!(
+                node_import_tip(Some(&progress)),
+                (lag == 0).then_some(100),
+                "lag {lag}"
+            );
+        }
+        assert_eq!(node_import_tip(None), None);
+    }
+}
+
+fn stable_node_import_membership(
+    before: (u64, bool, Option<u32>),
+    after: (u64, bool, Option<u32>),
+    membership: Option<Option<bool>>,
+) -> NodeImportMembership {
+    if before != after || !before.1 || before.2.is_none() {
+        return NodeImportMembership::Unknown;
+    }
+    match membership {
+        Some(Some(evonode)) => NodeImportMembership::Confirmed(evonode),
+        Some(None) => NodeImportMembership::NotListed,
+        None => NodeImportMembership::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod node_import_session_tests {
+    use super::*;
+    #[test]
+    fn node_import_session_or_tip_change_is_unknown() {
+        for after in [
+            (2, true, Some(100)),
+            (1, true, Some(101)),
+            (1, false, Some(100)),
+            (1, true, None),
+        ] {
+            assert_eq!(
+                stable_node_import_membership((1, true, Some(100)), after, Some(Some(true))),
+                NodeImportMembership::Unknown
+            );
+        }
+        assert_eq!(
+            stable_node_import_membership(
+                (1, true, Some(100)),
+                (1, true, Some(100)),
+                Some(Some(true))
+            ),
+            NodeImportMembership::Confirmed(true)
+        );
     }
 }

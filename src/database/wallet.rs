@@ -555,7 +555,7 @@ mod tests {
     use super::*;
     use crate::database::test_helpers::create_test_database;
     use dash_sdk::dpp::key_wallet::bip32::DerivationPath;
-    use dash_sdk::dpp::key_wallet::bip32::{ChildNumber, ExtendedPrivKey};
+    use dash_sdk::dpp::key_wallet::bip32::{ChildIndex, ChildNumber, ExtendedPrivKey};
 
     fn create_test_seed_hash() -> [u8; 32] {
         let mut hash = [0u8; 32];
@@ -569,9 +569,9 @@ mod tests {
         let seed = crate::test_support::keys::seed();
         let master = ExtendedPrivKey::new_master(network, &seed).expect("master key");
         let path = DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 44 },
-            ChildNumber::Hardened { index: 1 },
-            ChildNumber::Hardened { index: 0 },
+            ChildNumber::Hardened(ChildIndex::new_const(44)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Hardened(ChildIndex::ZERO),
         ]);
         let account = master.derive_priv(&path).expect("derive bip44 account");
         ExtendedPubKey::from_priv(&account).encode()

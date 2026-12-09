@@ -4,7 +4,7 @@ use cbc;
 use dash_sdk::dpp::identity::IdentityPublicKey;
 use dash_sdk::dpp::identity::KeyType;
 use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeyGettersV0;
-use dash_sdk::dpp::secp256k1::{self, PublicKey};
+use secp256k1::PublicKey;
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -333,7 +333,7 @@ mod tests {
     use super::*;
     use crate::context::test_support::identity_public_key;
     use bip39::rand::{self, RngCore};
-    use dash_sdk::dpp::secp256k1::{PublicKey, SecretKey};
+    use secp256k1::{PublicKey, SecretKey};
 
     /// The zeroize that `Drop` runs leaves none of the original key bytes
     /// behind. Checked through `zeroize` itself, because reading a value after

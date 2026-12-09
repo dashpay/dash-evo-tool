@@ -14,13 +14,13 @@
 use std::sync::Arc;
 
 use dash_sdk::dpp::dashcore::{Address, Network, PrivateKey, PublicKey};
-#[cfg(test)]
-use dash_sdk::dpp::secp256k1::Message;
-#[cfg(test)]
-use dash_sdk::dpp::secp256k1::ecdsa::Signature;
 use platform_wallet_storage::secrets::{
     SecretBytes, SecretStore, SecretStoreError, SecretString, WalletId as SecretWalletId,
 };
+#[cfg(test)]
+use secp256k1::Message;
+#[cfg(test)]
+use secp256k1::ecdsa::Signature;
 use zeroize::Zeroizing;
 
 use crate::backend_task::error::TaskError;
@@ -859,7 +859,7 @@ fn parse_locked_address_and_pubkey(
         );
         return None;
     }
-    let inner = match dash_sdk::dpp::secp256k1::PublicKey::from_slice(public_key_bytes) {
+    let inner = match secp256k1::PublicKey::from_slice(public_key_bytes) {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(
@@ -948,12 +948,18 @@ pub fn open_secret_store_with_passphrase(
 /// to `0700` before the vault is opened or created.
 fn prepare_vault_dir(path: &std::path::Path) -> Result<(), SecretStoreError> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|_| SecretStoreError::MalformedVault)?;
+        let io_error = |source| {
+            SecretStoreError::Io(platform_wallet_storage::secrets::IoError {
+                path: Some(parent.to_path_buf()),
+                source,
+            })
+        };
+        std::fs::create_dir_all(parent).map_err(io_error)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-                .map_err(|_| SecretStoreError::MalformedVault)?;
+                .map_err(io_error)?;
         }
     }
     Ok(())
@@ -1015,16 +1021,55 @@ impl<'a> SingleKeyView<'a> {
 /// [`DetSigner`](crate::wallet_backend::det_signer::DetSigner).
 #[cfg(test)]
 fn sign_message_with_raw_key(bytes: &[u8; 32], msg: &[u8; 32]) -> Result<Signature, TaskError> {
-    let sk = dash_sdk::dpp::secp256k1::SecretKey::from_secret_bytes(*bytes)
+    let sk = secp256k1::SecretKey::from_secret_bytes(*bytes)
         .map_err(|_| TaskError::ImportedKeyNotFound)?;
     let message = Message::from_digest(*msg);
-    Ok(dash_sdk::dpp::secp256k1::ecdsa::sign(message, &sk))
+    Ok(secp256k1::ecdsa::sign(message, &sk))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::wallet::passphrase::MIN_SINGLE_KEY_PASSPHRASE_LEN;
+
+    /// A vault folder that cannot be created keeps its file-system cause.
+    #[test]
+    fn open_secret_store_keeps_the_folder_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("file"), "").expect("write file");
+        let Err(error) = open_secret_store(&dir.path().join("file").join("vault")) else {
+            panic!("a file blocks the vault folder");
+        };
+        assert!(
+            matches!(error, SecretStoreError::Io(ref io) if matches!(io.source.kind(),
+                std::io::ErrorKind::NotADirectory | std::io::ErrorKind::AlreadyExists)),
+            "{error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_secret_store_keeps_denied_parent_io_error() {
+        if !crate::test_support::file_modes_deny_access() {
+            eprintln!("skipped: file modes do not deny this process access");
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parent = dir.path().join("parent");
+        std::fs::create_dir(&parent).expect("parent");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o000))
+            .expect("deny access");
+        let error = open_secret_store(&parent.join("secrets/vault")).err();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).expect("restore");
+        let error = error.expect("denied parent");
+        assert!(
+            matches!(&error, SecretStoreError::Io(io)
+            if io.source.kind() == std::io::ErrorKind::PermissionDenied
+                && io.path.as_deref() == Some(parent.join("secrets").as_path())),
+            "{error:?}"
+        );
+    }
 
     /// The hand-written `ImportPassphrase` `Debug` must redact the
     /// passphrase so it can never leak through `{:?}` into logs or panic
@@ -1266,8 +1311,8 @@ mod tests {
         // the signer hit the imported-key path (not some other key the
         // backend might fall back to) without referencing BIP-32 at all.
         let priv_key = PrivateKey::from_wif(known_wif()).expect("wif");
-        let pk = dash_sdk::dpp::secp256k1::PublicKey::from(priv_key.inner.public_key());
-        dash_sdk::dpp::secp256k1::ecdsa::verify(&sig, Message::from_digest(msg), &pk)
+        let pk = secp256k1::PublicKey::from(priv_key.inner.public_key());
+        secp256k1::ecdsa::verify(&sig, Message::from_digest(msg), &pk)
             .expect("signature verifies against WIF-derived pubkey");
 
         // Forgetting the key removes both the index entry and the
@@ -1919,8 +1964,8 @@ mod tests {
             .expect("chokepoint signs after the right passphrase");
 
         let priv_key = PrivateKey::from_wif(known_wif()).unwrap();
-        let pk = dash_sdk::dpp::secp256k1::PublicKey::from(priv_key.inner.public_key());
-        dash_sdk::dpp::secp256k1::ecdsa::verify(&sig, Message::from_digest(msg), &pk)
+        let pk = secp256k1::PublicKey::from(priv_key.inner.public_key());
+        secp256k1::ecdsa::verify(&sig, Message::from_digest(msg), &pk)
             .expect("chokepoint signature verifies");
         assert_eq!(prompt.ask_count(), 2, "one wrong + one right passphrase");
     }

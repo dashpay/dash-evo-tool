@@ -1,16 +1,24 @@
 use crate::app::AppAction;
 use crate::backend_task::BackendTaskContext;
 use crate::backend_task::BackendTaskSuccessResult;
+use crate::backend_task::CacheUpdate;
 use crate::backend_task::FeeResult;
 use crate::backend_task::error::TaskError;
 use crate::backend_task::{BackendTask, document::DocumentTask};
 use crate::context::AppContext;
 use crate::model::document::new_document_for_creation;
 use crate::model::fee_estimation::format_credits_as_dash;
+use crate::model::fee_estimation::{
+    ACTION_FEE_MULTIPLIER_INCREASE_TOLERANCE_PERCENT, DocumentActionFeeQuote,
+    document_action_fee_quote_for_payer,
+};
+use crate::model::identity_key_usability::{KeyRequirements, SigningScope};
 use crate::model::qualified_contract::QualifiedContract;
 use crate::model::qualified_identity::QualifiedIdentity;
 use crate::model::wallet::Wallet;
 use crate::ui::ScreenLike;
+use crate::ui::components::Component;
+use crate::ui::components::confirmation_dialog::{ConfirmationDialog, ConfirmationStatus};
 use crate::ui::components::identity_selector::IdentitySelector;
 use crate::ui::components::left_panel::add_left_panel;
 use crate::ui::components::styled::{island_central_panel, styled_text_edit_singleline};
@@ -18,12 +26,12 @@ use crate::ui::components::top_panel::add_top_panel;
 use crate::ui::components::wallet_unlock_popup::{
     WalletUnlockPopup, WalletUnlockResult, try_open_wallet_no_password, wallet_needs_unlock,
 };
-use crate::ui::components::{BannerHandle, MessageBanner, OptionBannerExt, ResultBannerExt};
+use crate::ui::components::{BannerHandle, MessageBanner, OptionBannerExt};
 use crate::ui::helpers::{
     TransactionType, add_contract_doc_type_chooser_with_filtering, add_key_chooser_with_doc_type,
-    show_success_screen_with_info,
+    show_success_screen_with_info, signable_key_now,
 };
-use crate::ui::identity::get_selected_wallet;
+use crate::ui::identity::wallet_for_signing_key;
 use crate::ui::state::PendingRequest;
 use crate::ui::theme::{ComponentStyles, DashColors};
 use base64::Engine;
@@ -37,6 +45,7 @@ use dash_sdk::dpp::data_contract::associated_token::token_configuration_conventi
 use dash_sdk::dpp::data_contract::document_type::accessors::{
     DocumentTypeV0Getters, DocumentTypeV1Getters,
 };
+use dash_sdk::dpp::data_contract::document_type::action_fees::agreement::DocumentActionFeeAgreement;
 use dash_sdk::dpp::data_contract::document_type::{DocumentPropertyType, DocumentType};
 use dash_sdk::dpp::document::property_names::PRICE;
 use dash_sdk::dpp::document::{Document, DocumentV0, DocumentV0Getters, DocumentV0Setters};
@@ -45,9 +54,11 @@ use dash_sdk::dpp::platform_value::Value;
 use dash_sdk::dpp::platform_value::btreemap_extensions::BTreeValueMapHelper;
 use dash_sdk::dpp::platform_value::string_encoding::Encoding;
 use dash_sdk::dpp::tokens::gas_fees_paid_by::GasFeesPaidBy;
+use dash_sdk::dpp::tokens::token_amount_on_contract_token::DocumentActionTokenCost;
 use dash_sdk::dpp::tokens::token_amount_on_contract_token::DocumentActionTokenEffect;
 use dash_sdk::dpp::tokens::token_payment_info::TokenPaymentInfo;
 use dash_sdk::dpp::tokens::token_payment_info::v0::TokenPaymentInfoV0;
+use dash_sdk::dpp::state_transition::batch_transition::batched_transition::document_transition_action_type::DocumentTransitionActionType;
 use dash_sdk::drive::query::WhereClause;
 use dash_sdk::platform::{DocumentQuery, Identifier, IdentityPublicKey};
 use dash_sdk::query_types::IndexMap;
@@ -67,6 +78,19 @@ pub enum DocumentActionType {
 }
 
 impl DocumentActionType {
+    /// The document transition this action broadcasts, as action fees are
+    /// declared per transition type.
+    fn transition_action(&self) -> DocumentTransitionActionType {
+        match self {
+            DocumentActionType::Create => DocumentTransitionActionType::Create,
+            DocumentActionType::Delete => DocumentTransitionActionType::Delete,
+            DocumentActionType::Purchase => DocumentTransitionActionType::Purchase,
+            DocumentActionType::Replace => DocumentTransitionActionType::Replace,
+            DocumentActionType::SetPrice => DocumentTransitionActionType::UpdatePrice,
+            DocumentActionType::Transfer => DocumentTransitionActionType::Transfer,
+        }
+    }
+
     pub fn display_name(&self) -> &'static str {
         match self {
             DocumentActionType::Create => "Create Document",
@@ -165,12 +189,52 @@ pub struct DocumentActionScreen {
     // Banner for in-progress operations
     refresh_banner: Option<BannerHandle>,
 
+    /// The confirmation of a document action fee, open while the user decides.
+    action_fee_confirmation: Option<PendingActionFeeConfirmation>,
+    /// The action fee agreement the next built action carries.
+    agreed_action_fee: Option<DocumentActionFeeAgreement>,
+    fee_needs_refresh: bool,
+    pending_fee_refresh: PendingRequest,
+    /// Whether to pay a document type's optional token cost. Off, the action
+    /// carries no token payment and its gas is paid in credits instead.
+    pay_optional_token_cost: bool,
     // The document fetch whose result the form waits for
     pending_fetch: PendingRequest,
 
     // The document action broadcast whose result or error alone ends
     // `BroadcastStatus::Broadcasting`
     pending_broadcast: PendingRequest,
+}
+
+/// Shown when the selected identity holds no key this device can sign the
+/// chosen document or contract action with.
+pub(super) const NO_SIGNING_KEY_NOTICE: &str = "This identity has no key on this device that can sign this action. Add or load a suitable key from the identity's keys, or select another identity.";
+
+/// An open contract fee confirmation and the action it was opened for: the
+/// action is built, fee agreement included, when the dialog opens, and that
+/// exact action is sent on confirm.
+struct PendingActionFeeConfirmation {
+    dialog: ConfirmationDialog,
+    task: BackendTask,
+}
+
+/// The token payment a document action carries for `cost`: none without a
+/// cost, and none for an optional cost the user chose not to pay
+/// (`pay_optional`).
+fn token_payment(
+    cost: Option<DocumentActionTokenCost>,
+    pay_optional: bool,
+) -> Option<TokenPaymentInfo> {
+    cost.filter(|cost| !cost.optional || pay_optional)
+        .map(|cost| {
+            TokenPaymentInfo::V0(TokenPaymentInfoV0 {
+                payment_token_contract_id: cost.contract_id,
+                token_contract_position: cost.token_contract_position,
+                gas_fees_paid_by: cost.gas_fees_paid_by,
+                minimum_token_cost: None,
+                maximum_token_cost: Some(cost.token_amount),
+            })
+        })
 }
 
 impl DocumentActionScreen {
@@ -227,6 +291,11 @@ impl DocumentActionScreen {
             fetched_documents: IndexMap::new(),
             completed_fee_result: None,
             refresh_banner: None,
+            action_fee_confirmation: None,
+            agreed_action_fee: None,
+            fee_needs_refresh: false,
+            pending_fee_refresh: PendingRequest::default(),
+            pay_optional_token_cost: true,
             pending_fetch: PendingRequest::default(),
             pending_broadcast: PendingRequest::default(),
         }
@@ -316,6 +385,7 @@ impl DocumentActionScreen {
     /// Drop everything fetched or entered for the previous contract and
     /// document type, so no action can use it with the new selection.
     fn clear_selection_state(&mut self) {
+        self.pay_optional_token_cost = true;
         self.abandon_pending_fetch();
         self.clear_fetched_document_state();
         self.no_documents_found = false;
@@ -331,6 +401,7 @@ impl DocumentActionScreen {
     }
 
     fn reset_screen(&mut self) {
+        self.pay_optional_token_cost = true;
         self.refresh_banner.take_and_clear();
         self.no_documents_found = false;
         self.selected_identity = None;
@@ -342,6 +413,7 @@ impl DocumentActionScreen {
         self.wallet_unlock_popup = WalletUnlockPopup::new();
         self.wallet_failure = None;
         self.broadcast_status = BroadcastStatus::NotBroadcasted;
+        self.action_fee_confirmation = None;
         self.selected_contract = None;
         self.selected_document_type = None;
         self.contract_search.clear();
@@ -382,13 +454,45 @@ impl DocumentActionScreen {
                 .as_ref()
                 .map(|d| d.name().to_owned());
         if contract_changed || doc_type_changed {
-            self.clear_selection_state();
+            self.signing_scope_changed();
         }
 
         ui.add_space(10.0);
     }
 
-    fn render_identity_and_key_selection(&mut self, ui: &mut Ui) {
+    /// The wallet holding the key the action is signed with, for the unlock
+    /// prompt.
+    fn signing_wallet(&self) -> Option<Arc<RwLock<Wallet>>> {
+        let identity = self.selected_identity.as_ref()?;
+        wallet_for_signing_key(identity, self.selected_key.as_ref())
+    }
+
+    fn sync_signing_wallet(&mut self) {
+        if crate::ui::identity::sync_signing_wallet(
+            self.selected_identity.as_ref(),
+            self.selected_key.as_ref(),
+            &mut self.wallet,
+            &mut self.wallet_open_attempted,
+        ) {
+            self.wallet_unlock_popup.close();
+        }
+    }
+
+    /// The contract or document type changed: what was fetched for the old
+    /// one no longer applies, and the key is picked again for the new scope
+    /// (a key bound to the old contract or type cannot sign in the new one).
+    fn signing_scope_changed(&mut self) {
+        self.clear_selection_state();
+        if let Some(identity) = &self.selected_identity {
+            self.selected_key = auto_selected_document_key(
+                identity,
+                self.selected_contract.as_ref(),
+                self.selected_document_type.as_ref(),
+            );
+        }
+    }
+
+    fn render_identity_and_key_selection(&mut self, ui: &mut Ui) -> AppAction {
         ui.horizontal(|ui| {
             ui.heading("2. Select an identity:");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -420,29 +524,13 @@ impl DocumentActionScreen {
             self.no_documents_found = false;
             self.fetched_documents.clear();
             if let Some(identity) = &self.selected_identity {
-                // Auto-select a suitable key for document actions
-                // Note: MASTER keys cannot be used for document operations,
-                // only MEDIUM, HIGH, or CRITICAL security levels are allowed
-                use dash_sdk::dpp::identity::{KeyType, Purpose, SecurityLevel};
-                self.selected_key = identity
-                    .identity
-                    .get_first_public_key_matching(
-                        Purpose::AUTHENTICATION,
-                        [
-                            SecurityLevel::CRITICAL,
-                            SecurityLevel::HIGH,
-                            SecurityLevel::MEDIUM,
-                        ]
-                        .into(),
-                        KeyType::all_key_types().into(),
-                        false,
-                    )
-                    .cloned();
+                self.selected_key = auto_selected_document_key(
+                    identity,
+                    self.selected_contract.as_ref(),
+                    self.selected_document_type.as_ref(),
+                );
 
-                // Update wallet
-                self.wallet = get_selected_wallet(identity, Some(&self.app_context), None)
-                    .or_show_error(self.app_context.egui_ctx())
-                    .unwrap_or(None);
+                self.wallet = self.signing_wallet();
                 self.wallet_open_attempted = false;
             } else {
                 self.selected_key = None;
@@ -452,21 +540,27 @@ impl DocumentActionScreen {
         }
 
         // Key selector (only shown in advanced mode)
+        let mut action = AppAction::None;
         if self.show_advanced_options {
             ui.add_space(10.0);
             if let Some(identity) = &self.selected_identity {
-                add_key_chooser_with_doc_type(
+                action = add_key_chooser_with_doc_type(
                     ui,
                     &self.app_context,
                     identity,
                     &mut self.selected_key,
                     TransactionType::DocumentAction,
                     self.selected_document_type.as_ref(),
+                    signing_scope(
+                        self.selected_contract.as_ref(),
+                        self.selected_document_type.as_ref(),
+                    ),
                 );
             }
         }
 
         ui.add_space(10.0);
+        action
     }
 
     fn render_action_specific_inputs(&mut self, ui: &mut Ui) -> AppAction {
@@ -976,6 +1070,20 @@ impl DocumentActionScreen {
             DocumentActionType::Transfer => doc_type.document_transfer_token_cost(),
         };
         if let Some(token_creation_cost) = cost {
+            // Protocol version 14: an optional token cost may be left out, the
+            // action then paying its gas in credits with no sponsorship.
+            if token_creation_cost.optional {
+                ui.checkbox(&mut self.pay_optional_token_cost, "Pay the token cost")
+                    .on_hover_text(
+                        "Paying the token cost is optional for this action. Without it, you pay the network fee yourself in credits.",
+                    );
+            }
+            if self.token_payment_for(cost).is_none() {
+                ui.label(
+                    "The optional token cost will not be paid.\nYou will pay the network fee in credits.",
+                );
+                return;
+            }
             let token_amount = token_creation_cost.token_amount;
             let token_name = if let Some(contract) = &self.selected_contract {
                 let contract_id = contract.contract.id();
@@ -1022,7 +1130,34 @@ impl DocumentActionScreen {
                 ))
                 .color(Color32::DARK_RED),
             );
+        } else {
+            self.pay_optional_token_cost = true;
         }
+    }
+
+    /// The action fee the selected document type charges for this action at
+    /// the current fee multiplier, `None` when it charges none.
+    fn action_fee_quote(&self) -> Option<DocumentActionFeeQuote> {
+        let doc_type = self.selected_document_type.as_ref()?;
+        let payer_is_owner = self
+            .selected_contract
+            .as_ref()
+            .zip(self.selected_identity.as_ref())
+            .is_some_and(|(contract, identity)| {
+                contract.contract.owner_id() == identity.identity.id()
+            });
+        document_action_fee_quote_for_payer(
+            doc_type.as_ref(),
+            self.action_type.transition_action(),
+            self.app_context.fee_multiplier_permille(),
+            payer_is_owner,
+        )
+    }
+
+    /// The token payment for `cost`, or `None` when there is no cost or the
+    /// user chose not to pay an optional one.
+    fn token_payment_for(&self, cost: Option<DocumentActionTokenCost>) -> Option<TokenPaymentInfo> {
+        token_payment(cost, self.pay_optional_token_cost)
     }
 
     fn render_broadcast_button(&mut self, ui: &mut Ui) -> AppAction {
@@ -1038,6 +1173,8 @@ impl DocumentActionScreen {
             DocumentActionType::Purchase => fee_estimator.estimate_document_purchase(),
             DocumentActionType::SetPrice => fee_estimator.estimate_document_set_price(),
         };
+
+        let action_fee = self.action_fee_quote();
 
         ui.add_space(10.0);
         let dark_mode = ui.style().visuals.dark_mode;
@@ -1058,6 +1195,20 @@ impl DocumentActionScreen {
                             .size(14.0),
                     );
                 });
+                if let Some(quote) = &action_fee {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Contract fee if the selected identity pays:")
+                                .color(DashColors::text_secondary(dark_mode))
+                                .size(14.0),
+                        );
+                        ui.label(
+                            RichText::new(action_fee_summary(quote))
+                                .color(DashColors::text_primary(dark_mode))
+                                .size(14.0),
+                        );
+                    });
+                }
             });
 
         ui.add_space(10.0);
@@ -1071,13 +1222,45 @@ impl DocumentActionScreen {
         };
 
         // A second click while the first action is being sent would pay for it twice.
-        let idle = self.broadcast_status != BroadcastStatus::Broadcasting;
+        let idle = !self.pending_fee_refresh.is_pending()
+            && self.broadcast_status != BroadcastStatus::Broadcasting
+            && self.selected_identity.is_some()
+            && self.selected_key.is_some()
+            && self
+                .wallet
+                .as_ref()
+                .is_none_or(|wallet| !wallet_needs_unlock(wallet));
         if ComponentStyles::add_primary_button_enabled(ui, idle, button_text).clicked()
             && self.can_broadcast()
         {
-            let task = self.create_document_action();
-            if task != BackendTask::None {
-                action = self.start_broadcast(ui.ctx(), task);
+            if self.fee_needs_refresh {
+                return self.pending_fee_refresh.dispatch(BackendTask::PlatformInfo(
+                    crate::backend_task::platform_info::PlatformInfoTaskRequestType::RefreshDocumentActionFee,
+                ));
+            }
+            match action_fee {
+                // A contract fee is paid only with the user's explicit
+                // agreement to the amount shown.
+                Some(quote) => self.open_action_fee_confirmation(quote),
+                None => {
+                    self.agreed_action_fee = None;
+                    action = self.dispatch_document_action(ui.ctx());
+                }
+            }
+        }
+
+        let fee_response = self
+            .action_fee_confirmation
+            .as_mut()
+            .and_then(|pending| pending.dialog.show(ui).inner.dialog_response);
+        if let Some(response) = fee_response {
+            match response {
+                ConfirmationStatus::Confirmed => {
+                    action = self.confirm_action_fee(ui.ctx());
+                }
+                ConfirmationStatus::Canceled => {
+                    self.action_fee_confirmation = None;
+                }
             }
         }
 
@@ -1091,6 +1274,50 @@ impl DocumentActionScreen {
         }
 
         action
+    }
+
+    /// Ask the user to agree to the contract fee `quote` before the action is
+    /// sent.
+    /// The action is built now, carrying the quoted agreement, and the dialog
+    /// blocks the form behind it, so what the user confirms is what is sent.
+    fn open_action_fee_confirmation(&mut self, quote: DocumentActionFeeQuote) {
+        self.agreed_action_fee = Some(quote.agreement);
+        let task = self.create_document_action();
+        self.agreed_action_fee = None;
+        if task == BackendTask::None {
+            return;
+        }
+        self.action_fee_confirmation = Some(PendingActionFeeConfirmation {
+            dialog: ConfirmationDialog::new(
+                "Confirm contract fee".to_string(),
+                action_fee_confirmation_text(&quote),
+            )
+            .blocks_input(true),
+            task,
+        });
+    }
+
+    /// The user agreed to the contract fee: send the action the confirmation
+    /// was opened for.
+    fn confirm_action_fee(&mut self, ctx: &egui::Context) -> AppAction {
+        match self.action_fee_confirmation.take() {
+            Some(pending) => self.dispatch_task(ctx, pending.task),
+            None => AppAction::None,
+        }
+    }
+
+    /// Build and dispatch the document action, carrying the agreed action fee.
+    fn dispatch_document_action(&mut self, ctx: &egui::Context) -> AppAction {
+        let task = self.create_document_action();
+        self.dispatch_task(ctx, task)
+    }
+
+    /// Send `task`, a built document action, showing its progress.
+    fn dispatch_task(&mut self, ctx: &egui::Context, task: BackendTask) -> AppAction {
+        if task == BackendTask::None {
+            return AppAction::None;
+        }
+        self.start_broadcast(ctx, task)
     }
 
     /// Resolve the four selections every document action needs — document
@@ -1148,20 +1375,10 @@ impl DocumentActionScreen {
                 };
 
                 let token_payment_info =
-                    doc_type
-                        .document_creation_token_cost()
-                        .map(|token_creation_cost| {
-                            TokenPaymentInfo::V0(TokenPaymentInfoV0 {
-                                payment_token_contract_id: token_creation_cost.contract_id,
-                                token_contract_position: token_creation_cost
-                                    .token_contract_position,
-                                gas_fees_paid_by: token_creation_cost.gas_fees_paid_by,
-                                minimum_token_cost: None,
-                                maximum_token_cost: Some(token_creation_cost.token_amount),
-                            })
-                        });
+                    self.token_payment_for(doc_type.document_creation_token_cost());
 
                 BackendTask::DocumentTask(Box::new(DocumentTask::BroadcastDocument {
+                    action_fee_agreement: self.agreed_action_fee,
                     document: doc,
                     token_payment_info,
                     entropy,
@@ -1199,20 +1416,10 @@ impl DocumentActionScreen {
             return BackendTask::None;
         };
 
-        let token_payment_info =
-            doc_type
-                .document_deletion_token_cost()
-                .map(|token_creation_cost| {
-                    TokenPaymentInfo::V0(TokenPaymentInfoV0 {
-                        payment_token_contract_id: token_creation_cost.contract_id,
-                        token_contract_position: token_creation_cost.token_contract_position,
-                        gas_fees_paid_by: token_creation_cost.gas_fees_paid_by,
-                        minimum_token_cost: None,
-                        maximum_token_cost: Some(token_creation_cost.token_amount),
-                    })
-                });
+        let token_payment_info = self.token_payment_for(doc_type.document_deletion_token_cost());
 
         BackendTask::DocumentTask(Box::new(DocumentTask::DeleteDocument {
+            action_fee_agreement: self.agreed_action_fee,
             document_id,
             document_type: doc_type.clone(),
             data_contract: Arc::new(contract.contract.clone()),
@@ -1230,20 +1437,10 @@ impl DocumentActionScreen {
             return BackendTask::None;
         };
 
-        let token_payment_info =
-            doc_type
-                .document_purchase_token_cost()
-                .map(|token_creation_cost| {
-                    TokenPaymentInfo::V0(TokenPaymentInfoV0 {
-                        payment_token_contract_id: token_creation_cost.contract_id,
-                        token_contract_position: token_creation_cost.token_contract_position,
-                        gas_fees_paid_by: token_creation_cost.gas_fees_paid_by,
-                        minimum_token_cost: None,
-                        maximum_token_cost: Some(token_creation_cost.token_amount),
-                    })
-                });
+        let token_payment_info = self.token_payment_for(doc_type.document_purchase_token_cost());
 
         BackendTask::DocumentTask(Box::new(DocumentTask::PurchaseDocument {
+            action_fee_agreement: self.agreed_action_fee,
             price: self.fetched_price.unwrap_or(0),
             document_id,
             document_type: doc_type.clone(),
@@ -1264,20 +1461,10 @@ impl DocumentActionScreen {
                     };
 
                     let token_payment_info =
-                        doc_type
-                            .document_replacement_token_cost()
-                            .map(|token_creation_cost| {
-                                TokenPaymentInfo::V0(TokenPaymentInfoV0 {
-                                    payment_token_contract_id: token_creation_cost.contract_id,
-                                    token_contract_position: token_creation_cost
-                                        .token_contract_position,
-                                    gas_fees_paid_by: token_creation_cost.gas_fees_paid_by,
-                                    minimum_token_cost: None,
-                                    maximum_token_cost: Some(token_creation_cost.token_amount),
-                                })
-                            });
+                        self.token_payment_for(doc_type.document_replacement_token_cost());
 
                     BackendTask::DocumentTask(Box::new(DocumentTask::ReplaceDocument {
+                        action_fee_agreement: self.agreed_action_fee,
                         document: updated_doc,
                         document_type: doc_type.clone(),
                         data_contract: Arc::new(contract.contract.clone()),
@@ -1302,19 +1489,10 @@ impl DocumentActionScreen {
             };
 
             let token_payment_info =
-                doc_type
-                    .document_replacement_token_cost()
-                    .map(|token_creation_cost| {
-                        TokenPaymentInfo::V0(TokenPaymentInfoV0 {
-                            payment_token_contract_id: token_creation_cost.contract_id,
-                            token_contract_position: token_creation_cost.token_contract_position,
-                            gas_fees_paid_by: token_creation_cost.gas_fees_paid_by,
-                            minimum_token_cost: None,
-                            maximum_token_cost: Some(token_creation_cost.token_amount),
-                        })
-                    });
+                self.token_payment_for(doc_type.document_replacement_token_cost());
 
             BackendTask::DocumentTask(Box::new(DocumentTask::ReplaceDocument {
+                action_fee_agreement: self.agreed_action_fee,
                 document: DocumentV0::default().into(),
                 document_type: doc_type.clone(),
                 data_contract: Arc::new(contract.contract.clone()),
@@ -1335,19 +1513,10 @@ impl DocumentActionScreen {
         };
 
         let token_payment_info =
-            doc_type
-                .document_update_price_token_cost()
-                .map(|token_creation_cost| {
-                    TokenPaymentInfo::V0(TokenPaymentInfoV0 {
-                        payment_token_contract_id: token_creation_cost.contract_id,
-                        token_contract_position: token_creation_cost.token_contract_position,
-                        gas_fees_paid_by: token_creation_cost.gas_fees_paid_by,
-                        minimum_token_cost: None,
-                        maximum_token_cost: Some(token_creation_cost.token_amount),
-                    })
-                });
+            self.token_payment_for(doc_type.document_update_price_token_cost());
 
         BackendTask::DocumentTask(Box::new(DocumentTask::SetDocumentPrice {
+            action_fee_agreement: self.agreed_action_fee,
             price,
             document_id,
             document_type: doc_type.clone(),
@@ -1368,20 +1537,10 @@ impl DocumentActionScreen {
             return BackendTask::None;
         };
 
-        let token_payment_info =
-            doc_type
-                .document_transfer_token_cost()
-                .map(|token_creation_cost| {
-                    TokenPaymentInfo::V0(TokenPaymentInfoV0 {
-                        payment_token_contract_id: token_creation_cost.contract_id,
-                        token_contract_position: token_creation_cost.token_contract_position,
-                        gas_fees_paid_by: token_creation_cost.gas_fees_paid_by,
-                        minimum_token_cost: None,
-                        maximum_token_cost: Some(token_creation_cost.token_amount),
-                    })
-                });
+        let token_payment_info = self.token_payment_for(doc_type.document_transfer_token_cost());
 
         BackendTask::DocumentTask(Box::new(DocumentTask::TransferDocument {
+            action_fee_agreement: self.agreed_action_fee,
             document_id,
             new_owner_id: recipient_id,
             document_type: doc_type.clone(),
@@ -1858,8 +2017,35 @@ impl ScreenLike for DocumentActionScreen {
         action
     }
 
+    fn cached_data_changed(&mut self, update: CacheUpdate) {
+        if super::signing_identities_changed(&self.app_context, update) {
+            self.refresh();
+        }
+    }
+
     fn refresh(&mut self) {
-        // Task outcomes arrive in display_backend_task_result/_error.
+        let Some((identities, selected)) =
+            super::reload_signing_identities(&self.app_context, &mut self.selected_identity_string)
+        else {
+            return;
+        };
+        self.identities_map = identities
+            .into_iter()
+            .map(|identity| (identity.identity.id(), identity))
+            .collect();
+        self.selected_identity = selected;
+
+        let contract = self.selected_contract.as_ref();
+        let document_type = self.selected_document_type.as_ref();
+        let scope = signing_scope(contract, document_type);
+        self.selected_key = self.selected_identity.as_ref().and_then(|identity| {
+            self.selected_key
+                .as_ref()
+                .and_then(|key| signable_key_now(identity, key, scope))
+                .cloned()
+                .or_else(|| auto_selected_document_key(identity, contract, document_type))
+        });
+        self.sync_signing_wallet();
     }
 
     // No `display_message` override: a message may come from any task, such
@@ -1871,6 +2057,10 @@ impl ScreenLike for DocumentActionScreen {
         context: &BackendTaskContext,
         result: BackendTaskSuccessResult,
     ) {
+        if self.pending_fee_refresh.settle(context).is_some() {
+            self.fee_needs_refresh = false;
+            return;
+        }
         // Only the fetch and the broadcast this screen waits on change the
         // form: fetched documents belong to the selection that requested
         // them, and another task's result must not end a running broadcast.
@@ -1884,11 +2074,24 @@ impl ScreenLike for DocumentActionScreen {
         }
     }
 
-    fn display_backend_task_error(&mut self, context: &BackendTaskContext, _error: &TaskError) {
+    fn display_backend_task_error(&mut self, context: &BackendTaskContext, error: &TaskError) {
+        if self.pending_fee_refresh.settle(context).is_some() {
+            return;
+        }
         let own_fetch = self.pending_fetch.settle(context).is_some()
             && self.broadcast_status == BroadcastStatus::Fetching;
         let own_broadcast = self.pending_broadcast.settle(context).is_some()
             && self.broadcast_status == BroadcastStatus::Broadcasting;
+        if own_broadcast
+            && matches!(
+                error,
+                TaskError::DocumentActionFeeMultiplierRose { .. }
+                    | TaskError::DocumentActionFeeMultiplierNotRefreshed { .. }
+            )
+        {
+            self.fee_needs_refresh = true;
+            self.action_fee_confirmation = None;
+        }
         if own_fetch || own_broadcast {
             self.refresh_banner.take_and_clear();
             self.broadcast_status = BroadcastStatus::NotBroadcasted;
@@ -2036,31 +2239,21 @@ impl DocumentActionScreen {
                 ui.add_space(10.0);
 
                 // Step 2: Identity and Key Selection
-                self.render_identity_and_key_selection(ui);
+                action |= self.render_identity_and_key_selection(ui);
 
-                if self.selected_identity.is_none() || self.selected_key.is_none() {
-                    return action;
+                if self.selected_key.is_none() {
+                    let dark_mode = ui.style().visuals.dark_mode;
+                    ui.label(
+                        RichText::new(NO_SIGNING_KEY_NOTICE)
+                            .color(DashColors::warning_color(dark_mode)),
+                    );
                 }
 
                 ui.separator();
                 ui.add_space(10.0);
 
                 // Wallet unlock
-                if let Some(selected_identity) = &self.selected_identity {
-                    let new_wallet =
-                        get_selected_wallet(selected_identity, Some(&self.app_context), None)
-                            .or_show_error(self.app_context.egui_ctx())
-                            .unwrap_or(None);
-                    let wallet_changed = match (&self.wallet, &new_wallet) {
-                        (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
-                        (None, None) => false,
-                        _ => true,
-                    };
-                    if wallet_changed {
-                        self.wallet_open_attempted = false;
-                    }
-                    self.wallet = new_wallet;
-                }
+                self.sync_signing_wallet();
                 if let Some(wallet) = &self.wallet {
                     if !self.wallet_open_attempted {
                         if let Err(e) = try_open_wallet_no_password(&self.app_context, wallet) {
@@ -2084,7 +2277,6 @@ impl DocumentActionScreen {
                         if ui.button("Unlock Wallet").clicked() {
                             self.wallet_unlock_popup.open();
                         }
-                        return action;
                     }
                 }
 
@@ -2100,9 +2292,263 @@ impl DocumentActionScreen {
     }
 }
 
+/// The key to sign a document action with when the user has not picked one:
+/// a live AUTHENTICATION key this device can sign with, at a security level
+/// the document type accepts, within the contract and document type's scope.
+/// Keys are ranked in upstream platform-wallet's order, as for every document
+/// key ([`QualifiedIdentity::signing_key_now`]).
+fn auto_selected_document_key(
+    identity: &QualifiedIdentity,
+    contract: Option<&QualifiedContract>,
+    document_type: Option<&DocumentType>,
+) -> Option<IdentityPublicKey> {
+    // The levels the document type accepts, so the preference
+    // for unlimited keys only ever chooses among keys Platform accepts.
+    let levels = crate::ui::helpers::compute_allowed_security_levels(
+        TransactionType::DocumentAction,
+        document_type,
+    );
+    identity
+        .signing_key_now(KeyRequirements::new(
+            dash_sdk::dpp::identity::Purpose::AUTHENTICATION,
+            &levels,
+            signing_scope(contract, document_type),
+        ))
+        .cloned()
+}
+
+/// The contract-bounds scope of a document action on `document_type` of
+/// `contract`. Before a contract is chosen nothing is known about the target,
+/// so only keys that can sign anywhere (unbound keys) qualify.
+fn signing_scope<'a>(
+    contract: Option<&QualifiedContract>,
+    document_type: Option<&'a DocumentType>,
+) -> SigningScope<'a> {
+    match (contract, document_type) {
+        (Some(contract), Some(document_type)) => SigningScope::Document {
+            contract_id: contract.contract.id(),
+            document_type_name: document_type.name().as_str(),
+        },
+        (Some(contract), None) => SigningScope::ContractWide {
+            contract_id: contract.contract.id(),
+        },
+        (None, _) => SigningScope::NonBatch,
+    }
+}
+
+/// The contract fee as a label value: the total, and its split when both
+/// the owner and the moderators receive a part.
+fn action_fee_summary(quote: &DocumentActionFeeQuote) -> String {
+    let total = format_credits_as_dash(quote.total);
+    match (quote.owner, quote.moderators) {
+        (0, 0) => "No contract fee is payable by the selected identity".to_string(),
+        (_, 0) => format!("{total} to the contract owner"),
+        (0, _) => format!("{total} to the contract's moderators"),
+        (owner, moderators) => format!(
+            "{total} ({owner} to the contract owner, {moderators} to its moderators)",
+            owner = format_credits_as_dash(owner),
+            moderators = format_credits_as_dash(moderators)
+        ),
+    }
+}
+
+/// The confirmation text for a contract fee, in complete sentences: who
+/// receives what, whether the fee follows network fees (and the most it can
+/// then reach), and that it comes on top of the network fee. The pricing is
+/// read from the agreement itself, so a fee too small to show the tolerance
+/// after rounding is still described as following network fees.
+fn action_fee_confirmation_text(quote: &DocumentActionFeeQuote) -> String {
+    let fee = format_credits_as_dash(quote.total);
+    let recipients = match (quote.owner, quote.moderators) {
+        (0, 0) => "No contract fee is payable by the selected identity.".to_string(),
+        (_, 0) => format!(
+            "This contract charges a fee of {fee} for this action, paid to the contract owner."
+        ),
+        (0, _) => format!(
+            "This contract charges a fee of {fee} for this action, paid to the contract's moderators."
+        ),
+        (owner, moderators) => format!(
+            "This contract charges a fee of {fee} for this action: {owner} to the contract owner and {moderators} to its moderators.",
+            owner = format_credits_as_dash(owner),
+            moderators = format_credits_as_dash(moderators)
+        ),
+    };
+    let pricing = if quote.agreement.fee_multiplier().is_some() {
+        format!(
+            "The fee follows network fees. If they rise before the action is processed, up to {max} can be charged. If they rise by more than {percent}%, the network refuses the action.",
+            max = format_credits_as_dash(quote.max_total),
+            percent = ACTION_FEE_MULTIPLIER_INCREASE_TOLERANCE_PERCENT
+        )
+    } else {
+        "The fee is fixed and does not change with network fees.".to_string()
+    };
+    format!(
+        "{recipients} {pricing} These amounts apply if the selected identity pays. If a sponsor pays instead, the charge depends on that payer and may be lower. The full declared fee remains in the signed agreement. The contract fee is separate from the network fee. Do you want to continue?"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dash_sdk::dpp::data_contract::document_type::action_fees::agreement::AgreedFeeMultiplier;
+    use dash_sdk::dpp::data_contract::document_type::action_fees::{
+        ActionFeePricing, DocumentActionFee,
+    };
+
+    fn fee_delete_screen(
+        context: Arc<AppContext>,
+        owner_pays: bool,
+        moderators: u64,
+    ) -> DocumentActionScreen {
+        use dash_sdk::dpp::data_contract::accessors::v0::DataContractV0Setters;
+        use dash_sdk::dpp::data_contract::config::DataContractConfig;
+        use dash_sdk::dpp::platform_value::platform_value;
+        use dash_sdk::dpp::version::PlatformVersion;
+        let pv = PlatformVersion::latest();
+        let config = DataContractConfig::default_for_version(pv).unwrap();
+        let mut contract = dpns();
+        let doc = DocumentType::try_from_schema(
+            contract.contract.id(), 1, config.version(), "post",
+            platform_value!({"type": "object", "properties": {"text": {"type": "string", "position": 0_u32, "maxLength": 60_u32}}, "additionalProperties": false,
+                "actionFees": {"delete": {"owner": 1000_u64, "moderators": moderators}}}),
+            None, &BTreeMap::new(), &config, true, &mut Vec::new(), pv,
+        ).unwrap();
+        let key = auth_key(1, doc.security_level_requirement(), None);
+        let identity = identity_holding(std::slice::from_ref(&key));
+        if owner_pays {
+            contract.contract.set_owner_id(identity.identity.id());
+        }
+        let mut screen = DocumentActionScreen::new(context, None, DocumentActionType::Delete);
+        screen.selected_contract = Some(contract);
+        screen.selected_document_type = Some(doc);
+        screen.selected_identity = Some(identity);
+        screen.selected_key = Some(key);
+        screen.document_id_input = Identifier::new([9; 32]).to_string(Encoding::Base58);
+        screen
+    }
+
+    #[test]
+    fn owner_payer_fee_quotes_only_moderators_but_agrees_to_full_declaration() {
+        for moderators in [0, 500] {
+            let dir = tempfile::tempdir().unwrap();
+            let context = crate::context::test_support::test_app_context(dir.path());
+            let screen = fee_delete_screen(context, true, moderators);
+            let quote = screen.action_fee_quote().unwrap();
+            assert_eq!(quote.owner, 0);
+            assert_eq!(quote.total, moderators);
+            assert_eq!(quote.max_total, moderators * 120 / 100);
+            assert_eq!(quote.agreement.owner(), 1000);
+            assert_eq!(quote.agreement.moderators(), moderators);
+        }
+    }
+
+    #[test]
+    fn rejected_fee_retries_read_before_confirmation_after_connection_recovers() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        use std::cell::RefCell;
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let mut screen = fee_delete_screen(context, false, 0);
+        let task = screen.create_document_action();
+        let request = dispatched_context(screen.start_broadcast(&egui::Context::default(), task));
+        let refusal = TaskError::DocumentActionFeeMultiplierNotRefreshed {
+            increase_tolerance_percent: 20,
+            source_error: Box::new(dash_sdk::Error::Generic("offline".into())),
+        };
+        screen.display_backend_task_error(&request, &refusal);
+        let actions = RefCell::new(Vec::new());
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1200.0, 840.0))
+            .build_ui_state(
+                |ui, screen: &mut DocumentActionScreen| {
+                    let action = screen.render_broadcast_button(ui);
+                    if !matches!(action, AppAction::None) {
+                        actions.borrow_mut().push(action);
+                    }
+                },
+                screen,
+            );
+        harness.run_steps(4);
+        for fails in [true, false] {
+            harness.get_by_label("Delete document").click();
+            harness.run_steps(4);
+            assert!(harness.state().action_fee_confirmation.is_none());
+            let AppAction::BackendTaskWithContext { task, context } =
+                actions.borrow_mut().pop().expect("read before consent")
+            else {
+                panic!("contextual read")
+            };
+            assert!(
+                matches!(task, BackendTask::PlatformInfo(_)),
+                "must not mutate"
+            );
+            if fails {
+                harness
+                    .state_mut()
+                    .display_backend_task_error(&context, &refusal);
+            } else {
+                harness.state_mut().display_backend_task_result(
+                    &context,
+                    BackendTaskSuccessResult::Message("Fees checked.".into()),
+                );
+            }
+            harness.run_steps(4);
+        }
+        harness.get_by_label("Delete document").click();
+        harness.run_steps(4);
+        assert!(harness.state().action_fee_confirmation.is_some());
+        assert!(actions.borrow().is_empty());
+    }
+
+    #[test]
+    fn delete_fee_buttons_require_confirmation_before_dispatch() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        use std::cell::RefCell;
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let screen = fee_delete_screen(context, false, 0);
+        let expected = screen.action_fee_quote().unwrap().agreement;
+        let actions = RefCell::new(Vec::new());
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1200.0, 840.0))
+            .build_ui_state(
+                |ui, screen: &mut DocumentActionScreen| {
+                    let action = screen.render_broadcast_button(ui);
+                    if !matches!(action, AppAction::None) {
+                        actions.borrow_mut().push(action);
+                    }
+                },
+                screen,
+            );
+        harness.run_steps(4);
+        harness.get_by_label("Delete document").click();
+        harness.run_steps(4);
+        assert!(actions.borrow().is_empty());
+        harness.get_by_label("Cancel").click();
+        harness.run_steps(4);
+        assert!(actions.borrow().is_empty());
+        harness.get_by_label("Delete document").click();
+        harness.run_steps(4);
+        assert!(actions.borrow().is_empty());
+        harness.get_by_label("Confirm").click();
+        harness.run_steps(4);
+        assert_eq!(actions.borrow().len(), 1);
+        let AppAction::BackendTaskWithContext {
+            task: BackendTask::DocumentTask(task),
+            ..
+        } = actions.borrow_mut().pop().unwrap()
+        else {
+            panic!("document dispatch")
+        };
+        let DocumentTask::DeleteDocument {
+            action_fee_agreement,
+            ..
+        } = *task
+        else {
+            panic!("delete")
+        };
+        assert_eq!(action_fee_agreement, Some(expected));
+    }
 
     fn editor_document_type(array: bool) -> DocumentType {
         use dash_sdk::dpp::data_contract::config::DataContractConfig;
@@ -2121,6 +2567,233 @@ mod tests {
             platform_value!({"type": "object", "properties": {"value": property}, "additionalProperties": false}),
             None, &BTreeMap::new(), &config, false, &mut Vec::new(), version,
         ).unwrap()
+    }
+
+    use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeyGettersV0;
+
+    use crate::context::test_support::identity_holding;
+
+    /// An AUTHENTICATION key at `level`, optionally bound to `bounds`.
+    fn auth_key(
+        id: u32,
+        level: dash_sdk::dpp::identity::SecurityLevel,
+        bounds: Option<
+            dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds,
+        >,
+    ) -> IdentityPublicKey {
+        let key = crate::context::test_support::auth_key(id, level);
+        match bounds {
+            Some(bounds) => crate::context::test_support::bound_to(key, bounds),
+            None => key,
+        }
+    }
+
+    /// The DPNS contract, whose document types require a HIGH key.
+    fn dpns() -> QualifiedContract {
+        use dash_sdk::dpp::system_data_contracts::{SystemDataContract, load_system_data_contract};
+        use dash_sdk::dpp::version::PlatformVersion;
+        QualifiedContract {
+            contract: load_system_data_contract(
+                SystemDataContract::DPNS,
+                PlatformVersion::latest(),
+            )
+            .expect("the DPNS contract"),
+            alias: None,
+        }
+    }
+
+    fn owned_document_type(contract: &QualifiedContract, name: &str) -> DocumentType {
+        contract
+            .contract
+            .document_type_for_name(name)
+            .expect("document type")
+            .to_owned_document_type()
+    }
+
+    async fn assert_document_action_recovers_signer_and_keeps_draft(
+        reload: impl FnOnce(&mut DocumentActionScreen),
+    ) {
+        use crate::context::test_support::{dashpay_contract, wired_test_app_context};
+        use dash_sdk::dpp::identity::SecurityLevel;
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = wired_test_app_context(dir.path()).await;
+        let master = auth_key(1, SecurityLevel::MASTER, None);
+        let identity = identity_holding(std::slice::from_ref(&master));
+        ctx.insert_local_qualified_identity(&identity, &None)
+            .expect("store identity");
+        let contract = QualifiedContract {
+            contract: dashpay_contract(),
+            alias: Some("dashpay".to_string()),
+        };
+        let doc_type = owned_document_type(&contract, "profile");
+        let signing_key = auth_key(2, doc_type.security_level_requirement(), None);
+        let mut screen =
+            DocumentActionScreen::new(ctx.clone(), Some(identity), DocumentActionType::Create);
+        screen.selected_contract = Some(contract);
+        screen.selected_document_type = Some(doc_type);
+        screen.show_advanced_options = true;
+        screen.contract_search = "dashpay".to_string();
+        screen
+            .field_inputs
+            .insert("displayName".into(), "Draft name".into());
+
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 1100.0))
+            .build_ui_state(
+                |ui, (screen, submitted): &mut (DocumentActionScreen, Option<u32>)| {
+                    if let AppAction::BackendTaskWithContext {
+                        task: BackendTask::DocumentTask(task),
+                        ..
+                    } = screen.ui(ui)
+                        && let DocumentTask::BroadcastDocument { identity_key, .. } = *task
+                    {
+                        *submitted = Some(identity_key.id());
+                    }
+                },
+                (screen, None),
+            );
+        harness.run();
+        harness.get_by_label("Broadcast document").click();
+        harness.run();
+        assert_eq!(harness.state().1, None);
+
+        ctx.insert_local_qualified_identity(&identity_holding(&[master, signing_key]), &None)
+            .expect("store the added signing key");
+        reload(&mut harness.state_mut().0);
+        harness.run();
+        let screen = &harness.state().0;
+        assert_eq!(screen.field_inputs["displayName"], "Draft name");
+        assert_eq!(screen.contract_search, "dashpay");
+        assert!(screen.show_advanced_options);
+        harness.get_by_label("Broadcast document").click();
+        harness.step();
+        assert_eq!(harness.state().1, Some(2), "Broadcast must use the new key");
+    }
+
+    #[tokio::test]
+    async fn document_action_recovers_signer_and_keeps_draft_on_return() {
+        assert_document_action_recovers_signer_and_keeps_draft(ScreenLike::refresh).await;
+    }
+
+    #[tokio::test]
+    async fn document_action_recovers_signer_and_keeps_draft_on_cache_update() {
+        use crate::backend_task::CacheDomain;
+
+        assert_document_action_recovers_signer_and_keeps_draft(|screen| {
+            screen.cached_data_changed(CacheUpdate {
+                network: screen.app_context.network(),
+                domain: CacheDomain::All,
+            });
+        })
+        .await;
+    }
+
+    /// Regression: automatic selection admitted every non-master level and
+    /// preferred unlimited keys, so an unlimited MEDIUM key beat a limited key
+    /// at the level the document type requires, and Platform refused it.
+    #[test]
+    fn auto_selection_honours_the_document_types_security_level() {
+        use dash_sdk::dpp::identity::SecurityLevel;
+        let contract = dpns();
+        let domain = owned_document_type(&contract, "domain");
+        let required = domain.security_level_requirement();
+        assert_ne!(
+            required,
+            SecurityLevel::MEDIUM,
+            "the test needs a stricter type"
+        );
+
+        let limited = auth_key(1, required, None).with_limits(Some(5_000), None);
+        let weaker_unlimited = auth_key(2, SecurityLevel::MEDIUM, None);
+        let identity = identity_holding(&[limited, weaker_unlimited]);
+
+        let chosen = auto_selected_document_key(&identity, Some(&contract), Some(&domain));
+        assert_eq!(chosen.map(|key| key.id()), Some(1));
+    }
+
+    /// Automatic selection follows upstream platform-wallet's order: an
+    /// unlimited key at any accepted level beats a limited key, so a budgeted
+    /// HIGH key is not spent while an unlimited CRITICAL key is held.
+    #[test]
+    fn auto_selection_prefers_an_unlimited_key_at_any_accepted_level() {
+        use dash_sdk::dpp::identity::SecurityLevel;
+        let contract = dpns();
+        let domain = owned_document_type(&contract, "domain");
+        let required = domain.security_level_requirement();
+        assert_eq!(required, SecurityLevel::HIGH, "precondition: a HIGH type");
+        let identity = identity_holding(&[
+            auth_key(1, SecurityLevel::CRITICAL, None),
+            auth_key(2, SecurityLevel::HIGH, None).with_limits(Some(5_000), None),
+        ]);
+
+        let chosen = auto_selected_document_key(&identity, Some(&contract), Some(&domain));
+        assert_eq!(chosen.map(|key| key.id()), Some(1));
+    }
+
+    /// Regression: the unlock prompt looked for a DPNS signing key, so an
+    /// identity whose only key is bound to the action's contract got no
+    /// wallet to unlock although that key signs the action.
+    #[test]
+    fn the_unlock_wallet_follows_the_key_that_signs() {
+        use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let contract = QualifiedContract {
+            contract: crate::context::test_support::dashpay_contract(),
+            alias: None,
+        };
+        let (identity, wallet) = crate::context::test_support::identity_with_bound_wallet_key(
+            ContractBounds::SingleContract {
+                id: contract.contract.id(),
+            },
+        );
+
+        let mut screen = DocumentActionScreen::new(context, None, DocumentActionType::Create);
+        screen.selected_document_type = Some(owned_document_type(&contract, "contactInfo"));
+        screen.selected_contract = Some(contract);
+        screen.selected_identity = Some(identity);
+        screen.signing_scope_changed();
+        assert_eq!(screen.selected_key.as_ref().map(|key| key.id()), Some(1));
+
+        let resolved = screen.signing_wallet();
+        assert!(resolved.is_some_and(|resolved| Arc::ptr_eq(&resolved, &wallet)));
+    }
+
+    /// Regression: a key picked for one document type survived a switch to a
+    /// type it is not bound to, and the action was signed with it anyway.
+    #[test]
+    fn changing_the_document_type_picks_the_key_again() {
+        use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let contract = dpns();
+        let domain = owned_document_type(&contract, "domain");
+        let preorder = owned_document_type(&contract, "preorder");
+        let domain_only = auth_key(
+            1,
+            domain.security_level_requirement(),
+            Some(ContractBounds::SingleContractDocumentType {
+                id: contract.contract.id(),
+                document_type_name: "domain".to_string(),
+            }),
+        );
+        let identity = identity_holding(&[domain_only]);
+
+        let mut screen = DocumentActionScreen::new(context, None, DocumentActionType::Create);
+        screen.selected_contract = Some(contract.clone());
+        screen.selected_document_type = Some(domain.clone());
+        screen.selected_key = auto_selected_document_key(&identity, Some(&contract), Some(&domain));
+        screen.selected_identity = Some(identity);
+        assert_eq!(screen.selected_key.as_ref().map(|key| key.id()), Some(1));
+
+        screen.selected_document_type = Some(preorder);
+        screen.signing_scope_changed();
+        assert_eq!(
+            screen.selected_key, None,
+            "a key bound to domain cannot sign a preorder"
+        );
     }
 
     /// The chooser keeps the document type when the contract changes. A type
@@ -2772,7 +3445,7 @@ mod tests {
             .with_size(egui::vec2(1200.0, 800.0))
             .build_ui_state(
                 |ui, screen: &mut DocumentActionScreen| {
-                    screen.render_identity_and_key_selection(ui)
+                    screen.render_identity_and_key_selection(ui);
                 },
                 screen,
             );
@@ -2870,5 +3543,423 @@ mod tests {
             document.properties().get("value"),
             Some(&Value::Text("changed".into()))
         );
+    }
+
+    fn quote(
+        pricing: ActionFeePricing,
+        owner: Credits,
+        moderators: Credits,
+    ) -> DocumentActionFeeQuote {
+        let total = owner + moderators;
+        let max_total = match pricing {
+            ActionFeePricing::FeeMultiplier => {
+                total * (100 + ACTION_FEE_MULTIPLIER_INCREASE_TOLERANCE_PERCENT as u64) / 100
+            }
+            ActionFeePricing::Fixed => total,
+        };
+        DocumentActionFeeQuote {
+            agreement: DocumentActionFeeAgreement::for_declared_fee(
+                pricing,
+                DocumentActionFee { owner, moderators },
+                AgreedFeeMultiplier {
+                    known_permille: 1000,
+                    increase_tolerance_percent: ACTION_FEE_MULTIPLIER_INCREASE_TOLERANCE_PERCENT,
+                },
+            ),
+            owner,
+            moderators,
+            total,
+            max_total,
+        }
+    }
+
+    /// Regression: with an identity selected but no key that can sign the
+    /// action, the screen stopped below the identity selector with no word
+    /// of why (the key chooser is behind Advanced Options).
+    #[test]
+    fn an_identity_without_a_usable_key_is_told_why_nothing_follows() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let contract = dpns();
+        let domain = owned_document_type(&contract, "domain");
+        let mut screen = DocumentActionScreen::new(context, None, DocumentActionType::Delete);
+        screen.selected_contract = Some(contract);
+        screen.selected_document_type = Some(domain);
+        screen.selected_identity = Some(identity_holding(&[]));
+        assert!(screen.selected_key.is_none());
+
+        let mut harness = Harness::builder().build_ui_state(
+            |ui, screen: &mut DocumentActionScreen| {
+                screen.render_main_content(ui);
+            },
+            screen,
+        );
+        harness.run();
+        assert!(
+            harness.query_by_label(NO_SIGNING_KEY_NOTICE).is_some(),
+            "the missing key is explained"
+        );
+    }
+
+    /// Regression: Confirm rebuilt the action from the live form, so an input
+    /// changed while the fee confirmation was open was signed with the fee
+    /// agreed for the action shown. What is confirmed is what is sent.
+    #[test]
+    fn confirming_a_contract_fee_sends_the_action_it_was_shown_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let contract = dpns();
+        let domain = owned_document_type(&contract, "domain");
+        let key = auth_key(1, domain.security_level_requirement(), None);
+        let mut screen = DocumentActionScreen::new(context, None, DocumentActionType::Delete);
+        screen.selected_contract = Some(contract);
+        screen.selected_document_type = Some(domain);
+        screen.selected_identity = Some(identity_holding(std::slice::from_ref(&key)));
+        screen.selected_key = Some(key);
+        let shown = Identifier::new([0x11; 32]);
+        screen.document_id_input = shown.to_string(Encoding::Base58);
+
+        let quote = quote(ActionFeePricing::Fixed, 1_000, 0);
+        screen.open_action_fee_confirmation(quote);
+        // The form behind the dialog changes before the user confirms.
+        screen.document_id_input = Identifier::new([0x22; 32]).to_string(Encoding::Base58);
+
+        let sent = screen.confirm_action_fee(&egui::Context::default());
+        let AppAction::BackendTaskWithContext {
+            task: BackendTask::DocumentTask(task),
+            ..
+        } = sent
+        else {
+            panic!("the confirmed action is sent, got {sent:?}");
+        };
+        let DocumentTask::DeleteDocument {
+            document_id,
+            action_fee_agreement,
+            ..
+        } = *task
+        else {
+            panic!("a delete was confirmed");
+        };
+        assert_eq!(document_id, shown);
+        assert_eq!(action_fee_agreement, Some(quote.agreement));
+    }
+
+    /// The user agrees to the most that can be charged, so the confirmation
+    /// names that ceiling and the tolerance behind it, not only today's price.
+    #[test]
+    fn a_multiplier_priced_fee_confirmation_names_the_ceiling_and_the_tolerance() {
+        let quote = quote(ActionFeePricing::FeeMultiplier, 100_000_000_000, 0);
+        let text = action_fee_confirmation_text(&quote);
+        assert!(
+            text.contains(&format!(
+                "up to {}",
+                format_credits_as_dash(quote.max_total)
+            )),
+            "the ceiling must be shown, got: {text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "more than {ACTION_FEE_MULTIPLIER_INCREASE_TOLERANCE_PERCENT}%"
+            )),
+            "the tolerance must be shown, got: {text}"
+        );
+        assert!(text.contains(&format_credits_as_dash(quote.total)));
+    }
+
+    #[test]
+    fn a_fixed_fee_confirmation_promises_no_increase() {
+        let quote = quote(ActionFeePricing::Fixed, 50_000_000_000, 0);
+        let text = action_fee_confirmation_text(&quote);
+        assert!(text.contains("The fee is fixed"), "got: {text}");
+        assert!(
+            !text.contains("up to"),
+            "a fixed fee cannot rise, got: {text}"
+        );
+    }
+
+    /// Rounding can hide the tolerance of a tiny fee (4 credits * 1.2 floors
+    /// to 4): it still follows network fees and must say so.
+    #[test]
+    fn a_tiny_multiplier_priced_fee_is_not_called_fixed() {
+        let mut quote = quote(ActionFeePricing::FeeMultiplier, 4, 0);
+        quote.max_total = quote.total;
+        let text = action_fee_confirmation_text(&quote);
+        assert!(text.contains("follows network fees"), "got: {text}");
+        assert!(!text.contains("fixed"), "got: {text}");
+    }
+
+    #[test]
+    fn a_fee_for_moderators_only_names_them() {
+        let quote = quote(ActionFeePricing::Fixed, 0, 7_000);
+        assert!(action_fee_confirmation_text(&quote).contains("paid to the contract's moderators"));
+        assert!(action_fee_summary(&quote).contains("to the contract's moderators"));
+    }
+
+    #[test]
+    fn a_fee_split_with_moderators_names_both_parts() {
+        let quote = quote(
+            ActionFeePricing::FeeMultiplier,
+            60_000_000_000,
+            40_000_000_000,
+        );
+        let summary = action_fee_summary(&quote);
+        assert!(summary.contains(&format!(
+            "{} to the contract owner",
+            format_credits_as_dash(quote.owner)
+        )));
+        assert!(summary.contains(&format!(
+            "{} to its moderators",
+            format_credits_as_dash(quote.moderators)
+        )));
+    }
+
+    /// Action fees are declared per transition, so every
+    /// screen action must name the transition it broadcasts.
+    #[test]
+    fn every_action_maps_to_its_document_transition() {
+        use DocumentTransitionActionType as T;
+        for (action, expected) in [
+            (DocumentActionType::Create, T::Create),
+            (DocumentActionType::Delete, T::Delete),
+            (DocumentActionType::Purchase, T::Purchase),
+            (DocumentActionType::Replace, T::Replace),
+            (DocumentActionType::SetPrice, T::UpdatePrice),
+            (DocumentActionType::Transfer, T::Transfer),
+        ] {
+            assert_eq!(action.transition_action(), expected);
+        }
+    }
+
+    /// A required token cost is always paid; an optional one only while the
+    /// user keeps "Pay the token cost" on, and otherwise the action carries
+    /// no token payment at all.
+    #[test]
+    fn an_optional_token_cost_is_paid_only_when_the_user_chooses_to() {
+        let required = DocumentActionTokenCost {
+            token_contract_position: 2,
+            token_amount: 40,
+            ..Default::default()
+        };
+        let optional = DocumentActionTokenCost {
+            optional: true,
+            ..required
+        };
+        let paid = |cost: DocumentActionTokenCost| {
+            Some(TokenPaymentInfo::V0(TokenPaymentInfoV0 {
+                payment_token_contract_id: cost.contract_id,
+                token_contract_position: 2,
+                gas_fees_paid_by: cost.gas_fees_paid_by,
+                minimum_token_cost: None,
+                maximum_token_cost: Some(40),
+            }))
+        };
+
+        assert_eq!(token_payment(None, true), None);
+        assert_eq!(token_payment(Some(required), false), paid(required));
+        assert_eq!(token_payment(Some(optional), true), paid(optional));
+        assert_eq!(token_payment(Some(optional), false), None);
+    }
+
+    #[test]
+    fn optional_token_cost_defaults_to_pay_after_form_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let mut screen = DocumentActionScreen::new(context, None, DocumentActionType::Create);
+        screen.pay_optional_token_cost = false;
+        screen.broadcast_status = BroadcastStatus::Broadcasted;
+
+        screen.reset_screen();
+
+        assert!(screen.pay_optional_token_cost);
+    }
+
+    #[test]
+    fn optional_token_cost_defaults_to_pay_after_selection_change() {
+        use dash_sdk::dpp::data_contract::document_type::accessors::DocumentTypeV1Setters;
+
+        for change_contract in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let context = crate::context::test_support::test_app_context(dir.path());
+            let mut screen = DocumentActionScreen::new(context, None, DocumentActionType::Create);
+            let contract = dpns();
+            let cost = DocumentActionTokenCost {
+                optional: true,
+                token_amount: 40,
+                ..Default::default()
+            };
+            let mut first_type = owned_document_type(&contract, "domain");
+            first_type.set_document_creation_token_cost(Some(cost));
+            screen.selected_document_type = Some(first_type);
+            screen.selected_contract = Some(contract.clone());
+            screen.pay_optional_token_cost = false;
+            assert_eq!(screen.token_payment_for(Some(cost)), None);
+
+            let (next_contract, next_type) = if change_contract {
+                (
+                    QualifiedContract {
+                        contract: crate::context::test_support::dashpay_contract(),
+                        alias: None,
+                    },
+                    "profile",
+                )
+            } else {
+                (contract, "preorder")
+            };
+            let mut next_type = owned_document_type(&next_contract, next_type);
+            next_type.set_document_creation_token_cost(Some(cost));
+            screen.selected_contract = Some(next_contract);
+            screen.selected_document_type = Some(next_type);
+            screen.signing_scope_changed();
+
+            assert!(
+                screen.token_payment_for(Some(cost)).is_some(),
+                "contract changed: {change_contract}"
+            );
+        }
+    }
+
+    #[test]
+    fn optional_token_cost_choice_survives_failed_draft_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut screen, own) = screen_broadcasting(dir.path());
+        screen.pay_optional_token_cost = false;
+
+        screen.display_backend_task_error(&own, &TaskError::WalletStorageNotReady);
+        assert!(screen.can_broadcast());
+        assert!(!screen.pay_optional_token_cost);
+
+        let ctx = screen.app_context.egui_ctx().clone();
+        let _ = screen.start_broadcast(&ctx, BackendTask::None);
+        assert!(!screen.pay_optional_token_cost);
+    }
+
+    #[test]
+    fn optional_token_cost_summary_follows_payment_choice() {
+        use dash_sdk::dpp::data_contract::document_type::accessors::DocumentTypeV1Setters;
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        for gas_fees_paid_by in [
+            GasFeesPaidBy::DocumentOwner,
+            GasFeesPaidBy::ContractOwner,
+            GasFeesPaidBy::PreferContractOwner,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let context = crate::context::test_support::test_app_context(dir.path());
+            let screen = DocumentActionScreen::new(context, None, DocumentActionType::Create);
+            let cost = DocumentActionTokenCost {
+                optional: true,
+                token_amount: 40,
+                gas_fees_paid_by,
+                ..Default::default()
+            };
+            let mut doc_type = editor_document_type(false);
+            doc_type.set_document_creation_token_cost(Some(cost));
+            let mut harness = Harness::builder().build_ui_state(
+                |ui, screen: &mut DocumentActionScreen| {
+                    screen.render_token_cost_info(ui, &doc_type);
+                },
+                screen,
+            );
+            harness.run();
+            assert!(harness.query_by_label_contains("Tokens will be").is_some());
+
+            harness.get_by_label("Pay the token cost").click();
+            harness.run();
+            assert_eq!(harness.state().token_payment_for(Some(cost)), None);
+            assert!(
+                harness.query_by_label_contains("Tokens will be").is_none(),
+                "Skipping the optional cost must not claim a token payment or sponsored gas"
+            );
+            assert!(
+                harness
+                    .query_by_label("The optional token cost will not be paid.\nYou will pay the network fee in credits.")
+                    .is_some()
+            );
+
+            harness.get_by_label("Pay the token cost").click();
+            harness.run();
+            assert!(harness.state().token_payment_for(Some(cost)).is_some());
+            assert!(harness.query_by_label_contains("Tokens will be").is_some());
+            assert!(
+                harness
+                    .query_by_label_contains("The optional token cost will not be paid.")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn interop_document_purchase_reads_price_without_a_signing_key() {
+        use egui_kittest::{
+            Harness,
+            kittest::{NodeT, Queryable},
+        };
+        use std::cell::RefCell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::test_app_context(dir.path());
+        let contract = dpns();
+        let contract_id = contract.contract.id();
+        let mut screen = DocumentActionScreen::new(ctx, None, DocumentActionType::Purchase);
+        screen.selected_document_type = Some(owned_document_type(&contract, "domain"));
+        screen.selected_contract = Some(contract);
+        screen.selected_identity = Some(identity_holding(&[]));
+        let id = Identifier::new([9; 32]);
+        screen.document_id_input = id.to_string(Encoding::Base58);
+
+        let dispatch = RefCell::new(None);
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1200.0, 840.0))
+            .build_ui_state(
+                |ui, screen: &mut DocumentActionScreen| {
+                    let action = screen.render_main_content(ui);
+                    if !matches!(action, AppAction::None) {
+                        dispatch.replace(Some(action));
+                    }
+                },
+                screen,
+            );
+
+        harness.run_steps(4);
+        assert!(harness.state().selected_key.is_none());
+        let fetch = harness.get_by_label("Fetch Document Price");
+        assert!(!fetch.accesskit_node().is_disabled());
+        fetch.click();
+        harness.run_steps(4);
+        let Some(AppAction::BackendTaskWithContext { task, context }) = dispatch.take() else {
+            panic!("the price button must dispatch a contextual read");
+        };
+        let BackendTask::DocumentTask(task) = task else {
+            panic!("document task")
+        };
+        let DocumentTask::FetchDocuments(query) = *task else {
+            panic!("document fetch")
+        };
+        assert_eq!(query.data_contract.id(), contract_id);
+        assert_eq!(query.document_type_name, "domain");
+        assert!(query.where_clauses.iter().any(|where_clause| {
+            where_clause.field == "$id" && where_clause.value == Value::Identifier(id.into())
+        }));
+
+        harness
+            .state_mut()
+            .display_backend_task_result(&context, fetched(7));
+        harness.run_steps(4);
+        assert!(
+            harness
+                .query_by_label("Document price: 7 credits")
+                .is_some()
+        );
+        let send = harness.query_by_label("Purchase document");
+        assert!(send.is_none_or(|button| {
+            !button
+                .accesskit_node()
+                .data()
+                .supports_action(egui::accesskit::Action::Click)
+        }));
+        assert!(dispatch.take().is_none());
     }
 }

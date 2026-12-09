@@ -117,6 +117,8 @@ Set these in the app's `.env` file (see `.env.example`) or as environment variab
 
 ## Available tools
 
+The server rejects calls with unknown argument names, missing required arguments, or values of the wrong type before running the tool. Use `tool_describe` to look up the accepted arguments and their types.
+
 | Tool | Parameters | det-cli command | Description |
 |---|---|---|---|
 | `network_info` | — | `det-cli network-info` | Show active network and available configured networks |
@@ -135,7 +137,7 @@ Set these in the app's `.env` file (see `.env.example`) or as environment variab
 | `identity_credits_transfer` | `wallet_id`, `from_identity_id`, `to_identity_id`, `amount_credits`, `network` | `det-cli identity-credits-transfer` | Transfer credits between identities |
 | `identity_credits_withdraw` | `wallet_id`, `identity_id`, `to_address`, `amount_credits`, `network` | `det-cli identity-credits-withdraw` | Withdraw identity credits to a Core address |
 | `identity_credits_to_address` | `wallet_id`, `identity_id`, `to_address`, `amount_credits`, `network` | `det-cli identity-credits-to-address` | Transfer identity credits to a Platform address |
-| `masternode_identity_load` | `pro_tx_hash`, `node_type`, `owner_private_key`?, `voting_private_key`?, `payout_private_key`?, `alias`?, `network` | `det-cli masternode-identity-load` | Load a masternode/evonode identity by ProTxHash and bind its owner/voting/payout keys. Returns which keys loaded, the available withdrawal modes, and the payout address. Requires at least one of the owner or payout key |
+| `masternode_identity_load` | `pro_tx_hash`, `node_type`, `owner_private_key`?, `voting_private_key`?, `payout_private_key`?, `alias`?, `network` | `det-cli masternode-identity-load` | Load a masternode/evonode identity by ProTxHash and bind its owner/voting/payout keys. Returns which keys loaded, the available withdrawal modes, the payout address, and a `warning` when the identity was saved but this device's wallet data could not confirm it. Requires at least one of the owner or payout key |
 | `masternode_credits_withdraw` | `identity_id`, `key_mode`, `to_address`?, `amount_credits`, `network` | `det-cli masternode-credits-withdraw` | Withdraw a masternode/evonode identity's credits. `key_mode=owner` forces the registered payout address (no `to_address`); `key_mode=transfer` withdraws to any Core address. Platform addresses (bech32m) are rejected for both modes |
 | `shielded_shield_from_core` | `wallet_id`, `amount_duffs`, `network` | `det-cli shielded-shield-from-core` | Shield DASH from Core wallet into shielded pool (via asset lock, ~30s). `shielded_credits` in the result is `null` when the transfer succeeded but the exact amount shielded is not known; read the shielded balance after the next sync |
 | `shielded_shield_from_platform` | `wallet_id`, `amount_credits`, `network` | `det-cli shielded-shield-from-platform` | Shield credits from Platform address into shielded pool |
@@ -170,7 +172,7 @@ Tools that make no network calls skip the SPV gate: the metadata tools (`core_wa
 
 `masternode_identity_load` accepts the masternode owner/voting/payout private keys as JSON string values (WIF or 64-char hex). They are typed as `Secret` in the parameter struct. At deserialization, `Secret::new()` copies the content into a zeroizing, best-effort page-locked buffer, then zeroes and frees the transient serde `String` before returning — so no plain copy of the key persists beyond the deserialization call. The keys are never echoed back: the tool output reports only which keys loaded (booleans), validation errors name the key by role and never its value, and the parameter struct's `Debug` renders each key as `Secret(***)` so it cannot leak into logs or the MCP error `data` payload.
 
-Over the MCP **HTTP** transport these keys traverse the request body. The HTTP endpoint is bearer-authenticated and binds to loopback by default; do not send live mainnet masternode keys over a non-loopback MCP HTTP endpoint. (HTTP transport-layer key handling is not separately enforced in code — keep the endpoint loopback-only for key-bearing calls.)
+Over the MCP **HTTP** transport these keys traverse the request body. The HTTP endpoint is bearer-authenticated and binds to loopback by default; do not send live mainnet masternode keys over a non-loopback MCP HTTP endpoint. det-cli sends these keys only to a loopback or `https` endpoint and refuses any other address; other MCP clients must keep the endpoint loopback-only for key-bearing calls. From det-cli, supply each key with `--<role>-private-key-stdin` or `--<role>-private-key-file`, or several with `--private-keys-stdin` (see `docs/CLI.md`), never as `<role>-private-key=...`.
 
 ## CLI interface (det-cli)
 

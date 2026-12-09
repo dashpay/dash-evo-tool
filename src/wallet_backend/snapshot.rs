@@ -29,6 +29,7 @@
 //! read, so the headline balance and the per-address breakdown a snapshot
 //! publishes are one consistent generation (see [`SnapshotStore::recompute`]).
 
+use dash_sdk::dpp::key_wallet::ChildIndex;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -54,7 +55,7 @@ use dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::coin_selection::{
 };
 use dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::fee::FeeRate;
 use dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::transaction_builder::{
-    BuilderError, TransactionBuilder,
+    BuilderError, MAX_STANDARD_ASSET_LOCK_INPUTS, TransactionBuilder,
 };
 use dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface;
 use platform_wallet::PlatformWallet;
@@ -72,10 +73,6 @@ use crate::model::wallet::{
 /// DET's `WalletSeedHash`. Mirrors the alias in [`super`].
 type WalletId = [u8; 32];
 
-/// Mirrors upstream's private `MAX_STANDARD_TX_INPUTS` (key-wallet
-/// `transaction_builder.rs`). If upstream ever lowers its cap below this, every
-/// full observation batch fails fatally with `TooManyInputs` — re-align then.
-const ASSET_LOCK_INPUT_OBSERVATION_BATCH_SIZE: usize = 500;
 static ASSET_LOCK_INPUT_OBSERVATION_LOCK: Mutex<()> = Mutex::new(());
 
 /// Exact final, unreserved input composition observed by an asset-lock builder.
@@ -181,6 +178,8 @@ pub struct WalletSnapshot {
     /// bookkeeping has not indexed yet, so no funded address is dropped from the
     /// per-category tab totals.
     pub address_paths: BTreeMap<Address, DerivationPath>,
+    /// Generated addresses owned by this wallet, excluding contact accounts.
+    pub owned_address_paths: BTreeMap<Address, DerivationPath>,
     /// Whether persisted transaction history was fully restored at startup.
     pub transaction_history_status: TransactionHistoryStatus,
 }
@@ -242,6 +241,7 @@ struct SnapshotState {
     address_balances: BTreeMap<Address, u64>,
     monitored_receive_addresses: Vec<String>,
     address_paths: BTreeMap<Address, DerivationPath>,
+    owned_address_paths: BTreeMap<Address, DerivationPath>,
 }
 
 #[cfg(test)]
@@ -288,7 +288,7 @@ fn observe_asset_lock_inputs_locked<'a>(
         // anyway.
         let mut dry_run_account = managed_account.clone();
 
-        for batch in candidates.chunks(ASSET_LOCK_INPUT_OBSERVATION_BATCH_SIZE) {
+        for batch in candidates.chunks(MAX_STANDARD_ASSET_LOCK_INPUTS) {
             if deadline.expired() {
                 return Ok(None);
             }
@@ -533,7 +533,7 @@ fn external_addresses_from_info(
     use dash_sdk::dpp::key_wallet::account::{AccountType, StandardAccountType};
 
     let standard = AccountType::Standard {
-        index: 0,
+        index: ChildIndex::ZERO,
         standard_account_type: StandardAccountType::BIP44Account,
     };
     info.accounts
@@ -553,13 +553,28 @@ fn external_addresses_from_info(
         .unwrap_or_default()
 }
 
+fn owned_address_paths_from_info(
+    info: &dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::ManagedWalletInfo,
+) -> BTreeMap<Address, DerivationPath> {
+    let mut paths = address_paths_from_info(info);
+    for account in info.accounts.all_accounts() {
+        if account.managed_account_type().is_contact_owned() {
+            for pool in account.managed_account_type().address_pools() {
+                for entry in pool.addresses().values() {
+                    paths.remove(&entry.address);
+                }
+            }
+        }
+    }
+    paths
+}
+
 /// The derivation path of every address the wallet has generated, across all
 /// accounts and every pool (external and internal), including the DIP-17
 /// platform-payment pool.
 ///
 /// Read straight off each pool's [`AddressInfo`](dash_sdk::dpp::key_wallet::managed_account::address_pool::AddressInfo)
-/// (`address → path`). This is the authoritative set of addresses the wallet
-/// owns: the account-summary view categorizes funded addresses through it, and
+/// (`address → path`). This includes contact-owned addresses: the account-summary view categorizes funded addresses through it, and
 /// the send-autocomplete offers only addresses that appear here.
 ///
 /// Platform-payment accounts hold credits rather than Core UTXOs, so upstream
@@ -572,7 +587,7 @@ fn address_paths_from_info(
     let mut paths = BTreeMap::new();
     let mut index_pool =
         |pool: &dash_sdk::dpp::key_wallet::managed_account::address_pool::AddressPool| {
-            for entry in pool.addresses.values() {
+            for entry in pool.addresses().values() {
                 paths.insert(entry.address.clone(), entry.path.clone());
             }
         };
@@ -627,6 +642,7 @@ fn carried_forward_state(prior: &WalletSnapshot) -> SnapshotState {
         address_balances: prior.address_balances.clone(),
         monitored_receive_addresses: prior.monitored_receive_addresses.clone(),
         address_paths: prior.address_paths.clone(),
+        owned_address_paths: prior.owned_address_paths.clone(),
     }
 }
 
@@ -1041,6 +1057,7 @@ impl SnapshotStore {
                     address_balances,
                     monitored_receive_addresses: external_addresses_from_info(&state.core_wallet),
                     address_paths: address_paths_from_info(&state.core_wallet),
+                    owned_address_paths: owned_address_paths_from_info(&state.core_wallet),
                 }
             }
             // Accepted, self-healing edge case: if this is the very first
@@ -1095,6 +1112,7 @@ impl SnapshotStore {
             address_balances: state.address_balances,
             monitored_receive_addresses: state.monitored_receive_addresses,
             address_paths: state.address_paths,
+            owned_address_paths: state.owned_address_paths,
             transaction_history_status: self
                 .transaction_history_status
                 .lock()
@@ -1126,7 +1144,7 @@ mod tests {
     };
     use dash_sdk::dpp::key_wallet::transaction_checking::BlockInfo;
     use dash_sdk::dpp::key_wallet::transaction_checking::transaction_router::TransactionType;
-    use dash_sdk::dpp::secp256k1::SecretKey;
+    use secp256k1::SecretKey;
 
     fn seed(n: u8) -> WalletSeedHash {
         [n; 32]
@@ -1151,7 +1169,7 @@ mod tests {
         TransactionRecord::new(
             tx_with(n),
             AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             },
             TransactionContext::Mempool,
@@ -1179,6 +1197,7 @@ mod tests {
                 address_balances: BTreeMap::new(),
                 monitored_receive_addresses: Vec::new(),
                 address_paths: BTreeMap::new(),
+                owned_address_paths: BTreeMap::new(),
             },
         );
     }
@@ -1224,6 +1243,7 @@ mod tests {
                 address_balances: BTreeMap::new(),
                 monitored_receive_addresses: Vec::new(),
                 address_paths: BTreeMap::new(),
+                owned_address_paths: BTreeMap::new(),
             },
         );
 
@@ -1266,6 +1286,7 @@ mod tests {
                 address_balances: BTreeMap::new(),
                 monitored_receive_addresses: Vec::new(),
                 address_paths: BTreeMap::new(),
+                owned_address_paths: BTreeMap::new(),
             },
         );
         assert_eq!(
@@ -1292,6 +1313,7 @@ mod tests {
                 address_balances: BTreeMap::new(),
                 monitored_receive_addresses: Vec::new(),
                 address_paths: BTreeMap::new(),
+                owned_address_paths: BTreeMap::new(),
             },
         );
         assert_eq!(
@@ -1325,6 +1347,7 @@ mod tests {
                 address_balances: BTreeMap::new(),
                 monitored_receive_addresses: Vec::new(),
                 address_paths: BTreeMap::new(),
+                owned_address_paths: BTreeMap::new(),
             },
         );
         assert_eq!(
@@ -1392,6 +1415,7 @@ mod tests {
                 address_balances: BTreeMap::new(),
                 monitored_receive_addresses: Vec::new(),
                 address_paths: BTreeMap::new(),
+                owned_address_paths: BTreeMap::new(),
             },
         );
 
@@ -1428,6 +1452,7 @@ mod tests {
                 address_balances: BTreeMap::new(),
                 monitored_receive_addresses: watched.clone(),
                 address_paths: BTreeMap::new(),
+                owned_address_paths: BTreeMap::new(),
             },
         );
 
@@ -1627,15 +1652,17 @@ mod tests {
         )
         .expect("upstream wallet");
         let mut info = ManagedWalletInfo::from_wallet(&wallet, CURRENT_HEIGHT);
-        let account = wallet.get_bip44_account(0).expect("BIP44 account");
+        let account = wallet
+            .get_bip44_account(ChildIndex::ZERO)
+            .expect("BIP44 account");
         let managed_account = info
             .accounts
             .standard_bip44_accounts
-            .get_mut(&0)
+            .get_mut(&ChildIndex::ZERO)
             .expect("managed account");
         for (tag, value) in [(0x61, 1_000_000), (0x62, 250_000)] {
             let address = managed_account
-                .next_receive_address(Some(&account.account_xpub), true)
+                .next_receive_address(Some(&account.account_xpub))
                 .expect("funding address");
             let outpoint = OutPoint::new(Txid::from_byte_array([tag; 32]), 0);
             let mut utxo = Utxo::new(
@@ -1695,15 +1722,17 @@ mod tests {
             WalletAccountCreationOptions::Default,
         )
         .expect("upstream wallet");
-        let account = wallet.get_bip44_account(0).expect("BIP44 account");
+        let account = wallet
+            .get_bip44_account(ChildIndex::ZERO)
+            .expect("BIP44 account");
         let mut info = ManagedWalletInfo::from_wallet(&wallet, CURRENT_HEIGHT);
         let managed_account = info
             .accounts
             .standard_bip44_accounts
-            .get_mut(&0)
+            .get_mut(&ChildIndex::ZERO)
             .expect("managed account");
         let funding_address = managed_account
-            .next_receive_address(Some(&account.account_xpub), true)
+            .next_receive_address(Some(&account.account_xpub))
             .expect("funding address");
         let outpoint = OutPoint::new(Txid::from_byte_array([0x52; 32]), 0);
         let mut utxo = Utxo::new(
@@ -1743,6 +1772,7 @@ mod tests {
                 address_balances: BTreeMap::new(),
                 monitored_receive_addresses: Vec::new(),
                 address_paths: BTreeMap::new(),
+                owned_address_paths: BTreeMap::new(),
             },
         );
         let initial_revision = store.snapshot(&seed(0x51)).asset_lock_input_revision;
@@ -1786,6 +1816,7 @@ mod tests {
                 address_balances: BTreeMap::new(),
                 monitored_receive_addresses: Vec::new(),
                 address_paths: BTreeMap::new(),
+                owned_address_paths: BTreeMap::new(),
             },
         );
         assert!(
@@ -1810,12 +1841,14 @@ mod tests {
             .expect("upstream wallet");
         let mut info = ManagedWalletInfo::from_wallet(&wallet, CURRENT_HEIGHT);
         let address = {
-            let account = wallet.get_bip44_account(0).expect("BIP44 account");
+            let account = wallet
+                .get_bip44_account(ChildIndex::ZERO)
+                .expect("BIP44 account");
             info.accounts
                 .standard_bip44_accounts
-                .get_mut(&0)
+                .get_mut(&ChildIndex::ZERO)
                 .expect("managed BIP44 account")
-                .next_receive_address(Some(&account.account_xpub), true)
+                .next_receive_address(Some(&account.account_xpub))
                 .expect("receive address")
         };
         let coin = |n: u8| {
@@ -1833,10 +1866,10 @@ mod tests {
             utxo.is_confirmed = true;
             (outpoint, utxo)
         };
-        let insert = |accounts: &mut BTreeMap<u32, ManagedCoreFundsAccount>, n: u8| {
+        let insert = |accounts: &mut BTreeMap<ChildIndex, ManagedCoreFundsAccount>, n: u8| {
             let (outpoint, utxo) = coin(n);
             accounts
-                .get_mut(&0)
+                .get_mut(&ChildIndex::ZERO)
                 .expect("managed account")
                 .utxos
                 .insert(outpoint, utxo);
@@ -1881,15 +1914,17 @@ mod tests {
             WalletAccountCreationOptions::Default,
         )
         .expect("upstream wallet");
-        let account = wallet.get_bip44_account(0).expect("BIP44 account");
+        let account = wallet
+            .get_bip44_account(ChildIndex::ZERO)
+            .expect("BIP44 account");
         let mut info = ManagedWalletInfo::from_wallet(&wallet, CURRENT_HEIGHT);
         let managed_account = info
             .accounts
             .standard_bip44_accounts
-            .get_mut(&0)
+            .get_mut(&ChildIndex::ZERO)
             .expect("managed account");
         let funding_address = managed_account
-            .next_receive_address(Some(&account.account_xpub), true)
+            .next_receive_address(Some(&account.account_xpub))
             .expect("funding address");
         let outpoint = OutPoint::new(Txid::from_byte_array([0x54; 32]), 0);
         let mut utxo = Utxo::new(
@@ -1952,15 +1987,17 @@ mod tests {
             WalletAccountCreationOptions::Default,
         )
         .expect("upstream wallet");
-        let account = wallet.get_bip44_account(0).expect("BIP44 account");
+        let account = wallet
+            .get_bip44_account(ChildIndex::ZERO)
+            .expect("BIP44 account");
         let mut info = ManagedWalletInfo::from_wallet(&wallet, CURRENT_HEIGHT);
         let managed_account = info
             .accounts
             .standard_bip44_accounts
-            .get_mut(&0)
+            .get_mut(&ChildIndex::ZERO)
             .expect("managed account");
         let funding_address = managed_account
-            .next_receive_address(Some(&account.account_xpub), true)
+            .next_receive_address(Some(&account.account_xpub))
             .expect("funding address");
         let outpoint = OutPoint::new(Txid::from_byte_array([0x56; 32]), 0);
         let mut utxo = Utxo::new(
@@ -2039,7 +2076,7 @@ mod tests {
             let mut manager = platform_wallet.wallet_manager().write().await;
             let account = manager
                 .get_wallet_and_info(&wallet_id)
-                .and_then(|(key_wallet, _)| key_wallet.get_bip44_account(0))
+                .and_then(|(key_wallet, _)| key_wallet.get_bip44_account(ChildIndex::ZERO))
                 .expect("BIP44 account")
                 .clone();
             let info = manager
@@ -2050,10 +2087,10 @@ mod tests {
                 .core_wallet
                 .accounts
                 .standard_bip44_accounts
-                .get_mut(&0)
+                .get_mut(&ChildIndex::ZERO)
                 .expect("managed account");
             let funding_address = managed_account
-                .next_receive_address(Some(&account.account_xpub), true)
+                .next_receive_address(Some(&account.account_xpub))
                 .expect("funding address");
             let mut utxo = Utxo::new(
                 outpoint,
@@ -2149,7 +2186,7 @@ mod tests {
         let record = TransactionRecord::new(
             tx,
             AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             },
             TransactionContext::Mempool,
@@ -2446,6 +2483,7 @@ mod tests {
             }],
             address_balances,
             monitored_receive_addresses: vec!["yWatched".to_string()],
+            owned_address_paths: address_paths.clone(),
             address_paths,
             transaction_history_status: TransactionHistoryStatus::Complete,
         }
@@ -2550,7 +2588,7 @@ mod tests {
         TransactionRecord::new(
             tx,
             AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             },
             TransactionContext::Mempool,
@@ -2694,11 +2732,11 @@ mod tests {
     fn bip44_account_path(acct: u32) -> DerivationPath {
         use dash_sdk::dpp::key_wallet::bip32::ChildNumber;
         DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 44 },
-            ChildNumber::Hardened { index: 1 },
-            ChildNumber::Hardened { index: acct },
-            ChildNumber::Normal { index: 0 },
-            ChildNumber::Normal { index: 0 },
+            ChildNumber::Hardened(ChildIndex::new_const(44)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Hardened(ChildIndex::new(acct).unwrap()),
+            ChildNumber::Normal(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::ZERO),
         ])
     }
 
@@ -2764,6 +2802,7 @@ mod tests {
                 address_balances: address_balances.clone(),
                 monitored_receive_addresses: Vec::new(),
                 address_paths: address_paths.clone(),
+                owned_address_paths: address_paths.clone(),
             },
         );
 
@@ -2802,6 +2841,69 @@ mod tests {
             .find(|s| s.category == AccountCategory::Other(DerivationPathReference::Unknown))
             .expect("stray funded address surfaced as Other");
         assert_eq!(other.confirmed_balance, 7_000_000);
+    }
+
+    #[test]
+    fn owned_address_paths_exclude_contact_payment_addresses() {
+        use dash_sdk::dpp::key_wallet::{
+            managed_account::{
+                managed_account_type::ManagedAccountType,
+                managed_core_funds_account::ManagedCoreFundsAccount,
+            },
+            wallet::{
+                Wallet as UpstreamWallet, initialization::WalletAccountCreationOptions,
+                managed_wallet_info::ManagedWalletInfo,
+            },
+        };
+        let network = Network::Testnet;
+        let wallet = UpstreamWallet::from_seed_bytes(
+            crate::test_support::keys::seed(),
+            network,
+            WalletAccountCreationOptions::Default,
+        )
+        .unwrap();
+        let mut info = ManagedWalletInfo::from_wallet(&wallet, 1);
+        let own = address_paths_from_info(&info);
+        let pool = info
+            .accounts
+            .all_accounts()
+            .into_iter()
+            .next()
+            .unwrap()
+            .managed_account_type()
+            .address_pools()[0]
+            .clone();
+        let contact_addresses: Vec<_> = pool
+            .addresses()
+            .values()
+            .map(|entry| entry.address.clone())
+            .collect();
+        info.accounts = Default::default();
+        info.accounts.dashpay_external_accounts.insert(
+            dash_sdk::dpp::key_wallet::account::account_collection::DashpayAccountKey {
+                index: ChildIndex::ZERO,
+                user_identity_id: [1; 32],
+                friend_identity_id: [2; 32],
+            },
+            ManagedCoreFundsAccount::new(
+                ManagedAccountType::DashpayExternalAccount {
+                    index: ChildIndex::ZERO,
+                    user_identity_id: [1; 32],
+                    friend_identity_id: [2; 32],
+                    addresses: pool,
+                },
+                network,
+            ),
+        );
+        assert!(!contact_addresses.is_empty());
+        let paths = owned_address_paths_from_info(&info);
+        assert!(
+            contact_addresses
+                .iter()
+                .all(|address| !paths.contains_key(address))
+        );
+        let owned_info = ManagedWalletInfo::from_wallet(&wallet, 1);
+        assert_eq!(owned_address_paths_from_info(&owned_info), own);
     }
 
     /// The DIP-17 platform-payment pool must reach the snapshot. Upstream keys

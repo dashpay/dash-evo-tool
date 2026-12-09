@@ -19,8 +19,13 @@ use dash_sdk::dpp::ProtocolError;
 use dash_sdk::dpp::address_funds::{AddressFundsFeeStrategyStep, PlatformAddress};
 use dash_sdk::dpp::balances::credits::{CREDITS_PER_DUFF, Credits};
 use dash_sdk::dpp::data_contract::document_type::DocumentTypeRef;
+use dash_sdk::dpp::data_contract::document_type::accessors::DocumentTypeV2Getters;
+use dash_sdk::dpp::data_contract::document_type::action_fees::agreement::{
+    AgreedFeeMultiplier, DocumentActionFeeAgreement,
+};
 use dash_sdk::dpp::identity::core_script::CoreScript;
 use dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::fee::{FeeRate, estimate_tx_size};
+use dash_sdk::dpp::prelude::FeeMultiplier;
 use dash_sdk::dpp::prelude::{AddressNonce, AssetLockProof};
 use dash_sdk::dpp::state_transition::StateTransitionEstimatedFeeValidation;
 use dash_sdk::dpp::state_transition::address_credit_withdrawal_transition::AddressCreditWithdrawalTransition;
@@ -31,6 +36,7 @@ use dash_sdk::dpp::state_transition::address_funding_from_asset_lock_transition:
     calculate_address_funding_from_asset_lock_min_required_fee,
 };
 use dash_sdk::dpp::state_transition::address_funds_transfer_transition::AddressFundsTransferTransition;
+use dash_sdk::dpp::state_transition::batch_transition::batched_transition::document_transition_action_type::DocumentTransitionActionType;
 use dash_sdk::dpp::state_transition::identity_create_from_addresses_transition::IdentityCreateFromAddressesTransition;
 use dash_sdk::dpp::state_transition::identity_create_from_addresses_transition::v0::IdentityCreateFromAddressesTransitionV0;
 use dash_sdk::dpp::state_transition::identity_create_transition::IdentityCreateTransition;
@@ -45,6 +51,9 @@ use dash_sdk::dpp::state_transition::identity_topup_transition::IdentityTopUpTra
 use dash_sdk::dpp::state_transition::identity_topup_transition::v0::IdentityTopUpTransitionV0;
 use dash_sdk::dpp::state_transition::identity_update_transition::IdentityUpdateTransition;
 use dash_sdk::dpp::state_transition::public_key_in_creation::IdentityPublicKeyInCreation;
+use dash_sdk::dpp::version::PlatformVersion;
+use dash_sdk::dpp::withdrawal::Pooling;
+use std::collections::BTreeMap;
 use dash_sdk::dpp::version::fee::data_contract_registration::FeeDataContractRegistrationVersion;
 use dash_sdk::dpp::version::fee::state_transition_min_fees::StateTransitionMinFees;
 use dash_sdk::dpp::version::fee::storage::FeeStorageVersion;
@@ -174,9 +183,6 @@ pub fn document_create_contest_fund_cap(
 pub const fn max_spendable_credits(balance: u64, estimated_fee: u64) -> u64 {
     balance.saturating_sub(estimated_fee)
 }
-use dash_sdk::dpp::version::PlatformVersion;
-use dash_sdk::dpp::withdrawal::Pooling;
-use std::collections::BTreeMap;
 
 /// Most Platform address inputs one state transition may spend under
 /// `platform_version`.
@@ -308,6 +314,16 @@ impl PlatformFeeEstimator {
     fn apply_multiplier(&self, base_fee: u64) -> u64 {
         let scaled = u128::from(base_fee) * u128::from(self.fee_multiplier_permille) / 1000;
         u64::try_from(scaled).unwrap_or(u64::MAX)
+    }
+
+    /// Estimate a fee-pot claim using the transfer reserve and per-recipient writes.
+    /// Claims reuse the protocol's credit-transfer fee floor.
+    pub fn estimate_contract_fee_claim(&self, recipients: usize) -> u64 {
+        self.estimate_credit_transfer()
+            .saturating_add(self.estimate_storage_based_fee(
+                recipients.saturating_mul(32),
+                recipients.saturating_mul(2),
+            ))
     }
 
     /// Get the current fee multiplier permille
@@ -1566,9 +1582,366 @@ fn shield_fee_reserve(platform_version: &PlatformVersion) -> u64 {
     platform_wallet::shield_fee_reserve_credits(platform_version).unwrap_or(0)
 }
 
+/// The protocol's registration charge for the exact reviewed contract.
+/// Processing and storage charges are additional; this is not a settled total fee.
+pub fn token_creator_registration_charge(
+    contract: &dash_sdk::platform::DataContract,
+    version: &dash_sdk::dpp::version::PlatformVersion,
+) -> Result<u64, Box<dash_sdk::dpp::ProtocolError>> {
+    contract.registration_cost(version).map_err(Box::new)
+}
+
+/// How far above the fee multiplier the user saw a document action fee may be
+/// priced when it executes, in percent: a transition signed just before an
+/// epoch boundary is not refused for a small move. Platform refuses the action
+/// when the executing epoch's multiplier is higher still, so the user never
+/// pays more than [`DocumentActionFeeQuote::max_total`].
+pub const ACTION_FEE_MULTIPLIER_INCREASE_TOLERANCE_PERCENT: u16 = 20;
+
+/// What a document action charges on top of the gas, as a document type
+/// declares it (protocol version 14 `actionFees`), and the agreement the
+/// transition must carry to be accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocumentActionFeeQuote {
+    /// The agreement to sign: the declared amounts and, for a fee priced by
+    /// the fee multiplier, the multiplier the user saw plus the tolerance.
+    pub agreement: DocumentActionFeeAgreement,
+    /// The part going to the contract owner, priced at the multiplier the
+    /// user saw.
+    pub owner: Credits,
+    /// The part going to the contract's moderators, priced at the multiplier
+    /// the user saw.
+    pub moderators: Credits,
+    /// The whole fee at the multiplier the user saw.
+    pub total: Credits,
+    /// The most the fee can be when the action executes: at the highest
+    /// multiplier the agreement tolerates, or the declared amount for a fixed
+    /// fee.
+    pub max_total: Credits,
+}
+
+/// The action fee `document_type` charges for `action` at the epoch fee
+/// multiplier `fee_multiplier_permille`, or `None` when it charges nothing
+/// (always, before protocol version 14).
+pub fn document_action_fee_quote(
+    document_type: DocumentTypeRef<'_>,
+    action: DocumentTransitionActionType,
+    fee_multiplier_permille: u64,
+) -> Option<DocumentActionFeeQuote> {
+    document_action_fee_quote_for_payer(document_type, action, fee_multiplier_permille, false)
+}
+
+/// Quote the payable amount while retaining the full declaration in the agreement.
+pub fn document_action_fee_quote_for_payer(
+    document_type: DocumentTypeRef<'_>,
+    action: DocumentTransitionActionType,
+    fee_multiplier_permille: u64,
+    payer_is_contract_owner: bool,
+) -> Option<DocumentActionFeeQuote> {
+    let fees = document_type.action_fees()?;
+    let declared = fees.action_fee(action)?;
+    let pricing = fees.pricing();
+    let known_permille: FeeMultiplier = fee_multiplier_permille;
+    let agreement = DocumentActionFeeAgreement::for_declared_fee(
+        pricing,
+        declared,
+        AgreedFeeMultiplier {
+            known_permille,
+            increase_tolerance_percent: ACTION_FEE_MULTIPLIER_INCREASE_TOLERANCE_PERCENT,
+        },
+    );
+    let mut payable = declared;
+    if payer_is_contract_owner {
+        payable.owner = 0;
+    }
+    // `charged` saturates at the maximum credits rather than overflowing, so
+    // it cannot fail; a fee that large is refused by Platform as unaffordable.
+    let now = payable.charged(pricing, known_permille).unwrap_or(payable);
+    let highest_permille = u64::try_from(
+        u128::from(known_permille)
+            * (100 + u128::from(ACTION_FEE_MULTIPLIER_INCREASE_TOLERANCE_PERCENT))
+            / 100,
+    )
+    .unwrap_or(u64::MAX);
+    let at_most = payable
+        .charged(pricing, highest_permille)
+        .unwrap_or(payable);
+    Some(DocumentActionFeeQuote {
+        agreement,
+        owner: now.owner,
+        moderators: now.moderators,
+        total: now.saturating_total(),
+        max_total: at_most.saturating_total(),
+    })
+}
+
+/// Why a document action cannot carry the fee agreement it was given.
+///
+/// The network refuses the same two cases
+/// (`TaskError::DocumentActionFeeNotAgreed`, `TaskError::DocumentActionFeeChanged`)
+/// with this same text. A mismatch does not establish that the contract changed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ActionFeeAgreementError {
+    /// The document type charges a fee for the action and no agreement was
+    /// given: the user never confirmed it.
+    #[error(
+        "This contract requires a fee agreement. Verify the selected contract and confirm its fee before trying again."
+    )]
+    NotConfirmed,
+    /// The agreement differs from the document type's declaration.
+    #[error(
+        "The agreed fee does not match the selected document type. Verify the selected contract and fee, then create and confirm a new action."
+    )]
+    Outdated,
+}
+
+/// The fee agreement a document action may carry: exactly the one the user
+/// confirmed (`agreed`), checked against what `document_type` declares for
+/// `action`. A charged fee without an agreement is refused — the agreement
+/// is never derived on the user's behalf — and so is an agreement to another
+/// fee. A type that charges nothing for the action carries none.
+pub fn checked_action_fee_agreement(
+    document_type: DocumentTypeRef<'_>,
+    action: DocumentTransitionActionType,
+    agreed: Option<DocumentActionFeeAgreement>,
+) -> Result<Option<DocumentActionFeeAgreement>, ActionFeeAgreementError> {
+    let declared = document_type
+        .action_fees()
+        .and_then(|fees| fees.action_fee(action).map(|fee| (fees.pricing(), fee)));
+    match (declared, agreed) {
+        (None, _) => Ok(None),
+        (Some(_), None) => Err(ActionFeeAgreementError::NotConfirmed),
+        (Some((pricing, fee)), Some(agreement)) if agreement.matches_declared(pricing, fee) => {
+            Ok(Some(agreement))
+        }
+        (Some(_), Some(_)) => Err(ActionFeeAgreementError::Outdated),
+    }
+}
+
+#[cfg(test)]
+mod action_fee_tests {
+    use super::*;
+    use dash_sdk::dpp::data_contract::config::DataContractConfig;
+    use dash_sdk::dpp::data_contract::document_type::DocumentType;
+    use dash_sdk::dpp::platform_value::{Identifier, Value, platform_value};
+
+    /// A document type declaring `action_fees`, parsed as Platform parses it.
+    fn document_type_with(action_fees: Option<Value>) -> DocumentType {
+        let pv = PlatformVersion::latest();
+        let mut schema = platform_value!({
+            "type": "object",
+            "properties": {"a": {"type": "string", "position": 0, "maxLength": 60_u32}},
+            "additionalProperties": false,
+        });
+        if let Some(action_fees) = action_fees {
+            schema
+                .insert("actionFees".to_string(), action_fees)
+                .expect("a map schema");
+        }
+        let config = DataContractConfig::default_for_version(pv).expect("a default config");
+        DocumentType::try_from_schema(
+            Identifier::new([1; 32]),
+            1,
+            config.version(),
+            "post",
+            schema,
+            None,
+            &BTreeMap::new(),
+            &config,
+            true,
+            &mut Vec::new(),
+            pv,
+        )
+        .expect("the document type parses")
+    }
+
+    /// A charged fee is never agreed on the user's behalf.
+    #[test]
+    fn a_charged_fee_without_an_agreement_is_refused() {
+        let doc_type = document_type_with(Some(platform_value!({"create": {"owner": 5_u64}})));
+        assert_eq!(
+            checked_action_fee_agreement(
+                doc_type.as_ref(),
+                DocumentTransitionActionType::Create,
+                None
+            ),
+            Err(ActionFeeAgreementError::NotConfirmed)
+        );
+    }
+
+    #[test]
+    fn the_confirmed_agreement_is_carried_as_is() {
+        let doc_type = document_type_with(Some(platform_value!({"create": {"owner": 5_u64}})));
+        let agreed = document_action_fee_quote(
+            doc_type.as_ref(),
+            DocumentTransitionActionType::Create,
+            1000,
+        )
+        .expect("create is priced")
+        .agreement;
+        assert_eq!(
+            checked_action_fee_agreement(
+                doc_type.as_ref(),
+                DocumentTransitionActionType::Create,
+                Some(agreed)
+            ),
+            Ok(Some(agreed))
+        );
+    }
+
+    /// A mismatched agreement is refused before signing.
+    #[test]
+    fn an_agreement_to_another_fee_is_outdated() {
+        let before = document_type_with(Some(platform_value!({"create": {"owner": 5_u64}})));
+        let after = document_type_with(Some(platform_value!({"create": {"owner": 9_u64}})));
+        let agreed =
+            document_action_fee_quote(before.as_ref(), DocumentTransitionActionType::Create, 1000)
+                .expect("create is priced")
+                .agreement;
+        assert_eq!(
+            checked_action_fee_agreement(
+                after.as_ref(),
+                DocumentTransitionActionType::Create,
+                Some(agreed)
+            ),
+            Err(ActionFeeAgreementError::Outdated)
+        );
+    }
+
+    #[test]
+    fn an_uncharged_action_carries_no_agreement() {
+        let doc_type = document_type_with(Some(platform_value!({"delete": {"owner": 5_u64}})));
+        assert_eq!(
+            checked_action_fee_agreement(
+                doc_type.as_ref(),
+                DocumentTransitionActionType::Create,
+                None
+            ),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn a_document_type_without_action_fees_quotes_nothing() {
+        let doc_type = document_type_with(None);
+        assert_eq!(
+            document_action_fee_quote(
+                doc_type.as_ref(),
+                DocumentTransitionActionType::Create,
+                1000
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn an_action_the_type_does_not_price_quotes_nothing() {
+        let doc_type = document_type_with(Some(platform_value!({"delete": {"owner": 5_u64}})));
+        assert_eq!(
+            document_action_fee_quote(
+                doc_type.as_ref(),
+                DocumentTransitionActionType::Create,
+                1000
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn fee_mismatch_messages_do_not_invent_contract_changes() {
+        for error in [
+            ActionFeeAgreementError::Outdated,
+            ActionFeeAgreementError::NotConfirmed,
+        ] {
+            let text = error.to_string();
+            assert!(!text.contains("changed after"));
+            assert!(!text.contains("remove the contract"));
+        }
+    }
+
+    #[test]
+    fn action_fee_ceiling_covers_large_accepted_multiplier() {
+        let doc_type = document_type_with(Some(platform_value!({
+            "create": {"owner": 1_u64},
+        })));
+        let quote = document_action_fee_quote(
+            doc_type.as_ref(),
+            DocumentTransitionActionType::Create,
+            200_000_000_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(quote.max_total, 240_000_000_000_000);
+        assert!(quote.max_total >= quote.total);
+    }
+
+    #[test]
+    fn a_multiplier_priced_fee_scales_and_names_the_tolerance() {
+        let doc_type = document_type_with(Some(platform_value!({
+            "create": {"owner": 10_000_000_u64, "moderators": 0_u64},
+        })));
+        let quote = document_action_fee_quote(
+            doc_type.as_ref(),
+            DocumentTransitionActionType::Create,
+            1500,
+        )
+        .expect("create is priced");
+
+        assert_eq!(quote.owner, 15_000_000, "1.5x the declared owner part");
+        assert_eq!(quote.moderators, 0);
+        assert_eq!(quote.total, 15_000_000);
+        assert_eq!(
+            quote.max_total, 18_000_000,
+            "the tolerated 20% above the multiplier the user saw"
+        );
+        assert_eq!(quote.agreement.owner(), 10_000_000, "declared, not scaled");
+        let terms = quote
+            .agreement
+            .fee_multiplier()
+            .expect("a multiplier-priced fee names its terms");
+        assert_eq!(terms.known_permille, 1500);
+        assert_eq!(
+            terms.increase_tolerance_percent,
+            ACTION_FEE_MULTIPLIER_INCREASE_TOLERANCE_PERCENT
+        );
+    }
+
+    #[test]
+    fn a_fixed_fee_is_charged_as_declared() {
+        let doc_type = document_type_with(Some(platform_value!({
+            "pricing": "fixed",
+            "transfer": {"owner": 7_000_u64},
+        })));
+        let quote = document_action_fee_quote(
+            doc_type.as_ref(),
+            DocumentTransitionActionType::Transfer,
+            3000,
+        )
+        .expect("transfer is priced");
+
+        assert_eq!(quote.total, 7_000);
+        assert_eq!(
+            quote.max_total, 7_000,
+            "a fixed fee does not follow the multiplier"
+        );
+        assert_eq!(quote.agreement.fee_multiplier(), None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contract_fee_claim_estimate_scales_with_multiplier_and_recipients() {
+        let base = PlatformFeeEstimator::latest_with_fee_multiplier(1000);
+        let doubled = PlatformFeeEstimator::latest_with_fee_multiplier(2000);
+        assert!(base.estimate_contract_fee_claim(1) > 1);
+        assert!(base.estimate_contract_fee_claim(3) > base.estimate_contract_fee_claim(1));
+        assert_eq!(
+            doubled.estimate_contract_fee_claim(3),
+            2 * base.estimate_contract_fee_claim(3)
+        );
+    }
 
     /// Scaling a fee never lowers it once the product overflows `u64`: the
     /// multiply runs wide and only the final result is clamped, so a higher
@@ -1695,7 +2068,7 @@ mod tests {
         use dash_sdk::dpp::platform_value::Value;
         use dash_sdk::dpp::system_data_contracts::{SystemDataContract, load_system_data_contract};
         use dash_sdk::platform::Identifier;
-        for version in [13, 14] {
+        for version in [14, 15] {
             let pv = PlatformVersion::get(version).unwrap();
             let contract = load_system_data_contract(SystemDataContract::DPNS, pv).unwrap();
             let owner = Identifier::from([1; 32]);
@@ -1756,9 +2129,7 @@ mod tests {
     #[test]
     fn contest_fee_follows_protocol_version() {
         // USR-TC-005
-        let pv13 = PlatformVersion::get(13).expect("PV13");
         let pv14 = PlatformVersion::get(14).expect("PV14");
-        assert_eq!(contest_fee_credits(pv13), 20_000_000_000);
         assert_eq!(contest_fee_credits(pv14), 10_000_000_000);
     }
 
@@ -1767,11 +2138,10 @@ mod tests {
     #[test]
     fn credit_transfer_estimate_covers_the_balance_the_network_requires() {
         let required_above_amount = [
-            8_555_220_u64, // protocol 11
-            8_753_740,     // protocols 12 to 14
-            8_754_240,     // signed with a hashed ECDSA key
-            8_755_720,     // testnet
-            9_038_740,     // signed with a BLS key
+            8_753_740, // protocol 14
+            8_754_240, // signed with a hashed ECDSA key
+            8_755_720, // testnet
+            9_038_740, // signed with a BLS key
         ];
         let estimate = PlatformFeeEstimator::latest().estimate_credit_transfer();
         for required in required_above_amount {
@@ -1789,11 +2159,10 @@ mod tests {
     #[test]
     fn credit_transfer_to_addresses_estimate_covers_the_balance_the_network_requires() {
         let required_above_amount = [
-            (1, 17_091_200_u64), // protocol 11
-            (1, 17_329_060),     // protocols 12 to 14
-            (1, 17_331_040),     // testnet
-            (1, 17_438_660),     // a larger amount
-            (1, 17_723_660),     // a larger amount, signed with a BLS key
+            (1, 17_329_060), // protocol 14
+            (1, 17_331_040), // testnet
+            (1, 17_438_660), // a larger amount
+            (1, 17_723_660), // a larger amount, signed with a BLS key
             (2, 23_396_440),
             (2, 23_615_640),
             (2, 23_900_640),
@@ -1883,35 +2252,35 @@ mod tests {
     }
 
     /// 0.000505 DASH is the "required" figure the network reports when it
-    /// refuses a smaller top-up funding under protocol 13.
+    /// refuses a smaller top-up funding under protocol 14.
     #[test]
     fn identity_topup_minimum_funding_is_the_fee_the_network_requires() {
-        let pv13 = PlatformVersion::get(13).expect("PV13");
+        let pv14 = PlatformVersion::get(14).expect("PV14");
         assert_eq!(
-            identity_topup_min_funding_duffs(pv13).expect("PV13 defines the top-up fee"),
+            identity_topup_min_funding_duffs(pv14).expect("PV14 defines the top-up fee"),
             50_500
         );
     }
 
-    /// Under protocol 13 the network takes 0.00202 DASH plus 0.000065 DASH for
+    /// Under protocol 14 the network takes 0.00202 DASH plus 0.000065 DASH for
     /// every key from the funding of a new identity.
     #[test]
     fn identity_create_minimum_funding_grows_with_the_number_of_keys() {
-        let pv13 = PlatformVersion::get(13).expect("PV13");
+        let pv14 = PlatformVersion::get(14).expect("PV14");
         let minimum = |keys| {
-            identity_create_min_funding_duffs(keys, pv13).expect("PV13 defines the creation fee")
+            identity_create_min_funding_duffs(keys, pv14).expect("PV14 defines the creation fee")
         };
         assert_eq!(minimum(1), 208_500);
         assert_eq!(minimum(4), 228_000);
     }
 
     /// With the fee taken from the amount, the amount is the whole funding and
-    /// must cover the fee for one recipient: 0.00056 DASH under protocol 13.
+    /// must cover the fee for one recipient: 0.00056 DASH under protocol 14.
     #[test]
     fn address_funding_minimum_is_the_whole_fee_when_taken_from_the_amount() {
-        let pv13 = PlatformVersion::get(13).expect("PV13");
+        let pv14 = PlatformVersion::get(14).expect("PV14");
         assert_eq!(
-            PlatformFeeEstimator::new(pv13, 1000).address_funding_min_amount_duffs(true),
+            PlatformFeeEstimator::new(pv14, 1000).address_funding_min_amount_duffs(true),
             56_000
         );
     }
@@ -1921,15 +2290,15 @@ mod tests {
     /// recipients, so only the smallest named amount binds.
     #[test]
     fn address_funding_minimum_with_change_makes_up_what_the_estimate_leaves_short() {
-        let pv13 = PlatformVersion::get(13).expect("PV13");
-        let smallest_named = pv13
+        let pv14 = PlatformVersion::get(14).expect("PV14");
+        let smallest_named = pv14
             .dpp
             .state_transitions
             .address_funds
             .min_output_amount
             .div_ceil(CREDITS_PER_DUFF);
         assert_eq!(
-            PlatformFeeEstimator::new(pv13, 1000).address_funding_min_amount_duffs(false),
+            PlatformFeeEstimator::new(pv14, 1000).address_funding_min_amount_duffs(false),
             smallest_named
         );
     }
@@ -1939,17 +2308,17 @@ mod tests {
     /// unless the smallest named amount is what binds.
     #[test]
     fn address_funding_with_change_at_the_minimum_funds_what_the_network_requires() {
-        let pv13 = PlatformVersion::get(13).expect("PV13");
+        let pv14 = PlatformVersion::get(14).expect("PV14");
         let required_credits =
-            calculate_address_funding_from_asset_lock_min_required_fee(0, 2, pv13);
-        let smallest_output_duffs = pv13
+            calculate_address_funding_from_asset_lock_min_required_fee(0, 2, pv14);
+        let smallest_output_duffs = pv14
             .dpp
             .state_transitions
             .address_funds
             .min_output_amount
             .div_ceil(CREDITS_PER_DUFF);
         for multiplier in [1000, 1500, 2000, 3000, 4000, 10_000] {
-            let estimator = PlatformFeeEstimator::new(pv13, multiplier);
+            let estimator = PlatformFeeEstimator::new(pv14, multiplier);
             let minimum = estimator.address_funding_min_amount_duffs(false);
             let funding = |amount: u64| {
                 (amount + estimator.estimate_address_funding_from_asset_lock_duffs(2))
@@ -2438,7 +2807,7 @@ mod tests {
     /// the estimator's protocol version, scaled by the multiplier.
     #[test]
     fn minimum_fee_estimates_are_upstreams_at_the_estimators_version() {
-        for version in [12, 13, PlatformVersion::latest().protocol_version] {
+        for version in [14, PlatformVersion::latest().protocol_version] {
             let pv = PlatformVersion::get(version).expect("known protocol version");
             let estimator = PlatformFeeEstimator::new(pv, 2000);
             let min_fees = &pv.fee_version.state_transition_min_fees;
@@ -2563,11 +2932,9 @@ mod tests {
         compute_minimum_shielded_fee(2, platform_version).expect("shielded fee") + funding_cost
     }
 
-    /// Protocol versions that know the shield from the Core wallet, with the
-    /// fee the network takes under each, in credits. Under 12 and 13 the fee is
-    /// not a whole number of duffs; under 14 it is.
-    const SHIELD_FROM_CORE_FEE_BY_PROTOCOL: [(u32, u64); 3] =
-        [(12, 212_851_200), (13, 212_851_200), (14, 164_140_000)];
+    /// Supported protocols and their shield-from-Core fees in credits.
+    const SHIELD_FROM_CORE_FEE_BY_PROTOCOL: [(u32, u64); 2] =
+        [(14, 164_140_000), (15, 164_140_000)];
 
     /// The fee added to a shield from the Core wallet must be the fee the
     /// network takes, rounded up to whole duffs — not less, and not padded.
@@ -2635,7 +3002,7 @@ mod tests {
     /// amount carries that remainder; the entered amount would understate it.
     #[test]
     fn shield_from_core_reports_the_remainder_of_rounding_the_fee_up() {
-        for (protocol, remainder_credits) in [(12, 800), (13, 800), (14, 0)] {
+        for (protocol, remainder_credits) in [(13, 800), (14, 0), (15, 0)] {
             let platform_version = PlatformVersion::get(protocol).expect("known protocol");
             for amount_duffs in [1, 100_000, 100_000_000] {
                 let funding = PlatformFeeEstimator::latest()
@@ -2747,7 +3114,7 @@ mod tests {
     fn any_core_address() -> Address {
         use dash_sdk::dpp::dashcore::Network;
         use dash_sdk::dpp::dashcore::PublicKey;
-        use dash_sdk::dpp::secp256k1::{PublicKey as SecpPublicKey, SecretKey};
+        use secp256k1::{PublicKey as SecpPublicKey, SecretKey};
 
         let sk = SecretKey::from_secret_bytes(crate::test_support::keys::secret_bytes())
             .expect("valid secret key");

@@ -11,13 +11,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use dash_sdk::dpp::dashcore::Network;
+use dash_sdk::dpp::dashcore::ecdsa::EcdsaSecretKey;
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
 use dash_sdk::dpp::key_wallet::bip32::{
     ChildNumber, DerivationPath, ExtendedPubKey, KeyDerivationType,
 };
 use dash_sdk::dpp::key_wallet::wallet::Wallet;
 use dash_sdk::dpp::key_wallet::wallet::initialization::WalletAccountCreationOptions;
-use dash_sdk::dpp::secp256k1::{PublicKey, SecretKey};
 use dash_sdk::platform::{Document, Identifier};
 use platform_wallet::error::PlatformWalletError;
 use platform_wallet::wallet::identity::crypto::contact_info::{
@@ -28,6 +28,7 @@ use platform_wallet::wallet::identity::network::{
     ContactCryptoProvider, ContactInfoOpened, ContactInfoPublishOutcome, ContactInfoSealed,
     identity_auth_derivation_path_for_type,
 };
+use secp256k1::PublicKey;
 use zeroize::Zeroizing;
 
 use crate::backend_task::error::TaskError;
@@ -412,7 +413,7 @@ impl<'a> ContactInfoCrypto<'a> {
         derivation_index: u32,
     ) -> Result<ContactInfoKeys, PlatformWalletError> {
         let key_id = match root_path.len().checked_sub(1).map(|last| root_path[last]) {
-            Some(ChildNumber::Hardened { index }) => index,
+            Some(ChildNumber::Hardened(index)) => index.get(),
             _ => return Err(foreign_root()),
         };
         let own_root = identity_auth_derivation_path_for_type(
@@ -471,14 +472,14 @@ impl ContactCryptoProvider for ContactInfoCrypto<'_> {
     async fn export_auto_accept_private_key(
         &self,
         _path: &DerivationPath,
-    ) -> Result<SecretKey, PlatformWalletError> {
+    ) -> Result<EcdsaSecretKey, PlatformWalletError> {
         Err(not_contact_info())
     }
 
     async fn export_invitation_private_key(
         &self,
         _path: &DerivationPath,
-    ) -> Result<SecretKey, PlatformWalletError> {
+    ) -> Result<EcdsaSecretKey, PlatformWalletError> {
         Err(not_contact_info())
     }
 

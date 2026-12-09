@@ -947,7 +947,7 @@ mod tests {
             ready(if index == u32::MAX {
                 Err(TaskError::ContactKeyDerivationFailed {
                     source: Box::new(
-                        dash_sdk::dpp::key_wallet::bip32::ChildNumber::from_hardened_idx(index)
+                        dash_sdk::dpp::key_wallet::bip32::ChildIndex::new(index)
                             .expect_err("out of range"),
                     ),
                 })

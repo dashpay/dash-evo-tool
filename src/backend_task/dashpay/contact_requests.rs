@@ -236,7 +236,7 @@ pub async fn send_contact_request_with_proof(
     signing_key: IdentityPublicKey,
     to_username_or_id: String,
     account_label: Option<String>,
-    qr_code: Option<crate::model::dashpay_contact_qr::ContactQrCode>,
+    qr_auto_accept: Option<crate::model::dashpay::ContactQr>,
 ) -> Result<BackendTaskSuccessResult, TaskError> {
     send_contact_request_inner(
         app_context,
@@ -245,7 +245,7 @@ pub async fn send_contact_request_with_proof(
         signing_key,
         to_username_or_id,
         account_label,
-        qr_code,
+        qr_auto_accept,
         None,
     )
     .await
@@ -261,7 +261,7 @@ async fn send_contact_request_inner(
     signing_key: IdentityPublicKey,
     to_username_or_id: String,
     account_label: Option<String>,
-    qr_code: Option<crate::model::dashpay_contact_qr::ContactQrCode>,
+    qr_auto_accept: Option<crate::model::dashpay::ContactQr>,
     held: Option<&HeldPeerLock>,
 ) -> Result<BackendTaskSuccessResult, TaskError> {
     if let Some(label) = account_label.as_deref()
@@ -526,11 +526,21 @@ async fn send_contact_request_inner(
         );
     }
 
-    // A scanned contact QR code signs the autoAcceptProof over the final
-    // accountReference. The recipient was resolved from the code's own
-    // username, so the proof is always addressed to the code's owner.
-    if let Some(qr) = qr_code {
-        let proof = qr.sign_proof(&identity.identity.id(), &to_identity_id, account_reference);
+    // A scanned contact QR code signs the auto-accept proof over this
+    // request's final accountReference. The recipient was resolved from the
+    // code's own username, and the proof binds it, the sender and the account
+    // reference, so it is useless for any other request.
+    if let Some(qr) = qr_auto_accept {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| DashPayError::SystemClockInvalid)?
+            .as_secs();
+        let proof = qr.sign_proof(
+            &identity.identity.id(),
+            &to_identity_id,
+            account_reference,
+            now_secs,
+        )?;
         tracing::debug!(
             "Including autoAcceptProof in contact request ({} bytes)",
             proof.len()
@@ -794,16 +804,8 @@ pub async fn accept_contact_request(
         });
     }
 
-    // Get an AUTHENTICATION key for signing the state transition
-    // Platform requires CRITICAL or HIGH security level for document creation
     let signing_key = identity
-        .identity
-        .get_first_public_key_matching(
-            Purpose::AUTHENTICATION,
-            HashSet::from([SecurityLevel::CRITICAL, SecurityLevel::HIGH]),
-            KeyType::all_key_types().into(),
-            false,
-        )
+        .dashpay_signing_key(&app_context.dashpay_contract(), "contactRequest")
         .ok_or_else(|| TaskError::DashPay(DashPayError::MissingAuthenticationKey))?
         .clone();
 

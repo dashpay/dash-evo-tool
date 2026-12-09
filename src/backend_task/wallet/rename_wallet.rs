@@ -95,8 +95,8 @@ mod tests {
     use crate::wallet_backend::kv_test_support::InMemoryKv;
     use crate::wallet_backend::{DetKv, DetScope};
     use dash_sdk::dpp::dashcore::{Network, PrivateKey};
-    use dash_sdk::dpp::secp256k1::SecretKey;
     use platform_wallet_storage::{KvError, KvStore, ObjectId};
+    use secp256k1::SecretKey;
     use std::sync::{Condvar, Mutex};
     use std::time::Duration;
     use tempfile::TempDir;

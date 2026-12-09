@@ -237,7 +237,7 @@ mod tests {
         let seed = Zeroizing::new(crate::test_support::keys::seed());
         let mut wallet = Wallet::new_from_seed(*seed, network, None, None).expect("build wallet");
 
-        let path = DerivationPath::platform_payment_path(network, 0, 0, 0);
+        let path = DerivationPath::platform_payment_path(network, 0, 0, 0).unwrap();
         let xprv = path
             .derive_priv_ecdsa_for_master_seed(&*seed, network)
             .expect("derive platform key");
@@ -346,7 +346,7 @@ mod tests {
         let det = DetPlatformSigner::from_held(&seed, network, &index);
 
         // A different platform address (index 1) that was never registered.
-        let other_path = DerivationPath::platform_payment_path(network, 0, 0, 1);
+        let other_path = DerivationPath::platform_payment_path(network, 0, 0, 1).unwrap();
         let other_xprv = other_path
             .derive_priv_ecdsa_for_master_seed(&*seed, network)
             .unwrap();

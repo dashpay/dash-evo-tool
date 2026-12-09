@@ -11,6 +11,7 @@
 use crate::backend_task::error::TaskError;
 use crate::model::identity_balance::BalanceProvenance;
 use crate::model::wallet::WalletSeedHash;
+use dash_sdk::dpp::key_wallet::ChildIndex;
 use std::sync::Arc;
 
 use super::{
@@ -52,7 +53,7 @@ pub(super) enum Funding {
     /// The identity-registration funding account.
     Registration,
     /// The per-identity top-up funding account at the given registration index.
-    TopUp(u32),
+    TopUp(ChildIndex),
     /// The single top-up funding account bound to no identity index — what a
     /// top-up of an identity this wallet does not own draws its credit output
     /// from, since no index in this wallet's tree describes that identity.
@@ -281,6 +282,31 @@ async fn persist_account_registrations(
         persister.flush(wallet_id)
     })
     .await
+}
+
+/// `stored` with `fetched`, answered at `metadata`, folded in by upstream's
+/// `ManagedIdentity::take_fetched_identity`: raised key limits are kept, and
+/// below the stored revision so are the stored keys and any permanent
+/// disable. The balance is the fetched one; the caller orders it.
+///
+/// TODO(platform-wallet): a fetch at the stored revision still takes
+/// reversible key states whole, so a lagging proof can undo one
+/// (dashpay/platform#5542 item 6).
+pub(crate) fn fold_fetched_identity(
+    stored: &dash_sdk::platform::Identity,
+    fetched: &dash_sdk::platform::Identity,
+    metadata: &dash_sdk::dapi_grpc::platform::v0::ResponseMetadata,
+) -> dash_sdk::platform::Identity {
+    let mut managed = platform_wallet::ManagedIdentity::new_out_of_wallet(stored.clone());
+    managed.take_fetched_identity(
+        fetched,
+        platform_wallet::BlockTime::new(
+            metadata.height,
+            metadata.core_chain_locked_height,
+            metadata.time_ms,
+        ),
+    );
+    managed.identity
 }
 
 impl WalletBackend {
@@ -778,7 +804,7 @@ impl WalletBackend {
             .get_wallet_info(&wallet_id)
             .and_then(|info| {
                 info.core_wallet
-                    .platform_payment_managed_account_at_index(0)
+                    .platform_payment_managed_account_at_index(ChildIndex::ZERO)
             })
             .is_some_and(|account| account.contains_platform_address(&p2pkh)))
     }
@@ -925,11 +951,7 @@ impl WalletBackend {
                 // short-lived seed wallet instead and pass it as `Some(xpub)`.
                 let seed_wallet = self.seed_wallet(seed)?;
 
-                let path = account_type
-                    .derivation_path(self.inner.network)
-                    .map_err(|source| TaskError::IdentityFundingAccountProvisionFailed {
-                        source,
-                    })?;
+                let path = account_type.derivation_path(self.inner.network);
 
                 let account_xpub =
                     seed_wallet
@@ -950,7 +972,9 @@ impl WalletBackend {
                     .account(kw)
                     .ok_or(TaskError::WalletStateInconsistent)?;
                 let account_xpub = derived.account_xpub;
-                let managed = ManagedCoreKeysAccount::from_account(derived);
+                let managed = ManagedCoreKeysAccount::from_account(derived).map_err(|source| {
+                    TaskError::IdentityFundingAccountProvisionFailed { source }
+                })?;
                 info.core_wallet
                     .accounts
                     .insert_keys_bearing_account(managed)
@@ -1134,6 +1158,8 @@ impl WalletBackend {
         registration_index: u32,
         account_xpub: ExtendedPubKey,
     ) -> Result<(), TaskError> {
+        let registration_index =
+            ChildIndex::new(registration_index).map_err(crate::database::WalletError::from)?;
         let pending =
             std::collections::BTreeMap::from([(Funding::TopUp(registration_index), account_xpub)]);
         self.mark_account_registrations_staged(wallet_id, &pending)
@@ -1175,6 +1201,8 @@ impl WalletBackend {
         seed: &[u8; 64],
         registration_index: u32,
     ) -> Result<(), TaskError> {
+        let registration_index =
+            ChildIndex::new(registration_index).map_err(crate::database::WalletError::from)?;
         self.provision_identity_funding_account(seed_hash, seed, Funding::Registration)
             .await?;
         self.provision_identity_funding_account(seed_hash, seed, Funding::TopUp(registration_index))

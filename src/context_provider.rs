@@ -89,6 +89,13 @@ pub(crate) struct SpvProvider {
     // everywhere. `ArcSwapOption` keeps binding lock-free.
     app_context: Arc<ArcSwapOption<AppContext>>,
     network: Network,
+    fee_claim_contract: Option<Arc<FeeClaimContract>>,
+}
+
+#[derive(Debug)]
+struct FeeClaimContract {
+    id: Identifier,
+    registered: ArcSwapOption<DataContract>,
 }
 
 impl SpvProvider {
@@ -96,6 +103,18 @@ impl SpvProvider {
         Self {
             app_context: Arc::new(ArcSwapOption::empty()),
             network,
+            fee_claim_contract: None,
+        }
+    }
+
+    /// Isolate the contract refreshed for one payout from all other SDK callers.
+    pub(crate) fn for_fee_claim(&self, contract_id: Identifier) -> Self {
+        Self {
+            fee_claim_contract: Some(Arc::new(FeeClaimContract {
+                id: contract_id,
+                registered: ArcSwapOption::empty(),
+            })),
+            ..self.clone()
         }
     }
 
@@ -127,8 +146,25 @@ impl ContextProvider for SpvProvider {
         data_contract_id: &Identifier,
         platform_version: &PlatformVersion,
     ) -> Result<Option<Arc<DataContract>>, ContextProviderError> {
+        if let Some(scope) = &self.fee_claim_contract
+            && scope.id == *data_contract_id
+            && let Some(contract) = scope.registered.load_full()
+        {
+            return Ok(Some(contract));
+        }
         let app_ctx = self.app_context()?;
         resolve_data_contract(&app_ctx, data_contract_id, platform_version)
+    }
+
+    fn register_data_contract(&self, contract: Arc<DataContract>) {
+        if let Some(scope) = &self.fee_claim_contract
+            && scope.id == contract.id()
+        {
+            scope.registered.rcu(|saved| match saved {
+                Some(saved) if saved.version() > contract.version() => Some(saved.clone()),
+                _ => Some(contract.clone()),
+            });
+        }
     }
 
     fn get_token_configuration(
@@ -153,22 +189,6 @@ impl ContextProvider for SpvProvider {
         // thread).
         let app_ctx = self.app_context()?;
 
-        // Before the SPV masternode list has synced, quorum keys are not yet
-        // resolvable, so answer with a typed "not ready" diagnostic that DET
-        // maps to `TaskError::MasternodeListNotReady`. The SDK returns a
-        // provider `Config` failure as a configuration error of its own: it
-        // does not retry the request and bans no node for it (pinned by
-        // `sdk_wrapper::tests::a_proof_read_before_masternodes_are_ready_is_a_readiness_wait_and_bans_no_node`).
-        // The read still fails, so callers hold proof-verifying reads until
-        // `masternodes_ready()`; this branch names the failure for one that
-        // gets through.
-        if !app_ctx.connection_status().masternodes_ready() {
-            // Consumed by `sdk_error_is_masternode_list_not_ready` in `backend_task::error`.
-            return Err(ContextProviderError::Config(
-                MASTERNODE_LIST_NOT_READY_DETAIL.to_string(),
-            ));
-        }
-
         // The wallet-backend gate ("not yet wired") is a startup-window
         // configuration state — `Config`, not `Generic`. Do NOT broadcast
         // the typed error's user-facing Display ("temporarily unavailable")
@@ -176,6 +196,23 @@ impl ContextProvider for SpvProvider {
         let backend = app_ctx.wallet_backend().map_err(|_| {
             ContextProviderError::Config("chain backend not initialized (pre-unlock)".to_string())
         })?;
+
+        // Before the SPV masternode list has synced, quorum keys are not yet
+        // resolvable, so answer with a typed "not ready" diagnostic that DET
+        // maps to `TaskError::MasternodeListNotReady`. The SDK returns a
+        // provider `Config` failure as a configuration error of its own: it
+        // does not retry the request and bans no node for it (pinned by
+        // `sdk_wrapper::tests::a_proof_read_before_masternodes_are_ready_is_a_readiness_wait_and_bans_no_node`).
+        // The read still fails, so callers hold proof-verifying reads until
+        // this backend's `quorum_keys_ready()`; this branch names the failure
+        // for one that gets through.
+        if !backend.quorum_keys_ready() {
+            // Consumed by `sdk_error_is_masternode_list_not_ready` in `backend_task::error`.
+            return Err(ContextProviderError::Config(
+                MASTERNODE_LIST_NOT_READY_DETAIL.to_string(),
+            ));
+        }
+
         // `try_current` instead of `current`: the trait method is sync and may
         // be invoked outside a tokio runtime (e.g. a non-async test harness).
         // Return a typed Config error rather than panicking.
@@ -263,10 +300,17 @@ mod data_contract_tests {
     fn system_contracts_resolve_at_the_requested_platform_version() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = crate::context::test_support::test_app_context(dir.path());
-        for protocol_version in [13, 14] {
+        let v14 = PlatformVersion::get(14).expect("PV14");
+        let v15 = PlatformVersion::get(15).expect("PV15");
+        assert_ne!(
+            load_system_data_contract(SystemDataContract::DPNS, v14).unwrap(),
+            load_system_data_contract(SystemDataContract::DPNS, v15).unwrap(),
+            "the lookup fixtures must distinguish the proof versions",
+        );
+        for protocol_version in [14, 15] {
             let platform_version = PlatformVersion::get(protocol_version).expect("known version");
             let expected =
-                load_system_data_contract(SystemDataContract::Dashpay, platform_version).unwrap();
+                load_system_data_contract(SystemDataContract::DPNS, platform_version).unwrap();
             let resolved = resolve_data_contract(&ctx, &expected.id(), platform_version)
                 .expect("lookup")
                 .expect("a cached system contract");
@@ -296,5 +340,73 @@ mod data_contract_tests {
             matches!(resolved, Err(ContextProviderError::DataContractFailure(_))),
             "got {resolved:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod fee_claim_tests {
+    use super::*;
+    use dash_sdk::dpp::data_contract::accessors::v0::DataContractV0Setters;
+    use dash_sdk::dpp::data_contract::config::DataContractConfig;
+    use dash_sdk::dpp::data_contract::config::moderation::ContractModerationConfig;
+    use dash_sdk::dpp::data_contract::config::moderation::ContractModerators;
+    use dash_sdk::dpp::data_contract::document_type::action_fees::ContractFeePot;
+    use std::collections::BTreeSet;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fee_claim_refresh_resolves_new_team_without_changing_other_callers() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::wired_test_app_context(dir.path()).await;
+        let version = PlatformVersion::latest();
+        let mut saved = dash_sdk::dpp::system_data_contracts::load_system_data_contract(
+            dash_sdk::dpp::system_data_contracts::SystemDataContract::DPNS,
+            version,
+        )
+        .unwrap();
+        saved.set_id(Identifier::random());
+        let [a, b, c] = std::array::from_fn(|_| Identifier::random());
+        let team = |ids| ContractModerationConfig {
+            banlist: true,
+            suspensions: false,
+            warnings: false,
+            moderators: ContractModerators::AppointedModerators(BTreeSet::from(ids)),
+        };
+        let config: DataContractConfig = saved.config().clone();
+        saved.set_config(config.with_moderation(Some(team([a, b]))));
+        ctx.replace_contract(saved.id(), &saved).unwrap();
+        let original = SpvProvider::new(ctx.network);
+        original.bind_app_context(ctx);
+        let claim = original.for_fee_claim(saved.id());
+        let verifier = claim.clone();
+        let mut current = saved.clone();
+        current.set_version(saved.version() + 1);
+        let config: DataContractConfig = current.config().clone();
+        current.set_config(config.with_moderation(Some(team([a, c]))));
+        claim.register_data_contract(Arc::new(current));
+        let resolved = verifier
+            .get_data_contract(&saved.id(), version)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ContractFeePot::Moderators.claim_proof_identities(&resolved, a),
+            BTreeSet::from([a, c])
+        );
+        claim.register_data_contract(Arc::new(saved.clone()));
+        assert_eq!(
+            verifier
+                .get_data_contract(&saved.id(), version)
+                .unwrap()
+                .unwrap()
+                .version(),
+            saved.version() + 1
+        );
+        // A stored contract may hold JSON schemas while the fetched contract holds typed definitions.
+        for provider in [original.clone(), original.for_fee_claim(saved.id())] {
+            let from_store = provider
+                .get_data_contract(&saved.id(), version)
+                .unwrap()
+                .unwrap();
+            assert!(from_store.declares_the_same_as(&saved, version));
+        }
     }
 }

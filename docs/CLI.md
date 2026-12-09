@@ -2,6 +2,17 @@
 
 `det-cli` is the command-line interface for Dash Evo Tool. Run wallet and platform commands from the terminal — no GUI needed.
 
+## Network compatibility
+
+The CLI has the same minimum as the GUI: Dash Platform protocol 14. Its SDK
+starts at version 14 and follows newer versions confirmed by verified responses.
+Connection metadata refresh is best effort; a failed refresh is logged. Commands
+are not refused locally because a network version is unconfirmed. The one local
+refusal is `shielded-shield-from-core`: when the confirmed network version is
+below 14, it is refused before any asset lock is broadcast. Otherwise the server
+can reject incompatible operations through the usual command errors.
+On an older network, wait for its upgrade or connect to a supported network.
+
 ## Build
 
 ```bash
@@ -108,26 +119,40 @@ pass show dash/det-wallets | det-cli app-storage-update --password-stdin
   or `localhost`) or to an `https` address. Any other `--addr` or `MCP_LISTEN`
   is refused before the password is read, `0.0.0.0` included. Use
   `--addr http://127.0.0.1:<port>/mcp` instead.
+- Before reading any secret for a command with a password flag, the CLI checks
+  that the active server lists each secret parameter supplied with a stdin or
+  file flag. In HTTP mode this requires a live connection, even when command
+  help is cached.
+  If that session expires, run the command again to verify the new session.
 - Once the update has finished, other commands need no password.
 
 ## Importing a wallet without showing its recovery phrase
 
 `core-wallet-import` takes the recovery phrase from a pipe with
-`--mnemonic-stdin`, so it never appears on a command line or a screen:
+`--mnemonic-stdin` or from a file with `--mnemonic-file <path>`, so it never
+appears on a command line or a screen:
 
 ```bash
 # From a password manager (refused when stdin is a terminal)
 pass show dash/testnet-wallet | det-cli core-wallet-import --mnemonic-stdin network=testnet alias=e2e
+
+# From a file only you can read (refused if the group or others have any access)
+chmod 600 ~/testnet-wallet-phrase
+det-cli core-wallet-import --mnemonic-file ~/testnet-wallet-phrase network=testnet alias=e2e
 ```
 
 - The input must be exactly one line; one trailing line ending is removed.
-- `--mnemonic-stdin` cannot be combined with `mnemonic=...` or
-  `--password-stdin` (only one input can read standard input).
+- `--mnemonic-file` follows the rules of `--password-file`: it refuses a file
+  with any group or other permission, a directory, and every file on platforms
+  other than Linux and macOS. Use `--mnemonic-stdin` there.
+- Give one source: `mnemonic=...`, `--mnemonic-stdin` or `--mnemonic-file`.
+  Only one secret per call can read standard input, so `--mnemonic-stdin`
+  cannot be combined with `--password-stdin`.
 - `core-wallet-import` takes no password: it creates a wallet without password
   protection.
 - A phrase given as `mnemonic=...` still works, but det-cli warns: command-line
   arguments are visible to other users and saved in shell history.
-- In HTTP mode a phrase, piped or inline, is sent only to this computer
+- In HTTP mode a phrase, read or inline, is sent only to this computer
   (`127.0.0.1`, `::1` or `localhost`) or to an `https` address, like a password.
 - To provision a wallet into a GUI data directory for testing, point
   `DASH_EVO_DATA_DIR` at it and pass `--standalone` before the command
@@ -239,25 +264,74 @@ det-cli serve
 
 Withdraw a masternode/evonode identity's Platform credits without the GUI:
 first load the identity by ProTxHash + keys, then withdraw in either key mode.
-The keys are accepted as inline `key=value` arguments (WIF or 64-char hex) — see
-the private-key handling note in `MCP.md` and keep the HTTP endpoint loopback-only
-for key-bearing calls. Inline `key=value` arguments are visible to other local
-users (`ps`, `/proc/<pid>/cmdline`) and are saved to shell history. On a shared or
-untrusted host, prefer the deferred env-var/stdin entry path once available, or
-clear your shell history afterward. In transfer mode, `to-address` must be a Core
-address — Platform (bech32m `dash1…`/`tdash1…`) addresses are rejected.
+In transfer mode, `to-address` must be a Core address — Platform (bech32m
+`dash1…`/`tdash1…`) addresses are rejected.
+
+`masternode-identity-load` reads each private key (WIF or 64-character hex)
+from a file or a pipe, never from the command line:
+
+| Key | From a file | From a pipe |
+|---|---|---|
+| Owner | `--owner-private-key-file <path>` | `--owner-private-key-stdin` |
+| Voting | `--voting-private-key-file <path>` | `--voting-private-key-stdin` |
+| Payout | `--payout-private-key-file <path>` | `--payout-private-key-stdin` |
+
+`--private-keys-stdin` reads several keys from one pipe instead, one
+`<role>=<key>` line each (`owner`, `voting`, `payout`). Use it to load several
+keys in one call on Windows, where key files are refused.
+
+On the first load, supply at least the owner or payout key. You can omit the
+other roles. Reloading an existing identity replaces its saved key set with
+the keys you supply, whether from a file or a pipe. Include every key you want
+to keep using. For example, reloading with only the owner key leaves the payout
+key out of the identity’s loaded keys. To withdraw in transfer mode again, reload
+with the payout key and any other keys you want to keep using.
+
+- A key given on the command line is refused in any spelling
+  (`owner-private-key=...`, `--owner_private_key=...`, the key as a separate
+  argument after `--payout-private-key`, ...): command-line arguments are
+  visible to other users and saved in shell history. A file whose name looks
+  like such an argument is still read when its path has a prefix, as in
+  `./owner-private-key=x`.
+- One call can supply several keys. Only one secret per call can read standard
+  input; read the other keys from files, or all of them with
+  `--private-keys-stdin`, which does not combine with the per-key flags.
+- Each per-key input must be exactly one line; one trailing line ending is
+  removed. In `--private-keys-stdin` input, blank lines and spaces around the
+  role and the key are ignored, and each role may appear once.
+- Key files follow the rules of `--password-file`: a file with any group or
+  other permission, a directory, and every file on platforms other than Linux
+  and macOS are refused. Use a `-stdin` flag there.
+- The CLI checks options and the destination before reading secrets. It reads
+  files before standard input, so option, destination, and file errors leave
+  the pipe unread.
+- In HTTP mode keys are sent only to this computer (`127.0.0.1`, `::1` or
+  `localhost`) or to an `https` address, like a password.
 
 ```bash
 # 1. Load an evonode identity (testnet). Provide at least one of the owner or
 #    payout key; voting key and alias are optional.
+chmod 600 ~/mn/owner.key ~/mn/payout.key
 det-cli masternode-identity-load \
   pro-tx-hash=<64-hex protx> \
   node-type=evonode \
-  owner-private-key=<WIF> \
-  payout-private-key=<WIF> \
+  --owner-private-key-file ~/mn/owner.key \
+  --payout-private-key-file ~/mn/payout.key \
   network=testnet
 # -> { "identity_id": "...", "available_withdrawal_keys": ["owner","transfer"],
 #      "payout_address": "y...", ... }
+
+# Or pipe one key in from a password manager, the others from files:
+pass show dash/mn-voting | det-cli masternode-identity-load \
+  pro-tx-hash=<64-hex protx> node-type=evonode \
+  --voting-private-key-stdin --owner-private-key-file ~/mn/owner.key \
+  network=testnet
+
+# Or pipe every key in at once (for example on Windows):
+pass show dash/mn-keys | det-cli masternode-identity-load \
+  pro-tx-hash=<64-hex protx> node-type=evonode --private-keys-stdin \
+  network=testnet
+# where dash/mn-keys holds lines such as: owner=<WIF>, payout=<WIF>
 
 # 2a. Owner key — destination is forced to the registered payout address.
 #     Supplying to-address is rejected.

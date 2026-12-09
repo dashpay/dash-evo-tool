@@ -1128,13 +1128,16 @@ impl ScreenLike for AddExistingIdentityScreen {
                             } = self.add_identity_status
                                 && self.selected_wallet_seed_hash() == Some(wallet_seed_hash)
                             {
-                                ui.label(
+                                // Simple mode has no range control to point at.
+                                ui.label(if self.show_advanced_options {
                                     TaskError::NoWalletIdentitiesFound {
                                         wallet_seed_hash,
                                         max_index,
                                     }
-                                    .to_string(),
-                                );
+                                    .to_string()
+                                } else {
+                                    format!("No identities were found up to wallet index {max_index}. To search higher indexes, turn on Show Advanced Options.")
+                                });
                             }
                             if let AddIdentityStatus::NoIdentityAtIndex {
                                 wallet_seed_hash,
@@ -1379,11 +1382,14 @@ mod wallet_search_readiness_tests {
                 screen,
             );
         harness.run_steps(2);
-        assert!(harness.query_by_label(&error.to_string()).is_some());
+        // Simple mode has no range control, so the hint names the way to one.
+        let simple = "No identities were found up to wallet index 5. To search higher indexes, turn on Show Advanced Options.";
+        assert!(harness.query_by_label(simple).is_some());
+        assert!(harness.query_by_label(&error.to_string()).is_none());
         harness.get_by_label("My username").click();
         harness.run_steps(2);
         // Changing the search mode discards previous search results.
-        assert!(harness.query_by_label(&error.to_string()).is_none());
+        assert!(harness.query_by_label(simple).is_none());
     }
 
     /// Fails a specific-index search of the selected wallet as AppState does.

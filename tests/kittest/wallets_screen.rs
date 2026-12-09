@@ -845,6 +845,71 @@ fn create_asset_lock_button_is_below_empty_state() {
     });
 }
 
+/// The Asset Locks table names each lock's status in plain words, never as
+/// the internal enum name.
+#[test]
+fn asset_lock_table_shows_plain_status() {
+    use dash_sdk::dpp::dashcore::{OutPoint, Transaction, Txid};
+    use platform_wallet::wallet::asset_lock::tracked::{AssetLockStatus, TrackedAssetLock};
+
+    with_isolated_data_dir(|| {
+        let (runtime, app_context) = fresh_app_context();
+        let mut seed: [u8; 64] = rand::random();
+        let wallet = Wallet::new_from_seed(seed, app_context.network(), None, None)
+            .expect("create wallet fixture");
+        seed.zeroize();
+        let seed_hash = wallet.seed_hash();
+        app_context
+            .wallet_context()
+            .insert_test_wallet(seed_hash, Arc::new(RwLock::new(wallet)));
+
+        let lock = TrackedAssetLock {
+            operation_id: None,
+            out_point: OutPoint::new(Txid::from_byte_array([5; 32]), 0),
+            transaction: Transaction {
+                version: 3,
+                lock_time: 0,
+                input: Vec::new(),
+                output: Vec::new(),
+                special_transaction_payload: None,
+            },
+            account_index: 0,
+            funding_type: platform_wallet::AssetLockFundingType::AssetLockAddressTopUp,
+            identity_index: 0,
+            amount: 200_000,
+            status: AssetLockStatus::Broadcast,
+            proof: None,
+            shielded_recipient: None,
+        };
+        let mut screen = WalletsBalancesScreen::new(&app_context);
+        screen.display_task_result(BackendTaskSuccessResult::TrackedAssetLocks {
+            seed_hash,
+            locks: vec![lock],
+        });
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1600.0, 1600.0))
+            .build_ui_state(
+                move |ui, screen: &mut WalletsBalancesScreen| {
+                    let _runtime = &runtime;
+                    screen.ui(ui);
+                },
+                screen,
+            );
+
+        harness.run();
+        assert!(
+            harness
+                .query_by_label("Sent to the network. Waiting for confirmation.")
+                .is_some(),
+            "the status must be described in plain words"
+        );
+        assert!(
+            harness.query_by_label("Broadcast").is_none(),
+            "the internal status name must not be shown"
+        );
+    });
+}
+
 #[test]
 fn receive_dialog_stays_open_on_triggering_click() {
     with_isolated_data_dir(|| {

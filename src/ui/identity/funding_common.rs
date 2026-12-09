@@ -587,20 +587,20 @@ pub enum WalletFundedScreenStep {
 }
 
 /// A calm, jargon-free sentence describing where a funding asset lock is in its
-/// lifecycle. Shown to the Everyday User when they pick an existing asset lock
-/// to fund an identity, so they never see a raw `Debug` enum.
+/// lifecycle, wherever asset locks are listed, so the Everyday User never sees
+/// a raw `Debug` enum.
 pub fn asset_lock_status_label(status: &AssetLockStatus) -> &'static str {
     match status {
         AssetLockStatus::Built => "Prepared, not yet sent to the network.",
         AssetLockStatus::Broadcast => "Sent to the network. Waiting for confirmation.",
         AssetLockStatus::InstantSendLocked => "Confirmed and ready to use.",
         AssetLockStatus::ChainLocked => "Confirmed and ready to use.",
-        AssetLockStatus::Consumed => "Already used to fund an identity.",
+        AssetLockStatus::Consumed => "Already used.",
         AssetLockStatus::DrainCompleted => "Already used to transfer the wallet funds.",
         // Core-side finality is proven, but whether Platform already spent this
         // lock is unknown, so it must claim neither "ready" nor "already used".
         AssetLockStatus::RecoveredFromChain => {
-            "Confirmed on the network. It may already have been used to fund an identity."
+            "Confirmed on the network. It may already have been used."
         }
     }
 }

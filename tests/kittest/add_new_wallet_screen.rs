@@ -22,13 +22,10 @@ fn create_wallet_harness(
     let mut screen = AddNewWalletScreen::new(app_context);
     // Fixed test entropy — never a literal recovery phrase.
     screen.set_seed_phrase_for_test(dash_evo_tool::test_support::keys::mnemonic(12));
-    let mut harness = Harness::builder()
+    let mut harness = crate::support::builder_with_app_theme()
         .with_size(egui::vec2(1280.0, 2400.0))
         .build_ui_state(
             move |ui, screen: &mut AddNewWalletScreen| {
-                if !crate::support::prepare_app_theme(ui) {
-                    return;
-                }
                 let _runtime_guard = runtime.enter();
                 screen.ui(ui);
             },

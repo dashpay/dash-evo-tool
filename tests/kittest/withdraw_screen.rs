@@ -121,13 +121,10 @@ pub(crate) fn build_identity(
 /// Mounts `WithdrawalScreen::ui()` directly (it manages its own top/left/central
 /// panels, same as when driven through `AppState`) and runs one settle pass.
 fn mount_withdrawal_screen(screen: WithdrawalScreen) -> Harness<'static, WithdrawalScreen> {
-    let mut harness = Harness::builder()
+    let mut harness = crate::support::builder_with_app_theme()
         .with_size(egui::vec2(1100.0, 850.0))
         .build_ui_state(
             |ui, screen: &mut WithdrawalScreen| {
-                if !crate::support::prepare_app_theme(ui) {
-                    return;
-                }
                 screen.ui(ui);
             },
             screen,
@@ -510,13 +507,10 @@ fn withdraw_action_scrolls_into_view_with_advanced_options_open() {
             vec![transfer],
         );
         let screen = WithdrawalScreen::new(identity, &app_context);
-        let mut harness = Harness::builder()
+        let mut harness = crate::support::builder_with_app_theme()
             .with_size(egui::vec2(800.0, 600.0))
             .build_ui_state(
                 |ui, (screen, actions): &mut (WithdrawalScreen, Vec<AppAction>)| {
-                    if !crate::support::prepare_app_theme(ui) {
-                        return;
-                    }
                     actions.push(screen.ui(ui));
                 },
                 (screen, Vec::new()),

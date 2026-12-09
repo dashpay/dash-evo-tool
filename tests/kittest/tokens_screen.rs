@@ -2008,19 +2008,6 @@ fn importing_a_token_by_id_queries_balances_explicitly() {
     });
 }
 
-/// Whether `shape` outlines `rect` with a visible stroke.
-fn outlines(shape: &egui::Shape, rect: egui::Rect) -> bool {
-    match shape {
-        egui::Shape::Rect(painted) => {
-            !painted.stroke.is_empty()
-                && painted.rect.center().distance(rect.center()) < 1.0
-                && (painted.rect.size() - rect.size()).length() < 2.0
-        }
-        egui::Shape::Vec(shapes) => shapes.iter().any(|shape| outlines(shape, rect)),
-        _ => false,
-    }
-}
-
 /// Keyboard focus on an unselected creator step is visible and does not select it.
 #[test]
 fn token_creator_step_keyboard_focus_is_visible_without_selecting_it() {
@@ -2031,6 +2018,13 @@ fn token_creator_step_keyboard_focus_is_visible_without_selecting_it() {
         let mut h = mount_app(RootScreenType::RootScreenTokenCreator);
         h.set_size(egui::vec2(1260.0, 780.0));
         h.run_steps(3);
+        let ring = dash_evo_tool::ui::theme::ComponentStyles::focus_stroke(
+            h.ctx.global_style().visuals.dark_mode,
+        )
+        .color;
+        let outlines = |shape: &egui::Shape, rect: egui::Rect| {
+            crate::support::outlines(shape, rect, Some(ring))
+        };
         let unfocused = h.get_by_label("2  Supply & permissions").rect();
         assert!(
             !h.output()

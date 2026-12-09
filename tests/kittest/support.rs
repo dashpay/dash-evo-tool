@@ -12,23 +12,28 @@ use std::time::{Duration, Instant};
 
 pub use data_dir::with_isolated_data_dir;
 
-/// Prepare isolated screen harnesses with the same font assets and theme as AppState.
-/// Font changes take effect on the next pass, before a screen uses named faces.
-pub fn prepare_app_theme(ui: &mut egui::Ui) -> bool {
-    let id = egui::Id::unique("kittest_app_theme_ready");
-    if ui.ctx().data(|data| data.get_temp::<bool>(id)) == Some(true) {
-        return true;
+/// A harness builder with the app's bundled fonts and dark theme installed
+/// before the first frame, as `AppState` renders screens.
+pub fn builder_with_app_theme<State>() -> HarnessBuilder<State> {
+    Harness::builder().with_context_setup(|ctx| {
+        ctx.set_fonts(dash_evo_tool::bundled::fonts().expect("bundled fonts load"));
+        dash_evo_tool::ui::theme::apply_theme(ctx, dash_evo_tool::model::settings::ThemeMode::Dark);
+    })
+}
+
+/// Whether `shape` strokes an outline around `rect`: of `color` when given,
+/// otherwise of any visible colour.
+pub fn outlines(shape: &egui::Shape, rect: egui::Rect, color: Option<egui::Color32>) -> bool {
+    match shape {
+        egui::Shape::Rect(painted) => {
+            !painted.stroke.is_empty()
+                && color.is_none_or(|color| painted.stroke.color == color)
+                && painted.rect.expand(1.0).contains_rect(rect)
+                && (painted.rect.size() - rect.size()).length() < 16.0
+        }
+        egui::Shape::Vec(shapes) => shapes.iter().any(|shape| outlines(shape, rect, color)),
+        _ => false,
     }
-    ui.ctx()
-        .set_fonts(dash_evo_tool::bundled::fonts().expect("bundled application fonts"));
-    dash_evo_tool::ui::theme::apply_theme(
-        ui.ctx(),
-        dash_evo_tool::model::settings::ThemeMode::Dark,
-    );
-    ui.ctx().data_mut(|data| data.insert_temp(id, true));
-    ui.ctx()
-        .request_discard("Install application fonts before rendering the screen");
-    false
 }
 
 /// How long storage preparation may go **without visible progress** before a

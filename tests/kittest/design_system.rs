@@ -192,7 +192,7 @@ fn design_system_creator_summary_has_subordinate_heading_and_prominent_name() {
                     assert_eq!(font.size, size, "{mode:?}: {label}");
                     assert_eq!(
                         font.family,
-                        egui::FontFamily::Name("noto_sans_semibold".into()),
+                        egui::FontFamily::Name(dash_evo_tool::bundled::STRONG_FONT_FAMILY.into()),
                         "{mode:?}: {label} needs a real strong face"
                     );
                 }
@@ -671,25 +671,11 @@ fn design_system_shared_actions_render_in_the_strong_family() {
         for font in fonts {
             assert_eq!(
                 font.family,
-                egui::FontFamily::Name("noto_sans_semibold".into()),
+                egui::FontFamily::Name(dash_evo_tool::bundled::STRONG_FONT_FAMILY.into()),
                 "{label} must render in the semibold face"
             );
         }
     });
-}
-
-/// Whether `shape` strokes an outline of `color` around `rect`.
-fn rings(shape: &Shape, rect: egui::Rect, color: Color32) -> bool {
-    match shape {
-        Shape::Rect(painted) => {
-            painted.stroke.color == color
-                && painted.stroke.width > 0.0
-                && painted.rect.expand(1.0).contains_rect(rect)
-                && (painted.rect.size() - rect.size()).length() < 16.0
-        }
-        Shape::Vec(shapes) => shapes.iter().any(|shape| rings(shape, rect, color)),
-        _ => false,
-    }
 }
 
 /// Keyboard focus on a shared action and on a sub-navigation item draws a
@@ -736,7 +722,7 @@ fn design_system_keyboard_focus_is_visible_on_actions_and_navigation() {
                         .output()
                         .shapes
                         .iter()
-                        .any(|clipped| rings(&clipped.shape, rect, ring)),
+                        .any(|clipped| crate::support::outlines(&clipped.shape, rect, Some(ring))),
                     "{mode:?}: the focused {label:?} button must draw a focus outline"
                 );
             }

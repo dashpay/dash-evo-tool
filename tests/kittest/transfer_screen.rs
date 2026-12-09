@@ -117,12 +117,9 @@ fn the_no_transfer_key_branch_routes_to_the_keys_list() {
 
         let action = Rc::new(RefCell::new(AppAction::None));
         let capture = action.clone();
-        let mut harness = Harness::builder()
+        let mut harness = crate::support::builder_with_app_theme()
             .with_size(egui::vec2(1280.0, 900.0))
             .build_ui(move |ui| {
-                if !crate::support::prepare_app_theme(ui) {
-                    return;
-                }
                 let act = screen.ui(ui);
                 if act != AppAction::None {
                     *capture.borrow_mut() = act;
@@ -170,12 +167,9 @@ fn the_transfer_action_is_reachable_in_a_small_window() {
             vec![transfer],
         );
         let mut screen = TransferScreen::new(identity, &app_context);
-        let mut harness = Harness::builder()
+        let mut harness = crate::support::builder_with_app_theme()
             .with_size(egui::vec2(800.0, 600.0))
             .build_ui(move |ui| {
-                if !crate::support::prepare_app_theme(ui) {
-                    return;
-                }
                 screen.ui(ui);
             });
         harness.run_steps(3);

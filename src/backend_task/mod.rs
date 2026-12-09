@@ -431,11 +431,12 @@ impl BackendTask {
                 | DashPayTask::SendContactRequest { identity, .. }
                 | DashPayTask::SendContactRequestWithProof { identity, .. }
                 | DashPayTask::AcceptContactRequest { identity, .. }
-                | DashPayTask::RejectContactRequest { identity, .. }
-                | DashPayTask::CancelContactRequest { identity, .. }
                 | DashPayTask::UpdateContactInfo { identity, .. } => identity,
-                // A contact payment is paid from the wallet's Core funds.
+                // A contact payment is paid from the wallet's Core funds;
+                // declining and withdrawing are recorded on this device only.
                 DashPayTask::SendPaymentToContact { .. }
+                | DashPayTask::RejectContactRequest { .. }
+                | DashPayTask::CancelContactRequest { .. }
                 | DashPayTask::LoadProfile { .. }
                 | DashPayTask::LoadContacts { .. }
                 | DashPayTask::LoadContactsOffline { .. }
@@ -3416,14 +3417,6 @@ mod tests {
                 identity: payer.clone(),
                 request_id: other,
             }),
-            dashpay(DashPayTask::RejectContactRequest {
-                identity: payer.clone(),
-                request_id: other,
-            }),
-            dashpay(DashPayTask::CancelContactRequest {
-                identity: payer.clone(),
-                request_id: other,
-            }),
             dashpay(DashPayTask::UpdateContactInfo {
                 identity: payer.clone(),
                 contact_id: other,
@@ -3464,6 +3457,15 @@ mod tests {
             dashpay(DashPayTask::LoadContactDetails {
                 identity: payer.clone(),
                 contact_id: other,
+            }),
+            // Declining and withdrawing are recorded on this device only.
+            dashpay(DashPayTask::RejectContactRequest {
+                identity: payer.clone(),
+                request_id: other,
+            }),
+            dashpay(DashPayTask::CancelContactRequest {
+                identity: payer.clone(),
+                request_id: other,
             }),
             dashpay(DashPayTask::SendPaymentToContact {
                 identity: payer.clone(),

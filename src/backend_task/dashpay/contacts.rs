@@ -147,7 +147,8 @@ where
     DF: Future<Output = Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>), TaskError>>,
 {
     let documents = fetch_contact_info_documents(query, fetch_page).await?;
-    legacy_details_from(&documents, derive_keys).await
+    let mut derive_keys = derive_keys;
+    legacy_details_across(&documents, &[()], |(), index| derive_keys(index)).await
 }
 
 /// Every page of the owner's `contactInfo` documents, oldest first by
@@ -169,8 +170,9 @@ where
     Ok(documents.into_values().flatten().collect())
 }
 
-/// The details `documents` (oldest first) hold under the legacy key root;
-/// a later document for a contact replaces an earlier one. A document whose
+/// The details `documents` (oldest first) hold under the legacy key root of
+/// any of `wallets`, with keys from `derive_keys`; the latest document for a
+/// contact wins, whichever wallet sealed it. A document whose
 /// keys or contact id do not open is skipped, since nothing tells whose it
 /// is. One whose details do not decrypt or decode marks its contact
 /// unreadable and hidden.
@@ -179,16 +181,50 @@ where
 ///
 /// The keys could not be derived for a reason that holds for every
 /// document, such as a cancelled password prompt.
+pub(super) async fn legacy_details_across<W, D, DF>(
+    documents: &[Document],
+    wallets: &[W],
+    mut derive_keys: D,
+) -> Result<HashMap<Identifier, ContactData>, TaskError>
+where
+    W: Copy,
+    D: FnMut(W, u32) -> DF,
+    DF: Future<Output = Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>), TaskError>>,
+{
+    let mut details: HashMap<Identifier, (usize, ContactData)> = HashMap::new();
+    for &wallet in wallets {
+        let found = legacy_details_from(documents, |index| derive_keys(wallet, index)).await?;
+        for (contact_id, entry) in found {
+            match details.entry(contact_id) {
+                std::collections::hash_map::Entry::Occupied(mut kept) => {
+                    if entry.0 > kept.get().0 {
+                        kept.insert(entry);
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(entry);
+                }
+            }
+        }
+    }
+    Ok(details
+        .into_iter()
+        .map(|(contact_id, (_, data))| (contact_id, data))
+        .collect())
+}
+
+/// [`legacy_details_across`] for one wallet, with each entry's document
+/// position.
 async fn legacy_details_from<D, DF>(
     documents: &[Document],
     mut derive_keys: D,
-) -> Result<HashMap<Identifier, ContactData>, TaskError>
+) -> Result<HashMap<Identifier, (usize, ContactData)>, TaskError>
 where
     D: FnMut(u32) -> DF,
     DF: Future<Output = Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>), TaskError>>,
 {
-    let mut contact_info_map: HashMap<Identifier, ContactData> = HashMap::new();
-    for doc in documents {
+    let mut contact_info_map: HashMap<Identifier, (usize, ContactData)> = HashMap::new();
+    for (position, doc) in documents.iter().enumerate() {
         let props = doc.properties();
         let Some(deriv_idx) = props
             .get("derivationEncryptionKeyIndex")
@@ -240,18 +276,21 @@ where
 
         contact_info_map.insert(
             contact_id,
-            ContactData {
-                identity_id: contact_id,
-                account_reference: private_data.accepted_accounts.first().copied().unwrap_or(0),
-                nickname: private_data.alias_name,
-                note: private_data.note,
-                is_hidden: private_data.display_hidden,
-                details_unreadable,
-                username: None,
-                display_name: None,
-                avatar_url: None,
-                bio: None,
-            },
+            (
+                position,
+                ContactData {
+                    identity_id: contact_id,
+                    account_reference: private_data.accepted_accounts.first().copied().unwrap_or(0),
+                    nickname: private_data.alias_name,
+                    note: private_data.note,
+                    is_hidden: private_data.display_hidden,
+                    details_unreadable,
+                    username: None,
+                    display_name: None,
+                    avatar_url: None,
+                    bio: None,
+                },
+            ),
         );
     }
 
@@ -330,19 +369,13 @@ pub(super) async fn stored_contact_details(
         ),
     };
     // Without a wallet seed no legacy key exists, so no document opens.
-    let legacy = async {
-        let mut details = HashMap::new();
-        for seed_hash in legacy_key_wallets(owner_wallet, identity.dashpay_wallet_seed_hash()) {
-            let found = legacy_details_from(&documents, |derivation_index| {
-                derive_contact_info_keys(app_context, identity, seed_hash, derivation_index)
-            })
-            .await?;
-            for (contact_id, data) in found {
-                details.entry(contact_id).or_insert(data);
-            }
-        }
-        Ok::<_, TaskError>(details)
-    }
+    let legacy = legacy_details_across(
+        &documents,
+        &legacy_key_wallets(owner_wallet, identity.dashpay_wallet_seed_hash()),
+        |seed_hash, derivation_index| {
+            derive_contact_info_keys(app_context, identity, seed_hash, derivation_index)
+        },
+    )
     .await;
     Ok(StoredContactDetails { published, legacy })
 }

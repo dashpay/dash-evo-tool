@@ -890,16 +890,53 @@ mod tests {
 
     /// A stored contactInfo for `contact` whose note platform-wallet wrote.
     fn saved_note_document(document_id: u8, contact: Identifier, note: &str) -> Document {
+        sealed_note_document(document_id, contact, note, &key())
+    }
+
+    fn sealed_note_document(
+        document_id: u8,
+        contact: Identifier,
+        note: &str,
+        key: &[u8; 32],
+    ) -> Document {
         use platform_wallet::wallet::identity::crypto as upstream;
-        let user_id = encrypt_to_user_id(&contact.to_buffer(), &key());
+        let user_id = encrypt_to_user_id(&contact.to_buffer(), key);
         let mut document = lookup_contact_info_document(document_id, document_id.into(), user_id);
         let plaintext = upstream::encode_private_data(&upstream::ContactInfoPrivateData {
             note: Some(note.to_string()),
             ..Default::default()
         });
-        let private_data = platform_encryption::encrypt_private_data(&key(), &[5; 16], &plaintext);
+        let private_data = platform_encryption::encrypt_private_data(key, &[5; 16], &plaintext);
         document.set("privateData", Value::Bytes(private_data));
         document
+    }
+
+    /// Older versions sealed legacy documents with whichever wallet then had
+    /// the lowest seed hash, so one contact can have documents sealed by two
+    /// wallets. The newest one wins, whichever wallet is tried first.
+    #[tokio::test]
+    async fn the_newest_legacy_document_wins_across_wallets() {
+        let contact = id(201);
+        let owner_key = key();
+        let older_choice_key =
+            crate::test_support::keys::labelled_secret("dashpay::contact_info::tests::key", 1);
+        let documents = [
+            sealed_note_document(1, contact, "older", &owner_key),
+            sealed_note_document(2, contact, "newer", &older_choice_key),
+        ];
+
+        let details = super::super::contacts::legacy_details_across(
+            &documents,
+            &[owner_key, older_choice_key],
+            |key, _| ready(Ok((Zeroizing::new(key), Zeroizing::new(key)))),
+        )
+        .await
+        .expect("loaded");
+
+        assert_eq!(
+            details.get(&contact).and_then(|data| data.note.as_deref()),
+            Some("newer")
+        );
     }
 
     /// The legacy details read from `documents` with keys from `derive_keys`.

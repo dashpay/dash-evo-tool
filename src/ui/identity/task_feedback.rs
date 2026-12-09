@@ -40,7 +40,12 @@ impl DomainFeedback for IdentityFeedback {
             );
         }
         clear_profile_saving_banner_after_success(feedback.ctx, context, result);
-        show(feedback.ctx, result);
+        // An open search form shows its own success, and ignores a superseded search's.
+        if feedback.delivery.sender_gone
+            || !matches!(result, BackendTaskSuccessResult::IdentitiesLoaded { .. })
+        {
+            show(feedback.ctx, result);
+        }
         Vec::new()
     }
 
@@ -210,6 +215,48 @@ mod tests {
         assert_eq!(
             crate::ui::components::message_banner::global_banner_texts(&ctx),
             vec![warning.to_string()]
+        );
+    }
+
+    /// A search whose form is still open reports success there, and only if it
+    /// is still that form's search; save warnings are shown either way.
+    #[test]
+    fn a_search_success_is_left_to_its_open_form() {
+        use crate::ui::components::message_banner::global_banner_texts;
+        use crate::ui::task_feedback::{DomainFeedback, Feedback, ResultDelivery};
+        let react = |ctx: &egui::Context, sender_gone: bool, result: &BackendTaskSuccessResult| {
+            let feedback = Feedback {
+                ctx,
+                active_network: Network::Testnet,
+                contexts: &Default::default(),
+                delivery: ResultDelivery {
+                    sender_in_view: !sender_gone,
+                    sender_gone,
+                },
+            };
+            IdentityFeedback.on_success(&feedback, &BackendTaskContext::Unknown, result);
+        };
+        let found = BackendTaskSuccessResult::IdentitiesLoaded { count: 1 };
+        let warning = IdentitySaveWarning::WalletFreeUnconfirmed {
+            source: std::sync::Arc::new(TaskError::TaskManagerShuttingDown),
+        };
+        let warned = BackendTaskSuccessResult::LoadedIdentity {
+            identity: crate::context::test_support::bare_user_identity(
+                Identifier::from([3; 32]),
+                Network::Testnet,
+            ),
+            warning: Some(warning.clone()),
+        };
+        let ctx = egui::Context::default();
+        react(&ctx, false, &found);
+        react(&ctx, false, &warned);
+        assert_eq!(global_banner_texts(&ctx), vec![warning.to_string()]);
+
+        let ctx = egui::Context::default();
+        react(&ctx, true, &found);
+        assert_eq!(
+            global_banner_texts(&ctx),
+            vec!["Successfully loaded 1 identity from your wallet.".to_string()]
         );
     }
 

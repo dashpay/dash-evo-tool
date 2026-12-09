@@ -97,8 +97,8 @@ impl WalletBackend {
     /// by its DashPay wallet or has no wallet identity index
     /// ([`TaskError::ContactInfoIdentityNotFromWallet`]), or `contact_id` is
     /// not an established contact
-    /// ([`TaskError::ContactInfoContactNotEstablished`]). A failed publish is
-    /// [`TaskError::DashPayContactInfoWriteFailed`].
+    /// ([`TaskError::ContactInfoContactNotEstablished`]). A failed save is
+    /// classified by [`contact_info_write_error`].
     pub(crate) async fn dashpay_set_contact_info(
         &self,
         identity: &QualifiedIdentity,
@@ -145,11 +145,27 @@ impl WalletBackend {
                         &crypto,
                     )
                     .await
-                    .map_err(|source| TaskError::DashPayContactInfoWriteFailed {
-                        source: Arc::new(source),
-                    })
+                    .map_err(contact_info_write_error)
             })
             .await
+    }
+}
+
+/// A failed contactInfo save, by what the user can do about it.
+fn contact_info_write_error(source: PlatformWalletError) -> TaskError {
+    match source {
+        PlatformWalletError::Sdk(_) => TaskError::DashPayContactInfoWriteFailed {
+            source: Arc::new(source),
+        },
+        PlatformWalletError::InvalidIdentityData(_)
+        | PlatformWalletError::NoUsableSigningKey { .. } => {
+            TaskError::DashPayContactInfoKeysUnusable {
+                source: Arc::new(source),
+            }
+        }
+        source => TaskError::DashPayContactInfoNotSaved {
+            source: Arc::new(source),
+        },
     }
 }
 
@@ -725,7 +741,7 @@ mod tests {
             .expect("seal")
     }
 
-    /// SEC-003: DIP-0015 documents are read back without platform-wallet
+    /// DIP-0015 documents are read back without platform-wallet
     /// holding the seed; the newest per contact wins, and documents that do
     /// not open (another key root, or garbage) give no details and are not
     /// fatal.
@@ -903,6 +919,33 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// Only a network failure asks the user to check the connection.
+    #[test]
+    fn a_failed_save_is_reported_by_cause() {
+        let network = contact_info_write_error(PlatformWalletError::Sdk(dash_sdk::Error::Generic(
+            "unreachable".into(),
+        )));
+        let keys =
+            contact_info_write_error(PlatformWalletError::InvalidIdentityData("no key".into()));
+        let local = contact_info_write_error(PlatformWalletError::Persistence("disk".into()));
+
+        assert!(matches!(
+            network,
+            TaskError::DashPayContactInfoWriteFailed { .. }
+        ));
+        assert!(matches!(
+            keys,
+            TaskError::DashPayContactInfoKeysUnusable { .. }
+        ));
+        assert!(matches!(
+            local,
+            TaskError::DashPayContactInfoNotSaved { .. }
+        ));
+        for error in [keys, local] {
+            assert!(!error.to_string().contains("connection"), "{error}");
+        }
     }
 
     /// With several wallets loaded, every identity carries them all in

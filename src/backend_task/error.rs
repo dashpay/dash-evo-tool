@@ -1950,9 +1950,29 @@ pub enum TaskError {
         source: Box<platform_wallet::PlatformWalletError>,
     },
 
-    /// Publishing contact details through platform-wallet failed.
+    /// Publishing contact details through platform-wallet failed on the
+    /// network.
     #[error("Your contact details could not be saved. Check your connection, then try again.")]
     DashPayContactInfoWriteFailed {
+        #[source]
+        source: std::sync::Arc<platform_wallet::error::PlatformWalletError>,
+    },
+
+    /// platform-wallet found no identity key it can sign or encrypt contact
+    /// details with.
+    #[error(
+        "This identity has no keys that can save contact details. Add a high or critical authentication key and an encryption key to it, then try again."
+    )]
+    DashPayContactInfoKeysUnusable {
+        #[source]
+        source: std::sync::Arc<platform_wallet::error::PlatformWalletError>,
+    },
+
+    /// Saving contact details failed on this device, before publishing.
+    #[error(
+        "Your contact details could not be saved on this device. Restart Dash Evo Tool, then try again."
+    )]
+    DashPayContactInfoNotSaved {
         #[source]
         source: std::sync::Arc<platform_wallet::error::PlatformWalletError>,
     },

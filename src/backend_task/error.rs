@@ -649,6 +649,18 @@ pub enum TaskError {
         source: std::sync::Arc<platform_wallet::error::PlatformWalletError>,
     },
 
+    #[error("No funds were sent. Check the payment details and your wallet balance before trying again.")]
+    WalletPaymentRefusedBeforeDispatch {
+        #[source]
+        source: Box<platform_wallet::error::PlatformWalletError>,
+    },
+
+    #[error("Your wallet has already reserved funds for this payment. Wait for your wallet to update, then resume the existing funding lock.")]
+    WalletPaymentFundingLockHeld {
+        #[source]
+        source: Box<platform_wallet::error::PlatformWalletError>,
+    },
+
     /// A core transaction broadcast returned an ambiguous outcome — the
     /// transaction may already be on the network. Carved out of
     /// [`Self::WalletBackend`], whose "please retry" advice would invite a
@@ -2474,7 +2486,7 @@ pub enum TaskError {
 
     /// Refreshing token balances exceeded the app's network-request deadline.
     #[error(
-        "Token balances could not be refreshed because the network took too long to respond. Check your connection and refresh the Tokens screen."
+        "Token balances could not be refreshed because the network took too long to respond. Check your connection, then refresh the balances."
     )]
     TokenBalanceRefreshTimeout {
         #[source]
@@ -2501,12 +2513,13 @@ pub enum TaskError {
     TokenBalanceRefreshTookTooLong,
 
     /// A token-balance refresh ran but could not read these identities'
-    /// balances, so their earlier balances stay on screen.
+    /// balances. The read identities have fresh results.
     #[error(
-        "Some token balances could not be checked, so earlier balances are shown. Check your connection, then refresh the balances."
+        "Some token balances could not be checked. Check your connection, then refresh the balances."
     )]
     TokenBalancesNotChecked {
         identities: Vec<dash_sdk::platform::Identifier>,
+        read_identities: Vec<dash_sdk::platform::Identifier>,
     },
 
     /// A balance read was refused before the masternode list finished
@@ -2674,6 +2687,12 @@ pub enum TaskError {
         #[source]
         source: Box<ProtocolError>,
     },
+
+    #[error("This wallet cannot spend from this type of Platform address. Choose another address to pay from.")]
+    PlatformAddressInputUnsupported,
+
+    #[error("This wallet cannot fund that type of Platform address. Keep the funds in your Core wallet or choose another destination.")]
+    PlatformFundingAddressUnsupported,
 
     /// Overflow while converting duffs to platform credits.
     #[error("The amount is too large to process. Please use a smaller amount.")]

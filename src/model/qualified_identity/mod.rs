@@ -492,11 +492,8 @@ impl Signer<IdentityPublicKey> for QualifiedIdentity {
                 let pk = ed25519_dalek::SigningKey::from(&*private_key);
                 Ok(pk.sign(data).to_vec().into())
             }
-            // the default behavior from
-            // https://github.com/dashevo/platform/blob/6b02b26e5cd3a7c877c5fdfe40c4a4385a8dda15/packages/js-dpp/lib/stateTransition/AbstractStateTransition.js#L187
-            // is to return the error for the BIP13_SCRIPT_HASH
-            KeyType::BIP13_SCRIPT_HASH => Err(ProtocolError::InvalidIdentityPublicKeyTypeError(
-                InvalidIdentityPublicKeyTypeError::new(identity_public_key.key_type()),
+            key_type => Err(ProtocolError::InvalidIdentityPublicKeyTypeError(
+                InvalidIdentityPublicKeyTypeError::new(key_type),
             )),
         }
     }
@@ -525,34 +522,13 @@ impl Signer<IdentityPublicKey> for QualifiedIdentity {
     ) -> Result<dash_sdk::dpp::address_funds::AddressWitness, ProtocolError> {
         use dash_sdk::dpp::address_funds::AddressWitness;
 
-        // First, sign the data to get the signature (compact recoverable signature)
-        // The public key will be recovered from the signature during verification
-        let signature = self.sign(identity_public_key, data).await?;
-
-        // Create the appropriate AddressWitness based on the key type
         match identity_public_key.key_type() {
-            KeyType::ECDSA_SECP256K1 | KeyType::ECDSA_HASH160 => {
-                // P2PKH witness only needs the recoverable signature
-                Ok(AddressWitness::P2pkh { signature })
-            }
-            KeyType::EDDSA_25519_HASH160 => {
-                // Ed25519 keys are not supported for address witnesses (P2PKH requires ECDSA)
-                Err(ProtocolError::InvalidIdentityPublicKeyTypeError(
-                    InvalidIdentityPublicKeyTypeError::new(identity_public_key.key_type()),
-                ))
-            }
-            KeyType::BIP13_SCRIPT_HASH => {
-                // For script hash, we would need the redeem script which isn't available from just the key
-                Err(ProtocolError::InvalidIdentityPublicKeyTypeError(
-                    InvalidIdentityPublicKeyTypeError::new(identity_public_key.key_type()),
-                ))
-            }
-            KeyType::BLS12_381 => {
-                // BLS keys are not supported for address witnesses
-                Err(ProtocolError::InvalidIdentityPublicKeyTypeError(
-                    InvalidIdentityPublicKeyTypeError::new(identity_public_key.key_type()),
-                ))
-            }
+            KeyType::ECDSA_SECP256K1 | KeyType::ECDSA_HASH160 => Ok(AddressWitness::P2pkh {
+                signature: self.sign(identity_public_key, data).await?,
+            }),
+            key_type => Err(ProtocolError::InvalidIdentityPublicKeyTypeError(
+                InvalidIdentityPublicKeyTypeError::new(key_type),
+            )),
         }
     }
 }
@@ -1038,7 +1014,9 @@ impl QualifiedIdentity {
     ) -> Result<Option<BinaryData>, ProtocolError> {
         use dash_sdk::dpp::dashcore::PublicKey;
         use dash_sdk::dpp::dashcore::hashes::{ripemd160, sha256};
-        use dash_sdk::dpp::key_wallet::bip32::{DerivationPath as DP, KeyDerivationType};
+        use dash_sdk::dpp::key_wallet::bip32::{
+            ChildIndex, DerivationPath as DP, KeyDerivationType,
+        };
 
         let (Some(secret_access), Some(seed_hash)) =
             (self.secret_access.as_ref(), self.dashpay_wallet_seed_hash())
@@ -1059,15 +1037,16 @@ impl QualifiedIdentity {
                     let Some(seed) = plaintext.expose_hd_seed() else {
                         return Ok(None);
                     };
+                    let Ok(key_child) = ChildIndex::new(key_id) else {
+                        return Ok(None);
+                    };
                     for identity_index in 0..10u32 {
-                        let Ok(correct_path) = DP::identity_authentication_path(
+                        let correct_path = DP::identity_authentication_path(
                             network,
                             KeyDerivationType::ECDSA,
-                            identity_index,
-                            key_id,
-                        ) else {
-                            continue;
-                        };
+                            ChildIndex::new_const(identity_index),
+                            key_child,
+                        );
                         let Ok(extended_key) =
                             correct_path.derive_priv_ecdsa_for_master_seed(seed, network)
                         else {
@@ -1884,8 +1863,8 @@ impl QualifiedIdentity {
                     }
                     // Get the wallet index from the second to last element
                     let wallet_index = match derivation_path[derivation_path.len() - 2] {
-                        ChildNumber::Hardened { index } => Some(index),
-                        ChildNumber::Normal { index } => Some(index),
+                        ChildNumber::Hardened(index) => Some(index.get()),
+                        ChildNumber::Normal(index) => Some(index.get()),
                         _ => {
                             tracing::debug!(
                                 ?derivation_path,

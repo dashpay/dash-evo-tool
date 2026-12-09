@@ -12,6 +12,7 @@ use dash_sdk::Sdk;
 use dash_sdk::dpp::dashcore::Address;
 use dash_sdk::dpp::document::DocumentV0Getters;
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
+use dash_sdk::dpp::key_wallet::ChildIndex;
 use dash_sdk::dpp::platform_value::{Value, string_encoding::Encoding};
 use dash_sdk::drive::query::{WhereClause, WhereOperator};
 use dash_sdk::platform::{Document, DocumentQuery, FetchMany, Identifier};
@@ -186,7 +187,7 @@ pub async fn derive_contact_payment_address(
     // Create extended public key from components
     // This is simplified - in production you'd properly reconstruct with all fields
     use dash_sdk::dpp::key_wallet::bip32::{ChainCode, ChildNumber, ExtendedPubKey, Fingerprint};
-    use dash_sdk::dpp::secp256k1::{PublicKey, Secp256k1};
+    use secp256k1::{PublicKey, Secp256k1};
 
     let _secp = Secp256k1::new();
     let pubkey =
@@ -197,8 +198,7 @@ pub async fn derive_contact_payment_address(
         network,
         depth: 0,
         parent_fingerprint: Fingerprint::default(),
-        child_number: ChildNumber::from_normal_idx(0)
-            .expect("invariant: BIP32 child index 0 is below 2^31"),
+        child_number: ChildNumber::Normal(ChildIndex::ZERO),
         public_key: pubkey.into(),
         chain_code: ChainCode::from(chain_code),
     };

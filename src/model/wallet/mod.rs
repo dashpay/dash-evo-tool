@@ -16,7 +16,8 @@ use dash_sdk::dpp::address_funds::PlatformAddress;
 use dash_sdk::dpp::async_trait::async_trait;
 use dash_sdk::dpp::key_wallet::account::AccountType;
 use dash_sdk::dpp::key_wallet::bip32::{
-    ChildNumber, DerivationPath, ExtendedPrivKey, ExtendedPubKey, KeyDerivationType,
+    ChildIndex, ChildNumber, DerivationPath, Error as Bip32Error, ExtendedPrivKey, ExtendedPubKey,
+    KeyDerivationType,
 };
 use dash_sdk::dpp::key_wallet::managed_account::transaction_record::TransactionDirection;
 use dash_sdk::dpp::prelude::AddressNonce;
@@ -128,24 +129,16 @@ pub fn validate_payment_recipients(amounts_duffs: &[u64]) -> Result<(), PaymentV
 
 /// BIP44 account 0 path for Dash mainnet: `m/44'/5'/0'`.
 pub const DASH_BIP44_ACCOUNT_0_PATH_MAINNET: [ChildNumber; 3] = [
-    ChildNumber::Hardened {
-        index: BIP44_PURPOSE,
-    },
-    ChildNumber::Hardened {
-        index: DASH_COIN_TYPE,
-    },
-    ChildNumber::Hardened { index: 0 },
+    ChildNumber::Hardened(ChildIndex::new_const(BIP44_PURPOSE)),
+    ChildNumber::Hardened(ChildIndex::new_const(DASH_COIN_TYPE)),
+    ChildNumber::Hardened(ChildIndex::ZERO),
 ];
 
 /// BIP44 account 0 path for Dash testnet/devnet/regtest: `m/44'/1'/0'`.
 pub const DASH_BIP44_ACCOUNT_0_PATH_TESTNET: [ChildNumber; 3] = [
-    ChildNumber::Hardened {
-        index: BIP44_PURPOSE,
-    },
-    ChildNumber::Hardened {
-        index: DASH_TESTNET_COIN_TYPE,
-    },
-    ChildNumber::Hardened { index: 0 },
+    ChildNumber::Hardened(ChildIndex::new_const(BIP44_PURPOSE)),
+    ChildNumber::Hardened(ChildIndex::new_const(DASH_TESTNET_COIN_TYPE)),
+    ChildNumber::Hardened(ChildIndex::ZERO),
 ];
 
 /// Check if two networks use the same address format.
@@ -230,15 +223,15 @@ pub trait DerivationPathHelpers {
         account: u32,
         key_class: u32,
         index: u32,
-    ) -> DerivationPath;
+    ) -> Result<DerivationPath, Bip32Error>;
 }
 
 pub(crate) fn is_bip44_path(path: &DerivationPath, network: Network) -> bool {
     let coin_type = coin_type_for_network(network);
     let components = path.as_ref();
     components.len() >= 4
-        && components[0] == ChildNumber::Hardened { index: 44 }
-        && components[1] == ChildNumber::Hardened { index: coin_type }
+        && components[0] == ChildNumber::Hardened(ChildIndex::new_const(44))
+        && components[1] == ChildNumber::Hardened(ChildIndex::new_const(coin_type))
 }
 
 impl DerivationPathHelpers for DerivationPath {
@@ -251,7 +244,7 @@ impl DerivationPathHelpers for DerivationPath {
             return false;
         }
         let components = self.as_ref();
-        components.len() >= 5 && components[3] == ChildNumber::Normal { index: 0 }
+        components.len() >= 5 && components[3] == ChildNumber::Normal(ChildIndex::ZERO)
     }
 
     fn is_bip44_change(&self, network: Network) -> bool {
@@ -259,36 +252,37 @@ impl DerivationPathHelpers for DerivationPath {
             return false;
         }
         let components = self.as_ref();
-        components.len() >= 5 && components[3] == ChildNumber::Normal { index: 1 }
+        components.len() >= 5 && components[3] == ChildNumber::Normal(ChildIndex::new_const(1))
     }
 
     fn is_bip32(&self) -> bool {
         let components = self.as_ref();
-        matches!(components.len(), 2..=3) && components[0] == ChildNumber::Hardened { index: 0 }
+        matches!(components.len(), 2..=3)
+            && components[0] == ChildNumber::Hardened(ChildIndex::ZERO)
     }
 
     fn is_asset_lock_funding(&self, network: Network) -> bool {
         let coin_type = coin_type_for_network(network);
         let components = self.as_ref();
         components.len() == 5
-            && components[0] == ChildNumber::Hardened { index: 9 }
-            && components[1] == ChildNumber::Hardened { index: coin_type }
-            && components[2] == ChildNumber::Hardened { index: 5 }
-            && components[3] == ChildNumber::Hardened { index: 1 }
+            && components[0] == ChildNumber::Hardened(ChildIndex::new_const(9))
+            && components[1] == ChildNumber::Hardened(ChildIndex::new_const(coin_type))
+            && components[2] == ChildNumber::Hardened(ChildIndex::new_const(5))
+            && components[3] == ChildNumber::Hardened(ChildIndex::new_const(1))
     }
 
     fn bip44_account_index(&self) -> Option<u32> {
         self.as_ref().get(2).and_then(|child| match child {
-            ChildNumber::Hardened { index } => Some(*index),
+            ChildNumber::Hardened(index) => Some(index.get()),
             _ => None,
         })
     }
 
     fn bip44_address_index(&self) -> Option<u32> {
         self.as_ref().last().and_then(|child| match child {
-            ChildNumber::Normal { index } => Some(*index),
-            ChildNumber::Hardened { index } => Some(*index),
-            ChildNumber::Normal256 { .. } | ChildNumber::Hardened256 { .. } => None,
+            ChildNumber::Normal(index) => Some(index.get()),
+            ChildNumber::Hardened(index) => Some(index.get()),
+            ChildNumber::Normal256(_) | ChildNumber::Hardened256(_) => None,
         })
     }
 
@@ -298,9 +292,9 @@ impl DerivationPathHelpers for DerivationPath {
         let components = self.as_ref();
         // DIP-17: m/9'/coin_type'/17'/account'/key_class'/index
         components.len() == 6
-            && components[0] == ChildNumber::Hardened { index: 9 }
-            && components[1] == ChildNumber::Hardened { index: coin_type }
-            && components[2] == ChildNumber::Hardened { index: 17 }
+            && components[0] == ChildNumber::Hardened(ChildIndex::new_const(9))
+            && components[1] == ChildNumber::Hardened(ChildIndex::new_const(coin_type))
+            && components[2] == ChildNumber::Hardened(ChildIndex::new_const(17))
     }
 
     /// Create a DIP-17 Platform payment derivation path: m/9'/coin_type'/17'/account'/key_class'/index
@@ -309,16 +303,13 @@ impl DerivationPathHelpers for DerivationPath {
         account: u32,
         key_class: u32,
         index: u32,
-    ) -> DerivationPath {
-        let coin_type = coin_type_for_network(network);
-        DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 9 },
-            ChildNumber::Hardened { index: coin_type },
-            ChildNumber::Hardened { index: 17 },
-            ChildNumber::Hardened { index: account },
-            ChildNumber::Hardened { index: key_class },
-            ChildNumber::Normal { index },
-        ])
+    ) -> Result<DerivationPath, Bip32Error> {
+        let account_path = AccountType::PlatformPayment {
+            account: ChildIndex::new(account)?,
+            key_class: ChildIndex::new(key_class)?,
+        }
+        .derivation_path(network);
+        Ok(account_path.child(ChildNumber::Normal(ChildIndex::new(index)?)))
     }
 }
 
@@ -560,8 +551,8 @@ impl Wallet {
 
         let address_path = DerivationPath::from(
             [
-                ChildNumber::Normal { index: 0 }, // receive (not change)
-                ChildNumber::Normal { index: 0 }, // first address
+                ChildNumber::Normal(ChildIndex::ZERO), // receive (not change)
+                ChildNumber::Normal(ChildIndex::ZERO), // first address
             ]
             .as_slice(),
         );
@@ -577,8 +568,8 @@ impl Wallet {
                 bip44[0],
                 bip44[1],
                 bip44[2],
-                ChildNumber::Normal { index: 0 },
-                ChildNumber::Normal { index: 0 },
+                ChildNumber::Normal(ChildIndex::ZERO),
+                ChildNumber::Normal(ChildIndex::ZERO),
             ]
             .as_slice(),
         );
@@ -894,8 +885,9 @@ impl Wallet {
     /// address, avoiding duplicate map entries caused by different internal representations.
     pub(crate) fn canonical_address(address: &Address, network: Network) -> Address {
         PlatformAddress::try_from(address.clone())
-            .map(|pa| pa.to_address_with_network(network))
-            .unwrap_or_else(|_| address.clone())
+            .ok()
+            .and_then(|pa| pa.to_address_with_network(network))
+            .unwrap_or_else(|| address.clone())
     }
 
     pub fn is_open(&self) -> bool {
@@ -1105,9 +1097,9 @@ impl Wallet {
         let derivation_path = DerivationPath::identity_authentication_path(
             network,
             KeyDerivationType::ECDSA,
-            identity_index,
-            key_index,
-        )?;
+            ChildIndex::new(identity_index)?,
+            ChildIndex::new(key_index)?,
+        );
         let extended_public_key =
             derivation_path.derive_pub_ecdsa_for_master_seed(seed, network)?;
         Ok(extended_public_key.to_pub())
@@ -1246,9 +1238,9 @@ impl Wallet {
             let derivation_path = DerivationPath::identity_authentication_path(
                 network,
                 KeyDerivationType::ECDSA,
-                identity_index,
-                key_index,
-            )?;
+                ChildIndex::new(identity_index)?,
+                ChildIndex::new(key_index)?,
+            );
             self.register_address_from_public_key(
                 public_key,
                 &derivation_path,
@@ -1352,10 +1344,8 @@ impl Wallet {
         ] {
             for index in 0..max {
                 let child_path = [
-                    ChildNumber::Normal {
-                        index: change_flag as u32,
-                    },
-                    ChildNumber::Normal { index },
+                    ChildNumber::Normal(ChildIndex::new_const(change_flag as u32)),
+                    ChildNumber::Normal(ChildIndex::new(index)?),
                 ];
                 let derived = self
                     .master_bip44_ecdsa_extended_public_key
@@ -1363,13 +1353,11 @@ impl Wallet {
                 let dash_public_key = PublicKey::from_slice(&derived.public_key.to_compressed())
                     .map_err(|e| WalletError::PublicKeyParse(Box::new(e)))?;
                 let derivation_path = DerivationPath::from(vec![
-                    ChildNumber::Hardened { index: 44 },
-                    ChildNumber::Hardened { index: coin_type },
-                    ChildNumber::Hardened { index: 0 },
-                    ChildNumber::Normal {
-                        index: change_flag as u32,
-                    },
-                    ChildNumber::Normal { index },
+                    ChildNumber::Hardened(ChildIndex::new_const(44)),
+                    ChildNumber::Hardened(ChildIndex::new_const(coin_type)),
+                    ChildNumber::Hardened(ChildIndex::ZERO),
+                    ChildNumber::Normal(ChildIndex::new_const(change_flag as u32)),
+                    ChildNumber::Normal(ChildIndex::new(index)?),
                 ]);
                 self.register_address_from_public_key(
                     &dash_public_key,
@@ -1392,8 +1380,8 @@ impl Wallet {
         for account in 0..BOOTSTRAP_BIP32_ACCOUNT_COUNT {
             for index in 0..BOOTSTRAP_BIP32_ADDRESS_COUNT {
                 let derivation_path = DerivationPath::from(vec![
-                    ChildNumber::Hardened { index: account },
-                    ChildNumber::Normal { index },
+                    ChildNumber::Hardened(ChildIndex::new(account)?),
+                    ChildNumber::Normal(ChildIndex::new(index)?),
                 ]);
                 let extended_private_key =
                     derivation_path.derive_priv_ecdsa_for_master_seed(seed, network)?;
@@ -1417,10 +1405,10 @@ impl Wallet {
         app_context: &AppContext,
     ) -> Result<(), WalletError> {
         for account in 0..BOOTSTRAP_COINJOIN_ACCOUNT_COUNT {
-            let base_path = DerivationPath::coinjoin_path(network, account)?;
+            let base_path = DerivationPath::coinjoin_path(network, ChildIndex::new(account)?);
             for index in 0..BOOTSTRAP_COINJOIN_ADDRESS_COUNT {
                 let mut components = base_path.as_ref().to_vec();
-                components.push(ChildNumber::Normal { index });
+                components.push(ChildNumber::Normal(ChildIndex::new(index)?));
                 let derivation_path = DerivationPath::from(components);
                 let extended_private_key =
                     derivation_path.derive_priv_ecdsa_for_master_seed(seed, network)?;
@@ -1463,7 +1451,8 @@ impl Wallet {
         registration_indices: &BTreeSet<u32>,
     ) -> Result<(), WalletError> {
         for &index in registration_indices {
-            let derivation_path = DerivationPath::identity_registration_path(network, index)?;
+            let derivation_path =
+                DerivationPath::identity_registration_path(network, ChildIndex::new(index)?);
             let extended_private_key =
                 derivation_path.derive_priv_ecdsa_for_master_seed(seed, network)?;
             let private_key = extended_private_key.to_priv();
@@ -1485,7 +1474,8 @@ impl Wallet {
         app_context: &AppContext,
     ) -> Result<(), WalletError> {
         for index in 0..BOOTSTRAP_IDENTITY_INVITATION_COUNT {
-            let derivation_path = DerivationPath::identity_invitation_path(network, index)?;
+            let derivation_path =
+                DerivationPath::identity_invitation_path(network, ChildIndex::new(index)?);
             let extended_private_key =
                 derivation_path.derive_priv_ecdsa_for_master_seed(seed, network)?;
             let private_key = extended_private_key.to_priv();
@@ -1511,9 +1501,9 @@ impl Wallet {
             for top_up_index in 0..BOOTSTRAP_IDENTITY_TOPUP_PER_REGISTRATION {
                 let derivation_path = DerivationPath::identity_top_up_path(
                     network,
-                    registration_index,
-                    top_up_index,
-                )?;
+                    ChildIndex::new(registration_index)?,
+                    ChildIndex::new(top_up_index)?,
+                );
                 let extended_private_key =
                     derivation_path.derive_priv_ecdsa_for_master_seed(seed, network)?;
                 let private_key = extended_private_key.to_priv();
@@ -1535,12 +1525,10 @@ impl Wallet {
         app_context: &AppContext,
         seed: &[u8; 64],
     ) -> Result<(), WalletError> {
-        let base_path = AccountType::IdentityTopUpNotBoundToIdentity
-            .derivation_path(network)
-            .map_err(|e| WalletError::AccountDerivationPath(Box::new(e)))?;
+        let base_path = AccountType::IdentityTopUpNotBoundToIdentity.derivation_path(network);
         for index in 0..BOOTSTRAP_IDENTITY_TOPUP_NOT_BOUND_COUNT {
             let mut components = base_path.as_ref().to_vec();
-            components.push(ChildNumber::Normal { index });
+            components.push(ChildNumber::Normal(ChildIndex::new(index)?));
             let derivation_path = DerivationPath::from(components);
             let extended_private_key =
                 derivation_path.derive_priv_ecdsa_for_master_seed(seed, network)?;
@@ -1593,17 +1581,13 @@ impl Wallet {
         app_context: &AppContext,
         account_type: AccountType,
     ) -> Result<(), WalletError> {
-        let base_path = account_type
-            .derivation_path(network)
-            .map_err(|e| WalletError::AccountDerivationPath(Box::new(e)))?;
+        let base_path = account_type.derivation_path(network);
         let key_wallet_reference = account_type.derivation_path_reference();
         let path_reference = DerivationPathReference::try_from(key_wallet_reference as u32)
             .unwrap_or(DerivationPathReference::Unknown);
         for provider_index in 0..BOOTSTRAP_PROVIDER_ADDRESS_COUNT {
             let mut components = base_path.as_ref().to_vec();
-            components.push(ChildNumber::Hardened {
-                index: provider_index,
-            });
+            components.push(ChildNumber::Hardened(ChildIndex::new(provider_index)?));
             let derivation_path = DerivationPath::from(components);
             let extended_private_key =
                 derivation_path.derive_priv_ecdsa_for_master_seed(seed, network)?;
@@ -1632,7 +1616,7 @@ impl Wallet {
 
         for index in 0..BOOTSTRAP_PLATFORM_PAYMENT_ADDRESS_COUNT {
             let derivation_path =
-                DerivationPath::platform_payment_path(network, account, key_class, index);
+                DerivationPath::platform_payment_path(network, account, key_class, index)?;
             let extended_private_key =
                 derivation_path.derive_priv_ecdsa_for_master_seed(seed, network)?;
             let private_key = extended_private_key.to_priv();
@@ -1684,7 +1668,7 @@ impl Wallet {
             .filter(|path| path.is_platform_payment(network))
             .filter_map(|path| {
                 path.into_iter().last().and_then(|child| match child {
-                    ChildNumber::Normal { index } | ChildNumber::Hardened { index } => Some(*index),
+                    ChildNumber::Normal(index) | ChildNumber::Hardened(index) => Some(index.get()),
                     _ => None,
                 })
             })
@@ -1708,7 +1692,7 @@ impl Wallet {
             .unwrap_or(0);
 
         let derivation_path =
-            DerivationPath::platform_payment_path(network, account, key_class, next_index);
+            DerivationPath::platform_payment_path(network, account, key_class, next_index)?;
         let extended_private_key =
             derivation_path.derive_priv_ecdsa_for_master_seed(seed, network)?;
         let private_key = extended_private_key.to_priv();
@@ -1730,12 +1714,8 @@ impl Wallet {
         address_index: u32,
     ) -> Result<Address, WalletError> {
         let path_extension = [
-            ChildNumber::Normal {
-                index: change as u32,
-            },
-            ChildNumber::Normal {
-                index: address_index,
-            },
+            ChildNumber::Normal(ChildIndex::new_const(change as u32)),
+            ChildNumber::Normal(ChildIndex::new(address_index)?),
         ];
         let public_key = self
             .master_bip44_ecdsa_extended_public_key
@@ -1916,7 +1896,9 @@ impl Wallet {
             .saturating_add(PLATFORM_RECONCILE_SCAN_MARGIN);
 
         for index in 0..=ceiling {
-            let child = match account_xpub.derive_pub(&[ChildNumber::Normal { index }]) {
+            let child = match ChildIndex::new(index).and_then(|child_index| {
+                account_xpub.derive_pub(&[ChildNumber::Normal(child_index)])
+            }) {
                 Ok(child) => child,
                 Err(e) => {
                     tracing::warn!(
@@ -1929,13 +1911,12 @@ impl Wallet {
             };
             let candidate = Address::p2pkh(&child.to_pub(), network);
             if Wallet::canonical_address(&candidate, network) == canonical {
-                let path = DerivationPath::platform_payment_path(
-                    network,
+                self.register_platform_payment_address(
+                    &canonical,
                     PLATFORM_PAYMENT_ACCOUNT,
-                    PLATFORM_PAYMENT_KEY_CLASS,
                     index,
+                    network,
                 );
-                self.register_platform_payment_entry(canonical, path);
                 return true;
             }
         }
@@ -1965,12 +1946,18 @@ impl Wallet {
         network: Network,
     ) {
         let canonical = Wallet::canonical_address(address, network);
-        let path = DerivationPath::platform_payment_path(
+        let path = match DerivationPath::platform_payment_path(
             network,
             account,
             PLATFORM_PAYMENT_KEY_CLASS,
             index,
-        );
+        ) {
+            Ok(path) => path,
+            Err(error) => {
+                tracing::warn!(%error, "Cannot register a platform-payment address with invalid derivation coordinates.");
+                return;
+            }
+        };
         self.register_platform_payment_entry(canonical, path);
     }
 }
@@ -2010,14 +1997,11 @@ pub(crate) fn derive_platform_payment_account_xpub(
     account: u32,
     key_class: u32,
 ) -> Result<ExtendedPubKey, dash_sdk::dpp::key_wallet::bip32::Error> {
-    let coin_type = coin_type_for_network(network);
-    let account_path = DerivationPath::from(vec![
-        ChildNumber::Hardened { index: 9 },
-        ChildNumber::Hardened { index: coin_type },
-        ChildNumber::Hardened { index: 17 },
-        ChildNumber::Hardened { index: account },
-        ChildNumber::Hardened { index: key_class },
-    ]);
+    let account_path = AccountType::PlatformPayment {
+        account: ChildIndex::new(account)?,
+        key_class: ChildIndex::new(key_class)?,
+    }
+    .derivation_path(network);
     let master = ExtendedPrivKey::new_master(network, seed)?;
     let account_priv = master.derive_priv(&account_path)?;
     Ok(ExtendedPubKey::from_priv(&account_priv))
@@ -2048,10 +2032,6 @@ pub struct WalletAddressProvider {
     /// borrowed once at construction (through the JIT chokepoint) to derive
     /// this xpub, then dropped.
     account_xpub: ExtendedPubKey,
-    /// Account index for Platform payment addresses (default 0)
-    account: u32,
-    /// Key class for Platform payment addresses (default 0)
-    key_class: u32,
     /// Map of index to (PlatformAddress, CoreAddress) for pending addresses
     pending: BTreeMap<AddressIndex, (PlatformAddress, Address)>,
     /// Set of indices that have been resolved (found or absent)
@@ -2095,8 +2075,6 @@ impl WalletAddressProvider {
             network,
             gap_limit,
             account_xpub,
-            account,
-            key_class,
             pending: BTreeMap::new(),
             resolved: BTreeSet::new(),
             highest_found: None,
@@ -2181,13 +2159,12 @@ impl WalletAddressProvider {
             if !wallet.known_addresses.contains_key(&canonical_address)
                 && let Some(&index) = address_to_index.get(&canonical_address)
             {
-                let derivation_path = DerivationPath::platform_payment_path(
-                    self.network,
-                    self.account,
-                    self.key_class,
+                wallet.register_platform_payment_address(
+                    &canonical_address,
+                    PLATFORM_PAYMENT_ACCOUNT,
                     index,
+                    self.network,
                 );
-                wallet.register_platform_payment_entry(canonical_address, derivation_path);
             }
         }
 
@@ -2212,7 +2189,7 @@ impl WalletAddressProvider {
     ) -> Result<(PlatformAddress, Address), WalletError> {
         let child = self
             .account_xpub
-            .derive_pub(&[ChildNumber::Normal { index }])?;
+            .derive_pub(&[ChildNumber::Normal(ChildIndex::new(index)?)])?;
         let public_key = child.to_pub();
 
         // Create P2PKH address
@@ -2352,9 +2329,9 @@ pub(crate) mod test_support {
 
         // Derive BIP44 account 0 path: m/44'/1'/0'
         let bip44_account_path = DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 44 },
-            ChildNumber::Hardened { index: 1 },
-            ChildNumber::Hardened { index: 0 },
+            ChildNumber::Hardened(ChildIndex::new_const(44)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Hardened(ChildIndex::ZERO),
         ]);
         let bip44_account_private = master_private_key
             .derive_priv(&bip44_account_path)
@@ -2399,14 +2376,14 @@ mod tests {
 
     /// Helper: create a test address on Testnet
     fn test_address(index: u8) -> Address {
-        use dash_sdk::dpp::secp256k1::SecretKey;
+        use secp256k1::SecretKey;
 
         let sk_bytes = crate::test_support::keys::labelled_secret(
             "model::wallet::tests::test_address",
             index.into(),
         );
         let sk = SecretKey::from_secret_bytes(sk_bytes).expect("valid secret key");
-        let inner = dash_sdk::dpp::secp256k1::PublicKey::from_secret_key(&sk);
+        let inner = secp256k1::PublicKey::from_secret_key(&sk);
         let pubkey = PublicKey::from_slice(&inner.serialize()).expect("valid pubkey");
         Address::p2pkh(&pubkey, Network::Testnet)
     }
@@ -3015,59 +2992,60 @@ mod tests {
     fn representative_bootstrap_paths(network: Network) -> Vec<DerivationPath> {
         let coin_type = coin_type_for_network(network);
         let coinjoin = {
-            let mut c = DerivationPath::coinjoin_path(network, 0)
-                .unwrap()
+            let mut c = DerivationPath::coinjoin_path(network, ChildIndex::ZERO)
                 .as_ref()
                 .to_vec();
-            c.push(ChildNumber::Normal { index: 3 });
+            c.push(ChildNumber::Normal(ChildIndex::new_const(3)));
             DerivationPath::from(c)
         };
         let provider_owner = {
             let mut c = AccountType::ProviderOwnerKeys
                 .derivation_path(network)
-                .expect("provider path")
                 .as_ref()
                 .to_vec();
-            c.push(ChildNumber::Hardened { index: 1 });
+            c.push(ChildNumber::Hardened(ChildIndex::new_const(1)));
             DerivationPath::from(c)
         };
         let topup_not_bound = {
             let mut c = AccountType::IdentityTopUpNotBoundToIdentity
                 .derivation_path(network)
-                .expect("not-bound path")
                 .as_ref()
                 .to_vec();
-            c.push(ChildNumber::Normal { index: 2 });
+            c.push(ChildNumber::Normal(ChildIndex::new_const(2)));
             DerivationPath::from(c)
         };
         vec![
             // BIP-32
             DerivationPath::from(vec![
-                ChildNumber::Hardened { index: 0 },
-                ChildNumber::Normal { index: 5 },
+                ChildNumber::Hardened(ChildIndex::ZERO),
+                ChildNumber::Normal(ChildIndex::new_const(5)),
             ]),
             // BIP-44 external + change
             DerivationPath::from(vec![
-                ChildNumber::Hardened { index: 44 },
-                ChildNumber::Hardened { index: coin_type },
-                ChildNumber::Hardened { index: 0 },
-                ChildNumber::Normal { index: 0 },
-                ChildNumber::Normal { index: 7 },
+                ChildNumber::Hardened(ChildIndex::new_const(44)),
+                ChildNumber::Hardened(ChildIndex::new_const(coin_type)),
+                ChildNumber::Hardened(ChildIndex::ZERO),
+                ChildNumber::Normal(ChildIndex::ZERO),
+                ChildNumber::Normal(ChildIndex::new_const(7)),
             ]),
             DerivationPath::from(vec![
-                ChildNumber::Hardened { index: 44 },
-                ChildNumber::Hardened { index: coin_type },
-                ChildNumber::Hardened { index: 0 },
-                ChildNumber::Normal { index: 1 },
-                ChildNumber::Normal { index: 4 },
+                ChildNumber::Hardened(ChildIndex::new_const(44)),
+                ChildNumber::Hardened(ChildIndex::new_const(coin_type)),
+                ChildNumber::Hardened(ChildIndex::ZERO),
+                ChildNumber::Normal(ChildIndex::new_const(1)),
+                ChildNumber::Normal(ChildIndex::new_const(4)),
             ]),
             coinjoin,
-            DerivationPath::identity_registration_path(network, 2).unwrap(),
-            DerivationPath::identity_invitation_path(network, 3).unwrap(),
-            DerivationPath::identity_top_up_path(network, 1, 2).unwrap(),
+            DerivationPath::identity_registration_path(network, ChildIndex::new_const(2)),
+            DerivationPath::identity_invitation_path(network, ChildIndex::new_const(3)),
+            DerivationPath::identity_top_up_path(
+                network,
+                ChildIndex::new_const(1),
+                ChildIndex::new_const(2),
+            ),
             topup_not_bound,
             provider_owner,
-            DerivationPath::platform_payment_path(network, 0, 0, 6),
+            DerivationPath::platform_payment_path(network, 0, 0, 6).unwrap(),
         ]
     }
 
@@ -3109,8 +3087,8 @@ mod tests {
 
         // Derive a known address + path and register it in the wallet.
         let path = DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 0 },
-            ChildNumber::Normal { index: 1 },
+            ChildNumber::Hardened(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::new_const(1)),
         ]);
         let reference = path
             .derive_priv_ecdsa_for_master_seed(&seed, network)
@@ -3139,7 +3117,7 @@ mod tests {
             let mut param_wallet = test_wallet();
             let seed = test_seed();
 
-            let reference_path = DerivationPath::platform_payment_path(network, 0, 0, 0);
+            let reference_path = DerivationPath::platform_payment_path(network, 0, 0, 0).unwrap();
             let reference_xprv = reference_path
                 .derive_priv_ecdsa_for_master_seed(&seed, network)
                 .expect("reference derive");
@@ -3166,7 +3144,7 @@ mod tests {
         let seed = test_seed();
         let slice = vec![Arc::new(RwLock::new(wallet))];
 
-        let path = DerivationPath::identity_registration_path(network, 0).unwrap();
+        let path = DerivationPath::identity_registration_path(network, ChildIndex::ZERO);
         let reference = *path
             .derive_priv_ecdsa_for_master_seed(&seed, network)
             .expect("reference derive")
@@ -3200,7 +3178,7 @@ mod tests {
         // An empty path always derives successfully, so force the "wallet not
         // present" branch on the slice-derive with a non-matching seed hash and
         // confirm the resulting message holds no seed material.
-        let path = DerivationPath::identity_registration_path(network, 0).unwrap();
+        let path = DerivationPath::identity_registration_path(network, ChildIndex::ZERO);
         let slice = vec![Arc::new(RwLock::new(wallet))];
         let err = Wallet::derive_private_key_in_arc_rw_lock_slice_with_seed(
             &slice,
@@ -3226,11 +3204,11 @@ mod tests {
     #[test]
     fn test_is_bip44_mainnet() {
         let path = DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 44 },
-            ChildNumber::Hardened { index: 5 },
-            ChildNumber::Hardened { index: 0 },
-            ChildNumber::Normal { index: 0 },
-            ChildNumber::Normal { index: 0 },
+            ChildNumber::Hardened(ChildIndex::new_const(44)),
+            ChildNumber::Hardened(ChildIndex::new_const(5)),
+            ChildNumber::Hardened(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::ZERO),
         ]);
         assert!(path.is_bip44(Network::Mainnet));
         assert!(!path.is_bip44(Network::Testnet));
@@ -3239,11 +3217,11 @@ mod tests {
     #[test]
     fn test_is_bip44_testnet() {
         let path = DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 44 },
-            ChildNumber::Hardened { index: 1 },
-            ChildNumber::Hardened { index: 0 },
-            ChildNumber::Normal { index: 0 },
-            ChildNumber::Normal { index: 0 },
+            ChildNumber::Hardened(ChildIndex::new_const(44)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Hardened(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::ZERO),
         ]);
         assert!(path.is_bip44(Network::Testnet));
         assert!(path.is_bip44(Network::Devnet));
@@ -3253,11 +3231,11 @@ mod tests {
     #[test]
     fn test_is_bip44_external() {
         let path = DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 44 },
-            ChildNumber::Hardened { index: 1 },
-            ChildNumber::Hardened { index: 0 },
-            ChildNumber::Normal { index: 0 }, // external
-            ChildNumber::Normal { index: 5 },
+            ChildNumber::Hardened(ChildIndex::new_const(44)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Hardened(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::ZERO), // external
+            ChildNumber::Normal(ChildIndex::new_const(5)),
         ]);
         assert!(path.is_bip44_external(Network::Testnet));
         assert!(!path.is_bip44_change(Network::Testnet));
@@ -3266,11 +3244,11 @@ mod tests {
     #[test]
     fn test_is_bip44_change() {
         let path = DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 44 },
-            ChildNumber::Hardened { index: 1 },
-            ChildNumber::Hardened { index: 0 },
-            ChildNumber::Normal { index: 1 }, // change
-            ChildNumber::Normal { index: 3 },
+            ChildNumber::Hardened(ChildIndex::new_const(44)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Hardened(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::new_const(1)), // change
+            ChildNumber::Normal(ChildIndex::new_const(3)),
         ]);
         assert!(!path.is_bip44_external(Network::Testnet));
         assert!(path.is_bip44_change(Network::Testnet));
@@ -3279,11 +3257,11 @@ mod tests {
     #[test]
     fn test_is_asset_lock_funding() {
         let path = DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 9 },
-            ChildNumber::Hardened { index: 1 },
-            ChildNumber::Hardened { index: 5 },
-            ChildNumber::Hardened { index: 1 },
-            ChildNumber::Normal { index: 0 },
+            ChildNumber::Hardened(ChildIndex::new_const(9)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Hardened(ChildIndex::new_const(5)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Normal(ChildIndex::ZERO),
         ]);
         assert!(path.is_asset_lock_funding(Network::Testnet));
         assert!(!path.is_asset_lock_funding(Network::Mainnet));
@@ -3292,40 +3270,60 @@ mod tests {
     #[test]
     fn test_is_platform_payment() {
         let path = DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 9 },
-            ChildNumber::Hardened { index: 1 },
-            ChildNumber::Hardened { index: 17 },
-            ChildNumber::Hardened { index: 0 },
-            ChildNumber::Hardened { index: 0 },
-            ChildNumber::Normal { index: 0 },
+            ChildNumber::Hardened(ChildIndex::new_const(9)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Hardened(ChildIndex::new_const(17)),
+            ChildNumber::Hardened(ChildIndex::ZERO),
+            ChildNumber::Hardened(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::ZERO),
         ]);
         assert!(path.is_platform_payment(Network::Testnet));
         assert!(!path.is_platform_payment(Network::Mainnet));
     }
 
     #[test]
+    fn platform_payment_path_rejects_out_of_range_coordinates() {
+        let invalid = 1 << 31;
+        for (account, key_class, index) in [(invalid, 0, 0), (0, invalid, 0), (0, 0, invalid)] {
+            assert!(matches!(
+                DerivationPath::platform_payment_path(Network::Testnet, account, key_class, index),
+                Err(Bip32Error::InvalidChildNumber(value)) if value == invalid
+            ));
+        }
+    }
+
+    #[test]
     fn test_platform_payment_path_construction() {
-        let path = DerivationPath::platform_payment_path(Network::Testnet, 0, 0, 5);
+        let path = DerivationPath::platform_payment_path(Network::Testnet, 0, 0, 5).unwrap();
         assert!(path.is_platform_payment(Network::Testnet));
 
         let components = path.as_ref();
         assert_eq!(components.len(), 6);
-        assert_eq!(components[0], ChildNumber::Hardened { index: 9 });
-        assert_eq!(components[1], ChildNumber::Hardened { index: 1 }); // testnet coin_type
-        assert_eq!(components[2], ChildNumber::Hardened { index: 17 });
-        assert_eq!(components[3], ChildNumber::Hardened { index: 0 }); // account
-        assert_eq!(components[4], ChildNumber::Hardened { index: 0 }); // key_class
-        assert_eq!(components[5], ChildNumber::Normal { index: 5 }); // index
+        assert_eq!(
+            components[0],
+            ChildNumber::Hardened(ChildIndex::new_const(9))
+        );
+        assert_eq!(
+            components[1],
+            ChildNumber::Hardened(ChildIndex::new_const(1))
+        ); // testnet coin_type
+        assert_eq!(
+            components[2],
+            ChildNumber::Hardened(ChildIndex::new_const(17))
+        );
+        assert_eq!(components[3], ChildNumber::Hardened(ChildIndex::ZERO)); // account
+        assert_eq!(components[4], ChildNumber::Hardened(ChildIndex::ZERO)); // key_class
+        assert_eq!(components[5], ChildNumber::Normal(ChildIndex::new_const(5))); // index
     }
 
     #[test]
     fn test_bip44_account_index() {
         let path = DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 44 },
-            ChildNumber::Hardened { index: 1 },
-            ChildNumber::Hardened { index: 7 },
-            ChildNumber::Normal { index: 0 },
-            ChildNumber::Normal { index: 0 },
+            ChildNumber::Hardened(ChildIndex::new_const(44)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Hardened(ChildIndex::new_const(7)),
+            ChildNumber::Normal(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::ZERO),
         ]);
         assert_eq!(path.bip44_account_index(), Some(7));
     }
@@ -3333,11 +3331,11 @@ mod tests {
     #[test]
     fn test_bip44_address_index() {
         let path = DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 44 },
-            ChildNumber::Hardened { index: 1 },
-            ChildNumber::Hardened { index: 0 },
-            ChildNumber::Normal { index: 0 },
-            ChildNumber::Normal { index: 42 },
+            ChildNumber::Hardened(ChildIndex::new_const(44)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Hardened(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::new_const(42)),
         ]);
         assert_eq!(path.bip44_address_index(), Some(42));
     }
@@ -3545,7 +3543,7 @@ mod tests {
             for index in 0u32..DEFAULT_GAP_LIMIT {
                 // Legacy seed-based derivation (what the old provider and the
                 // platform signer used).
-                let path = DerivationPath::platform_payment_path(network, 0, 0, index);
+                let path = DerivationPath::platform_payment_path(network, 0, 0, index).unwrap();
                 let legacy_priv = path
                     .derive_priv_ecdsa_for_master_seed(&seed, network)
                     .expect("legacy derive")
@@ -3784,7 +3782,7 @@ mod tests {
     /// [`test_seed`] — the address the upstream coordinator would report a balance
     /// for. Independent of the reconciliation path under test.
     fn platform_address_at(index: u32, network: Network) -> Address {
-        let path = DerivationPath::platform_payment_path(network, 0, 0, index);
+        let path = DerivationPath::platform_payment_path(network, 0, 0, index).unwrap();
         let xprv = path
             .derive_priv_ecdsa_for_master_seed(&test_seed(), network)
             .expect("derive platform key");
@@ -3847,7 +3845,7 @@ mod tests {
         // Reconcile with NO seed involved — pure public-key reverse-derivation.
         assert!(wallet.reconcile_platform_address(&addr, network));
 
-        let expected_path = DerivationPath::platform_payment_path(network, 0, 0, index);
+        let expected_path = DerivationPath::platform_payment_path(network, 0, 0, index).unwrap();
         assert_eq!(wallet.known_addresses.get(&addr), Some(&expected_path));
         let info = wallet
             .watched_addresses
@@ -3939,7 +3937,7 @@ mod tests {
 
         wallet.register_platform_payment_address(&addr, 0, index, network);
 
-        let expected_path = DerivationPath::platform_payment_path(network, 0, 0, index);
+        let expected_path = DerivationPath::platform_payment_path(network, 0, 0, index).unwrap();
         assert_eq!(wallet.known_addresses.get(&addr), Some(&expected_path));
         let info = wallet
             .watched_addresses
@@ -3996,7 +3994,7 @@ mod tests {
 
         // Exact registration needs no xpub — it registers directly.
         wallet.register_platform_payment_address(&addr, 0, index, network);
-        let expected_path = DerivationPath::platform_payment_path(network, 0, 0, index);
+        let expected_path = DerivationPath::platform_payment_path(network, 0, 0, index).unwrap();
         assert_eq!(wallet.known_addresses.get(&addr), Some(&expected_path));
     }
 
@@ -4011,7 +4009,7 @@ mod tests {
         wallet.ensure_platform_payment_account_xpub(&test_seed(), network);
 
         let foreign_seed = crate::test_support::keys::seed();
-        let path = DerivationPath::platform_payment_path(network, 0, 0, 0);
+        let path = DerivationPath::platform_payment_path(network, 0, 0, 0).unwrap();
         let xprv = path
             .derive_priv_ecdsa_for_master_seed(&foreign_seed, network)
             .expect("derive foreign key");

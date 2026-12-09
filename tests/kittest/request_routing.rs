@@ -710,7 +710,9 @@ fn token_balance_refresh_settles_on_its_dispatched_result() {
             &mut harness,
             TaskResult::Success {
                 context: refreshes[0].clone(),
-                result: Box::new(BackendTaskSuccessResult::FetchedTokenBalances),
+                result: Box::new(BackendTaskSuccessResult::FetchedTokenBalances {
+                    read_identities: vec![],
+                }),
             },
         );
         assert!(

@@ -122,6 +122,7 @@ impl AppContext {
                         platform_wallet::wallet::asset_lock::AssetLockFunding::FromWalletBalance {
                             amount_duffs: amount,
                             account_index: 0,
+                            max_fee_duffs: None,
                         };
                     (funding, identity_index, top_up_index, Some(amount))
                 }

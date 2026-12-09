@@ -1347,7 +1347,11 @@ fn token_creator_form_survives_left_panel_and_tab_navigation() {
         }
         h.get_by_role_and_label(Role::Button, "Identities").click();
         h.run_steps(3);
-        h.get_by_role_and_label(Role::Button, "Tokens").click();
+        // The hub also has a Tokens tab. Use the left navigation button.
+        h.get_all_by_role_and_label(Role::Button, "Tokens")
+            .min_by(|a, b| a.rect().center().x.total_cmp(&b.rect().center().x))
+            .expect("left navigation Tokens button")
+            .click();
         h.run_steps(3);
         h.get_by_role_and_label(Role::Button, "Token Creator")
             .click();

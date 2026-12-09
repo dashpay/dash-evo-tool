@@ -1,4 +1,4 @@
-//! DashPay `contactInfo` publish with DET's default identity keys (TC-047).
+//! DashPay `contactInfo` publish with DET's default identity keys (TC-084).
 
 use crate::framework::dashpay_helpers;
 use crate::framework::fixtures::find_authentication_public_key;
@@ -28,13 +28,13 @@ async fn send_request(
     }));
     let result = run_task_with_nonce_retry(&ctx.app_context, task)
         .await
-        .expect("TC-047: SendContactRequest failed");
+        .expect("TC-084: SendContactRequest failed");
     assert!(
         matches!(
             result,
             BackendTaskSuccessResult::DashPayContactRequestSent(_)
         ),
-        "TC-047: expected DashPayContactRequestSent, got: {result:?}"
+        "TC-084: expected DashPayContactRequestSent, got: {result:?}"
     );
 }
 
@@ -49,14 +49,14 @@ async fn accept_request_from(
     }));
     let request_id = match run_task(&ctx.app_context, load)
         .await
-        .expect("TC-047: LoadContactRequests failed")
+        .expect("TC-084: LoadContactRequests failed")
     {
         BackendTaskSuccessResult::DashPayContactRequests { incoming, .. } => incoming
             .iter()
             .find(|(_, doc)| doc.owner_id() == sender.identity.id())
             .map(|(id, _)| *id)
-            .expect("TC-047: the sender's request is listed"),
-        other => panic!("TC-047: expected DashPayContactRequests, got: {other:?}"),
+            .expect("TC-084: the sender's request is listed"),
+        other => panic!("TC-084: expected DashPayContactRequests, got: {other:?}"),
     };
     let accept = BackendTask::DashPayTask(Box::new(DashPayTask::AcceptContactRequest {
         identity: owner.clone(),
@@ -64,22 +64,22 @@ async fn accept_request_from(
     }));
     let result = run_task_with_nonce_retry(&ctx.app_context, accept)
         .await
-        .expect("TC-047: AcceptContactRequest failed");
+        .expect("TC-084: AcceptContactRequest failed");
     assert!(
         matches!(
             result,
             BackendTaskSuccessResult::DashPayContactRequestAccepted(_)
         ),
-        "TC-047: expected DashPayContactRequestAccepted, got: {result:?}"
+        "TC-084: expected DashPayContactRequestAccepted, got: {result:?}"
     );
 }
 
-/// TC-047: an identity registered with DET's default keys, whose HIGH and
+/// TC-084: an identity registered with DET's default keys, whose HIGH and
 /// CRITICAL authentication keys are `ECDSA_HASH160`, publishes contact
 /// details once it has two established contacts.
 #[ignore]
 #[tokio_shared_rt::test(shared, flavor = "multi_thread", worker_threads = 12)]
-async fn tc_047_contact_info_publishes_with_default_hash160_keys() {
+async fn tc_084_contact_info_publishes_with_default_hash160_keys() {
     let ctx = harness::ctx().await;
     let mut identities = Vec::new();
     for _ in 0..3 {
@@ -105,7 +105,7 @@ async fn tc_047_contact_info_publishes_with_default_hash160_keys() {
             && auth_keys
                 .iter()
                 .all(|key| key.key_type() == KeyType::ECDSA_HASH160),
-        "TC-047: the default identity must sign with ECDSA_HASH160 keys only"
+        "TC-084: the default identity must sign with ECDSA_HASH160 keys only"
     );
 
     for peer in [first, second] {
@@ -118,14 +118,14 @@ async fn tc_047_contact_info_publishes_with_default_hash160_keys() {
         identity: owner.clone(),
         contact_id,
         update: ContactInfoUpdate::replace_all(
-            Some("TC-047 nickname".into()),
-            Some("TC-047 note".into()),
+            Some("TC-084 nickname".into()),
+            Some("TC-084 note".into()),
             false,
         ),
     }));
     let result = run_task_with_nonce_retry(&ctx.app_context, update)
         .await
-        .expect("TC-047: UpdateContactInfo failed");
+        .expect("TC-084: UpdateContactInfo failed");
     match result {
         BackendTaskSuccessResult::DashPayContactInfoUpdated {
             identity,
@@ -134,8 +134,22 @@ async fn tc_047_contact_info_publishes_with_default_hash160_keys() {
         } => {
             assert_eq!(identity, owner.identity.id());
             assert_eq!(updated, contact_id);
-            assert!(published, "TC-047: two contacts make the save publish");
+            assert!(published, "TC-084: two contacts make the save publish");
         }
-        other => panic!("TC-047: expected DashPayContactInfoUpdated, got: {other:?}"),
+        other => panic!("TC-084: expected DashPayContactInfoUpdated, got: {other:?}"),
+    }
+
+    let load = BackendTask::DashPayTask(Box::new(DashPayTask::LoadContactDetails {
+        identity: owner.clone(),
+        contact_id,
+    }));
+    match run_task(&ctx.app_context, load)
+        .await
+        .expect("TC-084: LoadContactDetails failed")
+    {
+        BackendTaskSuccessResult::DashPayContactDetails { details, .. } => {
+            assert_eq!(details.note.as_deref(), Some("TC-084 note"));
+        }
+        other => panic!("TC-084: expected DashPayContactDetails, got: {other:?}"),
     }
 }

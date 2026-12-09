@@ -1451,7 +1451,6 @@ impl WalletBackend {
             .into_iter()
             .find(|lock| lock.out_point == out_point);
         address_funding_lock_eligible(
-            out_point,
             tracked
                 .as_ref()
                 .map(|lock| (lock.funding_type, &lock.status)),
@@ -1537,33 +1536,37 @@ fn unbound_topup_lock_eligible(
 
 /// Whether a tracked lock may fund Platform addresses outside this wallet's
 /// pool, given its `(funding_type, status)`, or `None` when this wallet tracks
-/// no such lock. An allow-list: an invitation voucher's key is in the
-/// invitee's hands, and a shielded lock belongs to the shielded balance.
-/// Pure, so it is unit-testable.
+/// no such lock. Only an address-funding lock qualifies, as on the pool path;
+/// both matches are exhaustive so a new upstream type or status needs a
+/// decision here. Pure, so it is unit-testable.
 fn address_funding_lock_eligible(
-    out_point: dash_sdk::dpp::dashcore::OutPoint,
     lock: Option<(
         platform_wallet::AssetLockFundingType,
         &platform_wallet::wallet::asset_lock::tracked::AssetLockStatus,
     )>,
 ) -> Result<(), TaskError> {
     use platform_wallet::AssetLockFundingType as F;
+    use platform_wallet::wallet::asset_lock::tracked::AssetLockStatus as S;
 
-    match lock {
-        None => Err(TaskError::AssetLockAddressNotFound),
-        Some((_, status)) if status.is_consumed() => Err(TaskError::AssetLockAlreadyConsumed {
-            source: Box::new(
-                platform_wallet::error::PlatformWalletError::AssetLockAlreadyConsumed(out_point),
-            ),
-        }),
-        Some((
-            F::AssetLockAddressTopUp
-            | F::IdentityRegistration
-            | F::IdentityTopUp
-            | F::IdentityTopUpNotBound,
-            _,
-        )) => Ok(()),
-        Some(_) => Err(TaskError::AssetLockNotEligibleForAddressFunding),
+    let Some((funding_type, status)) = lock else {
+        return Err(TaskError::AssetLockAddressNotFound);
+    };
+    match status {
+        S::Consumed | S::DrainCompleted => {
+            return Err(TaskError::AssetLockAlreadyConsumed { source: None });
+        }
+        S::Built | S::Broadcast | S::InstantSendLocked | S::ChainLocked | S::RecoveredFromChain => {
+        }
+    }
+    match funding_type {
+        F::AssetLockAddressTopUp => Ok(()),
+        F::IdentityRegistration
+        | F::IdentityTopUp
+        | F::IdentityTopUpNotBound
+        | F::IdentityInvitation
+        | F::AssetLockShieldedAddressTopUp => {
+            Err(TaskError::AssetLockNotEligibleForAddressFunding { source: None })
+        }
     }
 }
 
@@ -1880,7 +1883,7 @@ pub(super) fn map_asset_lock_refusal_or(
         // already consumed. Retrying the same lock cannot succeed; the record
         // is left as upstream keeps it.
         P::AssetLockAlreadyConsumed(_) => TaskError::AssetLockAlreadyConsumed {
-            source: Box::new(source),
+            source: Some(Box::new(source)),
         },
         unrefused => other(unrefused),
     }
@@ -3125,39 +3128,45 @@ mod tests {
     fn address_funding_refuses_reserved_used_and_untracked_locks() {
         use platform_wallet::AssetLockFundingType as F;
         use platform_wallet::wallet::asset_lock::tracked::AssetLockStatus as S;
-        let out_point = OutPoint::new(Txid::from_byte_array([3; 32]), 0);
-
+        // A proofless lock is admitted too: the resume completes or bounds it.
+        for status in [
+            S::Built,
+            S::Broadcast,
+            S::InstantSendLocked,
+            S::ChainLocked,
+            S::RecoveredFromChain,
+        ] {
+            address_funding_lock_eligible(Some((F::AssetLockAddressTopUp, &status)))
+                .expect("an address-funding lock can fund an address");
+        }
         for funding_type in [
-            F::AssetLockAddressTopUp,
             F::IdentityRegistration,
             F::IdentityTopUp,
             F::IdentityTopUpNotBound,
+            F::IdentityInvitation,
+            F::AssetLockShieldedAddressTopUp,
         ] {
-            for status in [S::InstantSendLocked, S::ChainLocked, S::RecoveredFromChain] {
-                address_funding_lock_eligible(out_point, Some((funding_type, &status)))
-                    .expect("a lock of this wallet's own funding can fund an address");
-            }
-        }
-        for funding_type in [F::IdentityInvitation, F::AssetLockShieldedAddressTopUp] {
-            let err =
-                address_funding_lock_eligible(out_point, Some((funding_type, &S::ChainLocked)))
-                    .expect_err("a reserved lock must be refused");
+            let err = address_funding_lock_eligible(Some((funding_type, &S::ChainLocked)))
+                .expect_err("a lock built for another role must be refused");
             assert!(
-                matches!(err, TaskError::AssetLockNotEligibleForAddressFunding),
+                matches!(err, TaskError::AssetLockNotEligibleForAddressFunding { .. }),
                 "{funding_type:?}: got {err:?}"
             );
         }
         for status in [S::Consumed, S::DrainCompleted] {
-            let err =
-                address_funding_lock_eligible(out_point, Some((F::AssetLockAddressTopUp, &status)))
-                    .expect_err("a used lock must be refused");
+            let err = address_funding_lock_eligible(Some((F::AssetLockAddressTopUp, &status)))
+                .expect_err("a used lock must be refused");
             assert!(
                 matches!(err, TaskError::AssetLockAlreadyConsumed { .. }),
                 "{status:?}: got {err:?}"
             );
+            assert!(
+                std::error::Error::source(&err).is_none(),
+                "the wallet's own check has no upstream error to attach"
+            );
         }
         assert!(matches!(
-            address_funding_lock_eligible(out_point, None),
+            address_funding_lock_eligible(None),
             Err(TaskError::AssetLockAddressNotFound)
         ));
     }
@@ -3225,12 +3234,33 @@ mod tests {
             assert!(
                 matches!(
                     err,
-                    TaskError::AssetLockNotEligibleForAddressFunding
+                    TaskError::AssetLockNotEligibleForAddressFunding { .. }
                         | TaskError::AssetLockAlreadyConsumed { .. }
                 ),
                 "{funding_type:?}: expected a refusal before signing, got {err:?}"
             );
         }
+
+        // A proofless address-funding lock passes the check and goes on to the
+        // resume, inside the secret session this unseeded vault cannot open.
+        let mut proofless = crate::model::asset_lock::confirmed_funding_for_test(4, 200_000);
+        proofless.funding_type = F::AssetLockAddressTopUp;
+        proofless.status = AssetLockStatus::Built;
+        proofless.proof = None;
+        let out_point = proofless.out_point;
+        track_lock(&wallet, proofless).await;
+        let outputs = std::collections::BTreeMap::from([(
+            dash_sdk::dpp::address_funds::PlatformAddress::P2pkh([9; 20]),
+            None,
+        )]);
+        let err = backend
+            .fund_platform_addresses_from_tracked_lock(&seed_hash, out_point, outputs, &path_index)
+            .await
+            .expect_err("the unseeded vault stops the resume");
+        assert!(
+            matches!(err, TaskError::SecretSeamMissing),
+            "a proofless lock must reach the resume step, got {err:?}"
+        );
     }
 
     /// The credit key comes from the lock's funding account in the wallet,

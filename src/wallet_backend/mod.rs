@@ -4533,6 +4533,15 @@ fn map_platform_address_fund_error(e: platform_wallet::error::PlatformWalletErro
                 source: Box::new(e),
             });
         }
+        // Upstream accepts only an address-funding lock here; another role's
+        // lock is refused before signing, and retrying cannot change that.
+        mismatch @ platform_wallet::error::PlatformWalletError::AssetLockFundingMismatch {
+            ..
+        } => {
+            return TaskError::AssetLockNotEligibleForAddressFunding {
+                source: Some(Box::new(mismatch)),
+            };
+        }
         other => other,
     };
     payments::map_asset_lock_refusal_or(e, |e| match identity_op_error_kind(&e) {
@@ -5905,6 +5914,33 @@ mod tests {
                 "{flow}: expected AssetLockAlreadyConsumed, got: {mapped:?}"
             );
         }
+    }
+
+    /// Upstream refuses a lock built for another role (an identity, an
+    /// invitation, the shielded balance) on the address-funding resume. That
+    /// refusal is final, so it must not read as a passing hiccup to retry.
+    #[test]
+    fn map_platform_address_fund_error_names_a_lock_reserved_for_another_role() {
+        use platform_wallet::AssetLockFundingType as F;
+        let mapped = map_platform_address_fund_error(
+            platform_wallet::error::PlatformWalletError::AssetLockFundingMismatch {
+                out_point: dash_sdk::dpp::dashcore::OutPoint::new(
+                    dash_sdk::dpp::dashcore::Txid::from_byte_array([8u8; 32]),
+                    0,
+                ),
+                expected_funding_type: F::AssetLockAddressTopUp,
+                expected_identity_index: 0,
+                actual_funding_type: F::IdentityRegistration,
+                actual_identity_index: 0,
+            },
+        );
+        assert!(
+            matches!(
+                mapped,
+                TaskError::AssetLockNotEligibleForAddressFunding { .. }
+            ),
+            "Expected AssetLockNotEligibleForAddressFunding, got: {mapped:?}"
+        );
     }
 
     #[test]

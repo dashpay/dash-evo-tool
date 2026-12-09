@@ -195,7 +195,7 @@ As a user, I want to fund a Platform address from an existing asset lock so that
 - Converts InstantLock to ChainLock proof automatically.
 - Supports multiple destination addresses.
 - An asset lock too small to cover the network fee is marked "Too small" and cannot be used; it says why, and the list says what to do instead when nothing on it is large enough.
-- Works for any asset lock this wallet built for its own use, including one whose address the app has not listed; an invitation or shielded asset lock is refused before anything is signed.
+- Uses an asset lock made for address funding, and finds its key through the wallet even when the app never listed its address. An asset lock made for an identity, an invitation or the shielded balance is refused with a reason before anything is signed.
 - An asset lock that was already used says so and asks for a different one, instead of suggesting a retry.
 
 ### WAL-019: Transfer credits between Platform addresses [Implemented]

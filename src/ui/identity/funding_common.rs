@@ -593,8 +593,10 @@ pub fn asset_lock_status_label(status: &AssetLockStatus) -> &'static str {
     match status {
         AssetLockStatus::Built => "Prepared, not yet sent to the network.",
         AssetLockStatus::Broadcast => "Sent to the network. Waiting for confirmation.",
-        AssetLockStatus::InstantSendLocked => "Confirmed and ready to use.",
-        AssetLockStatus::ChainLocked => "Confirmed and ready to use.",
+        // Whether the lock can pay for a given operation is the caller's answer.
+        AssetLockStatus::InstantSendLocked | AssetLockStatus::ChainLocked => {
+            "Confirmed on the network."
+        }
         AssetLockStatus::Consumed => "Already used.",
         AssetLockStatus::DrainCompleted => "Already used to transfer the wallet funds.",
         // Core-side finality is proven, but whether Platform already spent this

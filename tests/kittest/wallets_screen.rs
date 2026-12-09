@@ -863,7 +863,7 @@ fn asset_lock_table_shows_plain_status() {
             .wallet_context()
             .insert_test_wallet(seed_hash, Arc::new(RwLock::new(wallet)));
 
-        let lock = TrackedAssetLock {
+        let pending = TrackedAssetLock {
             operation_id: None,
             out_point: OutPoint::new(Txid::from_byte_array([5; 32]), 0),
             transaction: Transaction {
@@ -881,10 +881,14 @@ fn asset_lock_table_shows_plain_status() {
             proof: None,
             shielded_recipient: None,
         };
+        // Usability is the Usable column's answer; the status must not claim it.
+        let mut confirmed = pending.clone();
+        confirmed.out_point = OutPoint::new(Txid::from_byte_array([6; 32]), 0);
+        confirmed.status = AssetLockStatus::ChainLocked;
         let mut screen = WalletsBalancesScreen::new(&app_context);
         screen.display_task_result(BackendTaskSuccessResult::TrackedAssetLocks {
             seed_hash,
-            locks: vec![lock],
+            locks: vec![pending, confirmed],
         });
         let mut harness = Harness::builder()
             .with_size(egui::vec2(1600.0, 1600.0))
@@ -904,7 +908,14 @@ fn asset_lock_table_shows_plain_status() {
             "the status must be described in plain words"
         );
         assert!(
-            harness.query_by_label("Broadcast").is_none(),
+            harness
+                .query_by_label("Confirmed on the network.")
+                .is_some(),
+            "a confirmed lock is described without promising it can be used"
+        );
+        assert!(
+            harness.query_by_label("Broadcast").is_none()
+                && harness.query_by_label("ChainLocked").is_none(),
             "the internal status name must not be shown"
         );
     });

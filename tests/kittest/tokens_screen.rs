@@ -2169,3 +2169,144 @@ fn token_creator_unit_conversion_error_is_shown_beneath_the_amount_controls() {
         );
     });
 }
+
+/// Island screens that do not scroll as a whole keep their primary action
+/// reachable in an 800x600 window with the app's control heights: scrolled
+/// into view as a user would, it lies fully inside the window.
+#[test]
+fn island_screens_keep_their_primary_action_reachable_in_a_small_window() {
+    use dash_evo_tool::backend_task::BackendTaskSuccessResult;
+    use egui::accesskit::Role;
+
+    /// The screen's name when its primary action cannot be scrolled fully into view.
+    fn unreachable(
+        harness: &mut Harness<'static, dash_evo_tool::app::AppState>,
+        screen: &str,
+        role: Role,
+        label: Option<&str>,
+    ) -> Option<String> {
+        let find = |harness: &Harness<'static, dash_evo_tool::app::AppState>| {
+            harness
+                .query_all_by_role(role)
+                .filter(|node| {
+                    label
+                        .is_none_or(|label| node.accesskit_node().label().as_deref() == Some(label))
+                })
+                .last()
+                .map(|node| node.rect())
+        };
+        let rect = find(harness).unwrap_or_else(|| panic!("{screen}: no {label:?} {role:?}"));
+        harness
+            .query_all_by_role(role)
+            .find(|node| node.rect() == rect)
+            .expect("primary action")
+            .scroll_to_me();
+        harness.run_steps(3);
+        let rect = find(harness).expect("primary action after scrolling");
+        (!harness.ctx.content_rect().contains_rect(rect)).then(|| format!("{screen} at {rect:?}"))
+    }
+
+    let mut unreachable_screens = Vec::new();
+
+    with_isolated_data_dir(|| {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _guard = rt.enter();
+        let mut f = token_fixture();
+        f.harness.set_size(egui::vec2(800.0, 600.0));
+        let info = f.info.clone();
+        let basic = IdentityTokenBasicInfo {
+            token_id: info.token_id,
+            token_alias: info.token_alias.clone(),
+            identity_id: info.identity.identity.id(),
+            contract_id: f.balance.data_contract_id,
+            token_position: 0,
+        };
+
+        f.open(ScreenType::AddContracts);
+        unreachable_screens.extend(unreachable(
+            &mut f.harness,
+            "Add Contracts",
+            Role::Button,
+            Some("Add Contracts"),
+        ));
+
+        f.open(ScreenType::ContractFeePots);
+        unreachable_screens.extend(unreachable(
+            &mut f.harness,
+            "Contract Fee Pots",
+            Role::ComboBox,
+            None,
+        ));
+
+        f.open(ScreenType::AddTokenById);
+        f.harness
+            .state_mut()
+            .screen_stack
+            .last_mut()
+            .expect("screen")
+            .display_task_result(BackendTaskSuccessResult::FetchedContractWithTokenPosition(
+                info.data_contract.contract.clone(),
+                0,
+            ));
+        f.harness.run_steps(3);
+        unreachable_screens.extend(unreachable(
+            &mut f.harness,
+            "Import Token",
+            Role::Button,
+            Some("Import Token"),
+        ));
+
+        f.show(Screen::ClaimTokensScreen(ClaimTokensScreen::new(
+            basic,
+            info.data_contract.clone(),
+            info.token_config.clone(),
+            &f.app_context,
+        )));
+        unreachable_screens.extend(unreachable(
+            &mut f.harness,
+            "Claim Tokens",
+            Role::Button,
+            Some("Claim"),
+        ));
+
+        f.open(ScreenType::PurchaseTokenScreen(info.clone()));
+        unreachable_screens.extend(unreachable(
+            &mut f.harness,
+            "Purchase Tokens",
+            Role::Button,
+            Some("Purchase"),
+        ));
+    });
+
+    with_isolated_data_dir(|| {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _guard = rt.enter();
+        let mut hub = mount_app(RootScreenType::RootScreenIdentityHub);
+        hub.set_size(egui::vec2(800.0, 600.0));
+        hub.run_steps(5);
+        unreachable_screens.extend(unreachable(
+            &mut hub,
+            "Identities onboarding",
+            Role::Button,
+            Some("I already have an identity — load it"),
+        ));
+    });
+
+    with_isolated_data_dir(|| {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _guard = rt.enter();
+        let mut dashpay = mount_app(RootScreenType::RootScreenDashpay);
+        dashpay.set_size(egui::vec2(800.0, 600.0));
+        dashpay.run_steps(5);
+        unreachable_screens.extend(unreachable(
+            &mut dashpay,
+            "DashPay",
+            Role::Button,
+            Some("Refresh"),
+        ));
+    });
+    assert!(
+        unreachable_screens.is_empty(),
+        "primary actions must scroll fully into the 800x600 window: {unreachable_screens:?}"
+    );
+}

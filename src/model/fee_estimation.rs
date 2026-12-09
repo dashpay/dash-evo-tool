@@ -1537,9 +1537,10 @@ pub fn shielded_fee_for_actions(
     compute_minimum_shielded_fee(num_actions, platform_version).map_err(Box::new)
 }
 
-/// The fewest Orchard actions a private-balance payment builds; upstream
-/// note selection never prices fewer.
-pub const SHIELDED_SPEND_MIN_ACTIONS: usize = 2;
+/// The fewest Orchard actions a private-balance payment builds: upstream
+/// note selection's own minimum, which it never prices below.
+pub const SHIELDED_SPEND_MIN_ACTIONS: usize =
+    platform_wallet::wallet::shielded::note_selection::SPEND_MIN_ACTIONS;
 
 /// Fee, in credits, a private-balance payment of kind `fee` charges for
 /// `num_actions` Orchard actions: the formula upstream note selection

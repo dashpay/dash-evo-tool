@@ -1520,54 +1520,16 @@ impl PooledScratch {
 }
 
 /// The largest amount upstream note selection funds from `unspent` for a
-/// private payment of kind `fee`, from no more notes than one transition
-/// fits: the model's Max, confirmed with the selection a payment runs, or
-/// else the largest amount below it that the selection accepts, if it is
-/// at least the payment's minimum.
+/// private payment of kind `fee`: the model's Max over the same
+/// largest-first notes, fee formula and per-transition note limit, which
+/// the tests below check against the selection.
 fn shielded_spend_max(
     unspent: &[platform_wallet::wallet::shielded::ShieldedNote],
     fee: ShieldedSpendFee,
     platform_version: &PlatformVersion,
 ) -> Result<u64, Box<dash_sdk::dpp::ProtocolError>> {
-    use crate::model::fee_estimation::{SHIELDED_SPEND_MIN_ACTIONS, shielded_spend_max_credits};
-    use platform_wallet::wallet::shielded::note_selection::{
-        ShieldedFeeKind, select_notes_with_fee,
-    };
     let values: Vec<u64> = unspent.iter().map(|note| note.value).collect();
-    let max = shielded_spend_max_credits(&values, fee, platform_version)?;
-    let fee_kind = match fee {
-        ShieldedSpendFee::Transfer => ShieldedFeeKind::Base,
-        ShieldedSpendFee::Unshield => ShieldedFeeKind::Unshield,
-        ShieldedSpendFee::Withdrawal => ShieldedFeeKind::Withdrawal,
-    };
-    let funds = |amount: u64| {
-        select_notes_with_fee(
-            unspent,
-            amount,
-            SHIELDED_SPEND_MIN_ACTIONS,
-            fee_kind,
-            platform_version,
-        )
-        .is_ok()
-    };
-    if max == 0 || funds(max) {
-        return Ok(max);
-    }
-    // Funding falls with the amount, so a binary search finds the largest.
-    let (mut low, mut high) = (0, max - 1);
-    while low < high {
-        let candidate = low + (high - low).div_ceil(2);
-        if funds(candidate) {
-            low = candidate;
-        } else {
-            high = candidate - 1;
-        }
-    }
-    Ok(if low < fee.min_amount_credits(platform_version) {
-        0
-    } else {
-        low
-    })
+    crate::model::fee_estimation::shielded_spend_max_credits(&values, fee, platform_version)
 }
 
 /// The largest single payment of at most `upper_duffs` the pooled send

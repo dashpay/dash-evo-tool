@@ -943,12 +943,20 @@ impl SecretAccess {
                     // raw); an unprotected one goes to the raw label. An absent
                     // envelope ⇒ the secret is gone (loud, never a silent miss).
                     // The scheme probe prefers the new label on subsequent reads.
+                    // Shared Clear access spans the read and the re-wrap; while
+                    // Clear runs the seed is served but not re-wrapped.
                     SecretScheme::Absent => {
+                        let clear_admission = self.inner.clear_exclusion.try_read().ok();
                         let envelope = view.get(seed_hash)?.ok_or(TaskError::SecretSeamMissing)?;
                         let seed = decrypt_hd_seed(&envelope, passphrase)?;
                         #[cfg(test)]
                         self.legacy_rewrite_test_pause_point();
-                        if envelope.uses_password {
+                        if clear_admission.is_none() {
+                            tracing::debug!(
+                                target = "wallet_backend::secret_access",
+                                "HD seed lazy re-wrap skipped while Clear Database runs",
+                            );
+                        } else if envelope.uses_password {
                             let pw = passphrase.ok_or(TaskError::HdPassphraseIncorrect)?;
                             handle_lazy_tier2_rewrap_result(
                                 view.set_protected(seed_hash, &seed, pw),
@@ -991,12 +999,21 @@ impl SecretAccess {
                         // protected entry was just decrypted with the user's
                         // passphrase — LAZY re-wrap it to Tier-2 under the SAME
                         // password (the upsert replaces the AES-GCM framing),
-                        // KEEPING protection. Idempotent.
+                        // KEEPING protection. Idempotent. Skipped while Clear
+                        // runs, like the HD re-wrap above.
+                        let clear_admission = self.inner.clear_exclusion.try_read().ok();
                         let entry = self.load_single_key_entry(address)?;
                         let raw = entry.decrypt(passphrase.map(|p| p.expose_secret()))?;
                         if entry.has_passphrase {
                             let pw = passphrase.ok_or(TaskError::SingleKeyPassphraseIncorrect)?;
-                            self.migrate_single_key_to_tier2(address, &raw, pw);
+                            if clear_admission.is_some() {
+                                self.migrate_single_key_to_tier2(address, &raw, pw);
+                            } else {
+                                tracing::debug!(
+                                    target = "wallet_backend::secret_access",
+                                    "Single-key lazy Tier-2 re-wrap skipped while Clear Database runs",
+                                );
+                            }
                         }
                         Ok(Plaintext::SingleKey(raw))
                     }

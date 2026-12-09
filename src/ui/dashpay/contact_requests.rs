@@ -486,11 +486,7 @@ impl ContactRequests {
         let mut dismiss_error = false;
         if let Some(err) = &self.error {
             let dark_mode = ui.style().visuals.dark_mode;
-            let error_color = if dark_mode {
-                DashColors::error_color(ui.visuals().dark_mode)
-            } else {
-                egui::Color32::DARK_RED
-            };
+            let error_color = DashColors::error_color(dark_mode);
             let error_msg = err.to_string();
             let is_missing_encryption_key = matches!(err, DashPayError::MissingEncryptionKey);
 

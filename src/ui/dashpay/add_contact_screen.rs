@@ -377,11 +377,7 @@ impl ScreenLike for AddContactScreen {
             // Show error if any
             if let ContactRequestStatus::Error(ref err) = self.status {
                 let dark_mode = ui.style().visuals.dark_mode;
-                let error_color = if dark_mode {
-                    DashColors::error_color(ui.visuals().dark_mode)
-                } else {
-                    egui::Color32::DARK_RED
-                };
+                let error_color = DashColors::error_color(dark_mode);
 
                 ui.group(|ui| {
                 ui.horizontal(|ui| {

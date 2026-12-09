@@ -1320,8 +1320,7 @@ fn add_password_protection_opens_confirmation_dialog() {
         seed_node_with_unprotected_held_key(&app_context, 0x72, "mn-protect-01");
         activate_masternodes_tab(&mut harness, &app_context);
 
-        harness.get_by_label("Open mn-protect-01").click();
-        harness.run_steps(3);
+        open_node_card(&mut harness, "Open mn-protect-01");
         toggle_detail_section(&mut harness, "Keys");
         assert!(
             harness.query_by_label("Add password protection…").is_some(),
@@ -1349,6 +1348,15 @@ fn add_password_protection_opens_confirmation_dialog() {
             "the visible dialog must expose its confirmation action"
         );
     });
+}
+
+/// Open a node from the list. In a short window the card can reach below the
+/// list's visible area, so it is first scrolled into view, as a user would.
+fn open_node_card(harness: &mut App, label: &str) {
+    harness.get_by_label(label).scroll_to_me();
+    harness.run_steps(3);
+    harness.get_by_label(label).click();
+    harness.run_steps(3);
 }
 
 /// Click a control of the open node detail. The pinned area scrolls on its own
@@ -1436,8 +1444,7 @@ fn assert_tab_reveals_pinned_action(label: &str, backwards: bool) {
         }
         harness.set_size(egui::vec2(800.0, 480.0));
         activate_masternodes_tab(&mut harness, &app_context);
-        harness.get_by_label("Open evo-action-focus").click();
-        harness.run_steps(3);
+        open_node_card(&mut harness, "Open evo-action-focus");
         if label == "Restore keys" {
             use dash_evo_tool::model::legacy_recovery::{
                 RecoveryItem, RecoveryItemDescriptor, RecoveryPlan,
@@ -1598,8 +1605,7 @@ fn open_detail_with_vote_rows(byte: u8, alias: &str, contests: usize, size: egui
     }
     harness.set_size(size);
     activate_masternodes_tab(&mut harness, &app_context);
-    harness.get_by_label(&format!("Open {alias}")).click();
-    harness.run_steps(3);
+    open_node_card(&mut harness, &format!("Open {alias}"));
     harness
 }
 

@@ -9,8 +9,9 @@
 //! [`PlatformAddressEntry`]s, for the caller to apply to DET's model.
 //!
 //! Platform-wallet commits nothing, and the returned list is empty, when it
-//! already holds the same or a fresher balance for an address. DET then keeps
-//! its previous figures until the next platform-address sync.
+//! already holds the same or a fresher balance for an address, or when its
+//! platform-address provider is not initialised. DET then keeps its previous
+//! figures until the next platform-address sync or a manual Refresh.
 //!
 //! [`PlatformAddressWallet`]: platform_wallet::wallet::platform_addresses::PlatformAddressWallet
 
@@ -160,6 +161,10 @@ impl WalletBackend {
                 )
                 .await?;
                 let signer = DetPlatformSigner::from_held(seed, self.inner.network, path_index);
+                #[cfg(test)]
+                if let Some(changeset) = self.record_platform_spend_test_proof(&wallet).await {
+                    return Ok(changeset);
+                }
                 wallet
                     .platform()
                     .transfer(
@@ -209,6 +214,10 @@ impl WalletBackend {
                 self.ensure_platform_address_slots(&wallet, &path_index, inputs.keys().copied())
                     .await?;
                 let signer = DetPlatformSigner::from_held(seed, self.inner.network, &path_index);
+                #[cfg(test)]
+                if let Some(changeset) = self.record_platform_spend_test_proof(&wallet).await {
+                    return Ok(changeset);
+                }
                 wallet
                     .platform()
                     .withdraw(
@@ -245,10 +254,13 @@ impl WalletBackend {
     }
 
     /// The paying wallet's handle inside the seed session. A wallet DET holds
-    /// that platform-wallet has not registered yet (a fresh wallet whose
-    /// registration is still running, or a migrated protected wallet before
-    /// unlock) is registered now, at the genesis birth height, with the
-    /// `seed` the spend signs with, joining a registration already in flight.
+    /// that platform-wallet has not registered yet (a migrated protected
+    /// wallet before unlock, or a fresh wallet whose registration failed or
+    /// is still running) is registered now with the `seed` the spend signs
+    /// with, at the genesis birth height, so its first chain scan starts from
+    /// genesis. It joins a bootstrap registration already in flight; a fresh
+    /// wallet's own registration running at the same time ends in
+    /// `WalletAlreadyExists`, which counts as registered.
     async fn resolve_or_register_wallet(
         &self,
         seed_hash: &WalletSeedHash,
@@ -260,6 +272,42 @@ impl WalletBackend {
         }
         self.ensure_upstream_registered(seed_hash, seed).await?;
         self.resolve_wallet(seed_hash).await
+    }
+
+    /// Make the next Platform-address spend skip its broadcast and record
+    /// `address_infos` at `proof_height` instead, as upstream records a proof.
+    #[cfg(test)]
+    pub(crate) fn set_platform_spend_test_proof(
+        &self,
+        address_infos: dash_sdk::query_types::AddressInfos,
+        proof_height: u64,
+    ) {
+        *self
+            .inner
+            .platform_spend_test_proof
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((address_infos, proof_height));
+    }
+
+    /// Record the armed test proof in `wallet`, as upstream's transfer and
+    /// withdrawal do after their broadcast. `None` when no proof is armed.
+    #[cfg(test)]
+    async fn record_platform_spend_test_proof(
+        &self,
+        wallet: &platform_wallet::PlatformWallet,
+    ) -> Option<PlatformAddressChangeSet> {
+        let (address_infos, proof_height) = self
+            .inner
+            .platform_spend_test_proof
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()?;
+        Some(
+            wallet
+                .platform()
+                .reconcile_address_infos(&address_infos, proof_height, "test spend")
+                .await,
+        )
     }
 }
 
@@ -429,6 +477,10 @@ mod tests {
         for jargon in ["nonce", "SDK", "state transition", "consensus", "safe"] {
             assert!(!msg.contains(jargon), "message contains {jargon}: {msg}");
         }
+        assert!(
+            msg.contains("may already have been sent"),
+            "message does not say the payment may have gone through: {msg}"
+        );
         assert!(
             msg.contains("check your balance before"),
             "message lacks the action: {msg}"
@@ -780,6 +832,150 @@ mod tests {
                 .balance,
             750_000
         );
+    }
+
+    /// A wallet registered with DET and platform-wallet, its seed in the vault,
+    /// and DET's Platform addresses at slots 0 and 20. Slot 20 lies beyond
+    /// platform-wallet's initial gap pool.
+    async fn spending_wallet(
+        ctx: &Arc<AppContext>,
+    ) -> (
+        WalletSeedHash,
+        Arc<RwLock<Wallet>>,
+        PlatformAddress,
+        PlatformAddress,
+    ) {
+        let seed = crate::test_support::keys::seed();
+        let (seed_hash, wallet_arc, slot_0) = wallet_with_platform_address(ctx, seed).await;
+        let slot_20 = {
+            let mut wallet = wallet_arc.write().expect("wallet");
+            let mut last = None;
+            for _ in 1..=20 {
+                last = Some(
+                    wallet
+                        .generate_platform_receive_address_with_seed(&seed, Network::Testnet)
+                        .expect("issued address"),
+                );
+            }
+            PlatformAddress::try_from(last.expect("slot 20")).expect("platform address")
+        };
+        let backend = ctx.wallet_backend().expect("wired backend");
+        backend
+            .wallet_seeds()
+            .set_raw(&seed_hash, &seed)
+            .expect("seed in the vault");
+        (seed_hash, wallet_arc, slot_0, slot_20)
+    }
+
+    fn det_funds(wallet: &RwLock<Wallet>, address: PlatformAddress) -> Option<(Credits, u32)> {
+        wallet
+            .read()
+            .expect("wallet")
+            .get_platform_address_info(
+                &address
+                    .to_address_with_network(Network::Testnet)
+                    .expect("p2pkh"),
+            )
+            .map(|info| (info.balance, info.nonce))
+    }
+
+    async fn upstream_balances(
+        backend: &WalletBackend,
+        seed_hash: &WalletSeedHash,
+    ) -> BTreeMap<PlatformAddress, Credits> {
+        backend
+            .resolve_wallet(seed_hash)
+            .await
+            .expect("upstream wallet")
+            .platform()
+            .addresses_with_balances()
+            .await
+            .into_iter()
+            .collect()
+    }
+
+    /// A completed transfer shows its proof in platform-wallet and in DET's
+    /// model alike, for the paying input and for an owned output beyond
+    /// platform-wallet's gap pool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn completed_transfer_task_updates_platform_wallet_and_det_model() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ctx = wired_test_app_context(dir.path()).await;
+        let backend = ctx.wallet_backend().expect("wired backend");
+        let (seed_hash, wallet_arc, input, output) = spending_wallet(&ctx).await;
+        backend.set_platform_spend_test_proof(
+            infos(&[(input, 400_000, 1), (output, 600_000, 0)]),
+            700,
+        );
+
+        let result = ctx
+            .transfer_platform_credits(
+                seed_hash,
+                BTreeMap::from([(input, 600_000)]),
+                BTreeMap::from([(output, 600_000)]),
+                0,
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Ok(
+                    crate::backend_task::BackendTaskSuccessResult::PlatformCreditsTransferred { .. }
+                )
+            ),
+            "{result:?}"
+        );
+
+        let upstream = upstream_balances(&backend, &seed_hash).await;
+        assert_eq!(upstream.get(&input), Some(&400_000));
+        assert_eq!(upstream.get(&output), Some(&600_000));
+        assert_eq!(det_funds(&wallet_arc, input), Some((400_000, 1)));
+        assert_eq!(det_funds(&wallet_arc, output), Some((600_000, 0)));
+    }
+
+    /// A completed withdrawal from an address beyond platform-wallet's gap
+    /// pool shows the debit in platform-wallet and in DET's model alike.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn completed_withdrawal_task_updates_platform_wallet_and_det_model() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ctx = wired_test_app_context(dir.path()).await;
+        let backend = ctx.wallet_backend().expect("wired backend");
+        let (seed_hash, wallet_arc, _, input) = spending_wallet(&ctx).await;
+        let PlatformAddress::P2pkh(input_hash) = input else {
+            panic!("p2pkh address expected");
+        };
+        ctx.apply_platform_address_push(vec![(
+            seed_hash,
+            vec![PlatformAddressEntry {
+                hash: input_hash,
+                balance: 1_000_000,
+                nonce: 0,
+                account: 0,
+                index: Some(20),
+            }],
+        )]);
+        backend.set_platform_spend_test_proof(infos(&[(input, 250_000, 1)]), 700);
+
+        let result = ctx
+            .withdraw_from_platform_address(
+                seed_hash,
+                BTreeMap::from([(input, 750_000)]),
+                CoreScript::new_p2pkh([0x42; 20]),
+                1,
+                0,
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Ok(crate::backend_task::BackendTaskSuccessResult::PlatformAddressWithdrawal { .. })
+            ),
+            "{result:?}"
+        );
+
+        let upstream = upstream_balances(&backend, &seed_hash).await;
+        assert_eq!(upstream.get(&input), Some(&250_000));
+        assert_eq!(det_funds(&wallet_arc, input), Some((250_000, 1)));
     }
 
     /// After a spend, platform-wallet holds the proof's balance for the

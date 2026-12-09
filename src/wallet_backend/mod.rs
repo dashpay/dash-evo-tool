@@ -589,6 +589,10 @@ struct Inner {
     /// which leaves the withdrawn row on disk.
     #[cfg(test)]
     swallow_next_unowned_removal: std::sync::atomic::AtomicBool,
+    /// Stands in for Platform in the next Platform-address spend: the spend
+    /// skips its broadcast and records this proof as upstream does after one.
+    #[cfg(test)]
+    platform_spend_test_proof: std::sync::Mutex<Option<(dash_sdk::query_types::AddressInfos, u64)>>,
     /// Per-wallet shared-result flights for upstream registration. Every caller
     /// that joins an active flight awaits the same success or typed error.
     registration_flights:
@@ -937,6 +941,8 @@ impl WalletBackend {
                 swallow_next_unowned_write: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 swallow_next_unowned_removal: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                platform_spend_test_proof: std::sync::Mutex::new(None),
                 registration_flights: std::sync::Mutex::new(std::collections::BTreeMap::new()),
                 dashpay_request_action_locks: dashpay::ContactRequestActionLocks::default(),
                 profile_timestamps: dashpay::ProfileTimestamps::default(),

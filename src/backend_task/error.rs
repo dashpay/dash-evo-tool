@@ -2703,7 +2703,7 @@ pub enum TaskError {
     /// `PlatformWalletError::AddressNonceMismatch`). Upstream classes it as
     /// possibly sent: an earlier submission may have used that nonce.
     #[error(
-        "Your Platform address balances changed while this payment was being sent. Refresh the wallet and check your balance before you send it again."
+        "This payment may already have been sent. Refresh the wallet and check your balance before you send it again."
     )]
     PlatformAddressNonceMismatch {
         #[source]

@@ -201,15 +201,23 @@ fn the_transfer_action_is_reachable_in_a_small_window() {
             modifiers: egui::Modifiers::NONE,
         });
         harness.run_steps(12);
-        // The breadcrumb is also a "Transfer" button; the action is the lower one.
-        let action = harness
+        // The breadcrumb is also a "Transfer" button; the action is a second,
+        // distinct one below it.
+        let mut buttons: Vec<_> = harness
             .query_all_by_role_and_label(Role::Button, "Transfer")
             .map(|node| node.rect())
-            .max_by(|a, b| a.top().total_cmp(&b.top()))
-            .expect("the Transfer action");
+            .collect();
+        buttons.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        let [breadcrumb, action] = buttons[..] else {
+            panic!("expected the breadcrumb and the form's Transfer action: {buttons:?}");
+        };
         assert!(
-            action.bottom() <= 600.0,
-            "the Transfer button ({action:?}) must scroll into the 800×600 window"
+            action.top() >= breadcrumb.bottom(),
+            "the Transfer action ({action:?}) must sit below the breadcrumb ({breadcrumb:?})"
+        );
+        assert!(
+            harness.ctx.content_rect().contains_rect(action),
+            "the Transfer button ({action:?}) must scroll fully into the 800×600 window"
         );
     });
 }

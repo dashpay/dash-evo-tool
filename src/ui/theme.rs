@@ -1041,7 +1041,6 @@ impl Shadow {
     }
 }
 
-/// Component style definitions
 /// A shared action button (from [`ComponentStyles::primary_button`] and its
 /// siblings) that rings keyboard focus however it is added: its own fill and
 /// stroke hide egui's focus visuals.
@@ -1063,6 +1062,7 @@ impl egui::Widget for ActionButton {
     }
 }
 
+/// Component style definitions
 pub struct ComponentStyles;
 
 impl ComponentStyles {

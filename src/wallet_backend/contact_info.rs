@@ -34,6 +34,7 @@ use zeroize::Zeroizing;
 use crate::backend_task::error::TaskError;
 use crate::model::dashpay::ContactDetails;
 use crate::model::qualified_identity::QualifiedIdentity;
+use crate::model::wallet::WalletSeedHash;
 use crate::wallet_backend::{SecretScope, WalletBackend};
 
 impl WalletBackend {
@@ -105,10 +106,10 @@ impl WalletBackend {
         details: ContactDetails,
     ) -> Result<ContactInfoPublishOutcome, TaskError> {
         let owner = identity.identity.id();
-        let seed_hash = identity
-            .dashpay_wallet_seed_hash()
+        let (seed_hash, wallet) = self
+            .dashpay_identity_wallet(identity)
+            .await?
             .ok_or(TaskError::ContactInfoIdentityNotFromWallet)?;
-        let wallet = self.resolve_wallet(&seed_hash).await?;
         let identity_index = {
             let state = wallet.state().await;
             let managed = state.identity_manager.managed_identity(&owner);
@@ -187,6 +188,53 @@ impl WalletBackend {
 }
 
 impl WalletBackend {
+    /// The wallet among `identity`'s associated ones that manages it, with
+    /// its seed hash. Hydration associates every loaded wallet with every
+    /// identity, so the first one is not necessarily the owner.
+    ///
+    /// # Errors
+    ///
+    /// No associated wallet manages the identity and one could not be
+    /// resolved, so it may be the owner.
+    async fn dashpay_identity_wallet(
+        &self,
+        identity: &QualifiedIdentity,
+    ) -> Result<Option<(WalletSeedHash, Arc<platform_wallet::PlatformWallet>)>, TaskError> {
+        let owner = identity.identity.id();
+        let mut unresolved = None;
+        for seed_hash in identity.associated_wallets.keys() {
+            match self.resolve_wallet(seed_hash).await {
+                Ok(wallet) => {
+                    let manages = wallet
+                        .state()
+                        .await
+                        .identity_manager
+                        .managed_identity(&owner)
+                        .is_some();
+                    if manages {
+                        return Ok(Some((*seed_hash, wallet)));
+                    }
+                }
+                Err(error) => {
+                    unresolved.get_or_insert(error);
+                }
+            }
+        }
+        unresolved.map_or(Ok(None), Err)
+    }
+
+    /// The seed hash of the wallet that manages `identity`; see
+    /// [`Self::dashpay_identity_wallet`].
+    pub(crate) async fn dashpay_identity_wallet_seed_hash(
+        &self,
+        identity: &QualifiedIdentity,
+    ) -> Result<Option<WalletSeedHash>, TaskError> {
+        Ok(self
+            .dashpay_identity_wallet(identity)
+            .await?
+            .map(|(seed_hash, _)| seed_hash))
+    }
+
     /// The details `identity`'s DIP-0015 `contactInfo` documents hold, read
     /// with platform-wallet's keys and codec; `documents` are oldest first and
     /// the newest per contact wins. Documents that do not open — legacy-key
@@ -207,13 +255,12 @@ impl WalletBackend {
         if documents.is_empty() {
             return Ok(PublishedContactInfos::default());
         }
-        let Some(seed_hash) = identity.dashpay_wallet_seed_hash() else {
-            return Ok(PublishedContactInfos::default());
-        };
         // A wallet that cannot be resolved is an error: a save keeps every
         // field it does not replace from this read, so an empty result here
         // would publish empty fields. Display callers degrade explicitly.
-        let wallet = self.resolve_wallet(&seed_hash).await?;
+        let Some((seed_hash, wallet)) = self.dashpay_identity_wallet(identity).await? else {
+            return Ok(PublishedContactInfos::default());
+        };
         let owner = identity.identity.id();
         let identity_index = {
             let state = wallet.state().await;
@@ -860,8 +907,8 @@ mod tests {
 
     /// With several wallets loaded, every identity carries them all in
     /// `associated_wallets`, so the lowest seed hash is not necessarily the
-    /// wallet that manages the identity. Published details must still be read
-    /// with the managing wallet's keys.
+    /// wallet that manages the identity. Published details must still be read,
+    /// and saved, with the managing wallet.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn published_details_are_read_with_the_wallet_that_manages_the_identity() {
         use crate::model::wallet::Wallet as DetWallet;
@@ -929,7 +976,15 @@ mod tests {
 
         assert_eq!(
             opened.take(&Identifier::from([7; 32])),
-            Some((details, false))
+            Some((details.clone(), false))
         );
+        // A save resolves the same wallet, so it gets past the identity to
+        // the contact check.
+        assert!(matches!(
+            backend
+                .dashpay_set_contact_info(&identity, &Identifier::from([7; 32]), details)
+                .await,
+            Err(TaskError::ContactInfoContactNotEstablished)
+        ));
     }
 }

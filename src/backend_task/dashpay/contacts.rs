@@ -5,6 +5,7 @@ use crate::backend_task::error::TaskError;
 use crate::context::AppContext;
 use crate::model::dashpay::{ContactDetails, contact_request_recipient};
 use crate::model::qualified_identity::QualifiedIdentity;
+use crate::model::wallet::WalletSeedHash;
 use dash_sdk::Sdk;
 use dash_sdk::dpp::data_contract::DataContract;
 use dash_sdk::dpp::document::DocumentV0Getters;
@@ -38,9 +39,9 @@ pub async fn get_dashpay_contract(sdk: &Sdk) -> Result<Arc<DataContract>, String
 /// Derive the DIP-0015 contactInfo encryption keys for `identity`, fetching
 /// the wallet's HD seed just-in-time through the [`SecretAccess`] chokepoint.
 ///
-/// The seed is obtained per-operation via
-/// [`SecretAccess::with_secret`](crate::wallet_backend::SecretAccess::with_secret)
-/// keyed by the identity's DashPay wallet seed hash, and the BIP-32
+/// The seed of the wallet `seed_hash` is obtained per-operation via
+/// [`SecretAccess::with_secret`](crate::wallet_backend::SecretAccess::with_secret),
+/// and the BIP-32
 /// derivation runs inside the closure through the shared
 /// [`derive_contact_info_encryption_keys`](crate::wallet_backend::derive_contact_info_encryption_keys)
 /// helper — the raw seed never enters this layer.
@@ -48,11 +49,9 @@ pub async fn get_dashpay_contract(sdk: &Sdk) -> Result<Arc<DataContract>, String
 async fn derive_contact_info_keys(
     app_context: &Arc<AppContext>,
     identity: &QualifiedIdentity,
+    seed_hash: WalletSeedHash,
     derivation_index: u32,
 ) -> Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>), TaskError> {
-    let seed_hash = identity
-        .dashpay_wallet_seed_hash()
-        .ok_or(TaskError::ContactWalletSeedUnavailable)?;
     let network = identity.network;
 
     app_context
@@ -314,24 +313,50 @@ pub(super) async fn stored_contact_details(
             .map_err(TaskError::from)
     })
     .await?;
-    let published = match app_context.wallet_backend() {
-        Ok(backend) => {
+    let (published, owner_wallet) = match app_context.wallet_backend() {
+        Ok(backend) => (
             backend
                 .dashpay_open_contact_infos(identity, &documents)
+                .await,
+            backend
+                .dashpay_identity_wallet_seed_hash(identity)
                 .await
-        }
-        Err(_) => Ok(crate::wallet_backend::PublishedContactInfos::default()),
+                .ok()
+                .flatten(),
+        ),
+        Err(_) => (
+            Ok(crate::wallet_backend::PublishedContactInfos::default()),
+            None,
+        ),
     };
     // Without a wallet seed no legacy key exists, so no document opens.
-    let legacy = if identity.dashpay_wallet_seed_hash().is_some() {
-        legacy_details_from(&documents, |derivation_index| {
-            derive_contact_info_keys(app_context, identity, derivation_index)
-        })
-        .await
-    } else {
-        Ok(HashMap::new())
-    };
+    let legacy = async {
+        let mut details = HashMap::new();
+        for seed_hash in legacy_key_wallets(owner_wallet, identity.dashpay_wallet_seed_hash()) {
+            let found = legacy_details_from(&documents, |derivation_index| {
+                derive_contact_info_keys(app_context, identity, seed_hash, derivation_index)
+            })
+            .await?;
+            for (contact_id, data) in found {
+                details.entry(contact_id).or_insert(data);
+            }
+        }
+        Ok::<_, TaskError>(details)
+    }
+    .await;
     Ok(StoredContactDetails { published, legacy })
+}
+
+/// The wallets whose seed may have sealed legacy-key documents: the one that
+/// manages the identity, then the lowest associated seed hash, which older
+/// versions used, when it differs.
+fn legacy_key_wallets(
+    owner: Option<WalletSeedHash>,
+    first_associated: Option<WalletSeedHash>,
+) -> Vec<WalletSeedHash> {
+    let mut wallets: Vec<WalletSeedHash> = owner.into_iter().collect();
+    wallets.extend(first_associated.filter(|hash| Some(*hash) != owner));
+    wallets
 }
 
 /// The details the contacts list shows for one contact, and that a save
@@ -804,6 +829,17 @@ fn cache_contact_profiles(app_context: &Arc<AppContext>, contacts: &[ContactData
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Legacy documents are opened with the owning wallet first, then with
+    /// the lowest associated wallet older versions sealed them with.
+    #[test]
+    fn legacy_documents_are_opened_with_the_owner_then_the_older_choice() {
+        let (owner, older) = ([2; 32], [1; 32]);
+        assert_eq!(legacy_key_wallets(Some(owner), Some(older)), [owner, older]);
+        assert_eq!(legacy_key_wallets(Some(owner), Some(owner)), [owner]);
+        assert_eq!(legacy_key_wallets(None, Some(older)), [older]);
+        assert!(legacy_key_wallets(None, None).is_empty());
+    }
     use std::collections::BTreeMap;
 
     /// A details sync is skipped, not queued, while a save of the same owner

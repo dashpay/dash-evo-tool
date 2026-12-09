@@ -1368,6 +1368,39 @@ mod tests {
         );
     }
 
+    /// A prepared key signs only for its own public key; any other key is
+    /// left to the identity's own signer.
+    #[tokio::test]
+    async fn a_prepared_key_does_not_sign_for_another_key() {
+        let seed = crate::test_support::keys::seed();
+        let (public, _) = master_key(&seed);
+        let (identity, _, seed_hash) = identity_holding_wallet_key(seed, public);
+        let prepared = prepare_signing_key(&identity, seed_hash, &seed).expect("prepared key");
+        let signer = PreparedSigner {
+            identity: &identity,
+            key: Some(prepared),
+        };
+        let (other_public, _) = master_key(&crate::test_support::keys::seed());
+        let other = crate::context::test_support::identity_public_key(
+            2,
+            Purpose::AUTHENTICATION,
+            SecurityLevel::HIGH,
+            KeyType::ECDSA_SECP256K1,
+            other_public,
+        );
+
+        assert_eq!(
+            signer
+                .sign(&other, b"x")
+                .await
+                .map_err(|error| error.to_string()),
+            identity
+                .sign(&other, b"x")
+                .await
+                .map_err(|error| error.to_string())
+        );
+    }
+
     /// A save's read prepares, in the managing wallet's one session, the keys
     /// of the slot a new document takes and the identity signing key, so
     /// sealing a new document and signing it ask for no password again.

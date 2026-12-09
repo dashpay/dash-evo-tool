@@ -857,4 +857,79 @@ mod tests {
                 .is_err()
         );
     }
+
+    /// With several wallets loaded, every identity carries them all in
+    /// `associated_wallets`, so the lowest seed hash is not necessarily the
+    /// wallet that manages the identity. Published details must still be read
+    /// with the managing wallet's keys.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn published_details_are_read_with_the_wallet_that_manages_the_identity() {
+        use crate::model::wallet::Wallet as DetWallet;
+        use crate::model::wallet::birth_height::WalletOrigin;
+        use dash_sdk::dpp::identity::Identity;
+        use dash_sdk::dpp::version::PlatformVersion;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let context = crate::context::test_support::wired_test_app_context(dir.path()).await;
+        let backend = context.wallet_backend().expect("backend wired");
+        let mut wallets = Vec::new();
+        for label in ["a", "b"] {
+            let seed = crate::test_support::keys::seed();
+            let wallet =
+                DetWallet::new_from_seed(seed, NETWORK, Some(label.into()), None).expect("wallet");
+            let (hash, handle) = context
+                .register_wallet(wallet, &seed, WalletOrigin::Imported)
+                .expect("register wallet");
+            backend
+                .register_wallet_from_seed(&hash, &seed, Some(0))
+                .await
+                .expect("register upstream wallet");
+            wallets.push((hash, handle, seed));
+        }
+        wallets.sort_by_key(|wallet| wallet.0);
+        let (owner_hash, _, owner_seed) = wallets[1].clone();
+        let owner = Identifier::from([0x11; 32]);
+        let platform_identity =
+            Identity::create_basic_identity(owner, PlatformVersion::latest()).expect("identity");
+        backend
+            .ensure_identity_managed(&owner_hash, &platform_identity, IDENTITY_INDEX)
+            .await
+            .expect("manage identity");
+        let mut identity = crate::context::test_support::bare_user_identity(owner, NETWORK);
+        for (hash, handle, _) in &wallets {
+            identity.associated_wallets.insert(*hash, handle.clone());
+        }
+        assert_ne!(identity.dashpay_wallet_seed_hash(), Some(owner_hash));
+
+        let crypto = ContactInfoCrypto::new(&owner_seed, NETWORK, IDENTITY_INDEX);
+        let details = ContactDetails {
+            note: Some("published".into()),
+            ..Default::default()
+        };
+        let document =
+            stored_document(1, 2, 0, &sealed(&crypto, 0, [7; 32], details.clone()).await);
+
+        // Control: with only the owning wallet associated, the document reads.
+        let mut owner_only = identity.clone();
+        owner_only
+            .associated_wallets
+            .retain(|hash, _| *hash == owner_hash);
+        let mut control = backend
+            .dashpay_open_contact_infos(&owner_only, std::slice::from_ref(&document))
+            .await
+            .expect("read with the owning wallet only");
+        assert_eq!(
+            control.take(&Identifier::from([7; 32])),
+            Some((details.clone(), false))
+        );
+
+        let mut opened = backend
+            .dashpay_open_contact_infos(&identity, &[document])
+            .await
+            .expect("read");
+
+        assert_eq!(
+            opened.take(&Identifier::from([7; 32])),
+            Some((details, false))
+        );
+    }
 }

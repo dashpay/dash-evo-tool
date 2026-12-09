@@ -7,6 +7,7 @@ use crate::ui::components::MessageBanner;
 use crate::ui::components::left_panel::add_left_panel;
 use crate::ui::components::styled::island_central_panel;
 use crate::ui::components::top_panel::add_top_panel;
+use crate::ui::identity::funding_common::asset_lock_status_label;
 use crate::ui::state::TrackedAssetLockCache;
 use crate::ui::theme::DashColors;
 use crate::ui::{MessageType, RootScreenType, ScreenLike};
@@ -133,7 +134,7 @@ impl AssetLockDetailScreen {
 
                 ui.horizontal(|ui| {
                     ui.label("Status:");
-                    ui.label(format!("{:?}", lock.status));
+                    ui.label(asset_lock_status_label(&lock.status));
                 });
                 ui.add_space(5.0);
 

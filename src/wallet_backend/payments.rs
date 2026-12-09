@@ -1415,17 +1415,96 @@ impl WalletBackend {
         self.inner
             .secret_access
             .with_secret_session(&scope, async |session| {
-                let wallet = self.resolve_wallet(seed_hash).await?;
-                let (proof, credit_output_path) = wallet
-                    .asset_locks()
-                    .resume_asset_lock(&out_point, None)
+                self.resume_tracked_lock_credit_key(seed_hash, out_point, session.plaintext())
                     .await
-                    .map_err(map_asset_lock_error)?;
-                let private_key =
-                    self.derive_private_key_from_held(session.plaintext(), &credit_output_path)?;
-                Ok((proof, private_key))
             })
             .await
+    }
+
+    /// Fund Platform addresses outside this wallet's upstream pool from a
+    /// tracked lock. The one-time credit key comes from the lock's funding
+    /// account in the wallet, not from DET's address cache. A lock that is
+    /// untracked, already used, or reserved for another purpose is refused
+    /// before the seed is opened; one held seed then covers the resume, the
+    /// key derivation and the signing.
+    ///
+    /// # Errors
+    /// See [`address_funding_lock_eligible`] for the refusals; resume
+    /// failures map through [`map_asset_lock_error`], and a failed submission
+    /// is returned as is, so success is never reported falsely.
+    pub(crate) async fn fund_platform_addresses_from_tracked_lock(
+        &self,
+        seed_hash: &WalletSeedHash,
+        out_point: dash_sdk::dpp::dashcore::OutPoint,
+        outputs: std::collections::BTreeMap<
+            dash_sdk::dpp::address_funds::PlatformAddress,
+            Option<dash_sdk::dpp::balances::credits::Credits>,
+        >,
+        path_index: &super::PlatformPathIndex,
+    ) -> Result<(), TaskError> {
+        use dash_sdk::dpp::address_funds::AddressFundsFeeStrategyStep;
+        use dash_sdk::platform::transition::top_up_address::TopUpAddress;
+
+        let tracked = self
+            .list_tracked_asset_locks(seed_hash)
+            .await?
+            .into_iter()
+            .find(|lock| lock.out_point == out_point);
+        address_funding_lock_eligible(
+            tracked
+                .as_ref()
+                .map(|lock| (lock.funding_type, &lock.status)),
+        )?;
+
+        let scope = Self::hd_scope(seed_hash);
+        self.inner
+            .secret_access
+            .with_secret_session(&scope, async |session| {
+                let (proof, private_key) = self
+                    .resume_tracked_lock_credit_key(seed_hash, out_point, session.plaintext())
+                    .await?;
+                let plaintext = session.plaintext();
+                let seed = plaintext.expose_hd_seed().ok_or(TaskError::WalletLocked)?;
+                let signer =
+                    super::DetPlatformSigner::from_held(seed, self.inner.network, path_index);
+                outputs
+                    .top_up(
+                        self.sdk(),
+                        proof,
+                        private_key,
+                        vec![AddressFundsFeeStrategyStep::ReduceOutput(0)],
+                        &signer,
+                        None,
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(TaskError::from)
+            })
+            .await
+    }
+
+    /// Resume a tracked lock and derive its one-time credit-output key from
+    /// the held seed. Never retried here: a resume may rebroadcast the lock.
+    async fn resume_tracked_lock_credit_key(
+        &self,
+        seed_hash: &WalletSeedHash,
+        out_point: dash_sdk::dpp::dashcore::OutPoint,
+        plaintext: SecretPlaintext<'_>,
+    ) -> Result<
+        (
+            dash_sdk::dpp::prelude::AssetLockProof,
+            dash_sdk::dpp::dashcore::PrivateKey,
+        ),
+        TaskError,
+    > {
+        let wallet = self.resolve_wallet(seed_hash).await?;
+        let (proof, credit_output_path) = wallet
+            .asset_locks()
+            .resume_asset_lock(&out_point, None)
+            .await
+            .map_err(map_asset_lock_error)?;
+        let private_key = self.derive_private_key_from_held(plaintext, &credit_output_path)?;
+        Ok((proof, private_key))
     }
 }
 
@@ -1452,6 +1531,42 @@ fn unbound_topup_lock_eligible(
         Some((_, AssetLockStatus::Consumed)) => Err(TaskError::AssetLockAlreadyUsed),
         Some((AssetLockFundingType::IdentityTopUpNotBound, _)) => Ok(()),
         Some(_) | None => Err(TaskError::AssetLockNotEligibleForTopUp),
+    }
+}
+
+/// Whether a tracked lock may fund Platform addresses outside this wallet's
+/// pool, given its `(funding_type, status)`, or `None` when this wallet tracks
+/// no such lock. Only an address-funding lock qualifies, as on the pool path;
+/// both matches are exhaustive so a new upstream type or status needs a
+/// decision here. Pure, so it is unit-testable.
+fn address_funding_lock_eligible(
+    lock: Option<(
+        platform_wallet::AssetLockFundingType,
+        &platform_wallet::wallet::asset_lock::tracked::AssetLockStatus,
+    )>,
+) -> Result<(), TaskError> {
+    use platform_wallet::AssetLockFundingType as F;
+    use platform_wallet::wallet::asset_lock::tracked::AssetLockStatus as S;
+
+    let Some((funding_type, status)) = lock else {
+        return Err(TaskError::AssetLockAddressNotFound);
+    };
+    match status {
+        S::Consumed | S::DrainCompleted => {
+            return Err(TaskError::AssetLockAlreadyConsumed { source: None });
+        }
+        S::Built | S::Broadcast | S::InstantSendLocked | S::ChainLocked | S::RecoveredFromChain => {
+        }
+    }
+    match funding_type {
+        F::AssetLockAddressTopUp => Ok(()),
+        F::IdentityRegistration
+        | F::IdentityTopUp
+        | F::IdentityTopUpNotBound
+        | F::IdentityInvitation
+        | F::AssetLockShieldedAddressTopUp => {
+            Err(TaskError::AssetLockNotEligibleForAddressFunding { source: None })
+        }
     }
 }
 
@@ -1727,8 +1842,8 @@ fn map_core_finalize_error(
 }
 
 /// Classify the wallet's refusals to build an asset lock without losing their
-/// source, handing every other error to `other`. Every flow that builds a lock
-/// maps these two refusals here.
+/// source, handing every other error to `other`. Every flow that builds or
+/// resumes a lock maps these refusals here.
 pub(super) fn map_asset_lock_refusal_or(
     source: platform_wallet::error::PlatformWalletError,
     other: impl FnOnce(platform_wallet::error::PlatformWalletError) -> TaskError,
@@ -1764,6 +1879,12 @@ pub(super) fn map_asset_lock_refusal_or(
                 source: Some(Box::new(source)),
             }
         }
+        // The wallet's record shows the lock spent, or Platform refused it as
+        // already consumed. Retrying the same lock cannot succeed; the record
+        // is left as upstream keeps it.
+        P::AssetLockAlreadyConsumed(_) => TaskError::AssetLockAlreadyConsumed {
+            source: Some(Box::new(source)),
+        },
         unrefused => other(unrefused),
     }
 }
@@ -1823,9 +1944,9 @@ mod asset_lock_quote_tests;
 mod tests {
     use super::{
         AssetLockDryRun, AssetLockFundingPool, ChildIndex, MAX_MONEY, ProbeDeadline,
-        asset_lock_builder_height, asset_lock_max_amount_from_pool, asset_lock_max_with_input_cap,
-        dry_run_asset_lock_amount, map_core_broadcast_error, map_core_finalize_error,
-        unbound_topup_lock_eligible,
+        address_funding_lock_eligible, asset_lock_builder_height, asset_lock_max_amount_from_pool,
+        asset_lock_max_with_input_cap, dry_run_asset_lock_amount, map_core_broadcast_error,
+        map_core_finalize_error, unbound_topup_lock_eligible,
     };
     use crate::backend_task::error::TaskError;
     use crate::model::fee_estimation::estimate_core_send_fee_duffs;
@@ -3000,6 +3121,213 @@ mod tests {
         );
     }
 
+    /// Funding a Platform address outside the pool takes any lock this wallet
+    /// built for itself, but never an invitation voucher (its key is in the
+    /// invitee's hands), a shielded lock, a used lock or an untracked outpoint.
+    #[test]
+    fn address_funding_refuses_reserved_used_and_untracked_locks() {
+        use platform_wallet::AssetLockFundingType as F;
+        use platform_wallet::wallet::asset_lock::tracked::AssetLockStatus as S;
+        // A proofless lock is admitted too: the resume completes or bounds it.
+        for status in [
+            S::Built,
+            S::Broadcast,
+            S::InstantSendLocked,
+            S::ChainLocked,
+            S::RecoveredFromChain,
+        ] {
+            address_funding_lock_eligible(Some((F::AssetLockAddressTopUp, &status)))
+                .expect("an address-funding lock can fund an address");
+        }
+        for funding_type in [
+            F::IdentityRegistration,
+            F::IdentityTopUp,
+            F::IdentityTopUpNotBound,
+            F::IdentityInvitation,
+            F::AssetLockShieldedAddressTopUp,
+        ] {
+            let err = address_funding_lock_eligible(Some((funding_type, &S::ChainLocked)))
+                .expect_err("a lock built for another role must be refused");
+            assert!(
+                matches!(err, TaskError::AssetLockNotEligibleForAddressFunding { .. }),
+                "{funding_type:?}: got {err:?}"
+            );
+        }
+        for status in [S::Consumed, S::DrainCompleted] {
+            let err = address_funding_lock_eligible(Some((F::AssetLockAddressTopUp, &status)))
+                .expect_err("a used lock must be refused");
+            assert!(
+                matches!(err, TaskError::AssetLockAlreadyConsumed { .. }),
+                "{status:?}: got {err:?}"
+            );
+            assert!(
+                std::error::Error::source(&err).is_none(),
+                "the wallet's own check has no upstream error to attach"
+            );
+        }
+        assert!(matches!(
+            address_funding_lock_eligible(None),
+            Err(TaskError::AssetLockAddressNotFound)
+        ));
+    }
+
+    /// Put `lock` in the upstream wallet's tracked set, as a build or a
+    /// restore scan would.
+    async fn track_lock(
+        wallet: &platform_wallet::PlatformWallet,
+        lock: platform_wallet::wallet::asset_lock::tracked::TrackedAssetLock,
+    ) {
+        let mut manager = wallet.wallet_manager().write().await;
+        manager
+            .get_wallet_info_mut(&wallet.wallet_id())
+            .expect("registered wallet info")
+            .tracked_asset_locks
+            .insert(lock.out_point, lock);
+    }
+
+    /// A reserved or used lock is refused before the seed is opened, so
+    /// nothing is signed or submitted. The test vault holds no seed: reaching
+    /// the secret session would fail with a different error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn address_funding_refuses_reserved_and_used_locks_before_signing() {
+        use platform_wallet::AssetLockFundingType as F;
+        use platform_wallet::wallet::asset_lock::tracked::AssetLockStatus;
+
+        let (_dir, _ctx, backend, seed_hash, wallet) = backend_with_registered_wallet().await;
+        let det_wallet = crate::model::wallet::Wallet::new_from_seed(
+            rand::random(),
+            Network::Testnet,
+            None,
+            None,
+        )
+        .expect("DET wallet");
+        let path_index =
+            crate::wallet_backend::PlatformPathIndex::from_wallet(&det_wallet, Network::Testnet);
+        for (txid_byte, funding_type, status) in [
+            (1, F::IdentityInvitation, AssetLockStatus::ChainLocked),
+            (
+                2,
+                F::AssetLockShieldedAddressTopUp,
+                AssetLockStatus::ChainLocked,
+            ),
+            (3, F::AssetLockAddressTopUp, AssetLockStatus::Consumed),
+        ] {
+            let mut lock = crate::model::asset_lock::confirmed_funding_for_test(txid_byte, 200_000);
+            lock.funding_type = funding_type;
+            lock.status = status;
+            let out_point = lock.out_point;
+            track_lock(&wallet, lock).await;
+
+            let outputs = std::collections::BTreeMap::from([(
+                dash_sdk::dpp::address_funds::PlatformAddress::P2pkh([9; 20]),
+                None,
+            )]);
+            let err = backend
+                .fund_platform_addresses_from_tracked_lock(
+                    &seed_hash,
+                    out_point,
+                    outputs,
+                    &path_index,
+                )
+                .await
+                .expect_err("the lock must be refused");
+            assert!(
+                matches!(
+                    err,
+                    TaskError::AssetLockNotEligibleForAddressFunding { .. }
+                        | TaskError::AssetLockAlreadyConsumed { .. }
+                ),
+                "{funding_type:?}: expected a refusal before signing, got {err:?}"
+            );
+        }
+
+        // A proofless address-funding lock passes the check and goes on to the
+        // resume, inside the secret session this unseeded vault cannot open.
+        let mut proofless = crate::model::asset_lock::confirmed_funding_for_test(4, 200_000);
+        proofless.funding_type = F::AssetLockAddressTopUp;
+        proofless.status = AssetLockStatus::Built;
+        proofless.proof = None;
+        let out_point = proofless.out_point;
+        track_lock(&wallet, proofless).await;
+        let outputs = std::collections::BTreeMap::from([(
+            dash_sdk::dpp::address_funds::PlatformAddress::P2pkh([9; 20]),
+            None,
+        )]);
+        let err = backend
+            .fund_platform_addresses_from_tracked_lock(&seed_hash, out_point, outputs, &path_index)
+            .await
+            .expect_err("the unseeded vault stops the resume");
+        assert!(
+            matches!(err, TaskError::SecretSeamMissing),
+            "a proofless lock must reach the resume step, got {err:?}"
+        );
+    }
+
+    /// The credit key comes from the lock's funding account in the wallet,
+    /// even when DET's address cache never saw the credit address, which is
+    /// where the old lookup failed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tracked_lock_key_resolves_without_the_address_cache() {
+        use dash_sdk::dpp::key_wallet::managed_account::managed_account_trait::ManagedAccountTrait;
+        use platform_wallet::AssetLockFundingType as F;
+
+        let seed: [u8; 64] = rand::random();
+        let (_dir, _ctx, backend, seed_hash, wallet) = backend_with_registered_seed(seed).await;
+        let credit_address = {
+            let manager = wallet.wallet_manager().read().await;
+            manager
+                .get_wallet_info(&wallet.wallet_id())
+                .expect("registered wallet info")
+                .core_wallet
+                .accounts
+                .asset_lock_address_topup
+                .as_ref()
+                .expect("address funding account")
+                .all_addresses()
+                .into_iter()
+                .next()
+                .expect("a pre-generated funding address")
+        };
+        let mut lock = crate::model::asset_lock::confirmed_funding_for_test(4, 200_000);
+        lock.funding_type = F::AssetLockAddressTopUp;
+        lock.transaction.special_transaction_payload =
+            Some(TransactionPayload::AssetLockPayloadType(AssetLockPayload {
+                version: 1,
+                credit_outputs: vec![TxOut {
+                    value: 200_000,
+                    script_pubkey: credit_address.script_pubkey(),
+                }],
+            }));
+        let out_point = lock.out_point;
+        track_lock(&wallet, lock).await;
+
+        let det_wallet =
+            crate::model::wallet::Wallet::new_from_seed(seed, Network::Testnet, None, None)
+                .expect("DET wallet");
+        assert!(
+            det_wallet
+                .private_key_for_address_with_seed(&seed, &credit_address, Network::Testnet)
+                .expect("cache lookup")
+                .is_none(),
+            "precondition: DET's address cache does not know the credit address"
+        );
+
+        let held = zeroize::Zeroizing::new(seed);
+        let (_proof, private_key) = backend
+            .resume_tracked_lock_credit_key(
+                &seed_hash,
+                out_point,
+                crate::wallet_backend::SecretPlaintext::HdSeed(&held),
+            )
+            .await
+            .expect("the wallet resolves the credit key");
+        assert_eq!(
+            Address::p2pkh(&private_key.public_key(), Network::Testnet),
+            credit_address,
+            "the derived key must own the credit output"
+        );
+    }
+
     /// A send whose broadcast outcome is ambiguous must not be reported with
     /// the generic wallet-backend message, which tells the user to retry: the
     /// payment may already be on the network, and upstream keeps its inputs
@@ -3129,6 +3457,20 @@ mod tests {
         crate::model::wallet::WalletSeedHash,
         std::sync::Arc<platform_wallet::PlatformWallet>,
     ) {
+        // Generated per run: no wallet secret is ever committed.
+        backend_with_registered_seed(rand::random()).await
+    }
+
+    /// A test backend with the wallet of `seed` registered and unfunded.
+    async fn backend_with_registered_seed(
+        seed: [u8; 64],
+    ) -> (
+        tempfile::TempDir,
+        std::sync::Arc<crate::context::AppContext>,
+        std::sync::Arc<crate::wallet_backend::WalletBackend>,
+        crate::model::wallet::WalletSeedHash,
+        std::sync::Arc<platform_wallet::PlatformWallet>,
+    ) {
         use crate::app::TaskResult;
         use crate::context::test_support::test_app_context;
         use crate::utils::egui_mpsc::SenderAsync;
@@ -3141,8 +3483,6 @@ mod tests {
             .await
             .expect("wallet backend");
         let backend = app_context.wallet_backend().expect("wired backend");
-        // Generated per run: no wallet secret is ever committed.
-        let seed: [u8; 64] = rand::random();
         let wallet = crate::model::wallet::Wallet::new_from_seed(
             seed,
             Network::Testnet,

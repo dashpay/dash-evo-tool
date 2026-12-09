@@ -898,6 +898,19 @@ pub enum TaskError {
     )]
     AssetLockNotEligibleForTopUp,
 
+    /// A funding lock built for another purpose (an identity, an invitation
+    /// voucher whose key the invitee holds, the shielded balance) was offered
+    /// to fund a Platform address.
+    #[error(
+        "This deposit was made for another purpose, so it cannot fund a Platform address. Choose a different deposit."
+    )]
+    AssetLockNotEligibleForAddressFunding {
+        /// The wallet's own refusal. `None` for the check made before the
+        /// seed is opened.
+        #[source]
+        source: Option<Box<platform_wallet::error::PlatformWalletError>>,
+    },
+
     /// A top-up of an identity outside this wallet was handed a funding mode
     /// this path cannot build — currently only the whole-account drain, which
     /// no flow here requests. Rejected before any funds move rather than
@@ -3052,6 +3065,19 @@ pub enum TaskError {
     AssetLockOutPointAlreadyConsumed {
         #[source]
         source_error: Box<SdkError>,
+    },
+
+    /// The wallet reports the funding transaction output as already used,
+    /// either from its own record or from Platform's refusal. The lock stays
+    /// listed: the wallet may not know for certain that Platform spent it.
+    #[error(
+        "This deposit has already been used and cannot be used again. Choose a different deposit, or start a new deposit."
+    )]
+    AssetLockAlreadyConsumed {
+        /// The wallet's report. `None` when DET's own check found the lock
+        /// recorded as used before the seed was opened.
+        #[source]
+        source: Option<Box<platform_wallet::error::PlatformWalletError>>,
     },
 
     /// Fetching address information from the platform failed.

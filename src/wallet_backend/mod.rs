@@ -4140,7 +4140,7 @@ fn map_shielded_op_error(e: platform_wallet::error::PlatformWalletError) -> Task
             source: Box::new(other),
         },
 
-        other @ (P::AssetLockTooManyInputs { .. } | P::AssetLockFundsAwaitingFinality { .. } | P::RefusedBeforeDispatch { .. } | P::PaymentAlreadyDispatched { .. }) => {
+        other @ (P::AssetLockTooManyInputs { .. } | P::AssetLockFundsAwaitingFinality { .. } | P::RefusedBeforeDispatch { .. } | P::PaymentAlreadyDispatched { .. } | P::AssetLockAlreadyConsumed(_)) => {
             payments::map_asset_lock_refusal_or(other, |other| TaskError::WalletBackend {
                 source: Arc::new(other),
             })
@@ -4253,7 +4253,6 @@ fn map_shielded_op_error(e: platform_wallet::error::PlatformWalletError) -> Task
         | P::DashpayExternalAccountAlreadyExists { .. }
         | P::AssetLockTransaction(_)
         | P::AssetLockNotTracked(_)
-        | P::AssetLockAlreadyConsumed(_)
         | P::AssetLockFundingMismatch { .. }
         | P::TransactionBroadcast(_)
         | P::MasternodeWithdrawalUnconfirmed { .. }
@@ -4534,6 +4533,15 @@ fn map_platform_address_fund_error(e: platform_wallet::error::PlatformWalletErro
                 source: Box::new(e),
             });
         }
+        // Upstream accepts only an address-funding lock here; another role's
+        // lock is refused before signing, and retrying cannot change that.
+        mismatch @ platform_wallet::error::PlatformWalletError::AssetLockFundingMismatch {
+            ..
+        } => {
+            return TaskError::AssetLockNotEligibleForAddressFunding {
+                source: Some(Box::new(mismatch)),
+            };
+        }
         other => other,
     };
     payments::map_asset_lock_refusal_or(e, |e| match identity_op_error_kind(&e) {
@@ -4614,6 +4622,7 @@ fn identity_op_error_kind(e: &platform_wallet::error::PlatformWalletError) -> Id
         P::AssetLockTooManyInputs { .. }
         | P::RefusedBeforeDispatch { .. }
         | P::AssetLockFundsAwaitingFinality { .. }
+        | P::AssetLockAlreadyConsumed(_)
         | P::WalletCreation(_)
         | P::StaleReservation
         | P::InputMidBroadcast { .. }
@@ -4632,7 +4641,6 @@ fn identity_op_error_kind(e: &platform_wallet::error::PlatformWalletError) -> Id
         | P::DashpayExternalAccountAlreadyExists { .. }
         | P::AssetLockTransaction(_)
         | P::AssetLockNotTracked(_)
-        | P::AssetLockAlreadyConsumed(_)
         | P::AssetLockFundingMismatch { .. }
         | P::TransactionBuild(_)
         | P::CoreInsufficientFunds { .. }
@@ -5873,6 +5881,65 @@ mod tests {
         assert!(
             matches!(mapped, TaskError::PlatformAddressFundRejected { .. }),
             "Expected PlatformAddressFundRejected, got: {mapped:?}"
+        );
+    }
+
+    /// Upstream's direct "already consumed" report (its own record, or
+    /// Platform's refusal translated upstream) must not read as a passing
+    /// wallet hiccup to retry: every asset-lock flow names the used deposit.
+    #[test]
+    fn direct_already_consumed_asset_lock_is_typed_for_every_funding_flow() {
+        use platform_wallet::error::PlatformWalletError as P;
+        let consumed = || {
+            P::AssetLockAlreadyConsumed(dash_sdk::dpp::dashcore::OutPoint::new(
+                dash_sdk::dpp::dashcore::Txid::from_byte_array([7u8; 32]),
+                0,
+            ))
+        };
+        for (flow, mapped) in [
+            ("register", map_identity_register_error(consumed())),
+            (
+                "top-up",
+                map_identity_top_up_error(dash_sdk::platform::Identifier::random(), consumed()),
+            ),
+            (
+                "address funding",
+                map_platform_address_fund_error(consumed()),
+            ),
+            ("shield", map_shielded_op_error(consumed())),
+            ("resume", payments::map_asset_lock_error(consumed())),
+        ] {
+            assert!(
+                matches!(mapped, TaskError::AssetLockAlreadyConsumed { .. }),
+                "{flow}: expected AssetLockAlreadyConsumed, got: {mapped:?}"
+            );
+        }
+    }
+
+    /// Upstream refuses a lock built for another role (an identity, an
+    /// invitation, the shielded balance) on the address-funding resume. That
+    /// refusal is final, so it must not read as a passing hiccup to retry.
+    #[test]
+    fn map_platform_address_fund_error_names_a_lock_reserved_for_another_role() {
+        use platform_wallet::AssetLockFundingType as F;
+        let mapped = map_platform_address_fund_error(
+            platform_wallet::error::PlatformWalletError::AssetLockFundingMismatch {
+                out_point: dash_sdk::dpp::dashcore::OutPoint::new(
+                    dash_sdk::dpp::dashcore::Txid::from_byte_array([8u8; 32]),
+                    0,
+                ),
+                expected_funding_type: F::AssetLockAddressTopUp,
+                expected_identity_index: 0,
+                actual_funding_type: F::IdentityRegistration,
+                actual_identity_index: 0,
+            },
+        );
+        assert!(
+            matches!(
+                mapped,
+                TaskError::AssetLockNotEligibleForAddressFunding { .. }
+            ),
+            "Expected AssetLockNotEligibleForAddressFunding, got: {mapped:?}"
         );
     }
 

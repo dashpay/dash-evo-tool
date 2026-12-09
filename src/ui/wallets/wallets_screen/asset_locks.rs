@@ -1,7 +1,9 @@
 use crate::app::AppAction;
 use crate::model::wallet::DerivationPathHelpers;
 use crate::ui::ScreenType;
-use crate::ui::identity::funding_common::{existing_funding_refusal, show_no_funding_large_enough};
+use crate::ui::identity::funding_common::{
+    asset_lock_status_label, existing_funding_refusal, show_no_funding_large_enough,
+};
 use crate::ui::theme::{ComponentStyles, DashColors, ResponseExt};
 use crate::wallet_backend::poison::RwLockRecover;
 use eframe::egui::{self, Ui};
@@ -157,7 +159,7 @@ impl WalletsBalancesScreen {
                                                 ui.label(format!("{}", lock.amount));
                                             });
                                             row.col(|ui| {
-                                                ui.label(format!("{:?}", lock.status));
+                                                ui.label(asset_lock_status_label(&lock.status));
                                             });
                                             row.col(|ui| {
                                                 let usable = if lock.proof.is_none() { "No" } else if refusal.is_some() { "Too small" } else { "Yes" };

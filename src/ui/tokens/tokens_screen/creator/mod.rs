@@ -420,7 +420,7 @@ fn amount(
     decimals: u8,
     topic: &mut Option<String>,
 ) {
-    let scope = ui.id();
+    let scope = ui.scope_id();
     scoped_amount(ui, scope, caption, key, value, decimals, topic);
 }
 

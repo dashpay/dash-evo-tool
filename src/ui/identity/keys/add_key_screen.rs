@@ -2304,15 +2304,13 @@ mod tests {
         let action = |harness: &egui_kittest::Harness<'_, (AddKeyScreen, Vec<AppAction>)>| {
             harness
                 .query_all_by_role_and_label(Role::Button, "Add Key")
-                .filter(|node| node.rect().top() > 100.0)
-                .last()
+                .rfind(|node| node.rect().top() > 100.0)
                 .expect("the form's Add Key action, below the breadcrumb")
                 .rect()
         };
         harness
             .query_all_by_role_and_label(Role::Button, "Add Key")
-            .filter(|node| node.rect().top() > 100.0)
-            .last()
+            .rfind(|node| node.rect().top() > 100.0)
             .expect("the form's Add Key action")
             .scroll_to_me();
         harness.run_steps(3);
@@ -2323,8 +2321,7 @@ mod tests {
         );
         harness
             .query_all_by_role_and_label(Role::Button, "Add Key")
-            .filter(|node| node.rect().top() > 100.0)
-            .last()
+            .rfind(|node| node.rect().top() > 100.0)
             .expect("the form's Add Key action")
             .click();
         harness.run_steps(3);

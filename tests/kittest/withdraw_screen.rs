@@ -532,15 +532,13 @@ fn withdraw_action_scrolls_into_view_with_advanced_options_open() {
         let withdraw = |harness: &Harness<'static, (WithdrawalScreen, Vec<AppAction>)>| {
             harness
                 .query_all_by_role_and_label(Role::Button, "Withdraw")
-                .filter(|node| node.rect().top() > 100.0)
-                .last()
+                .rfind(|node| node.rect().top() > 100.0)
                 .expect("the form's Withdraw action, below the breadcrumb")
                 .rect()
         };
         harness
             .query_all_by_role_and_label(Role::Button, "Withdraw")
-            .filter(|node| node.rect().top() > 100.0)
-            .last()
+            .rfind(|node| node.rect().top() > 100.0)
             .expect("the form's Withdraw action")
             .scroll_to_me();
         harness.run_steps(3);
@@ -551,8 +549,7 @@ fn withdraw_action_scrolls_into_view_with_advanced_options_open() {
         );
         harness
             .query_all_by_role_and_label(Role::Button, "Withdraw")
-            .filter(|node| node.rect().top() > 100.0)
-            .last()
+            .rfind(|node| node.rect().top() > 100.0)
             .expect("the form's Withdraw action")
             .click();
         harness.run_steps(3);

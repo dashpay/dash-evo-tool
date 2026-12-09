@@ -11,7 +11,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
             "Enter amounts in tokens or base units. Changing precision preserves the displayed token amount.",
         );
         // Keyed above the layout choice, so a focused field survives a reflow.
-        let scope = ui.id();
+        let scope = ui.scope_id();
         if ui.available_width() >= 440.0 {
             ui.columns(2, |columns| {
                 initial_supply(&mut columns[0], scope, state);

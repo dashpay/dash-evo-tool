@@ -341,7 +341,7 @@ impl DashColors {
     /// Darker red for danger button hover state
     pub const DANGER_HOVER: Color32 = Color32::from_rgb(200, 0, 0);
     /// Red for danger/destructive action buttons (delete, remove)
-    pub const DANGER_RED: Color32 = Color32::from_rgb(174, 40, 36);
+    pub const DANGER_RED: Color32 = Self::ERROR;
     /// Gray fill for disabled/inactive buttons — dark mode variant (slightly lighter than background)
     pub const BUTTON_DISABLED_DARK: Color32 = Color32::from_rgb(100, 100, 100);
     /// Gray fill for disabled/inactive buttons — light mode variant (fades toward white background)
@@ -357,7 +357,7 @@ impl DashColors {
     /// Purple for Platform address type indicators
     pub const PLATFORM_PURPLE: Color32 = Color32::from_rgb(130, 80, 220);
     /// Blue for primary action buttons (Generate, Save, Import)
-    pub const ACTION_BUTTON_BLUE: Color32 = Color32::from_rgb(8, 107, 184);
+    pub const ACTION_BUTTON_BLUE: Color32 = Self::DASH_BLUE;
     /// Gold/amber for text highlighting (e.g., matched hashes in proof logs)
     pub const HIGHLIGHT_GOLD: Color32 = Color32::from_rgb(0x9b, 0x87, 0x0c);
     /// Light pink for very weak password strength
@@ -407,7 +407,7 @@ impl DashColors {
     pub const SURFACE: Color32 = Color32::WHITE;
     pub const INPUT_BACKGROUND: Color32 = Color32::from_rgb(255, 255, 255);
     pub const BORDER: Color32 = Color32::from_rgb(214, 211, 203);
-    pub const BORDER_LIGHT: Color32 = Color32::from_rgb(214, 211, 203);
+    pub const BORDER_LIGHT: Color32 = Self::BORDER;
     pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(29, 31, 34);
     pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(91, 96, 104);
     pub const TEXT_ON_PRIMARY: Color32 = Self::WHITE;
@@ -416,9 +416,9 @@ impl DashColors {
     pub const DARK_BACKGROUND: Color32 = Color32::from_rgb(27, 30, 34);
     pub const DARK_BACKGROUND_ELEVATED: Color32 = Color32::from_rgb(21, 23, 26);
     pub const DARK_SURFACE: Color32 = Color32::from_rgb(35, 39, 44);
-    pub const DARK_INPUT_BACKGROUND: Color32 = Color32::from_rgb(35, 39, 44);
+    pub const DARK_INPUT_BACKGROUND: Color32 = Self::DARK_SURFACE;
     pub const DARK_BORDER: Color32 = Color32::from_rgb(66, 71, 78);
-    pub const DARK_BORDER_LIGHT: Color32 = Color32::from_rgb(66, 71, 78);
+    pub const DARK_BORDER_LIGHT: Color32 = Self::DARK_BORDER;
     pub const DARK_TEXT_PRIMARY: Color32 = Color32::from_rgb(237, 240, 244);
     pub const DARK_TEXT_SECONDARY: Color32 = Color32::from_rgb(179, 186, 195);
     pub const DARK_TEXT_ON_PRIMARY: Color32 = Self::WHITE;
@@ -433,13 +433,13 @@ impl DashColors {
 
     // Interactive states - Light mode
     pub const HOVER: Color32 = Color32::from_rgb(241, 239, 234);
-    pub const PRESSED: Color32 = Color32::from_rgb(231, 241, 250);
+    pub const PRESSED: Color32 = Self::SELECTED;
     pub const SELECTED: Color32 = Color32::from_rgb(231, 241, 250);
     pub const DISABLED: Color32 = Color32::from_rgb(189, 195, 199);
 
     // Interactive states - Dark mode
     pub const DARK_HOVER: Color32 = Color32::from_rgb(48, 54, 61);
-    pub const DARK_PRESSED: Color32 = Color32::from_rgb(32, 59, 84);
+    pub const DARK_PRESSED: Color32 = Self::DARK_SELECTED;
     pub const DARK_SELECTED: Color32 = Color32::from_rgb(32, 59, 84);
     pub const DARK_DISABLED: Color32 = Color32::from_rgb(80, 80, 80);
 
@@ -610,7 +610,7 @@ impl DashColors {
         if dark_mode {
             Color32::from_rgb(255, 170, 164)
         } else {
-            Color32::from_rgb(174, 40, 36)
+            Self::ERROR
         }
     }
 
@@ -664,7 +664,7 @@ impl DashColors {
         if dark_mode {
             Color32::from_rgb(118, 184, 238)
         } else {
-            Color32::from_rgb(9, 107, 184)
+            Self::DASH_BLUE
         }
     }
 
@@ -736,9 +736,9 @@ impl DashColors {
     // Secondary button colors (theme-aware)
     /// Neutral buttons use a surface fill and a stronger control boundary.
     pub const SECONDARY_BUTTON_FILL_LIGHT: Color32 = Color32::from_rgb(255, 255, 255);
-    pub const SECONDARY_BUTTON_FILL_DARK: Color32 = Color32::from_rgb(35, 39, 44);
-    pub const SECONDARY_BUTTON_TEXT_LIGHT: Color32 = Color32::from_rgb(29, 31, 34);
-    pub const SECONDARY_BUTTON_TEXT_DARK: Color32 = Color32::from_rgb(237, 240, 244);
+    pub const SECONDARY_BUTTON_FILL_DARK: Color32 = Self::DARK_SURFACE;
+    pub const SECONDARY_BUTTON_TEXT_LIGHT: Color32 = Self::TEXT_PRIMARY;
+    pub const SECONDARY_BUTTON_TEXT_DARK: Color32 = Self::DARK_TEXT_PRIMARY;
     pub const SECONDARY_BUTTON_STROKE_LIGHT: Color32 = Color32::from_rgb(138, 134, 125);
     pub const SECONDARY_BUTTON_STROKE_DARK: Color32 = Color32::from_rgb(115, 123, 134);
 
@@ -913,7 +913,7 @@ impl Typography {
 
     /// Instructional hints share the readable caption size used by egui Small.
     pub fn hint() -> FontId {
-        FontId::new(Self::SCALE_XS, FontFamily::Proportional)
+        Self::caption()
     }
 
     pub fn monospace() -> FontId {

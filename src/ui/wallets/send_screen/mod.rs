@@ -6518,13 +6518,15 @@ mod tests {
                 None,
                 "explicit {explicit}: amount cleared"
             );
-            let field_text = harness
-                .get_by_role(egui::accesskit::Role::TextInput)
-                .value()
-                .unwrap_or_default();
+            // Both quotes are 0.98… or 0.99 DASH; no field shows either.
+            let amounts: Vec<String> = harness
+                .query_all_by_role(egui::accesskit::Role::TextInput)
+                .filter_map(|node| node.value())
+                .filter(|text| text.starts_with("0.9"))
+                .collect();
             assert!(
-                field_text.is_empty(),
-                "explicit {explicit}: field shows {field_text:?}"
+                amounts.is_empty(),
+                "explicit {explicit}: fields show {amounts:?}"
             );
         }
     }

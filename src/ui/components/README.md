@@ -86,6 +86,7 @@ directory.
 | `styled_text_edit_singleline()` / `styled_text_edit_multiline()` | Text edits with the input tokens (height, margin); use them for every text field |
 | `muted_label()` | Secondary explanatory copy in the secondary text colour |
 | `hint_label()` | Compact hint text (`Typography::hint()`) in the secondary text colour |
+| `ComponentStyles::spinner(ui)` (`ui/theme.rs`) | Spinner in the accent colour; use it instead of a bare `egui::Spinner` |
 | `StyledCheckbox` | Themed checkbox |
 | `GradientButton` | Animated gradient button |
 
@@ -94,6 +95,7 @@ directory.
 | Function/Module | File | Description |
 |-----------------|------|-------------|
 | `island_central_panel()` | `styled.rs` | Responsive central panel, renders global MessageBanners |
+| `island_frame()` | `styled.rs` | The flat rounded frame every panel island uses (central panel, left navigation, sub-screen and Contracts choosers) |
 | `add_location_view()` | `top_panel.rs` | Breadcrumb navigation + connection status |
 | `add_top_panel_with_global_nav()` | `top_panel.rs` | Top panel wired to `global_nav_switcher::render()` for a page that only *reads* the selection — subdued pills (`subdued_everyday_spec`); used by Identities and DashPay. Every root screen not listed here still calls the plain `add_top_panel()` |
 | `add_top_panel_with_global_nav_capturing()` | `top_panel.rs` | Same, but also returns the (already-applied) `GlobalNavEffect` so a page that *consumes* a selection can mirror it into its own state (two-way binding). Used by Wallets (`wallet_only_spec` → mirrors `SwitchWallet` into the page's cached wallet) and Masternodes (`masternodes_page_nav_spec` → mirrors `SelectPageObject` by opening that node) |

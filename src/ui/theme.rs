@@ -1042,8 +1042,8 @@ impl Shadow {
 }
 
 /// A shared action button (from [`ComponentStyles::primary_button`] and its
-/// siblings) that rings keyboard focus however it is added: its own fill and
-/// stroke hide egui's focus visuals.
+/// siblings) that rings keyboard focus however it is added, since its own fill
+/// and stroke hide egui's focus visuals, and shows the pointing hand on hover.
 #[must_use = "add it with `ui.add`"]
 pub struct ActionButton(Button<'static>);
 
@@ -1058,7 +1058,11 @@ impl egui::Widget for ActionButton {
     fn ui(self, ui: &mut egui::Ui) -> egui::Response {
         let response = ui.add(self.0);
         ComponentStyles::paint_focus_ring(ui, &response);
-        response
+        if response.enabled() {
+            response.on_hover_cursor(CursorIcon::PointingHand)
+        } else {
+            response
+        }
     }
 }
 
@@ -2108,5 +2112,24 @@ pub(crate) mod focus_ring_tests {
                 "{mode:?}: a filled button shows no keyboard focus ring"
             );
         }
+    }
+
+    /// A bare builder added with `ui.add` shows the pointing hand on hover,
+    /// as the `add_*` helpers do.
+    #[test]
+    fn bare_builders_show_the_pointing_hand_on_hover() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(600.0, 300.0))
+            .with_context_setup(|ctx| apply_theme(ctx, ThemeMode::Light))
+            .build_ui(|ui| {
+                ui.add(ComponentStyles::secondary_button("Bare secondary", false));
+            });
+        harness.run_steps(2);
+        harness.get_by_label("Bare secondary").hover();
+        harness.run_steps(2);
+        assert_eq!(
+            harness.output().platform_output.cursor_icon,
+            CursorIcon::PointingHand
+        );
     }
 }

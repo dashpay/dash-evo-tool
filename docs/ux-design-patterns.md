@@ -181,7 +181,7 @@ Reference: `MessageBanner` in `src/ui/components/message_banner.rs`.
 | Duration | Indicator                                       |
 |----------|-------------------------------------------------|
 | < 1s     | None                                            |
-| 1-10s    | `egui::Spinner` + descriptive text              |
+| 1-10s    | `ComponentStyles::spinner(ui)` + descriptive text |
 | > 10s    | Progress banner with `.with_elapsed()`          |
 
 - Disable triggering action during load (prevent double-submit)

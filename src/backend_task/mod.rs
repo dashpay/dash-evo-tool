@@ -1394,7 +1394,9 @@ pub enum BackendTaskSuccessResult {
     /// The config item that was updated, the fee, and whether the update took
     /// effect or was recorded as a group proposal.
     UpdatedTokenConfig(String, FeeResult, crate::model::token::ConfigUpdateOutcome),
-    FetchedTokenBalances,
+    FetchedTokenBalances {
+        read_identities: Vec<Identifier>,
+    },
     SavedToken,
 
     // Identity operation results (replacing string messages)
@@ -3392,7 +3394,10 @@ mod tests {
                     use platform_wallet::wallet::identity::crypto::auto_accept::{
                         encode_auto_accept_key_blob, encode_dashpay_contact_uri,
                     };
-                    let key = crate::test_support::keys::secret_key();
+                    let key = dash_sdk::dpp::dashcore::ecdsa::EcdsaSecretKey::from_bytes(
+                        &crate::test_support::keys::secret_bytes(),
+                    )
+                    .expect("valid test key");
                     let uri = encode_dashpay_contact_uri(
                         "bob",
                         &encode_auto_accept_key_blob(&key, u32::MAX),

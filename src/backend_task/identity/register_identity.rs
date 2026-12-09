@@ -65,6 +65,7 @@ impl AppContext {
                     platform_wallet::wallet::asset_lock::AssetLockFunding::FromWalletBalance {
                         amount_duffs,
                         account_index: 0,
+                        max_fee_duffs: None,
                     };
                 self.register_identity_via_wallet_backend(
                     funding,
@@ -420,7 +421,7 @@ impl AppContext {
         platform_address: &PlatformAddress,
         network: Network,
     ) -> Option<AddressInfo> {
-        let generic_address = platform_address.to_address_with_network(network);
+        let generic_address = platform_address.to_address_with_network(network)?;
         let wallets = self.wallet_context().wallets();
 
         let mut recent_info: Option<AddressInfo> = None;

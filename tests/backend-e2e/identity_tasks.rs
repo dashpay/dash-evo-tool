@@ -192,8 +192,8 @@ async fn step_add_key(
     new_ipk.set_key_type(KeyType::ECDSA_SECP256K1);
     new_ipk.set_data({
         use dash_sdk::dpp::dashcore::PrivateKey;
-        let secret_key = dash_sdk::dpp::secp256k1::SecretKey::from_secret_bytes(private_key_bytes)
-            .expect("invalid secret key");
+        let secret_key =
+            secp256k1::SecretKey::from_secret_bytes(private_key_bytes).expect("invalid secret key");
         let pk = PrivateKey::from_byte_array(secret_key.as_secret_bytes(), e2e_network())
             .expect("valid secret key");
         pk.public_key().to_bytes().into()

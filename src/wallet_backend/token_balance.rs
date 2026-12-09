@@ -436,9 +436,10 @@ mod tests {
         backend.shutdown().await;
         assert_eq!(
             outcome,
-            Err(super::super::TokenBalanceSyncError::NotRead(vec![
-                identity_id
-            ]))
+            Err(super::super::TokenBalanceSyncError::NotRead {
+                unread: vec![identity_id],
+                read: vec![],
+            })
         );
         assert_eq!(refreshed, Some(20));
     }

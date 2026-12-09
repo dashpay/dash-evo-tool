@@ -712,7 +712,7 @@ mod tests {
     /// Derive a real, checksum-valid testnet P2PKH address from a fixed key.
     fn sample_core_address() -> String {
         use dash_sdk::dashcore_rpc::dashcore::{Address, Network, PrivateKey, PublicKey};
-        use dash_sdk::dpp::secp256k1::SecretKey;
+        use secp256k1::SecretKey;
         let secret_7 = crate::test_support::keys::secret_bytes();
 
         let sk = SecretKey::from_secret_bytes(secret_7).expect("valid secret key");
@@ -869,7 +869,7 @@ mod tests {
 
     fn testnet_core_address() -> String {
         use dash_sdk::dashcore_rpc::dashcore::{Address, Network, PrivateKey, PublicKey};
-        use dash_sdk::dpp::secp256k1::SecretKey;
+        use secp256k1::SecretKey;
         let secret_9 = crate::test_support::keys::secret_bytes();
 
         let sk = SecretKey::from_secret_bytes(secret_9).expect("valid secret key");
@@ -957,7 +957,7 @@ mod tests {
     #[test]
     fn transfer_mode_cross_network_address_rejected() {
         use dash_sdk::dashcore_rpc::dashcore::{Address, Network, PrivateKey, PublicKey};
-        use dash_sdk::dpp::secp256k1::SecretKey;
+        use secp256k1::SecretKey;
         let secret_3 = crate::test_support::keys::secret_bytes();
 
         let sk = SecretKey::from_secret_bytes(secret_3).expect("valid secret key");

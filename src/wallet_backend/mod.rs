@@ -102,6 +102,7 @@ pub use secret_seam::SecretSeam;
 pub(crate) use tokens::{TokenActionCommon, TokenActor};
 
 use coordinator_gate::CoordinatorGate;
+use dash_sdk::dpp::key_wallet::ChildIndex;
 use identity_ops::Funding;
 pub(crate) use identity_ops::fold_fetched_identity;
 
@@ -177,8 +178,11 @@ pub(crate) enum TokenBalanceSyncError {
     MasternodesNotReady,
     /// Upstream's own pass outlasted the wait for it.
     UpstreamPassStillRunning,
-    /// The pass ran but read none of these identities' balances.
-    NotRead(Vec<dash_sdk::platform::Identifier>),
+    /// The pass finished with a mix of read and unread watch sets.
+    NotRead {
+        unread: Vec<dash_sdk::platform::Identifier>,
+        read: Vec<dash_sdk::platform::Identifier>,
+    },
 }
 
 /// Whether DET's stops left upstream identity sync admitting passes: even
@@ -2889,7 +2893,7 @@ impl WalletBackend {
         &self,
         address: &str,
         msg: &[u8; 32],
-    ) -> Result<dash_sdk::dpp::secp256k1::ecdsa::Signature, TaskError> {
+    ) -> Result<secp256k1::ecdsa::Signature, TaskError> {
         let scope = SecretScope::SingleKey {
             address: address.to_string(),
         };
@@ -3231,7 +3235,7 @@ impl WalletBackend {
         let wallet_id = self.inner.id_map.read()?.get(seed_hash).copied();
         let wallet_id = wallet_id.ok_or_else(|| self.wallet_not_loaded(seed_hash))?;
         let standard = AccountType::Standard {
-            index: DEFAULT_BIP44_ACCOUNT,
+            index: ChildIndex::new_const(DEFAULT_BIP44_ACCOUNT),
             standard_account_type: StandardAccountType::BIP44Account,
         };
         let addresses = self
@@ -3299,17 +3303,11 @@ impl WalletBackend {
             // Account 0': upstream `DashpayReceivingFunds` hardcodes account 0'
             // and every DET caller has only ever used account 0.
             let account_type = AccountType::DashpayReceivingFunds {
-                index: 0,
+                index: ChildIndex::ZERO,
                 user_identity_id: owner.to_buffer(),
                 friend_identity_id: contact.to_buffer(),
             };
-            let path = match account_type.derivation_path(network) {
-                Ok(path) => path,
-                Err(error) => {
-                    tracing::debug!(%error, "Skipping contact account: derivation path failed");
-                    continue;
-                }
-            };
+            let path = account_type.derivation_path(network);
             match seed_wallet.derive_extended_public_key(&path) {
                 Ok(account_xpub) => accounts.push((account_type, account_xpub)),
                 Err(error) => {
@@ -3807,7 +3805,7 @@ impl WalletBackend {
             Vec<dash_sdk::platform::Identifier>,
         )>,
         wait_until: Option<tokio::time::Instant>,
-    ) -> Result<(), TokenBalanceSyncError> {
+    ) -> Result<Vec<dash_sdk::platform::Identifier>, TokenBalanceSyncError> {
         let store = &self.inner.token_balances;
         let identity_sync = self.inner.pwm.identity_sync();
         // Upstream reads only identities that watch a token.
@@ -3858,9 +3856,12 @@ impl WalletBackend {
         store.replace(incoming, &pre_pass, &before, &refreshed);
         let unread: Vec<_> = requested.difference(&refreshed).copied().collect();
         if unread.is_empty() {
-            Ok(())
+            Ok(requested.into_iter().collect())
         } else {
-            Err(TokenBalanceSyncError::NotRead(unread))
+            Err(TokenBalanceSyncError::NotRead {
+                unread,
+                read: requested.intersection(&refreshed).copied().collect(),
+            })
         }
     }
 
@@ -4008,7 +4009,7 @@ fn bip44_account0_xpub<'a>(
             matches!(
                 a.account_type,
                 AccountType::Standard {
-                    index: 0,
+                    index: ChildIndex::ZERO,
                     standard_account_type: StandardAccountType::BIP44Account,
                 }
             )
@@ -4129,7 +4130,7 @@ fn map_shielded_op_error(e: platform_wallet::error::PlatformWalletError) -> Task
             source: Box::new(other),
         },
 
-        other @ (P::AssetLockTooManyInputs { .. } | P::AssetLockFundsAwaitingFinality { .. }) => {
+        other @ (P::AssetLockTooManyInputs { .. } | P::AssetLockFundsAwaitingFinality { .. } | P::RefusedBeforeDispatch { .. } | P::PaymentAlreadyDispatched { .. }) => {
             payments::map_asset_lock_refusal_or(other, |other| TaskError::WalletBackend {
                 source: Arc::new(other),
             })
@@ -4147,7 +4148,7 @@ fn map_shielded_op_error(e: platform_wallet::error::PlatformWalletError) -> Task
         other @ (P::FinalityTimeout(_)
         | P::AssetLockProofWait(_)
         | P::AssetLockExpired(_)
-        | P::AssetLockNotChainLocked(_)) => TaskError::AssetLockFinalityTimeout {
+        | P::AssetLockNotChainLocked { .. }) => TaskError::AssetLockFinalityTimeout {
             source: Box::new(other),
         },
 
@@ -4162,7 +4163,7 @@ fn map_shielded_op_error(e: platform_wallet::error::PlatformWalletError) -> Task
         // The funding core transaction's broadcast outcome is ambiguous. Its
         // inputs stay reserved upstream, so the user must wait for a sync to
         // reconcile rather than follow the generic envelope's retry advice.
-        other @ P::TransactionBroadcastUnconfirmed(_) => {
+        other @ (P::TransactionBroadcastUnconfirmed(_) | P::ShieldedIdentityCreateInputsConsumed { .. }) => {
             TaskError::TransactionConfirmationUnknown {
                 // Upstream assembles and broadcasts the funding transaction
                 // internally and returns no id, so this outcome cannot be
@@ -4273,6 +4274,15 @@ fn map_shielded_op_error(e: platform_wallet::error::PlatformWalletError) -> Task
         | P::ShieldedNoRecordedAnchor(_)
         | P::ShieldedSyncFailed(_)
         | P::ShieldedTreeUpdateFailed(_)
+        | P::NoUsableSigningKey { .. }
+        | P::AssetLockFeeAboveCeiling { .. }
+        | P::NetworkProtocolVersionUnsupported { .. }
+        | P::MasternodeVotingKeyNotInWallet { .. }
+        | P::ShieldedPlanChanged { .. }
+        | P::ShieldedSpendTooManyNotes { .. }
+        | P::ShieldedWithdrawalAmountOutOfRange { .. }
+        | P::WithdrawalAmountOutOfRange { .. }
+        | P::PlatformAddressStateBusy
         | P::ShieldedStoreError(_)
         | P::ShieldedMerkleWitnessUnavailable(_)
         | P::ShieldedKeyDerivation(_)
@@ -4575,7 +4585,7 @@ fn identity_op_error_kind(e: &platform_wallet::error::PlatformWalletError) -> Id
         P::FinalityTimeout(_)
         | P::AssetLockProofWait(_)
         | P::AssetLockExpired(_)
-        | P::AssetLockNotChainLocked(_) => IdentityOpErrorKind::FinalityTimeout,
+        | P::AssetLockNotChainLocked { .. } => IdentityOpErrorKind::FinalityTimeout,
 
         // The identity is absent from the wallet's active set — a missing
         // manager registration, not a transient fault.
@@ -4586,12 +4596,13 @@ fn identity_op_error_kind(e: &platform_wallet::error::PlatformWalletError) -> Id
         // finality timeout. The upstream contract says the caller must not
         // re-submit (the next sync reconciles), so this must not reach the
         // generic envelope, whose message asks the user to retry.
-        P::TransactionBroadcastUnconfirmed(_) => IdentityOpErrorKind::ConfirmationUnknown,
+        P::TransactionBroadcastUnconfirmed(_) | P::PaymentAlreadyDispatched { .. } | P::ShieldedIdentityCreateInputsConsumed { .. } => IdentityOpErrorKind::ConfirmationUnknown,
 
         // Everything else — preconditions, wallet state, builder errors.
         // Asset-lock refusals never get here: callers classify them first via
         // `payments::map_asset_lock_refusal_or`.
         P::AssetLockTooManyInputs { .. }
+        | P::RefusedBeforeDispatch { .. }
         | P::AssetLockFundsAwaitingFinality { .. }
         | P::WalletCreation(_)
         | P::StaleReservation
@@ -4636,6 +4647,15 @@ fn identity_op_error_kind(e: &platform_wallet::error::PlatformWalletError) -> Id
         | P::ShieldedBroadcastFailed(_)
         | P::ShieldedSyncFailed(_)
         | P::ShieldedTreeUpdateFailed(_)
+        | P::NoUsableSigningKey { .. }
+        | P::AssetLockFeeAboveCeiling { .. }
+        | P::NetworkProtocolVersionUnsupported { .. }
+        | P::MasternodeVotingKeyNotInWallet { .. }
+        | P::ShieldedPlanChanged { .. }
+        | P::ShieldedSpendTooManyNotes { .. }
+        | P::ShieldedWithdrawalAmountOutOfRange { .. }
+        | P::WithdrawalAmountOutOfRange { .. }
+        | P::PlatformAddressStateBusy
         | P::ShieldedStoreError(_)
         | P::ShieldedMerkleWitnessUnavailable(_)
         | P::ShieldedKeyDerivation(_)
@@ -4895,6 +4915,7 @@ mod tests {
 
         let identity_id = dash_sdk::platform::Identifier::from([1; 32]);
         let error = || P::AssetLockTooManyInputs {
+            resumed: false,
             count: 101,
             max: 100,
         };
@@ -4935,6 +4956,7 @@ mod tests {
                     .and_then(|source| source.downcast_ref::<Box<P>>())
                     .map(Box::as_ref),
                 Some(P::AssetLockTooManyInputs {
+                    resumed: false,
                     count: 101,
                     max: 100
                 })
@@ -5111,13 +5133,11 @@ mod tests {
         .expect("build seeded wallet");
         let contact_account = |friend_identity_id| {
             let account_type = AccountType::DashpayReceivingFunds {
-                index: 0,
+                index: ChildIndex::ZERO,
                 user_identity_id: [1u8; 32],
                 friend_identity_id,
             };
-            let path = account_type
-                .derivation_path(network)
-                .expect("derive contact account path");
+            let path = account_type.derivation_path(network);
             let account_xpub = wallet
                 .derive_extended_public_key(&path)
                 .expect("derive contact account xpub");
@@ -5126,12 +5146,12 @@ mod tests {
         let first_contact = contact_account([2u8; 32]);
         let second_contact = contact_account([3u8; 32]);
         let first_key = DashpayAccountKey {
-            index: 0,
+            index: ChildIndex::ZERO,
             user_identity_id: [1u8; 32],
             friend_identity_id: [2u8; 32],
         };
         let second_key = DashpayAccountKey {
-            index: 0,
+            index: ChildIndex::ZERO,
             user_identity_id: [1u8; 32],
             friend_identity_id: [3u8; 32],
         };
@@ -5921,11 +5941,11 @@ mod tests {
         // testnet). The pool appends the non-hardened leaf, matching DET's
         // `platform_payment_path`.
         let account_path = DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 9 },
-            ChildNumber::Hardened { index: 1 },
-            ChildNumber::Hardened { index: 17 },
-            ChildNumber::Hardened { index: 0 },
-            ChildNumber::Hardened { index: 0 },
+            ChildNumber::Hardened(ChildIndex::new_const(9)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Hardened(ChildIndex::new_const(17)),
+            ChildNumber::Hardened(ChildIndex::ZERO),
+            ChildNumber::Hardened(ChildIndex::ZERO),
         ]);
         let account_xpub = account_path
             .derive_pub_ecdsa_for_master_seed(&seed, network)
@@ -5939,7 +5959,7 @@ mod tests {
             &KeySource::Public(account_xpub),
         )
         .expect("build pool");
-        let account = ManagedPlatformAccount::new(0, 0, pool, false);
+        let account = ManagedPlatformAccount::new(ChildIndex::ZERO, ChildIndex::ZERO, pool, false);
 
         // An address the pool actually generated is recognised as in-pool.
         let in_pool = *account
@@ -6098,7 +6118,7 @@ mod tests {
         use platform_wallet::changeset::AccountRegistrationEntry;
         let entry = AccountRegistrationEntry {
             account_type: AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             },
             account_xpub: a,
@@ -6454,6 +6474,41 @@ mod tests {
             assert!(
                 matches!(error, TaskError::TransactionConfirmationUnknown { .. }),
                 "Expected TransactionConfirmationUnknown, got: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn funding_operations_preserve_the_wallets_dispatch_outcome() {
+        use platform_wallet::error::PlatformWalletError as P;
+        let mappers: [fn(P) -> TaskError; 6] = [
+            map_shielded_op_error,
+            map_identity_register_error,
+            |e| map_identity_top_up_error(dash_sdk::platform::Identifier::random(), e),
+            map_platform_address_fund_error,
+            |e| payments::map_core_broadcast_error(None, e),
+            payments::map_asset_lock_error,
+        ];
+        for map in mappers {
+            let refused = P::RefusedBeforeDispatch {
+                source: Box::new(broadcast_unconfirmed()),
+            };
+            assert!(matches!(
+                map(refused),
+                TaskError::WalletPaymentRefusedBeforeDispatch { .. }
+            ));
+
+            let held = dash_sdk::dpp::dashcore::OutPoint::null();
+            let dispatched = |held_lock| P::PaymentAlreadyDispatched {
+                held_lock,
+                source: Box::new(P::WalletLocked),
+            };
+            assert!(matches!(
+                map(dispatched(None)),
+                TaskError::TransactionConfirmationUnknown { .. }
+            ));
+            assert!(
+                matches!(map(dispatched(Some(held))), TaskError::WalletPaymentFundingLockHeld { source } if source.held_asset_lock() == Some(held))
             );
         }
     }

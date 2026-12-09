@@ -131,6 +131,7 @@ impl AppContext {
                         let funding = AssetLockFunding::FromWalletBalance {
                             amount_duffs: shield.lock_duffs,
                             account_index: 0,
+                            max_fee_duffs: None,
                         };
 
                         backend

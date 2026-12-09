@@ -898,6 +898,14 @@ pub enum TaskError {
     )]
     AssetLockNotEligibleForTopUp,
 
+    /// A funding lock reserved for another purpose was offered to fund a
+    /// Platform address: an invitation voucher whose key the invitee holds,
+    /// or a lock built for the shielded balance.
+    #[error(
+        "This saved funding transaction is reserved for an invitation or for your shielded balance, so it cannot fund a Platform address. Choose a different one."
+    )]
+    AssetLockNotEligibleForAddressFunding,
+
     /// A top-up of an identity outside this wallet was handed a funding mode
     /// this path cannot build — currently only the whole-account drain, which
     /// no flow here requests. Rejected before any funds move rather than
@@ -3052,6 +3060,17 @@ pub enum TaskError {
     AssetLockOutPointAlreadyConsumed {
         #[source]
         source_error: Box<SdkError>,
+    },
+
+    /// The wallet reports the funding transaction output as already used,
+    /// either from its own record or from Platform's refusal. The lock stays
+    /// listed: the wallet may not know for certain that Platform spent it.
+    #[error(
+        "This deposit has already been used and cannot be used again. Choose a different deposit, or start a new deposit."
+    )]
+    AssetLockAlreadyConsumed {
+        #[source]
+        source: Box<platform_wallet::error::PlatformWalletError>,
     },
 
     /// Fetching address information from the platform failed.

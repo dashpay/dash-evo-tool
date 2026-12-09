@@ -195,6 +195,8 @@ As a user, I want to fund a Platform address from an existing asset lock so that
 - Converts InstantLock to ChainLock proof automatically.
 - Supports multiple destination addresses.
 - An asset lock too small to cover the network fee is marked "Too small" and cannot be used; it says why, and the list says what to do instead when nothing on it is large enough.
+- Works for any asset lock this wallet built for its own use, including one whose address the app has not listed; an invitation or shielded asset lock is refused before anything is signed.
+- An asset lock that was already used says so and asks for a different one, instead of suggesting a retry.
 
 ### WAL-019: Transfer credits between Platform addresses [Implemented]
 **Persona:** Priya, Jordan
@@ -602,7 +604,7 @@ As a user, I want to create an asset lock so that I can fund an identity or top 
 
 As a power user, I want to view the details of an existing asset lock so that I can verify its status and amounts.
 
-- Shows transaction ID, amount, and status.
+- Shows transaction ID, amount, and status; the status is described in plain words.
 
 ### ALK-003: Recover unused asset locks [Implemented]
 **Persona:** Priya

@@ -72,6 +72,7 @@ impl AppContext {
                 return Err(TaskError::WalletIdentityNotFound {
                     identity_index,
                     auth_key_count: AUTH_KEY_LOOKUP_WINDOW as usize,
+                    wallet_seed_hash: wallet_arc_ref.seed_hash,
                 });
             }
         };

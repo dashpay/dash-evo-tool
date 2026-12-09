@@ -43,6 +43,24 @@ fn remember_draft_banner(
     ctx.data_mut(|data| data.insert_temp(key, (contract, text)));
 }
 
+fn attempt_error_key(network: Network) -> egui::Id {
+    egui::Id::unique("token_creator_attempt_error").with(network)
+}
+
+/// Retires the generic error banner of the creator's earlier result on `network`.
+fn clear_attempt_error(ctx: &egui::Context, network: Network) {
+    if let Some(text) = ctx.data_mut(|data| data.remove_temp::<String>(attempt_error_key(network)))
+    {
+        MessageBanner::clear_global_message(ctx, text);
+    }
+}
+
+/// Retires the hints of a submission whose draft or issuer has since changed.
+pub(crate) fn retire_submission_hints(ctx: &egui::Context, network: Network, owner: Identifier) {
+    clear_draft_banner(ctx, draft_banner_key(network, owner), None);
+    clear_attempt_error(ctx, network);
+}
+
 /// The token domain's reactions. A token send whose form is gone is
 /// confirmed by a banner, since no form is left to show its success.
 pub(crate) struct TokensFeedback;
@@ -55,6 +73,7 @@ impl DomainFeedback for TokensFeedback {
         result: &BackendTaskSuccessResult,
     ) -> Vec<CacheUpdate> {
         if let BackendTaskSuccessResult::TokenCreationPrepared(prepared) = result {
+            clear_attempt_error(feedback.ctx, prepared.network);
             clear_draft_banner(
                 feedback.ctx,
                 draft_banner_key(prepared.network, prepared.contract.owner_id()),
@@ -66,6 +85,7 @@ impl DomainFeedback for TokensFeedback {
         {
             use crate::model::token_creator::registration::RegistrationStatus;
             let record = &outcome.record;
+            clear_attempt_error(feedback.ctx, record.network);
             let key = registration_banner_key(record.network, record.contract_id);
             let previous = feedback
                 .ctx
@@ -119,6 +139,16 @@ impl DomainFeedback for TokensFeedback {
                 "Token balance refresh after a token operation failed; the next refresh reads the balances"
             );
             return true;
+        }
+        let attempt = match context.operation() {
+            BackendTaskContext::TokenCreatorDraft { network, .. }
+            | BackendTaskContext::TokenCreatorRegistration { network } => Some(*network),
+            _ => None,
+        };
+        // Each creator result clears the banner of the creator's own previous
+        // failure; failures whose text other screens can also show are left alone.
+        if let Some(network) = attempt {
+            clear_attempt_error(feedback.ctx, network);
         }
         match error {
             TaskError::TokenCreatorRejected {
@@ -174,6 +204,23 @@ impl DomainFeedback for TokensFeedback {
                     return true;
                 }
             }
+            // Only the creator's own failures: a shared text may be another screen's too.
+            TaskError::TokenCreatorReadTimeout { .. }
+            | TaskError::TokenCreatorChanged
+            | TaskError::TokenCreatorOwnerNotFound
+            | TaskError::TokenCreatorKeyUnavailable
+            | TaskError::TokenCreatorInsufficientCredits { .. }
+            | TaskError::TokenCreatorBusy
+            | TaskError::TokenCreatorRepairRequired { .. }
+            | TaskError::TokenCreatorJournal { .. }
+            | TaskError::TokenCreatorLock { .. }
+            | TaskError::TokenCreatorNotSent { .. } => {
+                if let Some(network) = attempt {
+                    feedback.ctx.data_mut(|data| {
+                        data.insert_temp(attempt_error_key(network), error.to_string())
+                    });
+                }
+            }
             _ => {}
         }
         false
@@ -212,6 +259,114 @@ mod tests {
         react_with(&ctx, true, &sent);
         let texts = global_banner_texts(&ctx);
         assert_eq!(texts, vec!["Tokens sent successfully.".to_string()]);
+    }
+
+    /// Fails a creator task as AppState does: domain feedback, then the generic banner.
+    fn fail(ctx: &egui::Context, context: &BackendTaskContext, error: &TaskError) {
+        let contexts = std::collections::BTreeMap::new();
+        let feedback = Feedback {
+            ctx,
+            active_network: Network::Testnet,
+            contexts: &contexts,
+            delivery: ResultDelivery {
+                sender_in_view: true,
+                sender_gone: false,
+            },
+        };
+        if !TokensFeedback.on_error(&feedback, context, error) {
+            MessageBanner::set_global(ctx, error.to_string(), MessageType::Error);
+        }
+    }
+
+    fn confirmed(owner: Identifier) -> BackendTaskSuccessResult {
+        use crate::model::token_creator::registration::{
+            RegistrationOutcome, RegistrationRecord, RegistrationStatus,
+        };
+        BackendTaskSuccessResult::TokenCreationOutcome(Box::new(RegistrationOutcome {
+            record: RegistrationRecord {
+                attempt_id: [1; 32],
+                network: Network::Testnet,
+                owner,
+                contract_id: Identifier::from([2; 32]),
+                token_id: Identifier::from([3; 32]),
+                nonce: 1,
+                key_id: 1,
+                protocol_version: 1,
+                contract_bytes: Vec::new(),
+                alias: "Fixture".into(),
+                status: RegistrationStatus::Confirmed,
+            },
+            local_cache_saved: true,
+            journal_saved: true,
+        }))
+    }
+
+    /// The creator's own failures are retired by its later success; other banners stay.
+    #[test]
+    fn a_token_creation_success_retires_the_creators_earlier_errors() {
+        let ctx = egui::Context::default();
+        let owner = Identifier::from([9; 32]);
+        MessageBanner::set_global(&ctx, "Another screen's error.", MessageType::Error);
+        let submit = BackendTaskContext::TokenCreatorDraft {
+            network: Network::Testnet,
+            owner,
+        };
+        fail(
+            &ctx,
+            &submit,
+            &TaskError::TokenCreatorInsufficientCredits {
+                available: 1,
+                required: 2,
+            },
+        );
+        let check = BackendTaskContext::for_dispatch_on(
+            &crate::backend_task::BackendTask::TokenTask(Box::new(
+                crate::backend_task::tokens::TokenTask::CheckTokenCreation,
+            )),
+            Network::Testnet,
+        );
+        fail(&ctx, &check, &TaskError::TokenCreatorChanged);
+        assert!(
+            global_banner_texts(&ctx)
+                .iter()
+                .any(|text| text.contains("changed"))
+        );
+
+        react_with(&ctx, false, &confirmed(owner));
+
+        let texts = global_banner_texts(&ctx);
+        assert!(
+            texts.contains(&"Another screen's error.".to_string()),
+            "{texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text.contains("credits") || text.contains("changed")),
+            "{texts:?}"
+        );
+    }
+
+    /// A failure another screen shares, word for word, is not the creator's to retire.
+    #[test]
+    fn a_creator_success_keeps_another_screens_banner_with_the_same_text() {
+        let ctx = egui::Context::default();
+        let owner = Identifier::from([9; 32]);
+        let shared = TaskError::from(dash_sdk::Error::Generic("connection lost".into()));
+        let submit = BackendTaskContext::TokenCreatorDraft {
+            network: Network::Testnet,
+            owner,
+        };
+        MessageBanner::set_global(&ctx, shared.to_string(), MessageType::Error);
+        fail(&ctx, &submit, &shared);
+        react_with(&ctx, false, &confirmed(owner));
+        assert!(global_banner_texts(&ctx).contains(&shared.to_string()));
+
+        let ctx = egui::Context::default();
+        fail(&ctx, &submit, &shared);
+        MessageBanner::set_global(&ctx, shared.to_string(), MessageType::Error);
+        react_with(&ctx, false, &confirmed(owner));
+        assert!(global_banner_texts(&ctx).contains(&shared.to_string()));
     }
 }
 

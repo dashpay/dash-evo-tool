@@ -60,6 +60,24 @@ impl TokensScreen {
             self.creator_workspace.prepared = None;
             self.creator_workspace.acknowledged = false;
         }
+        let stale_owner = self
+            .creator_workspace
+            .pending_draft
+            .as_ref()
+            .filter(|(owner, checked)| {
+                self.creator_workspace.pending.is_none()
+                    && !self.is_current_creator_draft(*owner, checked)
+            })
+            .map(|(owner, _)| *owner);
+        if let Some(owner) = stale_owner {
+            crate::ui::tokens::task_feedback::retire_submission_hints(
+                context,
+                self.app_context.network,
+                owner,
+            );
+            self.creator_workspace.pending_draft = None;
+            self.creator_workspace.notice = None;
+        }
         ui.horizontal(|ui| {
             ui.heading("Create a token");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

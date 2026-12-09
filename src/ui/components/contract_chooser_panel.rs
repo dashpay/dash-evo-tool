@@ -136,7 +136,8 @@ pub fn add_contract_chooser_panel(
             let available_height = ui.available_height();
 
             // Create an island panel with rounded edges that fills the height
-            island_frame(dark_mode, Margin::same(Spacing::MD_I8)).show(ui, |panel_ui| {
+            island_frame(dark_mode, Margin::same(Spacing::MD_I8))
+                .show(ui, |panel_ui| {
                     // Account for both outer margin (10px * 2) and inner margin
                     panel_ui.set_min_height(available_height - 2.0 - (Spacing::MD_I8 as f32 * 2.0));
 

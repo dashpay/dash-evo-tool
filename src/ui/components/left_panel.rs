@@ -151,7 +151,8 @@ pub fn add_left_panel(
         )
         .show(ui, |ui| {
             // Create an island panel with rounded edges
-            island_frame(dark_mode, Margin::same(Spacing::MD_I8)).show(ui, |ui| {
+            island_frame(dark_mode, Margin::same(Spacing::MD_I8))
+                .show(ui, |ui| {
                     // Reserve a fixed area at the bottom for the logo and labels,
                     // and make the button list above it vertically scrollable.
                     let mut bottom_reserved = Spacing::SM + 20.0; // spacing + logo height

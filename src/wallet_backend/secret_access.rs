@@ -948,9 +948,9 @@ impl SecretAccess {
                     SecretScheme::Absent => {
                         let clear_admission = self.inner.clear_exclusion.try_read().ok();
                         let envelope = view.get(seed_hash)?.ok_or(TaskError::SecretSeamMissing)?;
-                        let seed = decrypt_hd_seed(&envelope, passphrase)?;
                         #[cfg(test)]
                         self.legacy_rewrite_test_pause_point();
+                        let seed = decrypt_hd_seed(&envelope, passphrase)?;
                         if clear_admission.is_none() {
                             tracing::debug!(
                                 target = "wallet_backend::secret_access",
@@ -964,6 +964,8 @@ impl SecretAccess {
                         } else {
                             view.set_raw(seed_hash, &seed)?;
                         }
+                        #[cfg(test)]
+                        self.legacy_rewrite_test_pause_point();
                         Ok(Plaintext::HdSeed(seed))
                     }
                 }
@@ -1003,6 +1005,8 @@ impl SecretAccess {
                         // runs, like the HD re-wrap above.
                         let clear_admission = self.inner.clear_exclusion.try_read().ok();
                         let entry = self.load_single_key_entry(address)?;
+                        #[cfg(test)]
+                        self.legacy_rewrite_test_pause_point();
                         let raw = entry.decrypt(passphrase.map(|p| p.expose_secret()))?;
                         if entry.has_passphrase {
                             let pw = passphrase.ok_or(TaskError::SingleKeyPassphraseIncorrect)?;
@@ -1015,6 +1019,8 @@ impl SecretAccess {
                                 );
                             }
                         }
+                        #[cfg(test)]
+                        self.legacy_rewrite_test_pause_point();
                         Ok(Plaintext::SingleKey(raw))
                     }
                 }
@@ -1053,8 +1059,8 @@ impl SecretAccess {
         }
     }
 
-    /// Pause the next legacy HD re-wrap twice on a two-party barrier, after the
-    /// envelope is decrypted and before the current copy is written.
+    /// Pause every legacy HD or single-key resolution twice on a two-party
+    /// barrier at two points: after the legacy read, and after the re-wrap.
     #[cfg(test)]
     pub(crate) fn set_legacy_rewrite_test_pause(&self) -> Arc<std::sync::Barrier> {
         let pause = Arc::new(std::sync::Barrier::new(2));
@@ -1073,7 +1079,7 @@ impl SecretAccess {
             .legacy_rewrite_test_pause
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
+            .clone();
         if let Some(pause) = pause {
             pause.wait();
             pause.wait();

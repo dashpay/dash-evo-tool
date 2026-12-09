@@ -446,6 +446,8 @@ impl<'a> SingleKeyView<'a> {
                 // Decrypt to verify, then drop immediately — the binding is wiped
                 // on drop, so the plaintext never crosses back out of this method.
                 let verified: Zeroizing<[u8; 32]> = entry.decrypt(Some(passphrase))?;
+                #[cfg(test)]
+                self.context.single_key_verify_test_pause_point();
                 if entry.has_passphrase {
                     let pw = SecretString::new(passphrase);
                     SecretSeam::new(self.secret_store).put_secret_protected(

@@ -18,6 +18,7 @@ use crate::ui::MessageType;
 use crate::ui::components::inline_notice::InlineNotice;
 use crate::ui::components::styled::styled_text_edit_singleline;
 use crate::ui::components::styled::{StyledCard, hint_label as hint, muted_label as muted};
+use crate::ui::components::subscreen_chooser_panel::nav_button;
 use crate::ui::state::token_creator::CreatorWorkspace;
 use crate::ui::theme::{ComponentStyles, DashColors, Shape, Spacing, Typography};
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
@@ -57,34 +58,12 @@ impl TokensScreen {
                 ui.horizontal(|ui| {
                     for (index, section) in Section::ALL.into_iter().enumerate() {
                         let selected = self.creator_workspace.section == section;
-                        let response = ui.add(
-                            egui::Button::selectable(
-                                selected,
-                                RichText::new(format!("{}  {}", index + 1, section.label()))
-                                    .size(Typography::SCALE_SM)
-                                    .color(if selected {
-                                        DashColors::info_color(dark_mode)
-                                    } else {
-                                        DashColors::text_primary(dark_mode)
-                                    }),
-                            )
-                            .fill(if selected {
-                                DashColors::selected(dark_mode)
-                            } else {
-                                egui::Color32::TRANSPARENT
-                            })
-                            .stroke(egui::Stroke::NONE)
-                            .wrap_mode(egui::TextWrapMode::Extend),
-                        );
-                        if response.has_focus() {
-                            let focus = &ui.visuals().widgets.active;
-                            ui.painter().rect_stroke(
-                                response.rect,
-                                focus.corner_radius,
-                                focus.bg_stroke,
-                                egui::StrokeKind::Inside,
-                            );
-                        }
+                        let response = ui.add(nav_button(
+                            &format!("{}  {}", index + 1, section.label()),
+                            selected,
+                            dark_mode,
+                        ));
+                        ComponentStyles::paint_focus_ring(ui, &response);
                         if response.clicked() {
                             self.creator_workspace.section = section;
                         }

@@ -46,6 +46,7 @@ pub fn nav_button(label: &str, is_active: bool, dark_mode: bool) -> egui::Button
             .size(Typography::SCALE_SM),
     )
     .wrap_mode(egui::TextWrapMode::Extend)
+    .selected(is_active)
     .fill(fill)
     .stroke(stroke)
     .corner_radius(egui::CornerRadius::same(Shape::RADIUS_MD))

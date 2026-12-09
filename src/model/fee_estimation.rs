@@ -3463,7 +3463,10 @@ mod tests {
     fn shielded_withdrawal_max_is_offered_only_from_the_withdrawal_minimum() {
         let pv = PlatformVersion::latest();
         let fee = ShieldedSpendFee::Withdrawal;
-        let minimum = dash_sdk::dpp::withdrawal::min_withdrawal_amount_with_core_fee(1, pv);
+        let minimum = dash_sdk::dpp::withdrawal::min_withdrawal_amount_with_core_fee(
+            crate::model::validation::SHIELDED_WITHDRAWAL_CORE_FEE_PER_BYTE,
+            pv,
+        );
         let note = minimum + consensus_shielded_fee(fee, SHIELDED_SPEND_MIN_ACTIONS, pv);
         assert_eq!(
             shielded_spend_max_credits(&[note], fee, pv).ok(),

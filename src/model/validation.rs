@@ -30,10 +30,17 @@ pub struct ShieldedWithdrawalAmountError {
     pub minimum: u64,
 }
 
+/// The Core fee rate, in duffs per byte, DET's shielded withdrawals pay;
+/// their minimum is priced at it.
+pub const SHIELDED_WITHDRAWAL_CORE_FEE_PER_BYTE: u32 = 1;
+
 /// The smallest reserved Core amount, in credits, a shielded withdrawal at
-/// DET's Core fee rate of 1 accepts.
+/// [`SHIELDED_WITHDRAWAL_CORE_FEE_PER_BYTE`] accepts.
 pub fn shielded_withdrawal_min_credits(version: &dash_sdk::dpp::version::PlatformVersion) -> u64 {
-    dash_sdk::dpp::withdrawal::min_withdrawal_amount_with_core_fee(1, version)
+    dash_sdk::dpp::withdrawal::min_withdrawal_amount_with_core_fee(
+        SHIELDED_WITHDRAWAL_CORE_FEE_PER_BYTE,
+        version,
+    )
 }
 
 /// Check the reserved Core amount; the builder adds the Platform fee separately.
@@ -54,7 +61,10 @@ mod shielded_withdrawal_tests {
     #[test]
     fn permanent_shielded_withdrawal_minimum_boundary() {
         let version = dash_sdk::dpp::version::PlatformVersion::latest();
-        let minimum = dash_sdk::dpp::withdrawal::min_withdrawal_amount_with_core_fee(1, version);
+        let minimum = dash_sdk::dpp::withdrawal::min_withdrawal_amount_with_core_fee(
+            super::SHIELDED_WITHDRAWAL_CORE_FEE_PER_BYTE,
+            version,
+        );
         assert!(super::validate_shielded_withdrawal_amount(minimum - 1, version).is_err());
         assert!(super::validate_shielded_withdrawal_amount(minimum, version).is_ok());
         assert!(super::validate_shielded_withdrawal_amount(minimum + 1, version).is_ok());

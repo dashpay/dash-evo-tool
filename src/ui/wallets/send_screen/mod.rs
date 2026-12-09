@@ -6170,7 +6170,7 @@ mod tests {
         let source = SourceSelection::Shielded(seed_hash, 300_000_000_000);
         let destination = ValidatedAddress::Core(testnet_core_address(47));
         let minimum = dash_sdk::dpp::withdrawal::min_withdrawal_amount_with_core_fee(
-            1,
+            crate::model::validation::SHIELDED_WITHDRAWAL_CORE_FEE_PER_BYTE,
             screen.app_context.platform_version(),
         );
         assert_eq!(

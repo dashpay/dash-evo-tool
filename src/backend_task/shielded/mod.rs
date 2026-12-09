@@ -213,10 +213,16 @@ impl AppContext {
                 )
                 .map_err(|source| TaskError::ShieldedWithdrawalBelowMinimum { source })?;
                 let to_core = to_core_address.to_string();
-                // `core_fee_per_byte = 1`: the historical DET default for
-                // shielded withdrawals; upstream prices the withdrawal document.
+                // The rate the withdrawal minimum is priced at; upstream
+                // prices the withdrawal document.
                 backend
-                    .shielded_withdraw(&seed_hash, 0, &to_core, amount, 1)
+                    .shielded_withdraw(
+                        &seed_hash,
+                        0,
+                        &to_core,
+                        amount,
+                        crate::model::validation::SHIELDED_WITHDRAWAL_CORE_FEE_PER_BYTE,
+                    )
                     .await?;
 
                 self.refresh_shielded_balance_snapshot(&seed_hash).await;

@@ -83,6 +83,9 @@ directory.
 |-----------|-------------|
 | `StyledButton` | Primary button following Dash design guidelines |
 | `StyledCard` | Card with padding and border |
+| `styled_text_edit_singleline()` / `styled_text_edit_multiline()` | Text edits with the input tokens (height, margin); use them for every text field |
+| `muted_label()` | Secondary explanatory copy in the secondary text colour |
+| `hint_label()` | Compact hint text (`Typography::hint()`) in the secondary text colour |
 | `StyledCheckbox` | Themed checkbox |
 | `GradientButton` | Animated gradient button |
 

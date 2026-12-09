@@ -1,7 +1,7 @@
 use crate::model::amount::Amount;
 use crate::ui::components::styled::styled_text_edit_singleline;
 use crate::ui::components::{Component, ComponentResponse};
-use crate::ui::theme::DashColors;
+use crate::ui::theme::{DashColors, Spacing};
 use dash_sdk::dpp::balances::credits::MAX_CREDITS;
 use dash_sdk::dpp::fee::Credits;
 use egui::{Color32, InnerResponse, Response, Ui, WidgetText};
@@ -346,9 +346,8 @@ impl AmountInput {
         ui.vertical(|ui| {
             let response = ui.horizontal(|ui| {
                 if self.show_max_button {
-                    // ensure we have height predefined to correctly vertically align the input field;
-                    // see StyledButton::show() to see how y is calculated
-                    ui.set_min_height(30.0);
+                    // The row is as tall as the input, so the Max button centres on it.
+                    ui.set_min_height(Spacing::INPUT_HEIGHT);
                 }
                 // Show label if provided
                 let label_id = self.label.as_ref().map(|label| ui.label(label.clone()).id);

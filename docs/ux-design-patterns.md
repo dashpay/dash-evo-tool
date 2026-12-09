@@ -82,17 +82,20 @@ Use theme-aware `info_color()`, `error_color()`, `warning_color()` and `success_
 
 ## 3. Buttons
 
-Use `ComponentStyles::add_primary_button`, `add_secondary_button` and
-`add_danger_button` for action hierarchy. `StyledButton` delegates to the primary
-helper. Ordinary egui buttons inherit the shared neutral style and target size.
+Use `ComponentStyles::add_primary_button`, `add_secondary_button`,
+`add_danger_button` and `add_toolbar_button` for action hierarchy. When a call
+site needs `add_enabled` or a custom `min_size`, add the matching builder
+(`ComponentStyles::primary_button(..)` and siblings) with `ui.add`.
+`StyledButton` delegates to the primary helper. Ordinary egui buttons inherit
+the shared neutral style and target size.
 
 See `ComponentStyles` and `Spacing` for fill/stroke/padding/font and target-size tokens.
 
-- Corner radius: `RADIUS_MD`
-- Disabled fill: `DISABLED`
+- Corner radius: `RADIUS_MD` for the shared actions; ordinary egui widgets inherit `RADIUS_SM` from the theme
+- Disabled fill: `ComponentStyles::button_disabled_fill(dark_mode)` with `button_disabled_text(dark_mode)`
 - Hover: pointing hand cursor
-- Min click target: WCAG AA compliant
-- Usage: `StyledButton::new("Label").show(ui)`
+- Min click target: WCAG AA compliant (`Spacing::CONTROL_HEIGHT`)
+- Keyboard focus: the shared actions and builders ring focus with `ComponentStyles::paint_focus_ring`; ordinary buttons take the theme's focus outline unless they set their own `.stroke()`, in which case call `paint_focus_ring` after adding them
 - **Styling**: Use `ComponentStyles` helpers -- `primary_button_fill()`, `primary_button_text()`, `primary_button_stroke()`, `secondary_button_fill()`, `secondary_button_text()`, `secondary_button_stroke()`, `danger_button_fill()`, `danger_button_text()`. Never style buttons ad-hoc at call sites.
 
 ## 4. Dialogs and Modals
@@ -118,13 +121,15 @@ Reference: `AmountInput` in `src/ui/components/amount_input.rs`.
 - Input border: unfocused (`input_stroke()`), focused (`input_stroke_focused()`), validation error (`input_stroke_error()`)
 - All text edits use `styled_text_edit_singleline()` / `styled_text_edit_multiline()`
   from `components/styled.rs`. These return egui builders, preserving password,
-  read-only, focus, hint, row and width options. The global egui style does not set
-  text-edit padding or height; direct constructors bypass the form tokens.
+  read-only, focus, hint, row and width options. The theme gives every text edit
+  the control height (`interact_size.y`) and `button_padding`; the wrappers add the
+  input tokens (`Spacing::INPUT_HEIGHT` and `Spacing::INPUT_MARGIN`), so a direct
+  constructor renders shorter than the fields around it.
 - Cards use `StyledCard`, with responsive padding and a surface fill. Navigation
   and the workspace use the app background; dialogs use the surface fill.
 - Tables with controls use `Spacing::TABLE_ROW_HEIGHT` so controls fit the row.
 - **Input border helpers**: `ComponentStyles::input_stroke()`, `input_stroke_focused()`, `input_stroke_error()` are the canonical helpers -- never construct input strokes manually
-- **Focus ring for custom clickables**: a hand-painted clickable (card, chip) is allocated once with `Sense::click()` (allocating for hover and then calling `interact` drops keyboard focus every frame) and draws `ComponentStyles::focus_stroke(dark_mode)` while it has focus
+- **Focus ring for custom clickables**: a hand-painted clickable (card, chip) is allocated once with `Sense::click()` (allocating for hover and then calling `interact` drops keyboard focus every frame) and calls `ComponentStyles::paint_focus_ring(ui, &response)`, or strokes its own shape with `ComponentStyles::focus_stroke(dark_mode)`, while it has focus
 - **Accessible names**: every input widget needs a name for screen readers; kittest fails a test on unnamed widgets. Point a field at its visible label with `response.labelled_by(label.id)`; when there is no visible label, set `response.accessible_name(...)` to a short phrase
 - Follow Component pattern: lazy init, private fields, builder API, `ComponentResponse` trait (see `docs/COMPONENT_DESIGN_PATTERN.md`)
 
@@ -232,23 +237,25 @@ Reference personas in `docs/personas/`.
 
 - `island_central_panel()` for main content with responsive margins (breakpoints defined in implementation)
 - Use `ui.available_width()` for adaptive layouts
-- `ScrollArea` for overflow content
+- `ScrollArea` for overflow content; a tall form inside `island_central_panel()` wraps its body in a vertical `ScrollArea` so its actions stay reachable at 800x600
+- The theme sets `interact_size.y` to `Spacing::CONTROL_HEIGHT`. egui also uses it as the minimum height of `Grid` rows and `ui.horizontal` rows, so text-only grids and rows that must stay one text line tall set it locally
 - Modal windows resizable for content-heavy dialogs
 
 ## 13. Shadows
 
 Reference: `Shadow` in `src/ui/theme.rs`. Tokens and their exact values defined there.
 
-| Token       | Usage                        |
-|-------------|------------------------------|
-| `small()`   | Subtle depth                 |
-| `medium()`  | Cards, panels                |
-| `large()`   | Elevated elements            |
-| `elevated()`| Major cards, hero panels     |
-| `inner()`   | Glass morphism (white tint)  |
-| `glow()`    | Primary element emphasis     |
+| Token       | Usage                                              |
+|-------------|----------------------------------------------------|
+| `small()`   | Subtle depth (welcome screen cards)                |
+| `medium()`  | Popups (theme `popup_shadow`), floating cards      |
+| `large()`   | Elevated elements                                  |
+| `elevated()`| Windows and dialogs (theme `window_shadow`), overlays, hero cards |
+| `inner()`   | Glass morphism (white tint)                        |
+| `glow()`    | Primary element emphasis                           |
 
-Dark mode uses lighter surfaces for elevation rather than shadows.
+Panels, `StyledCard` and the content island are flat: no shadow. Dark mode uses
+lighter surfaces for elevation rather than shadows.
 
 ---
 

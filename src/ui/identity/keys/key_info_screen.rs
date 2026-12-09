@@ -1276,7 +1276,7 @@ impl KeyInfoScreen {
                     );
                     let response = ui
                         .add(
-                            egui::TextEdit::singleline(&mut self.raise_days_input)
+                            styled_text_edit_singleline(&mut self.raise_days_input)
                                 .hint_text("30")
                                 .desired_width(80.0),
                         )

@@ -1182,7 +1182,22 @@ impl ComponentStyles {
         let natural = galley.size() + 2.0 * ui.spacing().button_padding;
         let width = natural.x.ceil().min(ui.available_width()).max(min_size.x);
         let height = natural.y.ceil().max(min_size.y);
-        ui.add_sized(Vec2::new(width, height), button)
+        let response = ui.add_sized(Vec2::new(width, height), button);
+        Self::paint_focus_ring(ui, &response);
+        response
+    }
+
+    /// Outlines `response` while it has keyboard focus: the shared actions set
+    /// their own fill and stroke, which hide egui's focus visuals.
+    pub fn paint_focus_ring(ui: &egui::Ui, response: &egui::Response) {
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                response.rect,
+                egui::CornerRadius::same(Shape::RADIUS_MD),
+                Self::focus_stroke(ui.visuals().dark_mode),
+                egui::StrokeKind::Outside,
+            );
+        }
     }
 
     fn primary_text(label: impl Into<WidgetText>) -> WidgetText {
@@ -1300,7 +1315,9 @@ impl ComponentStyles {
     ///
     /// Use this for buttons that don't fit the primary/secondary/danger/toolbar helpers.
     pub fn add_button(ui: &mut egui::Ui, button: Button<'_>) -> egui::Response {
-        ui.add(button).on_hover_cursor(CursorIcon::PointingHand)
+        let response = ui.add(button);
+        Self::paint_focus_ring(ui, &response);
+        response.on_hover_cursor(CursorIcon::PointingHand)
     }
 
     /// Height for toolbar buttons in the top panel.

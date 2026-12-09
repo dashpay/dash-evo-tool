@@ -693,3 +693,69 @@ fn design_system_shared_actions_render_in_the_strong_family() {
         }
     });
 }
+
+/// Whether `shape` strokes an outline of `color` around `rect`.
+fn rings(shape: &Shape, rect: egui::Rect, color: Color32) -> bool {
+    match shape {
+        Shape::Rect(painted) => {
+            painted.stroke.color == color
+                && painted.stroke.width > 0.0
+                && painted.rect.expand(1.0).contains_rect(rect)
+                && (painted.rect.size() - rect.size()).length() < 16.0
+        }
+        Shape::Vec(shapes) => shapes.iter().any(|shape| rings(shape, rect, color)),
+        _ => false,
+    }
+}
+
+/// Keyboard focus on a shared action and on a sub-navigation item draws a
+/// contrasting outline in both themes.
+#[test]
+fn design_system_keyboard_focus_is_visible_on_actions_and_navigation() {
+    use dash_evo_tool::ui::theme::ComponentStyles;
+    for (mode, dark) in [(ThemeMode::Light, false), (ThemeMode::Dark, true)] {
+        with_isolated_data_dir(|| {
+            let mut harness = mount_app(RootScreenType::RootScreenTokenCreator);
+            harness.set_size(egui::vec2(1260.0, 900.0));
+            apply_theme(&harness.ctx, mode);
+            harness.run_steps(5);
+            let ring = ComponentStyles::focus_stroke(dark).color;
+            for (role, label) in [
+                (egui::accesskit::Role::Button, "My Tokens"),
+                (egui::accesskit::Role::Button, "Continue:"),
+            ] {
+                let node = harness
+                    .query_all_by_role(role)
+                    .find(|node| {
+                        node.accesskit_node()
+                            .label()
+                            .is_some_and(|text| text.starts_with(label))
+                    })
+                    .unwrap_or_else(|| panic!("no {label:?} button"));
+                node.focus();
+                harness.run_steps(2);
+                let rect = harness
+                    .query_all_by_role(role)
+                    .find(|node| {
+                        node.accesskit_node()
+                            .label()
+                            .is_some_and(|text| text.starts_with(label))
+                    })
+                    .expect("focused button")
+                    .rect();
+                assert!(
+                    contrast(ring, DashColors::background(dark)) >= 3.0,
+                    "{mode:?}: the focus outline must contrast with the page"
+                );
+                assert!(
+                    harness
+                        .output()
+                        .shapes
+                        .iter()
+                        .any(|clipped| rings(&clipped.shape, rect, ring)),
+                    "{mode:?}: the focused {label:?} button must draw a focus outline"
+                );
+            }
+        });
+    }
+}

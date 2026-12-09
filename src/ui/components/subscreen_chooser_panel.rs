@@ -1,5 +1,5 @@
 use crate::app::AppAction;
-use crate::ui::theme::{DashColors, Shape, Spacing, Typography};
+use crate::ui::theme::{ComponentStyles, DashColors, Shape, Spacing, Typography};
 use egui::{Frame, Margin, Panel, RichText, ScrollArea, Ui};
 
 /// A single navigation entry in a left-hand subscreen chooser panel.
@@ -83,9 +83,10 @@ pub fn add_subscreen_chooser_panel(
                     let render = |ui: &mut Ui| {
                         ui.add_space(Spacing::SM);
                         for item in items {
-                            let clicked = ui
-                                .add(nav_button(&item.label, item.is_active, dark_mode))
-                                .clicked();
+                            let response =
+                                ui.add(nav_button(&item.label, item.is_active, dark_mode));
+                            ComponentStyles::paint_focus_ring(ui, &response);
+                            let clicked = response.clicked();
                             ui.add_space(Spacing::SM);
                             if clicked {
                                 action = item.action;

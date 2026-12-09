@@ -4,22 +4,6 @@ use dash_evo_tool::ui::theme::{DashColors, ThemeMode, apply_theme};
 use egui::{Color32, Shape};
 use egui_kittest::kittest::{NodeT, Queryable};
 
-fn contrast(a: Color32, b: Color32) -> f32 {
-    fn luminance(color: Color32) -> f32 {
-        let linear = |v: u8| {
-            let v = f32::from(v) / 255.0;
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
-    }
-    let (a, b) = (luminance(a), luminance(b));
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
-}
-
 fn text_colors(shape: &Shape, label: &str, colors: &mut Vec<Color32>) {
     match shape {
         Shape::Text(text) if text.galley.job.text == label => {
@@ -54,7 +38,7 @@ fn design_system_wallet_navigation_text_is_readable_in_both_themes() {
             assert!(!colors.is_empty(), "Wallet navigation must actually render");
             for color in colors {
                 assert!(
-                    contrast(color, DashColors::background(dark)) >= 4.5,
+                    DashColors::contrast_ratio(color, DashColors::background(dark)) >= 4.5,
                     "{mode:?}: actual Wallets navigation text {color:?} must contrast with its surface"
                 );
             }
@@ -285,7 +269,7 @@ fn design_system_settings_available_status_has_readable_foreground() {
             );
             for color in colors {
                 assert!(
-                    contrast(color, DashColors::surface(dark)) >= 4.5,
+                    DashColors::contrast_ratio(color, DashColors::surface(dark)) >= 4.5,
                     "{mode:?}: actual available status {color:?} needs readable contrast"
                 );
             }
@@ -321,7 +305,7 @@ fn design_system_network_toolbar_text_contrasts_in_both_themes() {
                 assert!(!colors.is_empty(), "{label} must actually render");
                 for color in colors {
                     assert!(
-                        contrast(color, fill) >= 4.5,
+                        DashColors::contrast_ratio(color, fill) >= 4.5,
                         "{network:?}/{mode:?}: {label} foreground {color:?} on {fill:?}"
                     );
                 }
@@ -744,7 +728,7 @@ fn design_system_keyboard_focus_is_visible_on_actions_and_navigation() {
                     .expect("focused button")
                     .rect();
                 assert!(
-                    contrast(ring, DashColors::background(dark)) >= 3.0,
+                    DashColors::contrast_ratio(ring, DashColors::background(dark)) >= 3.0,
                     "{mode:?}: the focus outline must contrast with the page"
                 );
                 assert!(

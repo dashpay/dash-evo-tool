@@ -699,6 +699,23 @@ impl DashColors {
         Self::text_secondary(dark_mode)
     }
 
+    /// WCAG 2 contrast ratio of two opaque colors, from 1.0 to 21.0.
+    pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+        fn luminance(color: Color32) -> f32 {
+            let linear = |channel: u8| {
+                let value = f32::from(channel) / 255.0;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+        }
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
     // Modal/popup overlay colors
 
     /// Semi-transparent black overlay behind modals/popups
@@ -1244,13 +1261,9 @@ impl ComponentStyles {
     }
 
     fn toolbar_text_color(fill: Color32) -> Color32 {
-        let luminance = |color: Color32| {
-            let linear = egui::Rgba::from(color);
-            0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b()
-        };
-        let background = luminance(fill);
-        let dark = luminance(DashColors::TEXT_PRIMARY);
-        if (background + 0.05) / (dark + 0.05) > 1.05 / (background + 0.05) {
+        if DashColors::contrast_ratio(DashColors::TEXT_PRIMARY, fill)
+            > DashColors::contrast_ratio(DashColors::WHITE, fill)
+        {
             DashColors::TEXT_PRIMARY
         } else {
             DashColors::WHITE
@@ -1604,23 +1617,6 @@ mod tests {
         );
     }
 
-    /// WCAG contrast ratio of two opaque colors.
-    fn contrast_ratio(a: Color32, b: Color32) -> f32 {
-        fn luminance(color: Color32) -> f32 {
-            let linear = |channel: u8| {
-                let value = f32::from(channel) / 255.0;
-                if value <= 0.04045 {
-                    value / 12.92
-                } else {
-                    ((value + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
-        }
-        let (a, b) = (luminance(a), luminance(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
-    }
-
     fn themed_style(mode: ThemeMode) -> Arc<egui::Style> {
         let ctx = egui::Context::default();
         apply_theme(&ctx, mode);
@@ -1637,7 +1633,7 @@ mod tests {
                 ("page", DashColors::background(dark)),
                 ("input", DashColors::input_background(dark)),
             ] {
-                let ratio = contrast_ratio(DashColors::border_strong(dark), fill);
+                let ratio = DashColors::contrast_ratio(DashColors::border_strong(dark), fill);
                 assert!(
                     ratio >= 3.0,
                     "dark={dark}: control boundary on the {name} fill has contrast {ratio:.2}"
@@ -1654,7 +1650,7 @@ mod tests {
             let dark = mode == ThemeMode::Dark;
             let line = ComponentStyles::chart_line(&style.visuals).color;
             for fill in [DashColors::surface(dark), DashColors::background(dark)] {
-                let ratio = contrast_ratio(line, fill);
+                let ratio = DashColors::contrast_ratio(line, fill);
                 assert!(
                     ratio >= 3.0,
                     "{mode:?}: chart line {line:?} on {fill:?} has contrast {ratio:.2}"
@@ -1726,13 +1722,13 @@ mod tests {
             ] {
                 for background in [style.visuals.panel_fill, DashColors::surface(dark_mode)] {
                     assert!(
-                        contrast_ratio(text, background) >= 4.5,
+                        DashColors::contrast_ratio(text, background) >= 4.5,
                         "{mode:?}: {text:?} on {background:?}"
                     );
                 }
             }
             assert!(
-                contrast_ratio(
+                DashColors::contrast_ratio(
                     ComponentStyles::primary_button_text(),
                     ComponentStyles::primary_button_fill()
                 ) >= 4.5
@@ -1760,7 +1756,7 @@ mod tests {
                 ("hovered", DashColors::hover(dark_mode)),
                 ("selected", DashColors::selected(dark_mode)),
             ] {
-                let ratio = contrast_ratio(bold, fill);
+                let ratio = DashColors::contrast_ratio(bold, fill);
                 assert!(
                     ratio >= 4.5,
                     "{mode:?}: bold text {bold:?} on the {surface} fill {fill:?} has contrast {ratio:.2}"
@@ -1781,7 +1777,7 @@ mod tests {
                 ("neutral", DashColors::pill_neutral(dark_mode)),
             ] {
                 let (fill, _) = pill_colors(accent);
-                let ratio = contrast_ratio(accent, surface.blend(fill));
+                let ratio = DashColors::contrast_ratio(accent, surface.blend(fill));
                 assert!(
                     ratio >= 4.5,
                     "dark_mode={dark_mode}: the {name} pill text {accent:?} reads at {ratio:.2}:1"
@@ -1796,7 +1792,7 @@ mod tests {
     fn pressed_control_foreground_contrasts_with_its_fill() {
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             let active = themed_style(mode).visuals.widgets.active;
-            let ratio = contrast_ratio(active.fg_stroke.color, active.bg_fill);
+            let ratio = DashColors::contrast_ratio(active.fg_stroke.color, active.bg_fill);
             assert!(
                 ratio >= 3.0,
                 "{mode:?}: pressed foreground {:?} on {:?} has contrast {ratio:.2}",

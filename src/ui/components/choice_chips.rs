@@ -310,23 +310,6 @@ mod tests {
         assert_eq!(harness.state().selected, Pick::A);
     }
 
-    /// WCAG contrast ratio of two opaque colors.
-    fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f32 {
-        fn luminance(color: egui::Color32) -> f32 {
-            let linear = |channel: u8| {
-                let value = f32::from(channel) / 255.0;
-                if value <= 0.04045 {
-                    value / 12.92
-                } else {
-                    ((value + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
-        }
-        let (a, b) = (luminance(a), luminance(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
-    }
-
     fn flatten(shape: &egui::Shape, out: &mut Vec<egui::Shape>) {
         match shape {
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| flatten(shape, out)),
@@ -378,7 +361,7 @@ mod tests {
             let (glyph, fill) = painted(&harness, "Gamma");
             assert_eq!(glyph.a(), 255, "{theme:?}: the label is not faded");
             assert_eq!(fill.a(), 255, "{theme:?}: the chip is not faded");
-            let ratio = contrast_ratio(glyph, fill);
+            let ratio = DashColors::contrast_ratio(glyph, fill);
             assert!(
                 ratio >= 4.5,
                 "{theme:?}: contrast {ratio:.2} is below 4.5:1"

@@ -154,9 +154,12 @@ impl WalletBackend {
 /// A failed contactInfo save, by what the user can do about it.
 fn contact_info_write_error(source: PlatformWalletError) -> TaskError {
     match source {
-        PlatformWalletError::Sdk(_) => TaskError::DashPayContactInfoWriteFailed {
-            source: Arc::new(source),
-        },
+        // Signer, balance and unconfirmed-result causes keep their own variants.
+        PlatformWalletError::Sdk(error) => {
+            super::classify_sdk_error_or(error, |source| TaskError::DashPayContactInfoWriteFailed {
+                source: Arc::new(source),
+            })
+        }
         PlatformWalletError::InvalidIdentityData(_)
         | PlatformWalletError::NoUsableSigningKey { .. } => {
             TaskError::DashPayContactInfoKeysUnusable {
@@ -921,31 +924,45 @@ mod tests {
         );
     }
 
-    /// Only a network failure asks the user to check the connection.
+    /// A failed save keeps the cause the user can act on: SDK errors are
+    /// classified as elsewhere in the app, missing keys and local storage
+    /// failures get their own variants.
     #[test]
     fn a_failed_save_is_reported_by_cause() {
-        let network = contact_info_write_error(PlatformWalletError::Sdk(dash_sdk::Error::Generic(
-            "unreachable".into(),
+        use crate::backend_task::error::SigningKeyUnavailableCause;
+        let signer = contact_info_write_error(PlatformWalletError::Sdk(dash_sdk::Error::Protocol(
+            dash_sdk::dpp::ProtocolError::Generic(format!(
+                "{}key 3",
+                SigningKeyUnavailableCause::KeyMissing.marker()
+            )),
         )));
         let keys =
             contact_info_write_error(PlatformWalletError::InvalidIdentityData("no key".into()));
+        let no_signing_key = contact_info_write_error(PlatformWalletError::NoUsableSigningKey {
+            identity_id: Identifier::from([1; 32]),
+            purposes: Vec::new(),
+            security_levels: Vec::new(),
+            key_types: Vec::new(),
+            transition: "contactInfo".into(),
+        });
         let local = contact_info_write_error(PlatformWalletError::Persistence("disk".into()));
 
-        assert!(matches!(
-            network,
-            TaskError::DashPayContactInfoWriteFailed { .. }
-        ));
+        assert!(
+            matches!(signer, TaskError::IdentitySigningKeyMissing { .. }),
+            "{signer:?}"
+        );
         assert!(matches!(
             keys,
+            TaskError::DashPayContactInfoKeysUnusable { .. }
+        ));
+        assert!(matches!(
+            no_signing_key,
             TaskError::DashPayContactInfoKeysUnusable { .. }
         ));
         assert!(matches!(
             local,
             TaskError::DashPayContactInfoNotSaved { .. }
         ));
-        for error in [keys, local] {
-            assert!(!error.to_string().contains("connection"), "{error}");
-        }
     }
 
     /// With several wallets loaded, every identity carries them all in

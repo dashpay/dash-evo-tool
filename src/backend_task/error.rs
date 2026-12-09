@@ -1950,9 +1950,9 @@ pub enum TaskError {
         source: Box<platform_wallet::PlatformWalletError>,
     },
 
-    /// Publishing contact details through platform-wallet failed on the
-    /// network.
-    #[error("Your contact details could not be saved. Check your connection, then try again.")]
+    /// Platform rejected the contact details for a reason no other variant
+    /// classifies.
+    #[error("Your contact details could not be published. Try again in a moment.")]
     DashPayContactInfoWriteFailed {
         #[source]
         source: std::sync::Arc<platform_wallet::error::PlatformWalletError>,

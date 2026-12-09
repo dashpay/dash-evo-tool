@@ -3948,6 +3948,7 @@ pub enum TaskError {
     WalletIdentityNotFound {
         identity_index: u32,
         auth_key_count: usize,
+        wallet_seed_hash: crate::model::wallet::WalletSeedHash,
     },
 
     /// The identity returned by the platform does not contain the queried authentication key.

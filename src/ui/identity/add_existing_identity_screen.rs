@@ -81,6 +81,10 @@ pub enum AddIdentityStatus {
         wallet_seed_hash: WalletSeedHash,
         max_index: u32,
     },
+    NoIdentityAtIndex {
+        wallet_seed_hash: WalletSeedHash,
+        identity_index: u32,
+    },
     Error,
     Complete,
 }
@@ -964,6 +968,14 @@ impl ScreenLike for AddExistingIdentityScreen {
                 wallet_seed_hash: *wallet_seed_hash,
                 max_index: *max_index,
             },
+            TaskError::WalletIdentityNotFound {
+                wallet_seed_hash,
+                identity_index,
+                ..
+            } => AddIdentityStatus::NoIdentityAtIndex {
+                wallet_seed_hash: *wallet_seed_hash,
+                identity_index: *identity_index,
+            },
             _ => AddIdentityStatus::Error,
         };
     }
@@ -1123,6 +1135,24 @@ impl ScreenLike for AddExistingIdentityScreen {
                                     }
                                     .to_string(),
                                 );
+                            }
+                            if let AddIdentityStatus::NoIdentityAtIndex {
+                                wallet_seed_hash,
+                                identity_index,
+                            } = self.add_identity_status
+                                && self.selected_wallet_seed_hash() == Some(wallet_seed_hash)
+                            {
+                                let wallet = crate::model::wallet::meta::wallet_label(
+                                    &self
+                                        .app_context
+                                        .wallet_context()
+                                        .hd_alias(&wallet_seed_hash)
+                                        .unwrap_or_default(),
+                                    &wallet_seed_hash,
+                                );
+                                ui.label(format!(
+                                    "No identity was found at index {identity_index} of wallet \"{wallet}\". Check the index, or choose \"All up to index\" to search a range."
+                                ));
                             }
                             let wallets_len = self.app_context.wallet_context().hd_count();
                             inner_action |= self.render_by_wallet(ui, wallets_len);
@@ -1354,6 +1384,79 @@ mod wallet_search_readiness_tests {
         harness.run_steps(2);
         // Changing the search mode discards previous search results.
         assert!(harness.query_by_label(&error.to_string()).is_none());
+    }
+
+    /// Fails a specific-index search of the selected wallet as AppState does.
+    /// Returns whether the failure was quiet, and the form after it.
+    fn failed_index_search(
+        app: &Arc<AppContext>,
+        error: impl FnOnce(WalletSeedHash) -> TaskError,
+    ) -> (bool, AddExistingIdentityScreen) {
+        use crate::ui::task_feedback::{self, Feedback, ResultDelivery};
+        let mut screen = AddExistingIdentityScreen::new(app);
+        screen.selected_wallet = Some(Arc::new(RwLock::new(
+            crate::model::wallet::test_support::open_wallet(),
+        )));
+        screen.mode = LoadIdentityMode::Wallet;
+        let request = screen.begin_search_for_test(IdentityTask::SearchIdentityFromWallet(
+            screen.selected_wallet.clone().unwrap().into(),
+            7,
+        ));
+        let error = error(screen.selected_wallet_seed_hash().unwrap());
+        let feedback = Feedback {
+            ctx: app.egui_ctx(),
+            active_network: app.network,
+            contexts: &Default::default(),
+            delivery: ResultDelivery {
+                sender_in_view: false,
+                sender_gone: false,
+            },
+        };
+        let quiet = task_feedback::on_error(&feedback, &request, &error);
+        screen.display_backend_task_error(&request, &error);
+        (quiet, screen)
+    }
+
+    #[test]
+    fn an_empty_index_search_is_reported_on_its_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app_context(dir.path());
+        let (quiet, screen) =
+            failed_index_search(&app, |wallet_seed_hash| TaskError::WalletIdentityNotFound {
+                identity_index: 7,
+                auth_key_count: 12,
+                wallet_seed_hash,
+            });
+        assert!(quiet, "an empty search raised a global error");
+        assert!(screen.add_identity_status != AddIdentityStatus::Error);
+        let wallet = crate::model::wallet::meta::wallet_label(
+            "",
+            &screen.selected_wallet_seed_hash().unwrap(),
+        );
+        let mut harness = harness_builder_with_app_fonts()
+            .with_size(egui::vec2(1000.0, 800.0))
+            .build_ui_state(
+                |ui, screen: &mut AddExistingIdentityScreen| {
+                    screen.ui(ui);
+                },
+                screen,
+            );
+        harness.run_steps(2);
+        let shown = harness
+            .query_by_label_contains("index 7")
+            .expect("the form reports the empty index");
+        assert!(format!("{shown:?}").contains(&wallet), "{shown:?}");
+    }
+
+    #[test]
+    fn a_failed_index_search_stays_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app_context(dir.path());
+        let (quiet, screen) = failed_index_search(&app, |_| {
+            TaskError::from(dash_sdk::Error::Generic("connection lost".into()))
+        });
+        assert!(!quiet);
+        assert!(screen.add_identity_status == AddIdentityStatus::Error);
     }
 
     async fn locked_wallet_waits_for_readiness(status: SpvStatus, guidance: &str) {

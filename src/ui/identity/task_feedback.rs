@@ -53,8 +53,10 @@ impl DomainFeedback for IdentityFeedback {
         finish_top_up(feedback.ctx, context, false, true);
         finish_key_limits_raise(feedback.ctx, context);
         clear_profile_saving_banner_after_error(feedback.ctx, context);
-        matches!(error, TaskError::NoWalletIdentitiesFound { .. })
-            || context.key_remaining_budgets_identity().is_some()
+        matches!(
+            error,
+            TaskError::NoWalletIdentitiesFound { .. } | TaskError::WalletIdentityNotFound { .. }
+        ) || context.key_remaining_budgets_identity().is_some()
     }
 }
 

@@ -1638,6 +1638,7 @@ fn superseded_wallet_search_cannot_replace_the_new_search_on_the_same_wallet() {
         let index_error = TaskError::WalletIdentityNotFound {
             identity_index: 4,
             auth_key_count: 5,
+            wallet_seed_hash: hash,
         };
         let old_index_message = index_error.to_string();
         for stale in [
@@ -1676,6 +1677,7 @@ fn superseded_wallet_search_cannot_replace_the_new_search_on_the_same_wallet() {
         let error = TaskError::WalletIdentityNotFound {
             identity_index: 9,
             auth_key_count: 5,
+            wallet_seed_hash: hash,
         };
         let message = error.to_string();
         deliver(
@@ -1687,8 +1689,8 @@ fn superseded_wallet_search_cannot_replace_the_new_search_on_the_same_wallet() {
         );
         assert!(!add_existing(&mut harness).is_searching_for_test());
         assert!(
-            harness.query_by_label_contains(&message).is_some(),
-            "the active search failure is actionable"
+            harness.query_by_label_contains(&message).is_none(),
+            "an empty index search raised a global error"
         );
     });
 }

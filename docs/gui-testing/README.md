@@ -189,6 +189,11 @@ payout could still arrive later. The run stays incomplete even when the faucet
 has received a partial return. Transaction fees are spent. Unused fee
 reserves, small balances and funds in other pools may remain in the disposable
 profile. No wallet database or key material is uploaded.
+A PASS covers only the refunds the controller planned and observed. POST reads
+each balance once: a fresh CLI process can report zero before its first wallet
+balance snapshot, and a GUI withdrawal to the burner can arrive after the final
+read. Funds in either case stay in the disposable wallet even when the run
+passes.
 
 Claude uses pinned CLI `2.1.331`, `--permission-mode default`, 600 turns and a
 130-minute process timeout inside a 132-minute agent step and a 220-minute review

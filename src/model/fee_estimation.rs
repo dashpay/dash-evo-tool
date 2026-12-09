@@ -1563,101 +1563,12 @@ pub fn shielded_spend_fee(
     .map_err(Box::new)
 }
 
-/// The most notes one private-balance payment of kind `fee` can spend at
-/// `platform_version`: its `max(notes, 2)` actions stay within
-/// `max_shielded_transition_actions`, and the transition, with the canonical
-/// proof for them, fits `max_state_transition_size`, which every node and
-/// DAPI enforce. Upstream note selection does not bound the notes it picks.
-pub fn shielded_spend_max_notes(
-    fee: ShieldedSpendFee,
-    platform_version: &PlatformVersion,
-) -> Result<usize, Box<ProtocolError>> {
-    let max_actions = usize::from(
-        platform_version
-            .system_limits
-            .max_shielded_transition_actions,
-    );
-    let mut fitting = 0;
-    for notes in 1..=max_actions {
-        let size = shielded_spend_wire_size(fee, notes.max(SHIELDED_SPEND_MIN_ACTIONS))?;
-        if dash_sdk::dpp::state_transition::validate_state_transition_size(size, platform_version)
-            .is_err()
-        {
-            break;
-        }
-        fitting = notes;
-    }
-    Ok(fitting)
-}
-
-/// The serialized size of a private-balance payment of kind `fee` with
-/// `actions` Orchard actions, every variable field at its largest.
-fn shielded_spend_wire_size(
-    fee: ShieldedSpendFee,
-    actions: usize,
-) -> Result<u64, Box<ProtocolError>> {
-    use dash_sdk::dpp::identity::core_script::CoreScript;
-    use dash_sdk::dpp::serialization::PlatformSerializable;
-    use dash_sdk::dpp::shielded::SerializedAction;
-    use dash_sdk::dpp::state_transition::StateTransition;
-    use dash_sdk::dpp::state_transition::common_validation::ENCRYPTED_NOTE_SIZE;
-    use dash_sdk::dpp::state_transition::shielded_transfer_transition::{
-        ShieldedTransferTransition, v0::ShieldedTransferTransitionV0,
-    };
-    use dash_sdk::dpp::state_transition::shielded_withdrawal_transition::{
-        ShieldedWithdrawalTransition, v0::ShieldedWithdrawalTransitionV0,
-    };
-    use dash_sdk::dpp::state_transition::unshield_transition::{
-        UnshieldTransition, v0::UnshieldTransitionV0,
-    };
-    let action = SerializedAction {
-        nullifier: [0xFF; 32],
-        rk: [0xFF; 32],
-        cmx: [0xFF; 32],
-        encrypted_note: vec![0xFF; ENCRYPTED_NOTE_SIZE],
-        cv_net: [0xFF; 32],
-        spend_auth_sig: [0xFF; 64],
-    };
-    let actions = vec![action; actions];
-    let proof =
-        vec![0xFF; dash_sdk::grovedb_commitment_tree::Proof::expected_proof_size(actions.len())];
-    let transition = match fee {
-        ShieldedSpendFee::Transfer => StateTransition::ShieldedTransfer(
-            ShieldedTransferTransition::V0(ShieldedTransferTransitionV0 {
-                actions,
-                value_balance: u64::MAX,
-                anchor: [0xFF; 32],
-                proof,
-                binding_signature: [0xFF; 64],
-            }),
-        ),
-        ShieldedSpendFee::Unshield => {
-            StateTransition::Unshield(UnshieldTransition::V0(UnshieldTransitionV0 {
-                output_address: PlatformAddress::P2sh([0xFF; 20]),
-                actions,
-                unshielding_amount: u64::MAX,
-                anchor: [0xFF; 32],
-                proof,
-                binding_signature: [0xFF; 64],
-            }))
-        }
-        ShieldedSpendFee::Withdrawal => {
-            StateTransition::ShieldedWithdrawal(ShieldedWithdrawalTransition::V0(
-                ShieldedWithdrawalTransitionV0 {
-                    actions,
-                    unshielding_amount: u64::MAX,
-                    anchor: [0xFF; 32],
-                    proof,
-                    binding_signature: [0xFF; 64],
-                    core_fee_per_byte: u32::MAX,
-                    pooling: dash_sdk::dpp::withdrawal::Pooling::Never,
-                    // A P2PKH script, the longest a Core address pays to.
-                    output_script: CoreScript::from_bytes(vec![0xFF; 25]),
-                },
-            ))
-        }
-    };
-    Ok(transition.serialize_to_bytes()?.len() as u64)
+/// The most notes one private-balance payment can spend at
+/// `platform_version`, one action each: dpp's bound from
+/// `max_shielded_transition_actions` and `max_state_transition_size`, the
+/// same bound upstream note selection refuses more notes with.
+pub fn shielded_spend_max_notes(platform_version: &PlatformVersion) -> usize {
+    usize::from(dash_sdk::dpp::shielded::max_shielded_actions_per_transition(platform_version))
 }
 
 /// The largest amount a private-balance payment of kind `fee` can pay from
@@ -1675,7 +1586,7 @@ pub fn shielded_spend_max_credits(
 ) -> Result<Credits, Box<ProtocolError>> {
     let mut values = note_values.to_vec();
     values.sort_unstable_by(|a, b| b.cmp(a));
-    let max_notes = shielded_spend_max_notes(fee, platform_version)?;
+    let max_notes = shielded_spend_max_notes(platform_version);
     let mut total: Credits = 0;
     let mut max = 0;
     for (index, value) in values.into_iter().take(max_notes).enumerate() {
@@ -3515,29 +3426,29 @@ mod tests {
         );
     }
 
-    /// One private payment spends at most six notes at every protocol version
-    /// DET supports: a seven-note unshield is 21,615 bytes, over the 20,480-byte
-    /// transition limit (dashpay/platform#5573). Max from more notes is what
-    /// the six largest pay, never a payment the network refuses.
+    /// One private payment spends at most as many notes as one transition
+    /// carries: six through protocol 15, where a seven-note unshield is over
+    /// the 20,480-byte limit (dashpay/platform#5573), and the 16-action cap
+    /// from protocol 16. Max from more notes is what that many largest notes
+    /// pay, never a payment the network refuses.
     #[test]
     fn shielded_spend_max_spends_no_more_notes_than_one_transition_fits() {
-        const NOTES_PER_TRANSITION: usize = 6;
         const NOTE: Credits = 10_000_000_000;
-        for protocol_version in [14, PlatformVersion::latest().protocol_version] {
+        for (protocol_version, notes_per_transition) in [(14, 6), (16, 16)] {
             let pv = PlatformVersion::get(protocol_version).expect("protocol version");
             for fee in [
                 ShieldedSpendFee::Transfer,
                 ShieldedSpendFee::Unshield,
                 ShieldedSpendFee::Withdrawal,
             ] {
-                let six = NOTE * NOTES_PER_TRANSITION as Credits
-                    - consensus_shielded_fee(fee, NOTES_PER_TRANSITION, pv);
+                let all = NOTE * notes_per_transition as Credits
+                    - consensus_shielded_fee(fee, notes_per_transition, pv);
                 let expected = match fee {
-                    ShieldedSpendFee::Withdrawal => six.min(pv.system_limits.max_withdrawal_amount),
-                    _ => six,
+                    ShieldedSpendFee::Withdrawal => all.min(pv.system_limits.max_withdrawal_amount),
+                    _ => all,
                 };
                 assert_eq!(
-                    shielded_spend_max_credits(&[NOTE; 9], fee, pv).ok(),
+                    shielded_spend_max_credits(&[NOTE; 20], fee, pv).ok(),
                     Some(expected),
                     "protocol {protocol_version} {fee:?}"
                 );

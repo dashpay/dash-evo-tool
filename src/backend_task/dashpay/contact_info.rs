@@ -11,7 +11,7 @@ use crate::backend_task::error::TaskError;
 use crate::context::AppContext;
 use crate::model::dashpay::{ContactDetails, ContactInfoUpdate, validate_contact_note};
 use crate::model::qualified_identity::QualifiedIdentity;
-use crate::wallet_backend::WalletBackend;
+use crate::wallet_backend::{PreparedContactInfoSave, WalletBackend};
 use dash_sdk::Sdk;
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
 use dash_sdk::platform::proto::get_documents_request::get_documents_request_v0::Start;
@@ -145,23 +145,35 @@ async fn shown_details_for(
 ) -> Result<(ContactDetails, bool), TaskError> {
     let documents =
         super::contacts::owner_contact_info_documents(app_context, sdk, identity).await?;
-    shown_details_from(app_context, backend, identity, contact_id, &documents).await
+    let (details, unreadable, _) = shown_details_from(
+        app_context,
+        backend,
+        identity,
+        contact_id,
+        &documents,
+        false,
+    )
+    .await?;
+    Ok((details, unreadable))
 }
 
-/// [`shown_details_for`] from the owner's `documents`, oldest first.
+/// [`shown_details_for`] from the owner's `documents`, oldest first, and with
+/// `save` the keys the save publishes with.
 async fn shown_details_from(
     app_context: &Arc<AppContext>,
     backend: &WalletBackend,
     identity: &QualifiedIdentity,
     contact_id: &Identifier,
     documents: &[Document],
-) -> Result<(ContactDetails, bool), TaskError> {
+    save: bool,
+) -> Result<(ContactDetails, bool, PreparedContactInfoSave), TaskError> {
     let owner = identity.identity.id();
     let local = backend
         .dashpay_contact_details(&owner)
         .await
         .remove(contact_id);
-    let stored = super::contacts::stored_details_of(app_context, identity, documents).await;
+    let (stored, prepared) =
+        super::contacts::stored_details_of(app_context, identity, documents, save).await;
     let (published, published_unreadable) = match stored.published?.take(contact_id) {
         Some((details, unreadable)) => (Some(details), unreadable),
         None => (None, false),
@@ -181,6 +193,7 @@ async fn shown_details_from(
     Ok((
         super::contacts::shown_contact_details(published, local, synced_before, legacy),
         unreadable,
+        prepared,
     ))
 }
 
@@ -202,12 +215,18 @@ fn baseline_unreadable(
 /// The reads and writes one contact details save performs, behind a trait so
 /// their order and failures can be driven in tests.
 trait SaveOps {
-    /// The details shown for the contact now, the fields an update keeps, and
-    /// whether they are a stand-in for saved details that could not be read.
-    fn current(&self) -> impl Future<Output = Result<(ContactDetails, bool), TaskError>> + Send;
+    /// What [`Self::current`] prepares for [`Self::publish`].
+    type Prepared: Send;
+    /// The details shown for the contact now, the fields an update keeps,
+    /// whether they are a stand-in for saved details that could not be read,
+    /// and what the publish needs.
+    fn current(
+        &self,
+    ) -> impl Future<Output = Result<(ContactDetails, bool, Self::Prepared), TaskError>> + Send;
     fn publish(
         &self,
         details: ContactDetails,
+        prepared: Self::Prepared,
     ) -> impl Future<Output = Result<ContactInfoPublishOutcome, TaskError>> + Send;
     /// Record that platform-wallet holds the contact's details, so a legacy
     /// document no longer stands in for them.
@@ -229,7 +248,7 @@ async fn save_contact_details<O: SaveOps>(
     ops: &O,
     update: &ContactInfoUpdate,
 ) -> Result<bool, TaskError> {
-    let (current, unreadable) = ops.current().await?;
+    let (current, unreadable, prepared) = ops.current().await?;
     // Unreadable saved details are not empty ones: a text field the update
     // keeps would be published as empty, and the saved one lost. Unhiding
     // replaces them on purpose, as the hidden list says.
@@ -262,7 +281,7 @@ async fn save_contact_details<O: SaveOps>(
     // a legacy document, the legacy details again). Once platform-wallet rolls
     // the local change back or reports it in a typed outcome, nothing here
     // needs to change for the rollback; a typed outcome gets its own arm.
-    let outcome = ops.publish(details).await?;
+    let outcome = ops.publish(details, prepared).await?;
     match ops.mark_synced() {
         Ok(()) => {}
         // A deferred save published nothing, so the storage error's claim
@@ -298,20 +317,23 @@ impl PlatformSaveOps<'_> {
     async fn current_from(
         &self,
         documents: &[Document],
-    ) -> Result<(ContactDetails, bool), TaskError> {
+    ) -> Result<(ContactDetails, bool, PreparedContactInfoSave), TaskError> {
         shown_details_from(
             self.app_context,
             &self.backend,
             self.identity,
             &self.contact_id,
             documents,
+            true,
         )
         .await
     }
 }
 
 impl SaveOps for PlatformSaveOps<'_> {
-    async fn current(&self) -> Result<(ContactDetails, bool), TaskError> {
+    type Prepared = PreparedContactInfoSave;
+
+    async fn current(&self) -> Result<(ContactDetails, bool, PreparedContactInfoSave), TaskError> {
         // The save holds the owner's write lock, so this sync cannot race one.
         self.backend
             .dashpay_sync_contact_infos(&self.identity.identity.id())
@@ -328,13 +350,14 @@ impl SaveOps for PlatformSaveOps<'_> {
     async fn publish(
         &self,
         details: ContactDetails,
+        prepared: PreparedContactInfoSave,
     ) -> Result<ContactInfoPublishOutcome, TaskError> {
         // TODO(upstream): https://github.com/dashpay/platform/issues/5545 —
         // preserved fields come from `current()`'s read; upstream
         // set_contact_info has no expected-revision check, so a newer edit from
         // another device in between is overwritten.
         self.backend
-            .dashpay_set_contact_info(self.identity, &self.contact_id, details)
+            .dashpay_set_contact_info(self.identity, &self.contact_id, details, prepared)
             .await
     }
 
@@ -688,18 +711,21 @@ mod tests {
     }
 
     impl SaveOps for ScriptedSave {
-        async fn current(&self) -> Result<(ContactDetails, bool), TaskError> {
+        type Prepared = ();
+
+        async fn current(&self) -> Result<(ContactDetails, bool, ()), TaskError> {
             self.current
                 .lock()
                 .unwrap()
                 .take()
                 .expect("read once")
-                .map(|details| (details, self.unreadable))
+                .map(|details| (details, self.unreadable, ()))
         }
 
         async fn publish(
             &self,
             details: ContactDetails,
+            (): (),
         ) -> Result<ContactInfoPublishOutcome, TaskError> {
             if self.publish_fails {
                 return Err(TaskError::WalletStateInconsistent);
@@ -1633,15 +1659,20 @@ mod tests {
     }
 
     impl SaveOps for SaveOverDocuments<'_> {
-        async fn current(&self) -> Result<(ContactDetails, bool), TaskError> {
+        type Prepared = PreparedContactInfoSave;
+
+        async fn current(
+            &self,
+        ) -> Result<(ContactDetails, bool, PreparedContactInfoSave), TaskError> {
             self.ops.current_from(&self.documents).await
         }
 
         async fn publish(
             &self,
             details: ContactDetails,
+            prepared: PreparedContactInfoSave,
         ) -> Result<ContactInfoPublishOutcome, TaskError> {
-            self.ops.publish(details).await
+            self.ops.publish(details, prepared).await
         }
 
         fn mark_synced(&self) -> Result<(), TaskError> {

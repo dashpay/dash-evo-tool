@@ -88,7 +88,7 @@ pub(crate) use dashpay::{
     derive_contact_xpub_material,
 };
 
-pub(crate) use contact_info::PublishedContactInfos;
+pub(crate) use contact_info::{LegacyKeys, PreparedContactInfoSave, PublishedContactInfos};
 pub(crate) use det_platform_signer::{DetPlatformSigner, PlatformPathIndex};
 pub(crate) use det_signer::{DetSigner, DetSignerError};
 pub use identity_key_store::IdentityKeyView;

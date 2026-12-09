@@ -2,22 +2,32 @@
 //!
 //! platform-wallet fetches, matches, encodes and publishes `contactInfo`
 //! documents itself; it asks the host only to seal and open their two
-//! ciphertexts. [`ContactInfoCrypto`] answers those two calls from the wallet
-//! seed the secret seam lends for one operation. The child keys come from
+//! ciphertexts. [`ContactInfoCrypto`] answers those two calls with keys derived
+//! up front, in one secret session per wallet. The child keys come from
 //! platform-wallet's own `derive_contact_info_keys`, the AES steps from the
 //! `platform-encryption` crate it uses, so both sides always agree.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use dash_sdk::dpp::ProtocolError;
+use dash_sdk::dpp::address_funds::AddressWitness;
 use dash_sdk::dpp::dashcore::Network;
 use dash_sdk::dpp::dashcore::ecdsa::EcdsaSecretKey;
+use dash_sdk::dpp::dashcore::signer as dashcore_signer;
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
+use dash_sdk::dpp::identity::hash::IdentityPublicKeyHashMethodsV0;
+use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeyGettersV0;
+use dash_sdk::dpp::identity::signer::Signer;
+use dash_sdk::dpp::identity::{Identity, IdentityPublicKey, KeyType, Purpose, SecurityLevel};
+use dash_sdk::dpp::key_wallet::bip32::Error as Bip32Error;
 use dash_sdk::dpp::key_wallet::bip32::{
     ChildNumber, DerivationPath, ExtendedPubKey, KeyDerivationType,
 };
 use dash_sdk::dpp::key_wallet::wallet::Wallet;
 use dash_sdk::dpp::key_wallet::wallet::initialization::WalletAccountCreationOptions;
+use dash_sdk::dpp::platform_value::BinaryData;
+use dash_sdk::dpp::system_data_contracts::SystemDataContract;
 use dash_sdk::platform::{Document, Identifier};
 use platform_wallet::error::PlatformWalletError;
 use platform_wallet::wallet::identity::crypto::contact_info::{
@@ -26,7 +36,8 @@ use platform_wallet::wallet::identity::crypto::contact_info::{
 use platform_wallet::wallet::identity::crypto::decode_private_data;
 use platform_wallet::wallet::identity::network::{
     ContactCryptoProvider, ContactInfoOpened, ContactInfoPublishOutcome, ContactInfoSealed,
-    identity_auth_derivation_path_for_type,
+    SigningScope, WALLET_SIGNING_KEY_TYPES, identity_auth_derivation_path_for_type,
+    usable_signing_key,
 };
 use secp256k1::PublicKey;
 use zeroize::Zeroizing;
@@ -34,8 +45,9 @@ use zeroize::Zeroizing;
 use crate::backend_task::error::TaskError;
 use crate::model::dashpay::ContactDetails;
 use crate::model::qualified_identity::QualifiedIdentity;
+use crate::model::qualified_identity::encrypted_key_storage::same_key;
 use crate::model::wallet::WalletSeedHash;
-use crate::wallet_backend::{SecretScope, WalletBackend};
+use crate::wallet_backend::{SecretAccess, SecretScope, WalletBackend};
 
 impl WalletBackend {
     /// Refresh the contact details platform-wallet holds for the identities
@@ -89,7 +101,8 @@ impl WalletBackend {
     }
 
     /// Save `details` for `contact_id` and publish them through
-    /// platform-wallet, which writes the identity's `contactInfo` document.
+    /// platform-wallet, which writes the identity's `contactInfo` document,
+    /// with the keys `prepared` holds; see [`Self::dashpay_read_contact_infos`].
     ///
     /// # Errors
     ///
@@ -104,13 +117,14 @@ impl WalletBackend {
         identity: &QualifiedIdentity,
         contact_id: &Identifier,
         details: ContactDetails,
+        prepared: PreparedContactInfoSave,
     ) -> Result<ContactInfoPublishOutcome, TaskError> {
         let owner = identity.identity.id();
-        let (seed_hash, wallet) = self
+        let (_, wallet) = self
             .dashpay_identity_wallet(identity)
             .await?
             .ok_or(TaskError::ContactInfoIdentityNotFromWallet)?;
-        let identity_index = {
+        {
             let state = wallet.state().await;
             let managed = state.identity_manager.managed_identity(&owner);
             contact_info_write_index(
@@ -121,33 +135,29 @@ impl WalletBackend {
                         .established_contacts()
                         .contains_key(contact_id)
                 }),
-            )?
+            )?;
+        }
+        let crypto = prepared
+            .crypto
+            .ok_or(TaskError::ContactInfoIdentityNotFromWallet)?;
+        let signer = PreparedSigner {
+            identity,
+            key: prepared.signing_key,
         };
-        let network = identity.network;
-        let identity_wallet = wallet.identity();
-        let dashpay = identity_wallet.dashpay();
-
-        self.secret_access()
-            .with_secret_session(&SecretScope::HdSeed { seed_hash }, async |session| {
-                let plaintext = session.plaintext();
-                let seed = plaintext
-                    .expose_hd_seed()
-                    .ok_or(TaskError::ContactWalletSeedUnavailable)?;
-                let crypto = ContactInfoCrypto::new(seed, network, identity_index);
-                dashpay
-                    .set_contact_info_with_external_signer(
-                        &owner,
-                        contact_id,
-                        details.nickname,
-                        details.note,
-                        details.hidden,
-                        identity,
-                        &crypto,
-                    )
-                    .await
-                    .map_err(contact_info_write_error)
-            })
+        wallet
+            .identity()
+            .dashpay()
+            .set_contact_info_with_external_signer(
+                &owner,
+                contact_id,
+                details.nickname,
+                details.note,
+                details.hidden,
+                &signer,
+                &crypto,
+            )
             .await
+            .map_err(contact_info_write_error)
     }
 }
 
@@ -242,66 +252,128 @@ impl WalletBackend {
         unresolved.map_or(Ok(None), Err)
     }
 
-    /// The seed hash of the wallet that manages `identity`; see
-    /// [`Self::dashpay_identity_wallet`].
-    pub(crate) async fn dashpay_identity_wallet_seed_hash(
-        &self,
-        identity: &QualifiedIdentity,
-    ) -> Result<Option<WalletSeedHash>, TaskError> {
-        Ok(self
-            .dashpay_identity_wallet(identity)
-            .await?
-            .map(|(seed_hash, _)| seed_hash))
-    }
-
-    /// The details `identity`'s DIP-0015 `contactInfo` documents hold, read
-    /// with platform-wallet's keys and codec; `documents` are oldest first and
-    /// the newest per contact wins. Documents that do not open — legacy-key
-    /// ones, or another client's — are skipped. Empty when the identity has
-    /// no wallet or wallet identity index, so none can be DIP-0015 ones.
+    /// Read what `identity`'s `contactInfo` `documents` (oldest first) hold,
+    /// and with `save` prepare the keys a save publishes with.
+    ///
+    /// Every key comes from one secret session per wallet, so each wallet's
+    /// password is asked at most once: the managing wallet's session derives
+    /// the DIP-0015 keys of every document (and with `save`, of the slot a
+    /// new document takes, plus the signing key), and every wallet in
+    /// [`legacy_key_wallets`] order derives the legacy-root keys. Only that
+    /// CPU work runs while a seed is decrypted; documents are opened, and a
+    /// save published, with the derived keys afterwards.
+    ///
+    /// Published details are read with platform-wallet's keys and codec, the
+    /// newest per contact winning; documents that do not open are skipped.
+    /// They are empty when the identity has no wallet or wallet identity
+    /// index, so none can be DIP-0015 ones.
     ///
     /// # Errors
     ///
-    /// The identity's wallet is not loaded or not registered
+    /// In `published`: the managing wallet is not loaded or not registered
     /// ([`TaskError::WalletNotLoaded`], [`TaskError::WalletLockedNotLoaded`],
-    /// [`TaskError::WalletStateInconsistent`]), or the seed could not be used,
-    /// for example because the password prompt was cancelled.
-    pub(crate) async fn dashpay_open_contact_infos(
+    /// [`TaskError::WalletStateInconsistent`]), or its seed could not be used,
+    /// for example because the password prompt was cancelled. In `legacy`: a
+    /// wallet's seed could not be used.
+    pub(crate) async fn dashpay_read_contact_infos(
         &self,
         identity: &QualifiedIdentity,
         documents: &[Document],
-    ) -> Result<PublishedContactInfos, TaskError> {
-        if documents.is_empty() {
-            return Ok(PublishedContactInfos::default());
-        }
+        save: bool,
+    ) -> ContactInfoRead {
         // A wallet that cannot be resolved is an error: a save keeps every
         // field it does not replace from this read, so an empty result here
         // would publish empty fields. Display callers degrade explicitly.
-        let Some((seed_hash, wallet)) = self.dashpay_identity_wallet(identity).await? else {
-            return Ok(PublishedContactInfos::default());
-        };
-        let owner = identity.identity.id();
-        let identity_index = {
-            let state = wallet.state().await;
-            state
-                .identity_manager
-                .managed_identity(&owner)
-                .and_then(|managed| managed.identity_index)
-        };
-        let Some(identity_index) = identity_index else {
-            return Ok(PublishedContactInfos::default());
+        let managing = self.dashpay_identity_wallet(identity).await;
+        let (managing_hash, identity_index) = match &managing {
+            Ok(Some((seed_hash, wallet))) => {
+                let state = wallet.state().await;
+                let index = state
+                    .identity_manager
+                    .managed_identity(&identity.identity.id())
+                    .and_then(|managed| managed.identity_index);
+                (Some(*seed_hash), index)
+            }
+            _ => (None, None),
         };
         let network = identity.network;
-        self.secret_access()
-            .with_secret_session(&SecretScope::HdSeed { seed_hash }, async |session| {
-                let plaintext = session.plaintext();
-                let seed = plaintext
-                    .expose_hd_seed()
-                    .ok_or(TaskError::ContactWalletSeedUnavailable)?;
-                let crypto = ContactInfoCrypto::new(seed, network, identity_index);
-                Ok(open_contact_info_documents(&crypto, documents).await)
-            })
-            .await
+        let coordinates = contact_info_coordinates(documents);
+        let seal = save
+            .then(|| next_contact_info_coordinate(&identity.identity, &coordinates))
+            .flatten();
+        let indices: BTreeSet<u32> = documents
+            .iter()
+            .filter_map(|document| document_index(document, "derivationEncryptionKeyIndex"))
+            .collect();
+        let mut published = match managing {
+            Ok(_) => Ok(None),
+            Err(error) if !documents.is_empty() => Err(error),
+            Err(_) => Ok(None),
+        };
+        let (mut legacy, mut legacy_error, mut signing_key) = (Vec::new(), None, None);
+        for seed_hash in legacy_key_wallets(managing_hash, identity.dashpay_wallet_seed_hash()) {
+            let is_managing = Some(seed_hash) == managing_hash;
+            if documents.is_empty() && !(save && is_managing) {
+                continue;
+            }
+            let fallback = save.then(|| (self.secret_access().clone(), seed_hash));
+            let derived = self
+                .secret_access()
+                .with_secret_session(&SecretScope::HdSeed { seed_hash }, async |session| {
+                    let plaintext = session.plaintext();
+                    let seed = plaintext
+                        .expose_hd_seed()
+                        .ok_or(TaskError::ContactWalletSeedUnavailable)?;
+                    let crypto = identity_index
+                        .filter(|_| is_managing)
+                        .map(|identity_index| {
+                            let coordinates = coordinates.iter().copied().chain(seal);
+                            ContactInfoCrypto::derive(seed, network, identity_index, coordinates)
+                                .with_fallback(fallback)
+                        });
+                    let signing_key = (save && is_managing)
+                        .then(|| prepare_signing_key(identity, seed_hash, seed))
+                        .flatten();
+                    Ok((
+                        LegacyKeys::derive(seed, network, &indices)?,
+                        crypto,
+                        signing_key,
+                    ))
+                })
+                .await;
+            match derived {
+                Ok((keys, crypto, key)) => {
+                    legacy.push(keys);
+                    if is_managing {
+                        published = Ok(crypto);
+                        signing_key = key;
+                    }
+                }
+                Err(error) if is_managing => {
+                    published = Err(error);
+                    // TaskError is not Clone; the read reports `published`'s error first.
+                    legacy_error = Some(TaskError::WalletLocked);
+                    break;
+                }
+                Err(error) => legacy_error = Some(error),
+            }
+        }
+        let (published, crypto) = match published {
+            Ok(Some(crypto)) => (
+                Ok(open_contact_info_documents(&crypto, documents).await),
+                Some(crypto),
+            ),
+            Ok(None) => (Ok(PublishedContactInfos::default()), None),
+            Err(error) => (Err(error), None),
+        };
+        ContactInfoRead {
+            published,
+            legacy: legacy_error.map_or(Ok(legacy), Err),
+            save: PreparedContactInfoSave {
+                crypto: crypto.filter(|_| save),
+                signing_key,
+            },
+        }
     }
 }
 
@@ -334,6 +406,226 @@ impl PublishedContactInfos {
     }
 }
 
+/// What [`WalletBackend::dashpay_read_contact_infos`] read and prepared.
+pub(crate) struct ContactInfoRead {
+    /// The published details; an error when the managing wallet could not be
+    /// resolved or its seed used. A save must not guess past it; the
+    /// contacts list may.
+    pub(crate) published: Result<PublishedContactInfos, TaskError>,
+    /// Legacy-root keys, one entry per wallet that may have sealed legacy
+    /// documents; an error when a wallet's seed could not be used.
+    pub(crate) legacy: Result<Vec<LegacyKeys>, TaskError>,
+    /// What a save publishes with; empty for a read.
+    pub(crate) save: PreparedContactInfoSave,
+}
+
+/// The managing wallet's DIP-0015 keys and the signing key, derived before a
+/// save reads anything and held until it has published.
+#[derive(Default)]
+pub(crate) struct PreparedContactInfoSave {
+    crypto: Option<ContactInfoCrypto>,
+    signing_key: Option<PreparedKey>,
+}
+
+/// One wallet's legacy-root key pairs (encToUserId, privateData), by
+/// derivation index.
+pub(crate) struct LegacyKeys(BTreeMap<u32, Result<LegacyKeyPair, Bip32Error>>);
+
+type LegacyKeyPair = (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>);
+
+impl LegacyKeys {
+    fn derive(
+        seed: &[u8; 64],
+        network: Network,
+        indices: &BTreeSet<u32>,
+    ) -> Result<Self, TaskError> {
+        let mut keys = BTreeMap::new();
+        for &index in indices {
+            let pair = match super::derive_contact_info_encryption_keys(seed, network, index) {
+                Ok(pair) => Ok(pair),
+                Err(TaskError::ContactKeyDerivationFailed { source }) => Err(*source),
+                Err(error) => return Err(error),
+            };
+            keys.insert(index, pair);
+        }
+        Ok(Self(keys))
+    }
+
+    /// The key pair for `derivation_index`.
+    ///
+    /// # Errors
+    ///
+    /// [`TaskError::ContactKeyDerivationFailed`] when the index cannot be
+    /// derived.
+    pub(crate) fn get(&self, derivation_index: u32) -> Result<LegacyKeyPair, TaskError> {
+        match self.0.get(&derivation_index) {
+            Some(Ok(pair)) => Ok(pair.clone()),
+            Some(Err(source)) => Err(TaskError::ContactKeyDerivationFailed {
+                source: Box::new(source.clone()),
+            }),
+            None => Err(TaskError::ContactKeyDerivationFailed {
+                source: Box::new(Bip32Error::InvalidChildNumber(derivation_index)),
+            }),
+        }
+    }
+}
+
+/// The wallets whose seed may have sealed legacy-key documents: the one that
+/// manages the identity, then the lowest associated seed hash, which older
+/// versions used, when it differs.
+pub(crate) fn legacy_key_wallets(
+    owner: Option<WalletSeedHash>,
+    first_associated: Option<WalletSeedHash>,
+) -> Vec<WalletSeedHash> {
+    let mut wallets: Vec<WalletSeedHash> = owner.into_iter().collect();
+    wallets.extend(first_associated.filter(|hash| Some(*hash) != owner));
+    wallets
+}
+
+/// Every `(rootEncryptionKeyIndex, derivationEncryptionKeyIndex)` the
+/// documents use, as platform-wallet reads them.
+fn contact_info_coordinates(documents: &[Document]) -> BTreeSet<(u32, u32)> {
+    documents
+        .iter()
+        .filter_map(|document| {
+            Some((
+                document_index(document, "rootEncryptionKeyIndex")?,
+                document_index(document, "derivationEncryptionKeyIndex")?,
+            ))
+        })
+        .collect()
+}
+
+fn document_index(document: &Document, name: &str) -> Option<u32> {
+    use dash_sdk::dpp::document::DocumentV0Getters;
+    document.properties().get(name)?.to_integer::<u32>().ok()
+}
+
+/// Where platform-wallet seals a contact's first document: under the
+/// identity's first enabled ECDSA encryption key, one past the highest
+/// derivation index stored there.
+// TODO(upstream): use platform-wallet's `select_own_encryption_key` once it is
+// public, instead of restating it here.
+fn next_contact_info_coordinate(
+    identity: &Identity,
+    coordinates: &BTreeSet<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    let root = identity.public_keys().values().find(|key| {
+        key.purpose() == Purpose::ENCRYPTION
+            && key.key_type() == KeyType::ECDSA_SECP256K1
+            && key.disabled_at().is_none()
+    })?;
+    let root = root.id();
+    let highest = coordinates
+        .iter()
+        .filter(|(key_id, _)| *key_id == root)
+        .map(|(_, index)| *index)
+        .max();
+    Some((root, highest.map_or(Some(0), |index| index.checked_add(1))?))
+}
+
+/// An identity key resolved from the managing wallet's seed, for one save.
+struct PreparedKey {
+    public_key: IdentityPublicKey,
+    private_key: Zeroizing<[u8; 32]>,
+}
+
+/// The key platform-wallet signs a `contactInfo` write with, when it is an
+/// ECDSA key the managing wallet derives and its private half matches the
+/// public one. Any other key is left to the identity's own signer.
+fn prepare_signing_key(
+    identity: &QualifiedIdentity,
+    seed_hash: WalletSeedHash,
+    seed: &[u8; 64],
+) -> Option<PreparedKey> {
+    let public_key = usable_signing_key(
+        &identity.identity,
+        identity,
+        Purpose::AUTHENTICATION,
+        &[SecurityLevel::HIGH, SecurityLevel::CRITICAL],
+        &WALLET_SIGNING_KEY_TYPES,
+        SigningScope::DocumentType {
+            contract_id: SystemDataContract::Dashpay.id(),
+            document_type_name: "contactInfo",
+        },
+    )
+    .ok()??;
+    if !matches!(
+        public_key.key_type(),
+        KeyType::ECDSA_SECP256K1 | KeyType::ECDSA_HASH160
+    ) {
+        return None;
+    }
+    let wallets: Vec<_> = identity.associated_wallets.values().cloned().collect();
+    let keys = &identity.private_keys;
+    let (_, private_key) = keys
+        .candidates(public_key)
+        .filter(|placement| keys.wallet_seed_hash_for(placement) == Some(seed_hash))
+        .find_map(|placement| {
+            keys.get_resolve_with_seed(&placement, &wallets, seed, identity.network)
+                .ok()
+                .flatten()
+        })?;
+    matches!(
+        public_key.validate_private_key_bytes(&private_key, identity.network),
+        Ok(true)
+    )
+    .then(|| PreparedKey {
+        public_key: public_key.clone(),
+        private_key,
+    })
+}
+
+/// Signs with the prepared key, and with the identity's own signer for any
+/// other key.
+struct PreparedSigner<'a> {
+    identity: &'a QualifiedIdentity,
+    key: Option<PreparedKey>,
+}
+
+impl std::fmt::Debug for PreparedSigner<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedSigner")
+            .field(
+                "prepared_key_id",
+                &self.key.as_ref().map(|key| key.public_key.id()),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl Signer<IdentityPublicKey> for PreparedSigner<'_> {
+    async fn sign(
+        &self,
+        identity_public_key: &IdentityPublicKey,
+        data: &[u8],
+    ) -> Result<BinaryData, ProtocolError> {
+        match &self.key {
+            Some(key) if same_key(&key.public_key, identity_public_key) => {
+                Ok(dashcore_signer::sign(data, key.private_key.as_slice())?
+                    .to_vec()
+                    .into())
+            }
+            _ => self.identity.sign(identity_public_key, data).await,
+        }
+    }
+
+    async fn sign_create_witness(
+        &self,
+        identity_public_key: &IdentityPublicKey,
+        data: &[u8],
+    ) -> Result<AddressWitness, ProtocolError> {
+        self.identity
+            .sign_create_witness(identity_public_key, data)
+            .await
+    }
+
+    fn can_sign_with(&self, identity_public_key: &IdentityPublicKey) -> bool {
+        self.identity.can_sign_with(identity_public_key)
+    }
+}
+
 /// Open `documents` (oldest first) through `crypto`; the newest document per
 /// contact wins, readable or not.
 // TODO(upstream): https://github.com/dashpay/platform/issues/5595 — replace
@@ -341,7 +633,7 @@ impl PublishedContactInfos {
 // wallets once one exists; platform-wallet's own drain is crate-private and
 // runs unrelated contact work.
 async fn open_contact_info_documents(
-    crypto: &ContactInfoCrypto<'_>,
+    crypto: &ContactInfoCrypto,
     documents: &[Document],
 ) -> PublishedContactInfos {
     let mut opened = PublishedContactInfos::default();
@@ -372,7 +664,7 @@ async fn open_contact_info_documents(
             ),
             // The contact id still opens: the document is that contact's,
             // with details that do not decrypt.
-            Err(_) => match crypto.keys(&root_path, stored.derivation_index) {
+            Err(_) => match crypto.keys(&root_path, stored.derivation_index).await {
                 Ok(keys) => (
                     platform_encryption::decrypt_enc_to_user_id(
                         &keys.enc_to_user_id_key,
@@ -446,23 +738,45 @@ fn contact_info_write_index(
     Ok(identity_index)
 }
 
-/// Seals and opens `contactInfo` ciphertexts for one wallet identity.
-///
-/// Holds a borrow of the seed for one operation only; it never copies the
-/// seed out of that operation.
-pub(crate) struct ContactInfoCrypto<'a> {
-    seed: &'a [u8; 64],
+/// Seals and opens `contactInfo` ciphertexts for one wallet identity, with
+/// keys derived up front; it holds no seed.
+pub(crate) struct ContactInfoCrypto {
     network: Network,
     identity_index: u32,
+    /// By (root key id, derivation index); `None` where derivation failed.
+    keys: std::sync::Mutex<BTreeMap<(u32, u32), Option<ContactInfoKeys>>>,
+    /// For a save: the managing wallet, which derives a coordinate not
+    /// derived up front in one more secret session.
+    fallback: Option<(SecretAccess, WalletSeedHash)>,
 }
 
-impl<'a> ContactInfoCrypto<'a> {
-    pub(crate) fn new(seed: &'a [u8; 64], network: Network, identity_index: u32) -> Self {
+impl ContactInfoCrypto {
+    /// Derive the keys of every `(root key id, derivation index)` in
+    /// `coordinates` from `seed`.
+    pub(crate) fn derive(
+        seed: &[u8; 64],
+        network: Network,
+        identity_index: u32,
+        coordinates: impl IntoIterator<Item = (u32, u32)>,
+    ) -> Self {
         Self {
-            seed,
             network,
             identity_index,
+            keys: std::sync::Mutex::new(derive_keys(seed, network, identity_index, coordinates)),
+            fallback: None,
         }
+    }
+
+    /// Every coordinate the tests use: roots 0 to 3, derivation indices 0 to 7.
+    #[cfg(test)]
+    pub(crate) fn new(seed: &[u8; 64], network: Network, identity_index: u32) -> Self {
+        let coordinates = (0..4).flat_map(|root| (0..8).map(move |index| (root, index)));
+        Self::derive(seed, network, identity_index, coordinates)
+    }
+
+    fn with_fallback(mut self, fallback: Option<(SecretAccess, WalletSeedHash)>) -> Self {
+        self.fallback = fallback;
+        self
     }
 
     /// The two AES keys beneath `root_path`, derived by platform-wallet.
@@ -473,7 +787,7 @@ impl<'a> ContactInfoCrypto<'a> {
         clippy::result_large_err,
         reason = "ContactCryptoProvider fixes PlatformWalletError as the error type"
     )]
-    fn keys(
+    async fn keys(
         &self,
         root_path: &DerivationPath,
         derivation_index: u32,
@@ -491,17 +805,72 @@ impl<'a> ContactInfoCrypto<'a> {
         if own_root != *root_path {
             return Err(foreign_root());
         }
-        let wallet =
-            Wallet::from_seed_bytes(*self.seed, self.network, WalletAccountCreationOptions::None)
+        let coordinate = (key_id, derivation_index);
+        let known = self.lock_keys().contains_key(&coordinate);
+        if !known && let Some((access, seed_hash)) = &self.fallback {
+            // A document stored after this save's fetch: one more session.
+            let derived = access
+                .with_secret(
+                    &SecretScope::HdSeed {
+                        seed_hash: *seed_hash,
+                    },
+                    |plaintext| {
+                        let seed = plaintext
+                            .expose_hd_seed()
+                            .ok_or(TaskError::ContactWalletSeedUnavailable)?;
+                        Ok(derive_keys(
+                            seed,
+                            self.network,
+                            self.identity_index,
+                            [coordinate],
+                        ))
+                    },
+                )
+                .await
                 .map_err(|error| PlatformWalletError::KeyDerivation(error.to_string()))?;
-        derive_contact_info_keys(
-            &wallet,
-            self.network,
-            self.identity_index,
-            key_id,
-            derivation_index,
-        )
+            self.lock_keys().extend(derived);
+        }
+        self.lock_keys()
+            .get(&coordinate)
+            .and_then(Option::as_ref)
+            .map(|keys| ContactInfoKeys {
+                enc_to_user_id_key: keys.enc_to_user_id_key.clone(),
+                private_data_key: keys.private_data_key.clone(),
+            })
+            .ok_or_else(|| {
+                PlatformWalletError::KeyDerivation(
+                    "contactInfo keys for this document could not be derived".to_string(),
+                )
+            })
     }
+
+    fn lock_keys(
+        &self,
+    ) -> std::sync::MutexGuard<'_, BTreeMap<(u32, u32), Option<ContactInfoKeys>>> {
+        self.keys
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+/// The keys of every coordinate, by platform-wallet's derivation; `None`
+/// where one cannot be derived.
+fn derive_keys(
+    seed: &[u8; 64],
+    network: Network,
+    identity_index: u32,
+    coordinates: impl IntoIterator<Item = (u32, u32)>,
+) -> BTreeMap<(u32, u32), Option<ContactInfoKeys>> {
+    let wallet = Wallet::from_seed_bytes(*seed, network, WalletAccountCreationOptions::None).ok();
+    coordinates
+        .into_iter()
+        .map(|(root, index)| {
+            let keys = wallet.as_ref().and_then(|wallet| {
+                derive_contact_info_keys(wallet, network, identity_index, root, index).ok()
+            });
+            ((root, index), keys)
+        })
+        .collect()
 }
 
 fn foreign_root() -> PlatformWalletError {
@@ -519,7 +888,7 @@ fn not_contact_info() -> PlatformWalletError {
 }
 
 #[async_trait::async_trait]
-impl ContactCryptoProvider for ContactInfoCrypto<'_> {
+impl ContactCryptoProvider for ContactInfoCrypto {
     async fn receiving_xpub(
         &self,
         _path: &DerivationPath,
@@ -576,7 +945,7 @@ impl ContactCryptoProvider for ContactInfoCrypto<'_> {
         private_data_plaintext: &[u8],
         private_data_iv: &[u8; 16],
     ) -> Result<ContactInfoSealed, PlatformWalletError> {
-        let keys = self.keys(root_path, derivation_index)?;
+        let keys = self.keys(root_path, derivation_index).await?;
         Ok(ContactInfoSealed {
             enc_to_user_id: platform_encryption::encrypt_enc_to_user_id(
                 &keys.enc_to_user_id_key,
@@ -597,7 +966,7 @@ impl ContactCryptoProvider for ContactInfoCrypto<'_> {
         enc_to_user_id: &[u8; 32],
         private_data_blob: &[u8],
     ) -> Result<ContactInfoOpened, PlatformWalletError> {
-        let keys = self.keys(root_path, derivation_index)?;
+        let keys = self.keys(root_path, derivation_index).await?;
         let private_data =
             platform_encryption::decrypt_private_data(&keys.private_data_key, private_data_blob)
                 .map_err(|error| {
@@ -718,7 +1087,7 @@ mod tests {
     }
 
     async fn sealed(
-        crypto: &ContactInfoCrypto<'_>,
+        crypto: &ContactInfoCrypto,
         derivation_index: u32,
         contact: [u8; 32],
         details: ContactDetails,
@@ -813,6 +1182,7 @@ mod tests {
         let undecodable = {
             let keys = crypto
                 .keys(&root(IDENTITY_INDEX, 2), 3)
+                .await
                 .expect("own root keys");
             ContactInfoSealed {
                 enc_to_user_id: platform_encryption::encrypt_enc_to_user_id(
@@ -898,12 +1268,103 @@ mod tests {
             .expect("seal");
 
         let result = backend
-            .dashpay_open_contact_infos(&identity, &[stored_document(1, 2, 0, &sealed)])
-            .await;
+            .dashpay_read_contact_infos(&identity, &[stored_document(1, 2, 0, &sealed)], false)
+            .await
+            .published;
 
         assert!(
             matches!(result, Err(TaskError::WalletNotLoaded { .. })),
             "{result:?}"
+        );
+    }
+
+    /// Legacy documents are opened with the owning wallet first, then with
+    /// the lowest associated wallet older versions sealed them with.
+    #[test]
+    fn legacy_documents_are_opened_with_the_owner_then_the_older_choice() {
+        let (owner, older) = ([2; 32], [1; 32]);
+        assert_eq!(legacy_key_wallets(Some(owner), Some(older)), [owner, older]);
+        assert_eq!(legacy_key_wallets(Some(owner), Some(owner)), [owner]);
+        assert_eq!(legacy_key_wallets(None, Some(older)), [older]);
+        assert!(legacy_key_wallets(None, None).is_empty());
+    }
+
+    /// An identity whose key 1, with public data `key_data`, is held as a
+    /// reference into the (loaded) wallet of `seed`, at its master key.
+    fn identity_holding_wallet_key(
+        seed: [u8; 64],
+        key_data: Vec<u8>,
+    ) -> (QualifiedIdentity, IdentityPublicKey, WalletSeedHash) {
+        use crate::model::wallet::Wallet as DetWallet;
+        let wallet = DetWallet::new_from_seed(seed, NETWORK, None, None).expect("wallet");
+        let seed_hash = wallet.seed_hash();
+        let key = crate::context::test_support::identity_public_key(
+            1,
+            Purpose::AUTHENTICATION,
+            SecurityLevel::HIGH,
+            KeyType::ECDSA_SECP256K1,
+            key_data,
+        );
+        let mut identity =
+            crate::context::test_support::bare_user_identity(Identifier::from([5; 32]), NETWORK);
+        identity.identity.add_public_key(key.clone());
+        crate::context::test_support::hold_as_wallet_reference(&mut identity, 1, seed_hash);
+        identity.associated_wallets =
+            BTreeMap::from([(seed_hash, Arc::new(std::sync::RwLock::new(wallet)))]);
+        (identity, key, seed_hash)
+    }
+
+    fn master_key(seed: &[u8; 64]) -> (Vec<u8>, Zeroizing<[u8; 32]>) {
+        use dash_sdk::dpp::key_wallet::bip32::ExtendedPrivKey;
+        let master = ExtendedPrivKey::new_master(NETWORK, seed).expect("master key");
+        let public = dash_sdk::dpp::dashcore::PublicKey::new(master.private_key.public_key());
+        (public.to_bytes(), master.private_key.to_bytes())
+    }
+
+    /// A save signs with the key prepared from the managing wallet's seed in
+    /// its session, so signing asks for nothing: the identity here has no
+    /// secret access, and its own signer could not sign with this key.
+    #[tokio::test]
+    async fn a_save_signs_with_the_key_prepared_from_the_wallet() {
+        let seed = crate::test_support::keys::seed();
+        let (public, private) = master_key(&seed);
+        let (identity, key, seed_hash) = identity_holding_wallet_key(seed, public);
+
+        let prepared = prepare_signing_key(&identity, seed_hash, &seed).expect("prepared key");
+        let signer = PreparedSigner {
+            identity: &identity,
+            key: Some(prepared),
+        };
+
+        let signature = signer.sign(&key, b"contactInfo").await.expect("signed");
+        let expected =
+            dashcore_signer::sign(b"contactInfo", private.as_slice()).expect("reference");
+        assert_eq!(signature, BinaryData::from(expected.to_vec()));
+        assert!(identity.sign(&key, b"contactInfo").await.is_err());
+    }
+
+    /// A key whose private half does not match its public data is not
+    /// prepared; the identity's own signer answers for it instead.
+    #[tokio::test]
+    async fn a_mismatched_key_is_left_to_the_identitys_signer() {
+        let seed = crate::test_support::keys::seed();
+        let (other_public, _) = master_key(&crate::test_support::keys::seed());
+        let (identity, key, seed_hash) = identity_holding_wallet_key(seed, other_public);
+
+        assert!(prepare_signing_key(&identity, seed_hash, &seed).is_none());
+        let signer = PreparedSigner {
+            identity: &identity,
+            key: None,
+        };
+        assert_eq!(
+            signer
+                .sign(&key, b"x")
+                .await
+                .map_err(|error| error.to_string()),
+            identity
+                .sign(&key, b"x")
+                .await
+                .map_err(|error| error.to_string())
         );
     }
 
@@ -1021,8 +1482,9 @@ mod tests {
             .associated_wallets
             .retain(|hash, _| *hash == owner_hash);
         let mut control = backend
-            .dashpay_open_contact_infos(&owner_only, std::slice::from_ref(&document))
+            .dashpay_read_contact_infos(&owner_only, std::slice::from_ref(&document), false)
             .await
+            .published
             .expect("read with the owning wallet only");
         assert_eq!(
             control.take(&Identifier::from([7; 32])),
@@ -1030,8 +1492,9 @@ mod tests {
         );
 
         let mut opened = backend
-            .dashpay_open_contact_infos(&identity, &[document])
+            .dashpay_read_contact_infos(&identity, &[document], false)
             .await
+            .published
             .expect("read");
 
         assert_eq!(
@@ -1042,7 +1505,12 @@ mod tests {
         // the contact check.
         assert!(matches!(
             backend
-                .dashpay_set_contact_info(&identity, &Identifier::from([7; 32]), details)
+                .dashpay_set_contact_info(
+                    &identity,
+                    &Identifier::from([7; 32]),
+                    details,
+                    PreparedContactInfoSave::default(),
+                )
                 .await,
             Err(TaskError::ContactInfoContactNotEstablished)
         ));

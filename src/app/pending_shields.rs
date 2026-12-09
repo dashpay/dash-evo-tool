@@ -432,6 +432,121 @@ mod tests {
         assert!(offers.offers["5"].2.as_ref().unwrap().is_live());
     }
 
+    /// Click the only offer, run its resume and settle the failure, then
+    /// re-render; returns whether the offer came back.
+    async fn offer_after_failed_click(
+        app: &std::sync::Arc<AppContext>,
+        change: impl AsyncFnOnce(&crate::wallet_backend::WalletBackend),
+    ) -> bool {
+        let ctx = egui::Context::default();
+        let mut offers = PendingShields::default();
+        assert!(offers.update(&ctx, app).is_empty());
+        let id = offers.offers.keys().next().cloned().expect("offer shown");
+        let backend = app.wallet_backend().unwrap();
+        change(backend.as_ref()).await;
+        let task = offers.activate(&ctx, &id, true).expect("click dispatches");
+        let BackendTask::ShieldedTask(ShieldedTask::ResumeAssetLock {
+            seed_hash,
+            out_point,
+        }) = task.clone()
+        else {
+            panic!("unexpected task {task:?}");
+        };
+        let context = crate::backend_task::BackendTaskContext::for_dispatch_on(&task, app.network);
+        offers
+            .runs
+            .insert(context.dispatch_id().unwrap(), (app.network, id.clone()));
+        let error = backend
+            .resume_pending_shield(seed_hash, out_point)
+            .await
+            .expect_err("an offline resume cannot finish");
+        let result = crate::backend_task::TaskResult::Error { context, error };
+        assert!(offers.settle(&result, app.network).is_some());
+        for _ in 0..2 {
+            assert!(offers.update(&ctx, app).is_empty());
+        }
+        offers
+            .offers
+            .get(&id)
+            .and_then(|(_, _, handle, _)| handle.as_ref())
+            .is_some_and(BannerHandle::is_live)
+    }
+
+    async fn interrupted_shield_app(
+        dir: &std::path::Path,
+    ) -> (
+        std::sync::Arc<AppContext>,
+        WalletSeedHash,
+        platform_wallet::wallet::asset_lock::tracked::TrackedAssetLock,
+    ) {
+        let app = crate::context::test_support::wired_test_app_context(dir).await;
+        app.set_user_role(crate::model::user_role::UserRole::Developer);
+        let lock = crate::wallet_backend::interrupted_shield_lock(0);
+        let (seed_hash, _) = crate::wallet_backend::wallet_with_interrupted_shields(
+            &app,
+            std::slice::from_ref(&lock),
+        )
+        .await;
+        (app, seed_hash, lock)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_shield_offer_is_gone_after_the_wallet_spent_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, seed_hash, mut lock) = interrupted_shield_app(dir.path()).await;
+        lock.status = platform_wallet::wallet::asset_lock::tracked::AssetLockStatus::Consumed;
+        let back = offer_after_failed_click(&app, async |backend| {
+            backend
+                .put_tracked_asset_lock_for_test(&seed_hash, lock)
+                .await;
+        })
+        .await;
+        assert!(
+            !back,
+            "a lock the wallet spent itself must not be offered again"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_shield_offer_is_gone_after_its_lock_is_untracked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, seed_hash, lock) = interrupted_shield_app(dir.path()).await;
+        let back = offer_after_failed_click(&app, async |backend| {
+            backend
+                .drop_tracked_asset_lock_for_test(&seed_hash, lock.out_point)
+                .await;
+        })
+        .await;
+        assert!(!back, "an untracked lock must not be offered again");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_shield_offer_returns_after_an_unauthenticated_already_consumed_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, seed_hash, mut lock) = interrupted_shield_app(dir.path()).await;
+        // The wallet records Platform's unproven report as consumption unknown.
+        lock.status =
+            platform_wallet::wallet::asset_lock::tracked::AssetLockStatus::RecoveredFromChain;
+        let back = offer_after_failed_click(&app, async |backend| {
+            backend
+                .put_tracked_asset_lock_for_test(&seed_hash, lock)
+                .await;
+        })
+        .await;
+        assert!(back, "an unproven report must keep the offer");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_shield_offer_returns_after_its_wallet_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, seed_hash, _) = interrupted_shield_app(dir.path()).await;
+        let back = offer_after_failed_click(&app, async |backend| {
+            backend.unload_wallet_state_for_test(&seed_hash).await;
+        })
+        .await;
+        assert!(back, "a failed read must keep the offer");
+    }
+
     #[test]
     fn pending_shield_click_dispatches_exact_outpoint_once() {
         let ctx = egui::Context::default();

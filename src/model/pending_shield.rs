@@ -51,6 +51,17 @@ impl PendingShield {
             )
     }
 
+    /// Whether a successful read of the wallet's tracked locks shows this
+    /// transfer can never be finished: the wallet recorded its own accepted
+    /// spend of the lock (`Consumed`), or no longer tracks the lock. A lock
+    /// Platform only reported as spent is still open (`RecoveredFromChain`).
+    pub(crate) fn is_settled_in(&self, locks: &[TrackedAssetLock]) -> bool {
+        locks
+            .iter()
+            .find(|lock| lock.out_point == self.out_point)
+            .is_none_or(|lock| lock.status.is_consumed())
+    }
+
     pub(crate) fn banner_text(&self, fee_duffs: Option<u64>) -> String {
         use crate::model::fee_estimation::{format_duffs_as_dash, pending_shield_net_duffs};
         let amount = format_duffs_as_dash(self.amount_duffs);
@@ -109,6 +120,36 @@ mod tests {
         lock.status = AssetLockStatus::DrainCompleted;
         assert!(!pending.can_resume(&lock));
         assert!(PendingShield::from_lock(true, &lock).is_none());
+    }
+
+    #[test]
+    fn pending_shield_settles_only_on_own_spend_record_or_untracked_lock() {
+        let mut lock = pending_lock();
+        let pending = PendingShield::from_lock(true, &lock).unwrap();
+        for open in [
+            AssetLockStatus::Broadcast,
+            AssetLockStatus::InstantSendLocked,
+            AssetLockStatus::ChainLocked,
+            // What the wallet records after an unauthenticated "already consumed" report.
+            AssetLockStatus::RecoveredFromChain,
+        ] {
+            lock.status = open.clone();
+            assert!(
+                !pending.is_settled_in(std::slice::from_ref(&lock)),
+                "{open:?}"
+            );
+        }
+        for settled in [AssetLockStatus::Consumed, AssetLockStatus::DrainCompleted] {
+            lock.status = settled.clone();
+            assert!(
+                pending.is_settled_in(std::slice::from_ref(&lock)),
+                "{settled:?}"
+            );
+        }
+        assert!(pending.is_settled_in(&[]));
+        let mut other = pending_lock();
+        other.out_point.vout = 1;
+        assert!(pending.is_settled_in(&[other]));
     }
 
     #[test]

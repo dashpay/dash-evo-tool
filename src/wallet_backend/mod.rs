@@ -57,6 +57,8 @@ pub mod secret_access;
 pub mod secret_prompt;
 pub mod secret_seam;
 mod shielded;
+#[cfg(test)]
+pub(crate) use shielded::{interrupted_shield_lock, wallet_with_interrupted_shields};
 mod sidecar;
 #[cfg(any(test, feature = "bench"))]
 pub mod single_key;

@@ -401,7 +401,7 @@ pub(crate) const USERNAME_AVAILABILITY_CHECK_FAILED: &str =
 /// App-level error envelope for backend tasks.
 #[derive(Debug, Error)]
 pub enum TaskError {
-    #[error("This transfer is no longer available to finish. Restart your wallet to refresh pending transfers.")]
+    #[error("This transfer can no longer be finished. Check your balances to see where its funds are.")]
     InterruptedShieldUnavailable { out_point: dash_sdk::dpp::dashcore::OutPoint },
     #[error("This transfer is already being finished. Wait for it to complete.")]
     InterruptedShieldInProgress { out_point: dash_sdk::dpp::dashcore::OutPoint },

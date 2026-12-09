@@ -25,6 +25,7 @@ use dash_sdk::dpp::identity::KeyType;
 use dash_sdk::dpp::identity::SecurityLevel;
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
 use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeyGettersV0;
+use dash_sdk::dpp::key_wallet::ChildIndex;
 use dash_sdk::dpp::key_wallet::bip32::{DerivationPath, KeyDerivationType};
 use dash_sdk::platform::transition::masternode_vote_keys::{select_voting_key, voter_identity_id};
 use dash_sdk::platform::{Fetch, Identity};
@@ -84,6 +85,27 @@ struct StoredLoad {
 }
 
 impl AppContext {
+    /// Reject only node identities confirmed by a current, running SPV list.
+    pub(super) async fn ensure_generic_identity_import(
+        &self,
+        identity_id: dash_sdk::platform::Identifier,
+    ) -> Result<(), TaskError> {
+        if let Ok(backend) = self.wallet_backend()
+            && let crate::wallet_backend::NodeImportMembership::Confirmed(evonode) =
+                backend.node_import_membership(identity_id).await
+        {
+            return Err(TaskError::NodeRequiresMasternodeImport {
+                identity_id,
+                node_type: if evonode {
+                    IdentityType::Evonode
+                } else {
+                    IdentityType::Masternode
+                },
+            });
+        }
+        Ok(())
+    }
+
     pub(super) async fn load_identity(
         &self,
         sdk: &Sdk,
@@ -142,6 +164,9 @@ impl AppContext {
         // The claim is made under this load's own token, so it reports into the
         // record its dispatcher is waiting on — never one another load owns.
         let load_guard = self.begin_identity_load(identity_id, load_token)?;
+        if identity_type == IdentityType::User && load_mode != IdentityLoadMode::MergeIntoExisting {
+            self.ensure_generic_identity_import(identity_id).await?;
+        }
 
         // Validate before the network fetch and again at the protected storage boundary.
         if let Some(password) = &encryption_password {
@@ -1014,10 +1039,9 @@ impl AppContext {
                 let derivation_path = DerivationPath::identity_authentication_path(
                     self.network,
                     KeyDerivationType::ECDSA,
-                    identity_index,
-                    index,
-                )
-                .ok()?;
+                    ChildIndex::new(identity_index).ok()?,
+                    ChildIndex::new(index).ok()?,
+                );
 
                 let wallet_derivation_path = WalletDerivationPath {
                     wallet_seed_hash,
@@ -3548,5 +3572,75 @@ mod tests {
             TaskError::WalletStorageNotReady.to_string()
         );
         assert!(banners.is_empty(), "{banners:?}");
+    }
+}
+
+#[cfg(test)]
+mod node_import_classification_tests {
+    use super::*;
+    use crate::model::secret::Secret;
+    use dash_sdk::dpp::platform_value::string_encoding::Encoding;
+    use dash_sdk::platform::Identifier;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn node_import_production_classification_and_direct_load() {
+        let staged = crate::context::test_staging::stage_identity_with_vaulted_keys(
+            crate::test_support::keys::secret_bytes(),
+            crate::test_support::keys::secret_bytes(),
+        )
+        .await;
+        let ctx = &staged.ctx;
+        let target = Identifier::from(std::array::from_fn::<_, 32, _>(|i| i as u8));
+        let backend = ctx.wallet_backend().unwrap();
+        let sdk = crate::context::test_support::mock_sdk_for(ctx);
+        for (evonode, expected) in [
+            (false, IdentityType::Masternode),
+            (true, IdentityType::Evonode),
+        ] {
+            backend.set_node_import_type_fixture(true, target, evonode);
+            let result = ctx.ensure_generic_identity_import(target).await;
+            assert!(
+                matches!(result,
+                    Err(TaskError::NodeRequiresMasternodeImport { identity_id, node_type })
+                        if identity_id == target && node_type == expected
+                ),
+                "{result:?}"
+            );
+            for load_mode in [
+                IdentityLoadMode::Overwrite,
+                IdentityLoadMode::RejectIfExists,
+            ] {
+                let input = IdentityInputToLoad {
+                    identity_id_input: target.to_string(Encoding::Base58),
+                    identity_type: IdentityType::User,
+                    alias_input: String::new(),
+                    voting_private_key_input: Secret::default(),
+                    owner_private_key_input: Secret::default(),
+                    payout_address_private_key_input: Secret::default(),
+                    keys_input: vec![],
+                    derive_keys_from_wallets: false,
+                    selected_wallet_seed_hash: None,
+                    encryption_password: None,
+                    load_mode,
+                    load_token: None,
+                };
+                let result = ctx.load_identity(&sdk, input).await;
+                assert!(
+                    matches!(result,
+                        Err(TaskError::NodeRequiresMasternodeImport { identity_id, node_type })
+                            if identity_id == target && node_type == expected
+                    ),
+                    "{result:?}"
+                );
+                assert!(ctx.get_local_qualified_identity(&target).unwrap().is_none());
+            }
+            assert!(
+                ctx.ensure_generic_identity_import(Identifier::from([42; 32]))
+                    .await
+                    .is_ok()
+            );
+            backend.set_node_import_type_fixture(false, target, evonode);
+            assert!(ctx.ensure_generic_identity_import(target).await.is_ok());
+        }
     }
 }

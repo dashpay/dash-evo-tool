@@ -331,6 +331,46 @@ impl fmt::Display for UpgradeReleaseNetworks {
     }
 }
 
+/// Why the startup probe could not determine a database's lineage.
+#[derive(Debug, Error)]
+pub enum WalletDataCheckError {
+    /// The database or one of its recovery files could not be inspected.
+    #[error("Could not read metadata for {path:?}.")]
+    Metadata {
+        path: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    /// SQLite could not open the database or read its migration history.
+    #[error("Could not read the database migration history.")]
+    Sqlite(#[from] rusqlite::Error),
+    /// The history read still failed on the connection allowed to recover the journal.
+    #[error("Could not read the database migration history after attempting journal recovery.")]
+    JournalRecovery(#[source] rusqlite::Error),
+}
+
+impl WalletDataCheckError {
+    fn startup_recovery_advice(&self) -> &'static str {
+        match StorageFailure::in_chain(self) {
+            Some(StorageFailure::InUse) => {
+                "Another program is using the file. Close the other program, such as another copy of Dash Evo Tool, then start Dash Evo Tool again."
+            }
+            Some(StorageFailure::Full) => {
+                "Free up space on the disk that contains the file, then start Dash Evo Tool again."
+            }
+            Some(StorageFailure::Unavailable) => {
+                "Make sure the drive that contains the file is connected and available, then start Dash Evo Tool again."
+            }
+            Some(StorageFailure::OutOfMemory) => {
+                "Close other programs to free up memory, then start Dash Evo Tool again."
+            }
+            Some(StorageFailure::AccessDenied) | None => {
+                "Make sure your account has permission to open this file, then start Dash Evo Tool again."
+            }
+        }
+    }
+}
+
 /// Lets `?` on a joined task keep the panic message out of the error.
 impl From<tokio::task::JoinError> for TaskError {
     fn from(source: tokio::task::JoinError) -> Self {
@@ -343,6 +383,11 @@ const RPC_WALLET_NOT_SPECIFIED: i32 = -19;
 
 /// Some expired upgrade backups remain after a retention setting save.
 pub(crate) const BACKUP_RETENTION_SAVED_CLEANUP_INCOMPLETE: &str = "Your backup retention setting was saved, but some old upgrade backups could not be deleted. The app tries again the next time it opens your wallet data.";
+
+/// Shown when a read must wait for the masternode list: the message of
+/// [`TaskError::MasternodeListNotReady`] and [`TaskError::MasternodeListSyncPending`].
+pub(crate) const NETWORK_STILL_SYNCING: &str =
+    "The network is still syncing. Please wait a moment and try again.";
 
 /// Shown whenever another window or session holds the wallet database.
 pub(crate) const WALLET_DATA_IN_USE: &str = "Your wallet data is open in another Dash Evo Tool window or command-line session. Close it and try again.";
@@ -367,6 +412,44 @@ pub enum TaskError {
         source: Box<platform_wallet::error::PlatformWalletError>,
     },
 
+    #[error("Loaded {stored} identities from your wallet. Skipped {skipped} node identities. Open Masternodes to load the first skipped node.")]
+    WalletSearchSkippedNodes {
+        stored: u32,
+        skipped: u32,
+        #[source]
+        source: Box<TaskError>,
+    },
+    #[error("This identity belongs to a masternode or evonode. Load it in Masternodes → Nodes with its payout or owner key.")]
+    NodeRequiresMasternodeImport {
+        identity_id: dash_sdk::platform::Identifier,
+        node_type: crate::model::qualified_identity::IdentityType,
+    },
+    #[error("The token creation check took too long. Check the connection and try checking again.")]
+    TokenCreatorReadTimeout { #[source] source: tokio::time::error::Elapsed },
+    #[error("The token draft needs a correction. Return to the indicated section and prepare it again.")]
+    InvalidTokenDraft { #[source] source: Box<crate::model::token_creator::DraftError> },
+    #[error("The creation details have changed. Prepare and review the token again before creating it.")]
+    TokenCreatorChanged,
+    #[error("The owner identity was not found on this network. Choose a different identity or refresh it and try again.")]
+    TokenCreatorOwnerNotFound,
+    #[error("This signing key is unavailable or no longer allowed. Unlock its wallet or choose a current authentication key.")]
+    TokenCreatorKeyUnavailable,
+    #[error("The owner has {available} credits and the registration charge alone is {required} credits. Add credits before creating the token.")]
+    TokenCreatorInsufficientCredits { available:u64,required:u64 },
+    #[error("A token creation is already running or awaiting confirmation. Check its status before starting another.")]
+    TokenCreatorBusy,
+    #[error("The previous token still needs a local save. Restore its local receipt before creating another token.")]
+    TokenCreatorRepairRequired { #[source] source: Box<TaskError> },
+    #[error("The token creation record could not be saved. Free space in the app's data folder and check the status before trying again.")]
+    TokenCreatorJournal { #[source] source: crate::wallet_backend::KvAdapterError },
+    #[error("The token creation could not be locked safely. Close other app instances and try again.")]
+    TokenCreatorLock { #[source] source: std::io::Error },
+    #[error("The creation request was not sent. Wait for a connection, then prepare and confirm the token again.")]
+    TokenCreatorNotSent { #[source] source: Box<dash_sdk::Error> },
+    #[error("Token creation is not yet confirmed for contract {contract_id}. Check its status before making another creation attempt.")]
+    TokenCreatorUnconfirmed { contract_id: dash_sdk::platform::Identifier, #[source] source: Box<dash_sdk::Error> },
+    #[error("Contract {contract_id} contains different settings from this review. Inspect the existing contract before preparing any new token.")]
+    TokenCreatorConflict { contract_id: dash_sdk::platform::Identifier },
     /// A verified network is older than DET's supported range.
     #[error("This network is running an older version that this app no longer supports. Wait for the network to upgrade, or choose another network in Settings.")]
     PlatformNetworkTooOld { verified_version: u32 },
@@ -384,6 +467,63 @@ pub enum TaskError {
         "Your saved wallet data cannot be cleared because your wallet is not ready. Please wait a moment, or restart the application, then try again."
     )]
     WalletDataClearUnavailable,
+
+    #[error(
+        "Your wallet data is being cleared. Wait for it to finish, then try unlocking the wallet again."
+    )]
+    WalletUnlockDuringClear,
+
+    /// Clearing saved wallet data was refused before anything was deleted: a
+    /// wallet unlock, bootstrap, shielded bind, payment or sync was still
+    /// running. `source` is upstream's refusal, absent
+    /// when DET's own operation gate refused. Clearing again once it has
+    /// finished deletes everything.
+    #[error(
+        "A wallet setup, unlock, shielded transaction or shielded balance update is still running, so nothing was cleared. Wait for it to finish, then clear your data again."
+    )]
+    WalletDataClearShieldedBusy {
+        #[source]
+        source: Option<std::sync::Arc<platform_wallet::error::PlatformWalletError>>,
+    },
+
+    /// Clearing saved wallet data stopped because the shielded reset failed.
+    /// Nothing DET stores was deleted, but upstream may have reset part of the
+    /// shielded store (the commitment tree before a failed subwallet purge,
+    /// or part of either) and always drops its in-memory sync state, so the
+    /// shielded balance resynchronizes.
+    #[error(
+        "Clear Database stopped because the shielded balance file at \"{path}\" could not be reset. \
+        Your wallets and keys are still saved. Some local shielded balance data may already have been removed. \
+        Check that your disk has free space and that the app can write to its data folder. Restart the app and try clearing again. \
+        If it keeps failing, first wait at least 15 minutes after your most recent shielded payment, transfer, unshield or withdrawal, including those to your own wallets, because this file also keeps the records of shielded operations that are still pending. \
+        Then close the app and back up the file together with any matching files ending in -wal, -shm, or -journal, keeping their names. \
+        Delete the file and those matching files manually. \
+        Deleting the file means your shielded balances must sync again. Reopen the app, connect to the network and unlock your wallets if needed. \
+        Wait for the sync to finish, then check your shielded balances to confirm the rebuild and clear your data again. \
+        Do not repeat a payment that arrived, and do not resend one you are unsure about based on the balance alone.",
+        path = .path.display()
+    )]
+    WalletDataClearShieldedResetFailed {
+        path: std::path::PathBuf,
+        #[source]
+        source: std::sync::Arc<platform_wallet::error::PlatformWalletError>,
+    },
+
+    /// Clearing saved wallet data was refused before anything was deleted: no
+    /// shielded coordinator is configured, so the shielded store cannot be
+    /// reset.
+    #[error(
+        "Clear Database stopped before deleting any data because the shielded balance file at \"{path}\" was unavailable. \
+        Check that your disk has free space and that the app can write to its data folder. Restart the app and try clearing again. \
+        If it keeps failing, first wait at least 15 minutes after your most recent shielded payment, transfer, unshield or withdrawal, including those to your own wallets, because this file also keeps the records of shielded operations that are still pending. \
+        Then close the app. If the file exists, back up the file together with any matching files ending in -wal, -shm, or -journal, keeping their names. \
+        Delete the file and those matching files manually. \
+        Deleting the file means your shielded balances must sync again. Reopen the app, connect to the network and unlock your wallets if needed. \
+        Wait for the sync to finish, then check your shielded balances to confirm the rebuild and clear your data again. \
+        Do not repeat a payment that arrived, and do not resend one you are unsure about based on the balance alone.",
+        path = .path.display()
+    )]
+    WalletDataClearShieldedUnavailable { path: std::path::PathBuf },
 
     /// Clearing saved wallet data ran to completion, but at least one
     /// secret-bearing delete failed, so some data may still be on disk.
@@ -514,6 +654,18 @@ pub enum TaskError {
     WalletBackend {
         #[source]
         source: std::sync::Arc<platform_wallet::error::PlatformWalletError>,
+    },
+
+    #[error("No funds were sent. Check the payment details and your wallet balance before trying again.")]
+    WalletPaymentRefusedBeforeDispatch {
+        #[source]
+        source: Box<platform_wallet::error::PlatformWalletError>,
+    },
+
+    #[error("Your wallet has already reserved funds for this payment. Wait for your wallet to update, then resume the existing funding lock.")]
+    WalletPaymentFundingLockHeld {
+        #[source]
+        source: Box<platform_wallet::error::PlatformWalletError>,
     },
 
     /// A core transaction broadcast returned an ambiguous outcome — the
@@ -878,6 +1030,61 @@ pub enum TaskError {
         "Your app data was created by an older test version of Dash Evo Tool and must be upgraded before this version can open it. Install Dash Evo Tool v1.0.0-weekly.20261117 from https://github.com/dashpay/dash-evo-tool/releases/tag/v1.0.0-weekly.20261117, start it once, and then return to this version."
     )]
     AppDataNeedsUpgradeRelease { database: std::path::PathBuf },
+
+    /// The check for data only an earlier release can upgrade could not read
+    /// this database, so nothing is opened: if it is on that layout, opening
+    /// the app database would leave it unconvertible.
+    #[error(
+        "Dash Evo Tool could not read your saved data in {database}. {advice}",
+        database = .database.display(),
+        advice = .source.startup_recovery_advice()
+    )]
+    WalletDataCheckFailed {
+        database: std::path::PathBuf,
+        #[source]
+        source: WalletDataCheckError,
+    },
+
+    /// SQLite confirmed damage in a per-network wallet store.
+    #[error(
+        "The wallet data file at \"{database}\" is damaged. Close all copies of Dash Evo Tool and back up the file together with any matching files ending in -wal, -shm, or -journal. \
+         If you have a working backup, move the damaged file and its matching files out of the data folder. Restore the working backup to the original file name and location, with its own matching files, then start the app again. \
+         Dash Evo Tool may also have saved older copies of this file before an upgrade, in the backups/auto folder of the data folder or next to the file with names that start with the file's name. Such a copy may be out of date or unusable. \
+         If you have no working backup, first wait until the recipients of payments you sent recently have confirmed that they arrived. Before deleting this file, make sure you have copies of every identity private key you entered or generated yourself, including keys you added later to identities created from your wallets. Identities that belong to your wallets can be found again with their recovery phrases, but keys you entered or generated yourself must be added again from your copies. If you accept losing records kept only on this device, such as pending payments, delete the damaged file manually along with its matching files, then start the app again. \
+         Dash Evo Tool creates an empty file when you open that network. You may need to restore your wallets and sync again. Syncing cannot bring back records saved only on this device.",
+        database = .database.display()
+    )]
+    WalletDataCheckCorrupt {
+        database: std::path::PathBuf,
+        #[source]
+        source: rusqlite::Error,
+    },
+
+    /// SQLite confirmed damage in the shared app database.
+    #[error(
+        "The app data file at \"{database}\" is damaged. Close all copies of Dash Evo Tool and back up the file together with any matching files ending in -wal, -shm, or -journal. \
+         If you have a working backup, move the damaged file and its matching files out of the data folder. Restore the working backup to the original file name and location, with its own matching files, then start the app again. \
+         Dash Evo Tool may also have saved older copies of this file before an upgrade, in the backups/auto folder of the data folder or next to the file with names that start with the file's name. Such a copy may be out of date or unusable. \
+         If you have no working backup, first wait until the recipients of payments you sent recently have confirmed that they arrived. Before deleting this file, make sure you have the recovery phrases for your wallets and copies of any private keys you imported. You may need them to regain access to your funds. \
+         If you accept losing app settings, wallet names and other details that the network cannot restore, delete the damaged file manually along with its matching files, then start the app again. Dash Evo Tool creates a new file, and you may need to add your wallets and keys again.",
+        database = .database.display()
+    )]
+    AppDataCheckCorrupt {
+        database: std::path::PathBuf,
+        #[source]
+        source: rusqlite::Error,
+    },
+
+    /// A database needed recovery before its history could be read.
+    #[error(
+        "Dash Evo Tool could not finish checking the file at \"{database}\" after an interrupted write. Leave the file and its matching files together. Make sure the disk has free space and that you can change the file and its folder, then restart the app.",
+        database = .database.display()
+    )]
+    WalletDataJournalRecoveryFailed {
+        database: std::path::PathBuf,
+        #[source]
+        source: rusqlite::Error,
+    },
 
     /// Persisted Core transaction rows could not be read through the upstream
     /// wallet persistence API during wallet registration.
@@ -2286,7 +2493,7 @@ pub enum TaskError {
 
     /// Refreshing token balances exceeded the app's network-request deadline.
     #[error(
-        "Token balances could not be refreshed because the network took too long to respond. Check your connection and refresh the Tokens screen."
+        "Token balances could not be refreshed because the network took too long to respond. Check your connection, then refresh the balances."
     )]
     TokenBalanceRefreshTimeout {
         #[source]
@@ -2298,6 +2505,35 @@ pub enum TaskError {
         "Token balances are still refreshing. Try again in a moment. If this continues, restart the app and try again."
     )]
     TokenBalanceRefreshInProgress,
+
+    /// The network connection stopped during a token-balance refresh, so no
+    /// fresh balances were fetched.
+    #[error(
+        "Token balances were not refreshed because the network connection stopped. Connect again, then refresh the balances. If this happens again, disconnect, wait a moment, and connect again."
+    )]
+    TokenBalanceRefreshDisconnected,
+
+    /// Upstream's own balance pass outlasted the refresh's wait for it.
+    #[error(
+        "Token balances are taking longer than usual to check. Wait a moment, then refresh the balances."
+    )]
+    TokenBalanceRefreshTookTooLong,
+
+    /// A token-balance refresh ran but could not read these identities'
+    /// balances. The read identities have fresh results.
+    #[error(
+        "Some token balances could not be checked. Check your connection, then refresh the balances."
+    )]
+    TokenBalancesNotChecked {
+        identities: Vec<dash_sdk::platform::Identifier>,
+        read_identities: Vec<dash_sdk::platform::Identifier>,
+    },
+
+    /// A balance read was refused before the masternode list finished
+    /// syncing: sent now, its proof could not be verified and the queried
+    /// node would be banned.
+    #[error("{}", NETWORK_STILL_SYNCING)]
+    MasternodeListSyncPending,
 
     /// Connected server is behind (SdkError::StaleNode).
     #[error("The server you connected to is behind. Please retry.")]
@@ -2434,7 +2670,7 @@ pub enum TaskError {
     },
 
     /// Proof verification ran before SPV had synchronized quorum keys.
-    #[error("The network is still syncing. Please wait a moment and try again.")]
+    #[error("{}", NETWORK_STILL_SYNCING)]
     MasternodeListNotReady {
         #[source]
         source_error: Box<SdkError>,
@@ -2458,6 +2694,12 @@ pub enum TaskError {
         #[source]
         source: Box<ProtocolError>,
     },
+
+    #[error("This wallet cannot spend from this type of Platform address. Choose another address to pay from.")]
+    PlatformAddressInputUnsupported,
+
+    #[error("This wallet cannot fund that type of Platform address. Keep the funds in your Core wallet or choose another destination.")]
+    PlatformFundingAddressUnsupported,
 
     /// Overflow while converting duffs to platform credits.
     #[error("The amount is too large to process. Please use a smaller amount.")]
@@ -3052,6 +3294,29 @@ pub enum TaskError {
     )]
     IdentityKeyNotFound { key_id: KeyID },
 
+    /// A key whose purpose or security level may never be bound to a
+    /// contract was requested with contract bounds.
+    #[error(
+        "Only encryption and decryption keys, and authentication keys below the master level, can be limited to one contract. Add this key without contract bounds, or choose another purpose or security level."
+    )]
+    KeyCannotBeBound,
+
+    #[error(transparent)]
+    InvalidBoundDocumentType(#[from] crate::model::identity_key_limits::InvalidBoundDocumentType),
+
+    #[error("The selected contract does not exist. Check the contract ID and try again.")]
+    BoundContractNotFound { contract_id: Identifier },
+
+    #[error("The selected contract does not define this document type. Choose a document type from that contract and try again.")]
+    BoundDocumentTypeNotFound { contract_id: Identifier },
+
+    #[error("The selected contract could not be checked. Check your connection and try again.")]
+    BoundContractFetchFailed {
+        contract_id: Identifier,
+        #[source]
+        source: Box<SdkError>,
+    },
+
     /// No key this device holds may sign a key limits update: that takes a
     /// MASTER key, or a CRITICAL authentication key with no limits and no
     /// contract bounds.
@@ -3157,6 +3422,56 @@ pub enum TaskError {
     // ──────────────────────────────────────────────────────────────────────────
     // Document action fees, moderation and gas sponsorship (protocol version 14)
     // ──────────────────────────────────────────────────────────────────────────
+    /// A document action's fee agreement is missing or names another fee
+    /// than the document type declares; refused before anything is signed.
+    #[error(transparent)]
+    ActionFeeAgreement {
+        #[from]
+        source: crate::model::fee_estimation::ActionFeeAgreementError,
+    },
+
+    /// The document type charges an action fee and the transition carried no
+    /// agreement to it.
+    #[error("{}", crate::model::fee_estimation::ActionFeeAgreementError::NotConfirmed)]
+    DocumentActionFeeNotAgreed {
+        #[source]
+        source_error: Box<SdkError>,
+    },
+
+    /// The fee the transition agreed to differs from the one the document
+    /// type declares.
+    #[error("{}", crate::model::fee_estimation::ActionFeeAgreementError::Outdated)]
+    DocumentActionFeeChanged {
+        #[source]
+        source_error: Box<SdkError>,
+    },
+
+    /// Network fees rose past the increase the fee agreement tolerates.
+    /// The node-reported multipliers are unproven and never enter the cache.
+    #[error(
+        "Network fees rose by more than {increase_tolerance_percent}% since you confirmed the contract fee, so the network refused the action. Create and confirm a new action after checking the current fee."
+    )]
+    DocumentActionFeeMultiplierRose {
+        known_fee_multiplier_permille: u64,
+        current_fee_multiplier_permille: u64,
+        increase_tolerance_percent: u16,
+        #[source]
+        source_error: Box<SdkError>,
+    },
+
+    /// A document action was refused because network fees rose, and the
+    /// proved refresh of the current fees failed, so the cached fee
+    /// multiplier (and the next quote) keeps its previous value.
+    #[error(
+        "Network fees rose by more than {increase_tolerance_percent}% since you confirmed the contract fee, so the network refused the action. The current network fees could not be loaded, so the contract fee could not be updated. Check your connection, wait a moment, and then try again."
+    )]
+    DocumentActionFeeMultiplierNotRefreshed {
+        increase_tolerance_percent: u16,
+        /// Why the proved epoch refresh failed.
+        #[source]
+        source_error: Box<SdkError>,
+    },
+
     /// The identity is banned on the contract.
     #[error(
         "This identity is banned from contract {} and cannot act on its documents. Use a different identity for this contract.",
@@ -3266,6 +3581,52 @@ pub enum TaskError {
     )]
     NonTransferableTokenTradeable {
         token_position: u16,
+        #[source]
+        source_error: Box<SdkError>,
+    },
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // Contract fee pots (protocol version 14)
+    // ──────────────────────────────────────────────────────────────────────────
+    /// The claiming identity has no key allowed to sign a fee claim.
+    #[error(
+        "Claiming contract fees needs a critical authentication key that is not limited to a contract. Add such a key to this identity, then try again."
+    )]
+    NoFeeClaimSigningKey,
+
+    /// A fee claim was paid out on the network, but storing the claimant's
+    /// new balance on this device afterward failed. Reported as paid out
+    /// rather than as failed, so the user does not retry a claim already made.
+    #[error(
+        "The fees were paid out, but the identity's new balance could not be saved on this device. Refresh the identity to see its new balance."
+    )]
+    ContractFeesClaimedButBalanceNotSaved {
+        #[source]
+        source: Box<TaskError>,
+    },
+
+    /// The claiming identity is not a recipient of the pot.
+    #[error(
+        "Only the contract owner can claim the owner's fees, and only a moderator can claim the moderators' fees. Choose an identity that receives these fees, then try again."
+    )]
+    ContractFeeClaimNotAllowed {
+        #[source]
+        source_error: Box<SdkError>,
+    },
+
+    /// The pot was already paid out in the current epoch.
+    #[error(
+        "These fees were already claimed in the current epoch. Fees can be claimed once per epoch, so try again in the next one."
+    )]
+    ContractFeesAlreadyClaimedThisEpoch {
+        epoch_index: u16,
+        #[source]
+        source_error: Box<SdkError>,
+    },
+
+    /// The pot holds nothing to pay out.
+    #[error("There are no fees to claim yet. Try again after users have paid fees to this contract.")]
+    ContractFeesNothingToClaim {
         #[source]
         source_error: Box<SdkError>,
     },
@@ -3770,13 +4131,32 @@ pub enum TaskError {
 
     /// No unspent shielded notes are available.
     #[error("You have no shielded funds available. Please shield some credits first.")]
-    ShieldedNoUnspentNotes,
+    ShieldedNoUnspentNotes {
+        #[source]
+        source: Box<platform_wallet::error::PlatformWalletError>,
+    },
 
     /// Insufficient shielded balance to cover the requested amount.
     #[error(
-        "Insufficient shielded balance: you have {available} credits but need {required}. Please shield more credits."
+        "Insufficient shielded balance: you have {available_dash} but need {required_dash}. Please shield more credits.",
+        available_dash = format_credits_as_dash(*.available),
+        required_dash = format_credits_as_dash(*.required)
     )]
-    ShieldedInsufficientBalance { available: u64, required: u64 },
+    ShieldedInsufficientBalance {
+        available: u64,
+        required: u64,
+        #[source]
+        source: Box<platform_wallet::error::PlatformWalletError>,
+    },
+
+    #[error(
+        "The withdrawal amount is too small. Enter at least {minimum_dash}.",
+        minimum_dash = format_credits_as_dash(.source.minimum)
+    )]
+    ShieldedWithdrawalBelowMinimum {
+        #[source]
+        source: crate::model::validation::ShieldedWithdrawalAmountError,
+    },
 
     /// The platform address was not found in the wallet's platform address info.
     #[error("The platform address could not be found in your wallet. Please refresh and retry.")]
@@ -3944,13 +4324,13 @@ pub enum TaskError {
         "The app could not open the shielded balance file at \"{path}\". \
         Your wallets and keys are still saved. \
         Check that your disk has free space and that the app can write to its data folder, then try again. \
-        If it keeps failing and the file exists, first wait until every shielded payment, transfer, unshield and withdrawal you made recently has arrived, including those to your own wallets, because this file also keeps the records of shielded operations that are still pending. \
-        Do not send any of them again until the new file has synced and you have checked your shielded balances. \
+        If it keeps failing and the file exists, first wait at least 15 minutes after your most recent shielded payment, transfer, unshield or withdrawal, including those to your own wallets, because this file also keeps the records of shielded operations that are still pending. \
         Then close the app and back up the file together with any matching files ending in -wal, -shm, or -journal, keeping their names. \
         Delete the file and those matching files manually. \
         Reopen the app, connect to the network and unlock your wallets if needed. \
         The app will create a new file and sync your shielded balances again. \
-        Wait for the sync to finish, then check your shielded balances.",
+        Wait for the sync to finish, then check your shielded balances to confirm the rebuild. \
+        Do not repeat a payment that arrived, and do not resend one you are unsure about based on the balance alone.",
         path = .path.display()
     )]
     ShieldedStoreOpenFailed {
@@ -4293,6 +4673,15 @@ pub enum TaskError {
 const DATA_FOLDER_ACCESS_DENIED: &str = "Dash Evo Tool is not allowed to change its data folder. Make sure the folder is not on a read-only disk and that you have permission to change it, then restart the application.";
 
 impl TaskError {
+    /// Whether another SQLite connection is blocking the lineage check.
+    pub(crate) fn is_wallet_data_check_in_use(&self) -> bool {
+        matches!(
+            self,
+            Self::WalletDataCheckFailed { source, .. }
+                if StorageFailure::in_chain(source) == Some(StorageFailure::InUse)
+        )
+    }
+
     /// A failure to open or prepare the app database at `path`: read-only,
     /// permission and access-refused codes get [`Self::DatabaseAccessDenied`],
     /// the rest, and a directory in the file's place, [`Self::Database`].
@@ -5495,6 +5884,54 @@ impl From<SdkError> for TaskError {
                             }
                         }))
                     }
+                    ConsensusError::StateError(
+                        StateError::DocumentActionFeeAgreementNotSetError(_),
+                    ) => Some(Box::new(|source_error| {
+                        TaskError::DocumentActionFeeNotAgreed { source_error }
+                    })),
+                    ConsensusError::StateError(
+                        StateError::DocumentActionFeeAgreementMismatchError(_),
+                    ) => Some(Box::new(|source_error| {
+                        TaskError::DocumentActionFeeChanged { source_error }
+                    })),
+                    ConsensusError::StateError(
+                        StateError::DocumentActionFeeMultiplierNotToleratedError(e),
+                    ) => {
+                        let (known, current, tolerance) = (
+                            e.known_fee_multiplier_permille(),
+                            e.current_fee_multiplier_permille(),
+                            e.increase_tolerance_percent(),
+                        );
+                        Some(Box::new(move |source_error| {
+                            TaskError::DocumentActionFeeMultiplierRose {
+                                known_fee_multiplier_permille: known,
+                                current_fee_multiplier_permille: current,
+                                increase_tolerance_percent: tolerance,
+                                source_error,
+                            }
+                        }))
+                    }
+                    ConsensusError::StateError(StateError::ContractFeeClaimNotAllowedError(_)) => {
+                        Some(Box::new(|source_error| {
+                            TaskError::ContractFeeClaimNotAllowed { source_error }
+                        }))
+                    }
+                    ConsensusError::StateError(
+                        StateError::ContractFeesAlreadyClaimedThisEpochError(e),
+                    ) => {
+                        let epoch_index = e.epoch_index();
+                        Some(Box::new(move |source_error| {
+                            TaskError::ContractFeesAlreadyClaimedThisEpoch {
+                                epoch_index,
+                                source_error,
+                            }
+                        }))
+                    }
+                    ConsensusError::StateError(StateError::ContractFeesNothingToClaimError(_)) => {
+                        Some(Box::new(|source_error| {
+                            TaskError::ContractFeesNothingToClaim { source_error }
+                        }))
+                    }
                     ConsensusError::StateError(StateError::ContractUserBannedError(e)) => {
                         let (contract_id, identity_id) = (e.contract_id(), e.identity_id());
                         Some(Box::new(move |source_error| {
@@ -5864,6 +6301,57 @@ fn wallet_identity_discovery_cancelled_message(stored: u32, unconfirmed_saves: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each cause of a failed lineage check gets advice for that cause, and
+    /// every advice ends by starting the app again.
+    #[test]
+    fn wallet_data_check_failure_advice_matches_its_cause() {
+        let sqlite = |code| {
+            WalletDataCheckError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                None,
+            ))
+        };
+        let cases = [
+            (
+                sqlite(rusqlite::ffi::SQLITE_BUSY),
+                "Another program is using the file.",
+            ),
+            (
+                sqlite(rusqlite::ffi::SQLITE_FULL),
+                "Free up space on the disk",
+            ),
+            (
+                sqlite(rusqlite::ffi::SQLITE_IOERR),
+                "drive that contains the file is connected",
+            ),
+            (sqlite(rusqlite::ffi::SQLITE_NOMEM), "free up memory"),
+            (
+                sqlite(rusqlite::ffi::SQLITE_PERM),
+                "permission to open this file",
+            ),
+            (
+                sqlite(rusqlite::ffi::SQLITE_CANTOPEN),
+                "permission to open this file",
+            ),
+            (
+                WalletDataCheckError::Metadata {
+                    path: "det-testnet.sqlite-wal".into(),
+                    source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+                },
+                "permission to open this file",
+            ),
+        ];
+        for (source, advice) in cases {
+            let message = TaskError::WalletDataCheckFailed {
+                database: "det-testnet.sqlite".into(),
+                source,
+            }
+            .to_string();
+            assert!(message.contains(advice), "{advice}: {message}");
+            assert!(message.ends_with("start Dash Evo Tool again."), "{message}");
+        }
+    }
 
     /// A data folder the app may not write to gets its own advice; any other
     /// file failure keeps the general one.
@@ -7784,6 +8272,37 @@ mod tests {
     }
 
     #[test]
+    fn shielded_insufficient_balance_display_shows_dash() {
+        let err = TaskError::ShieldedInsufficientBalance {
+            available: 100_000_000_000,
+            required: 250_000_000_000,
+            source: Box::new(
+                platform_wallet::error::PlatformWalletError::ShieldedInsufficientBalance {
+                    available: 100_000_000_000,
+                    required: 250_000_000_000,
+                },
+            ),
+        };
+        assert_eq!(
+            err.to_string(),
+            "Insufficient shielded balance: you have 1 DASH but need 2.5 DASH. Please shield more credits."
+        );
+    }
+
+    #[test]
+    fn shielded_withdrawal_below_minimum_display_shows_dash() {
+        let err = TaskError::ShieldedWithdrawalBelowMinimum {
+            source: crate::model::validation::ShieldedWithdrawalAmountError {
+                minimum: 180_841_600,
+            },
+        };
+        assert_eq!(
+            err.to_string(),
+            "The withdrawal amount is too small. Enter at least 0.001808416 DASH."
+        );
+    }
+
+    #[test]
     fn shielded_fee_exceeds_balance_display_shows_dash() {
         let err = TaskError::ShieldedFeeExceedsBalance {
             amount: 188_000_000_000,
@@ -8611,6 +9130,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn raw_multiplier_refusal_mapping_requires_new_action() {
+        use dash_sdk::dpp::consensus::state::document::document_action_fee_multiplier_not_tolerated_error::DocumentActionFeeMultiplierNotToleratedError;
+        use dash_sdk::dpp::data_contract::document_type::action_fees::agreement::AgreedFeeMultiplier;
+        let cause = DocumentActionFeeMultiplierNotToleratedError::new(
+            "post".into(),
+            "delete".into(),
+            AgreedFeeMultiplier {
+                known_permille: 1000,
+                increase_tolerance_percent: 20,
+            },
+            1500,
+        );
+        let error = TaskError::from(broadcast_rejection(cause.into()));
+        assert!(matches!(
+            error,
+            TaskError::DocumentActionFeeMultiplierRose { .. }
+        ));
+        let message = error.to_string();
+        assert!(!message.contains("has been updated"));
+        assert!(message.contains("new action"));
+    }
+
     fn broadcast_rejection(cause: ConsensusError) -> SdkError {
         SdkError::StateTransitionBroadcastError(dash_sdk::error::StateTransitionBroadcastError {
             code: 1,
@@ -8619,10 +9161,32 @@ mod tests {
         })
     }
 
-    /// The protocol-version-14 refusals of signing keys, key limits and
-    /// contract and document authoring map to their own variants, keep the SDK
-    /// error as their source, and read as complete sentences free of protocol
-    /// jargon.
+    /// A missing or outdated fee agreement reads the same whether this app or
+    /// the network refuses it, so the user gets one instruction for each.
+    #[test]
+    fn fee_agreement_refusals_read_the_same_locally_and_from_the_network() {
+        use crate::model::fee_estimation::ActionFeeAgreementError;
+        let source = || Box::new(SdkError::Generic("refused".to_string()));
+        assert_eq!(
+            TaskError::DocumentActionFeeNotAgreed {
+                source_error: source()
+            }
+            .to_string(),
+            ActionFeeAgreementError::NotConfirmed.to_string()
+        );
+        assert_eq!(
+            TaskError::DocumentActionFeeChanged {
+                source_error: source()
+            }
+            .to_string(),
+            ActionFeeAgreementError::Outdated.to_string()
+        );
+    }
+
+    /// The protocol-version-14 refusals of signing keys, key limits, contract
+    /// fee claims and contract and document authoring map to their own
+    /// variants, keep the SDK error as their source, and read as complete
+    /// sentences free of protocol jargon.
     #[test]
     fn protocol_v14_consensus_errors_map_to_their_variants() {
         use dash_sdk::dpp::consensus::basic::contract_moderation::DocumentActionFeesWithoutModerationError;
@@ -8638,9 +9202,13 @@ mod tests {
             PublicKeyBudgetExhaustedError, PublicKeyExpiredError,
         };
         use dash_sdk::dpp::consensus::state::contract_moderation::{
-            ContractUserBannedError, ContractUserSuspendedError,
+            ContractFeeClaimNotAllowedError, ContractFeesAlreadyClaimedThisEpochError,
+            ContractFeesNothingToClaimError, ContractUserBannedError, ContractUserSuspendedError,
         };
         use dash_sdk::dpp::consensus::state::document::{
+            document_action_fee_agreement_mismatch_error::DocumentActionFeeAgreementMismatchError,
+            document_action_fee_agreement_not_set_error::DocumentActionFeeAgreementNotSetError,
+            document_action_fee_multiplier_not_tolerated_error::DocumentActionFeeMultiplierNotToleratedError,
             document_immutable_property_changed_error::DocumentImmutablePropertyChangedError,
             referenced_document_type_not_deletable_error::ReferencedDocumentTypeNotDeletableError,
         };
@@ -8655,10 +9223,34 @@ mod tests {
         use dash_sdk::dpp::consensus::state::token::{
             GasFeesPaidByNotAllowedError, InconsistentGasFeesPaidByInBatchError,
         };
+        use dash_sdk::dpp::data_contract::document_type::action_fees::ContractFeePot;
+        use dash_sdk::dpp::data_contract::document_type::action_fees::agreement::{
+            AgreedFeeMultiplier, DocumentActionFeeAgreement,
+        };
+        use dash_sdk::dpp::data_contract::document_type::action_fees::{
+            ActionFeePricing, DocumentActionFee,
+        };
         use dash_sdk::dpp::identity::{Purpose, SecurityLevel};
         use dash_sdk::dpp::tokens::gas_fees_paid_by::GasFeesPaidBy;
 
         let (contract_id, identity_id) = (Identifier::random(), Identifier::random());
+        let fee = DocumentActionFee {
+            owner: 1_000,
+            moderators: 0,
+        };
+        let agreed = AgreedFeeMultiplier {
+            known_permille: 1000,
+            increase_tolerance_percent: 20,
+        };
+        let agreement = DocumentActionFeeAgreement::for_declared_fee(
+            ActionFeePricing::FeeMultiplier,
+            DocumentActionFee {
+                owner: 900,
+                moderators: 0,
+            },
+            agreed,
+        );
+
         type Expectation = fn(&TaskError) -> bool;
         let cases: Vec<(ConsensusError, Expectation)> = vec![
             (PublicKeyExpiredError::new(3, 1_000, 2_000).into(), |e| {
@@ -8700,6 +9292,47 @@ mod tests {
                     TaskError::SigningKeyContractBoundForNonBatch { key_id: 7, .. }
                 )
             }),
+            (
+                DocumentActionFeeAgreementNotSetError::new(
+                    "note".to_string(),
+                    "create".to_string(),
+                    ActionFeePricing::FeeMultiplier,
+                    fee,
+                )
+                .into(),
+                |e| matches!(e, TaskError::DocumentActionFeeNotAgreed { .. }),
+            ),
+            (
+                DocumentActionFeeAgreementMismatchError::new(
+                    "note".to_string(),
+                    "create".to_string(),
+                    ActionFeePricing::FeeMultiplier,
+                    fee,
+                    &agreement,
+                )
+                .into(),
+                |e| matches!(e, TaskError::DocumentActionFeeChanged { .. }),
+            ),
+            (
+                DocumentActionFeeMultiplierNotToleratedError::new(
+                    "note".to_string(),
+                    "create".to_string(),
+                    agreed,
+                    1_500,
+                )
+                .into(),
+                |e| {
+                    matches!(
+                        e,
+                        TaskError::DocumentActionFeeMultiplierRose {
+                            known_fee_multiplier_permille: 1000,
+                            current_fee_multiplier_permille: 1_500,
+                            increase_tolerance_percent: 20,
+                            ..
+                        }
+                    )
+                },
+            ),
             (
                 ContractUserBannedError::new(contract_id, identity_id).into(),
                 |e| matches!(e, TaskError::ContractUserBanned { .. }),
@@ -8792,6 +9425,37 @@ mod tests {
             ),
         ];
 
+        let fee_pot_cases: Vec<(ConsensusError, Expectation)> = vec![
+            (
+                ContractFeeClaimNotAllowedError::new(
+                    contract_id,
+                    ContractFeePot::Owner,
+                    Identifier::random(),
+                )
+                .into(),
+                |e| matches!(e, TaskError::ContractFeeClaimNotAllowed { .. }),
+            ),
+            (
+                ContractFeesAlreadyClaimedThisEpochError::new(
+                    contract_id,
+                    ContractFeePot::Owner,
+                    9,
+                )
+                .into(),
+                |e| {
+                    matches!(
+                        e,
+                        TaskError::ContractFeesAlreadyClaimedThisEpoch { epoch_index: 9, .. }
+                    )
+                },
+            ),
+            (
+                ContractFeesNothingToClaimError::new(contract_id, ContractFeePot::Moderators)
+                    .into(),
+                |e| matches!(e, TaskError::ContractFeesNothingToClaim { .. }),
+            ),
+        ];
+
         let key_limit_cases: Vec<(ConsensusError, Expectation)> = vec![
             (
                 IdentityPublicKeyAlreadyExpiredError::new(8, 1, 2).into(),
@@ -8829,7 +9493,11 @@ mod tests {
             }),
         ];
 
-        for (cause, expected) in cases.into_iter().chain(key_limit_cases) {
+        for (cause, expected) in cases
+            .into_iter()
+            .chain(fee_pot_cases)
+            .chain(key_limit_cases)
+        {
             let debug = format!("{cause:?}");
             let error = TaskError::from(broadcast_rejection(cause));
             assert!(expected(&error), "{debug} mapped to {error:?}");

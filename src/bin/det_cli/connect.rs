@@ -1,7 +1,67 @@
 use dash_evo_tool::context::SDK_THREAD_STACK_SIZE;
 use rmcp::ServiceExt;
+use rmcp::model::Tool;
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+};
 
 use super::McpClient;
+
+/// Open at most one client for discovery and the subsequent call. Help and
+/// local argument errors never need a connection.
+pub(super) struct Endpoint<'a> {
+    pub(super) http_addr: Option<&'a str>,
+    bearer: Option<&'a str>,
+    password_client: Option<McpClient>,
+}
+
+impl<'a> Endpoint<'a> {
+    pub(super) fn new(http_addr: Option<&'a str>, bearer: Option<&'a str>) -> Self {
+        Self {
+            http_addr,
+            bearer,
+            password_client: None,
+        }
+    }
+
+    pub(super) async fn password_tool(&mut self, name: &str) -> Result<Option<Tool>, String> {
+        let Some(addr) = self.http_addr else {
+            return Ok(dash_evo_tool::mcp::server::DashMcpService::tool_router()
+                .get(name)
+                .cloned());
+        };
+
+        // A replacement session has not declared the parameters we are about to read.
+        let config =
+            StreamableHttpClientTransportConfig::with_uri(addr).reinit_on_expired_session(false);
+        let client = connect_http(config, self.bearer)
+            .await
+            .map_err(|e| e.to_string())?;
+        let tools = client
+            .peer()
+            .list_all_tools()
+            .await
+            .map_err(format_service_error)?;
+        self.password_client = Some(client);
+        Ok(tools.into_iter().find(|tool| tool.name == name))
+    }
+
+    pub(super) async fn into_client(self) -> Result<McpClient, Box<dyn std::error::Error>> {
+        if let Some(client) = self.password_client {
+            return Ok(client);
+        }
+        match self.http_addr {
+            Some(addr) => {
+                connect_http(
+                    StreamableHttpClientTransportConfig::with_uri(addr),
+                    self.bearer,
+                )
+                .await
+            }
+            None => connect_in_process().await,
+        }
+    }
+}
 
 /// Format an rmcp ServiceError into a user-friendly string.
 /// Extracts the message from McpError; passes other variants through as-is.
@@ -57,7 +117,7 @@ pub(super) fn run_stdio_server() -> ! {
     std::process::exit(exit_code);
 }
 
-pub(super) async fn connect_in_process() -> Result<McpClient, Box<dyn std::error::Error>> {
+async fn connect_in_process() -> Result<McpClient, Box<dyn std::error::Error>> {
     use dash_evo_tool::mcp::server::DashMcpService;
 
     // Create two duplex byte channels, cross-connected:
@@ -81,15 +141,10 @@ pub(super) async fn connect_in_process() -> Result<McpClient, Box<dyn std::error
     Ok(client)
 }
 
-pub(super) async fn connect_http(
-    addr: &str,
+async fn connect_http(
+    mut config: StreamableHttpClientTransportConfig,
     bearer: Option<&str>,
 ) -> Result<McpClient, Box<dyn std::error::Error>> {
-    use rmcp::transport::streamable_http_client::{
-        StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
-    };
-
-    let mut config = StreamableHttpClientTransportConfig::with_uri(addr);
     if let Some(token) = bearer {
         // rmcp's `auth_header` takes the raw token and prepends `Bearer ` itself
         // (via reqwest's `bearer_auth`). Passing a pre-prefixed value would put

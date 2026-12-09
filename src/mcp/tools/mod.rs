@@ -13,6 +13,7 @@ use serde::Deserialize;
 
 /// Parameters for tools that require a wallet identifier.
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct WalletIdParams {
     /// Wallet alias or 64-char hex seed hash
     pub wallet_id: String,
@@ -24,10 +25,12 @@ pub struct WalletIdParams {
 
 /// Parameters for tools that take no input.
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct EmptyParams {}
 
 /// Parameters for tools that only need an optional network check.
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct NetworkParams {
     /// Expected network (e.g. "mainnet", "testnet"). If provided, the request fails when it
     /// doesn't match the server's active network.
@@ -37,6 +40,7 @@ pub struct NetworkParams {
 
 /// Parameters for the `describe_tool` meta-tool.
 #[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ToolNameParams {
     /// Tool name to describe
     pub name: String,

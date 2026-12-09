@@ -30,6 +30,7 @@
 //!   DashPay profile, a contact request's `to_username` from DPNS) come
 //!   through as `None`; those joins live outside this adapter.
 
+use dash_sdk::dpp::key_wallet::ChildIndex;
 use std::sync::Arc;
 
 use dash_sdk::dpp::dashcore::Network;
@@ -168,18 +169,20 @@ pub(crate) fn derive_contact_info_encryption_keys(
 
     let root = master_xprv.derive_priv(&root_path).map_err(derive_err)?;
 
+    let child = ChildNumber::Hardened(ChildIndex::new(derivation_index).map_err(derive_err)?);
+
     // Key1 (encToUserId): root/(2^16)'/index'
     let key1 = root
-        .derive_priv(&[ChildNumber::from_hardened_idx(65536).map_err(derive_err)?])
+        .derive_priv(&[ChildNumber::Hardened(ChildIndex::new_const(65536))])
         .map_err(derive_err)?
-        .derive_priv(&[ChildNumber::from_hardened_idx(derivation_index).map_err(derive_err)?])
+        .derive_priv(&[child])
         .map_err(derive_err)?;
 
     // Key2 (privateData): root/(2^16 + 1)'/index'
     let key2 = root
-        .derive_priv(&[ChildNumber::from_hardened_idx(65537).map_err(derive_err)?])
+        .derive_priv(&[ChildNumber::Hardened(ChildIndex::new_const(65537))])
         .map_err(derive_err)?
-        .derive_priv(&[ChildNumber::from_hardened_idx(derivation_index).map_err(derive_err)?])
+        .derive_priv(&[child])
         .map_err(derive_err)?;
 
     Ok((key1.private_key.to_bytes(), key2.private_key.to_bytes()))

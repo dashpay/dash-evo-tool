@@ -11,6 +11,7 @@
 use crate::backend_task::error::TaskError;
 use crate::model::identity_balance::BalanceProvenance;
 use crate::model::wallet::WalletSeedHash;
+use dash_sdk::dpp::key_wallet::ChildIndex;
 use std::sync::Arc;
 
 use super::{
@@ -52,7 +53,7 @@ pub(super) enum Funding {
     /// The identity-registration funding account.
     Registration,
     /// The per-identity top-up funding account at the given registration index.
-    TopUp(u32),
+    TopUp(ChildIndex),
     /// The single top-up funding account bound to no identity index — what a
     /// top-up of an identity this wallet does not own draws its credit output
     /// from, since no index in this wallet's tree describes that identity.
@@ -803,7 +804,7 @@ impl WalletBackend {
             .get_wallet_info(&wallet_id)
             .and_then(|info| {
                 info.core_wallet
-                    .platform_payment_managed_account_at_index(0)
+                    .platform_payment_managed_account_at_index(ChildIndex::ZERO)
             })
             .is_some_and(|account| account.contains_platform_address(&p2pkh)))
     }
@@ -950,11 +951,7 @@ impl WalletBackend {
                 // short-lived seed wallet instead and pass it as `Some(xpub)`.
                 let seed_wallet = self.seed_wallet(seed)?;
 
-                let path = account_type
-                    .derivation_path(self.inner.network)
-                    .map_err(|source| TaskError::IdentityFundingAccountProvisionFailed {
-                        source,
-                    })?;
+                let path = account_type.derivation_path(self.inner.network);
 
                 let account_xpub =
                     seed_wallet
@@ -1161,6 +1158,8 @@ impl WalletBackend {
         registration_index: u32,
         account_xpub: ExtendedPubKey,
     ) -> Result<(), TaskError> {
+        let registration_index =
+            ChildIndex::new(registration_index).map_err(crate::database::WalletError::from)?;
         let pending =
             std::collections::BTreeMap::from([(Funding::TopUp(registration_index), account_xpub)]);
         self.mark_account_registrations_staged(wallet_id, &pending)
@@ -1202,6 +1201,8 @@ impl WalletBackend {
         seed: &[u8; 64],
         registration_index: u32,
     ) -> Result<(), TaskError> {
+        let registration_index =
+            ChildIndex::new(registration_index).map_err(crate::database::WalletError::from)?;
         self.provision_identity_funding_account(seed_hash, seed, Funding::Registration)
             .await?;
         self.provision_identity_funding_account(seed_hash, seed, Funding::TopUp(registration_index))

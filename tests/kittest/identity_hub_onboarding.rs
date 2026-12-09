@@ -145,3 +145,71 @@ fn add_identity_screens_report_their_own_screen_type() {
         );
     });
 }
+
+#[test]
+fn load_identity_shows_node_guidance_in_every_role() {
+    use dash_evo_tool::ui::ScreenType;
+
+    with_isolated_data_dir(|| {
+        let mut harness = mount_app(RootScreenType::RootScreenIdentityHub);
+        let context = harness.state().current_app_context().clone();
+        harness
+            .state_mut()
+            .screen_stack
+            .push(ScreenType::AddExistingIdentity.create_screen(&context));
+        for role in [UserRole::Everyday, UserRole::Power, UserRole::Developer] {
+            context.set_user_role(role);
+            harness.run_steps(3);
+            assert!(harness.query_by_label("To withdraw credits from a masternode or evonode, load it in Masternodes → Nodes with its payout or owner key.").is_some());
+            assert_eq!(
+                harness
+                    .query_by_label("To show Masternodes, select Expert view in Settings.")
+                    .is_some(),
+                role == UserRole::Everyday
+            );
+        }
+    });
+}
+
+#[test]
+fn load_identity_advanced_help_routes_nodes_to_masternodes() {
+    use dash_evo_tool::ui::ScreenType;
+
+    const HELP: &str = "Enter the Identity ID in Hex or Base58 format. Load masternodes and evonodes in Masternodes → Nodes instead.";
+    for role in [UserRole::Everyday, UserRole::Power, UserRole::Developer] {
+        with_isolated_data_dir(|| {
+            let mut harness = mount_app(RootScreenType::RootScreenIdentityHub);
+            let context = harness.state().current_app_context().clone();
+            context.set_user_role(role);
+            harness
+                .state_mut()
+                .screen_stack
+                .push(ScreenType::AddExistingIdentity.create_screen(&context));
+            harness.run_steps(3);
+            harness.get_by_label("Show Advanced Options").click();
+            harness.run_steps(3);
+            assert!(harness.query_by_label(HELP).is_none());
+            harness
+                .get_by(|node| {
+                    node.role() == egui::accesskit::Role::Button
+                        && node.description().as_deref() == Some(HELP)
+                })
+                .click();
+            harness.run_steps(3);
+            assert!(
+                harness
+                    .query_by_label("Load Identity Information")
+                    .is_some()
+            );
+            assert!(harness.query_by_label(HELP).is_some());
+            assert!(harness.query_by_label_contains("ProTxHash").is_none());
+            assert!(
+                harness
+                    .query_by(|node| node
+                        .description()
+                        .is_some_and(|text| text.contains("ProTxHash")))
+                    .is_none()
+            );
+        });
+    }
+}

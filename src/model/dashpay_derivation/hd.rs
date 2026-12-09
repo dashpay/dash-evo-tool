@@ -1,6 +1,6 @@
 use dash_sdk::dpp::dashcore::Network;
 use dash_sdk::dpp::dashcore::hashes::{Hash, HashEngine};
-use dash_sdk::dpp::key_wallet::bip32::{ChildNumber, ExtendedPubKey};
+use dash_sdk::dpp::key_wallet::bip32::{ChildIndex, ChildNumber, ExtendedPubKey};
 use dash_sdk::platform::Identifier;
 
 use super::DerivationError;
@@ -33,7 +33,7 @@ pub fn derive_payment_address(
     index: u32,
 ) -> Result<dash_sdk::dpp::dashcore::Address, DerivationError> {
     // Derive the specific address key
-    let address_key = contact_xpub.derive_pub(&[ChildNumber::from_normal_idx(index)?])?;
+    let address_key = contact_xpub.derive_pub(&[ChildNumber::Normal(ChildIndex::new(index)?)])?;
 
     // Convert to Dash address
     // The ExtendedPubKey's public_key is a secp256k1::PublicKey

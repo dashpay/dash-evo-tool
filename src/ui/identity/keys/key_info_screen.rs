@@ -2309,9 +2309,9 @@ mod tests {
     use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
     use dash_sdk::dpp::identity::{Identity, KeyID, KeyType, Purpose, SecurityLevel};
     use dash_sdk::dpp::platform_value::BinaryData;
-    use dash_sdk::dpp::secp256k1::SecretKey;
     use dash_sdk::dpp::version::PlatformVersion;
     use dash_sdk::platform::Identifier;
+    use secp256k1::SecretKey;
     use std::collections::BTreeMap;
 
     const MAIN: PrivateKeyTarget = PrivateKeyTarget::PrivateKeyOnMainIdentity;
@@ -3493,6 +3493,7 @@ mod tests {
         for (sender_in_view, sender_gone) in [(true, false), (false, false), (false, true)] {
             let feedback = Feedback {
                 ctx: app_context.egui_ctx(),
+                active_network: app_context.network,
                 contexts: &BTreeMap::new(),
                 delivery: ResultDelivery {
                     sender_in_view,
@@ -3543,6 +3544,7 @@ mod tests {
         let contexts = BTreeMap::new();
         let feedback = Feedback {
             ctx: &ctx,
+            active_network: app_context.network,
             contexts: &contexts,
             delivery: ResultDelivery {
                 sender_in_view: true,
@@ -3894,6 +3896,7 @@ mod tests {
             let contexts = BTreeMap::new();
             let feedback = Feedback {
                 ctx: ctx.egui_ctx(),
+                active_network: ctx.network,
                 contexts: &contexts,
                 delivery: ResultDelivery {
                     sender_in_view: false,

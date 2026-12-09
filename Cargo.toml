@@ -13,11 +13,14 @@ bip39 = { version = "2.2.2", features = ["all-languages", "rand", "zeroize"] }
 egui = { version = "0.37.0", features = ["monochrome_emoji_fonts"] }
 egui_extras = "0.37.0"
 egui_commonmark = "0.26.0"
+# Native save dialog for the token creator's contract JSON export.
+rfd = "0.18.0"
 qrcode = "0.14.1"
 nix = { version = "0.32.0", features = ["signal"] }
 eframe = { version = "0.37.0", features = ["persistence", "wgpu"] }
 base64 = "0.23.1"
-dash-sdk = { git = "https://github.com/dashpay/platform", rev = "0c71cd0a7e0579a1de731ad0acb23c4ff2495c4d", features = [
+secp256k1 = { version = "=0.33.1", features = ["recovery"] }
+dash-sdk = { git = "https://github.com/dashpay/platform", rev = "847bb611c36049cf3afb280d32cd2629ca8e9ce7", features = [
     "core_key_wallet",
     "core_key_wallet_manager",
     "core_bincode",
@@ -27,21 +30,21 @@ dash-sdk = { git = "https://github.com/dashpay/platform", rev = "0c71cd0a7e0579a
     "core_spv",
     "shielded",
 ] }
-rs-sdk-trusted-context-provider = { git = "https://github.com/dashpay/platform", rev = "0c71cd0a7e0579a1de731ad0acb23c4ff2495c4d" }
-platform-wallet = { git = "https://github.com/dashpay/platform", rev = "0c71cd0a7e0579a1de731ad0acb23c4ff2495c4d", features = [
+rs-sdk-trusted-context-provider = { git = "https://github.com/dashpay/platform", rev = "847bb611c36049cf3afb280d32cd2629ca8e9ce7" }
+platform-wallet = { git = "https://github.com/dashpay/platform", rev = "847bb611c36049cf3afb280d32cd2629ca8e9ce7", features = [
     "serde",
     "shielded",
 ] }
 # `serde` backs `model::secret::Secret`'s `Deserialize`: the upstream
 # visitor copies a borrowed `&str` straight into guarded memory instead of
 # routing through a transient `String`. Secret schemas are included by `secrets`.
-platform-wallet-storage = { git = "https://github.com/dashpay/platform", rev = "0c71cd0a7e0579a1de731ad0acb23c4ff2495c4d", features = [
+platform-wallet-storage = { git = "https://github.com/dashpay/platform", rev = "847bb611c36049cf3afb280d32cd2629ca8e9ce7", features = [
     "shielded",
     "serde",
 ] }
 # Names `ShutdownReport`/`WorkerStatus` (returned by `platform-wallet`) so
 # their panic text can be redacted before logging.
-dash-async = { git = "https://github.com/dashpay/platform", rev = "0c71cd0a7e0579a1de731ad0acb23c4ff2495c4d" }
+dash-async = { git = "https://github.com/dashpay/platform", rev = "847bb611c36049cf3afb280d32cd2629ca8e9ce7" }
 grovestark = { git = "https://www.github.com/dashpay/grovestark", rev = "5b9e289cca54c79b1305d5f4f40bf1148f1eb0e3" }
 rayon = "1.12.0"
 thiserror = "2.0.21"

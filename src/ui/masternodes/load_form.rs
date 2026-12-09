@@ -87,6 +87,18 @@ impl MasternodeLoadForm {
 }
 
 impl MasternodeLoadForm {
+    /// Prefill the public node fields without carrying secrets from another form.
+    pub fn with_node(
+        mut self,
+        id: dash_sdk::platform::Identifier,
+        node_type: IdentityType,
+    ) -> Self {
+        self.pro_tx_hash_input =
+            id.to_string(dash_sdk::dpp::platform_value::string_encoding::Encoding::Hex);
+        self.node_type = node_type;
+        self
+    }
+
     pub fn new() -> Self {
         Self {
             node_type: IdentityType::Masternode,
@@ -649,5 +661,26 @@ mod tests {
         assert_eq!(form.owner_key.text(), "owner-wif");
         assert_eq!(form.payout_key.text(), "payout-wif");
         assert_eq!(form.encryption_password.text(), "hunter2");
+    }
+}
+
+#[cfg(test)]
+mod node_import_prefill_tests {
+    use super::*;
+
+    #[test]
+    fn node_import_prefills_identifier_and_detected_type() {
+        let id = dash_sdk::platform::Identifier::from([42; 32]);
+        for node_type in [IdentityType::Masternode, IdentityType::Evonode] {
+            let form = MasternodeLoadForm::new().with_node(id, node_type);
+            let input = form.build_input();
+            assert_eq!(
+                crate::model::masternode_input::decode_identity_id(&input.identity_id_input)
+                    .unwrap(),
+                id
+            );
+            assert_eq!(input.identity_type, node_type);
+            assert!(form.secrets_are_empty());
+        }
     }
 }

@@ -5,8 +5,10 @@ use crate::backend_task::{BackendTask, BackendTaskContext, BackendTaskSuccessRes
 use crate::context::AppContext;
 use crate::model::amount::Amount;
 use crate::model::fee_estimation::format_credits_as_dash;
+use crate::model::identity_key_limits::parse_contract_bounds;
 use crate::model::identity_key_limits::{
-    KeyLimitsError, key_with_limits, limits_allowed, new_key_limits, parse_key_validity_days,
+    KeyLimitsError, contract_bounds_allowed, key_with_limits, limits_allowed, new_key_limits,
+    parse_key_validity_days,
 };
 use crate::model::identity_key_usability::now_ms;
 use crate::model::key_input::decode_hex_secret;
@@ -33,10 +35,10 @@ use dash_sdk::dpp::data_contract::accessors::v0::DataContractV0Getters;
 use dash_sdk::dpp::fee::Credits;
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
 use dash_sdk::dpp::identity::hash::IdentityPublicKeyHashMethodsV0;
-use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
 use dash_sdk::dpp::identity::identity_public_key::v0::IdentityPublicKeyV0;
 use dash_sdk::dpp::identity::{KeyType, Purpose, SecurityLevel};
 use dash_sdk::dpp::platform_value::string_encoding::Encoding;
+#[cfg(test)]
 use dash_sdk::dpp::prelude::Identifier;
 use eframe::egui::{self, Frame, Margin};
 use egui::{Color32, RichText, Ui};
@@ -308,32 +310,21 @@ impl AddKeyScreen {
 
     fn validate_and_add_key(&mut self) -> AppAction {
         let mut app_action = AppAction::None;
-        // Handle contract bounds if enabled
-        let contract_bounds = if self.enable_contract_bounds && !self.contract_id_input.is_empty() {
-            match Identifier::from_string(&self.contract_id_input, Encoding::Base58) {
-                Ok(contract_id) => {
-                    if self.document_type_input.is_empty() {
-                        Some(ContractBounds::SingleContract { id: contract_id })
-                    } else {
-                        Some(ContractBounds::SingleContractDocumentType {
-                            id: contract_id,
-                            document_type_name: self.document_type_input.clone(),
-                        })
-                    }
-                }
-                Err(error) => {
-                    self.add_key_status = AddKeyStatus::Error;
-                    MessageBanner::set_global(
-                        self.app_context.egui_ctx(),
-                        "The contract ID is not valid. Check the ID and try again.",
-                        MessageType::Error,
-                    )
-                    .with_details(error);
-                    return app_action;
-                }
+        let contract_bounds = match parse_contract_bounds(
+            self.enable_contract_bounds,
+            &self.contract_id_input,
+            &self.document_type_input,
+        ) {
+            Ok(bounds) => bounds,
+            Err(error) => {
+                self.add_key_status = AddKeyStatus::Error;
+                MessageBanner::set_global(
+                    self.app_context.egui_ctx(),
+                    error.to_string(),
+                    MessageType::Error,
+                );
+                return app_action;
             }
-        } else {
-            None
         };
 
         // A mistyped number of days is a note under its field, not an error
@@ -479,7 +470,7 @@ impl AddKeyScreen {
     }
 
     fn limits_offered(&self) -> bool {
-        !self.enable_contract_bounds && limits_allowed(self.purpose, self.security_level)
+        limits_allowed(self.purpose, self.security_level)
     }
 
     fn requested_limits(&self) -> Result<(Option<Credits>, Option<u64>), KeyLimitsError> {
@@ -699,6 +690,13 @@ impl AddKeyScreen {
     fn add_blocked_reason(&self) -> Option<&'static str> {
         if self.add_key_status == AddKeyStatus::WaitingForResult {
             return Some("The key is being added. Wait for it to finish.");
+        }
+        if let Err(invalid) = parse_contract_bounds(
+            self.enable_contract_bounds,
+            &self.contract_id_input,
+            &self.document_type_input,
+        ) {
+            return Some(invalid.reason());
         }
         if !self.derivation.derived() {
             return None;
@@ -1062,6 +1060,7 @@ impl ScreenLike for AddKeyScreen {
                 }
             }
 
+            let bound_authentication_supported = true;
             egui::Grid::new("add_key_grid")
                 .num_columns(2)
                 .spacing([10.0, 10.0])
@@ -1074,7 +1073,15 @@ impl ScreenLike for AddKeyScreen {
                         .selected_text(format!("{purpose:?}", purpose = self.purpose))
                         .show_ui(ui, |ui| {
                             if self.enable_contract_bounds {
-                                // When contract bounds are enabled, only allow ENCRYPTION and DECRYPTION
+                                // A bound key is an ENCRYPTION or DECRYPTION key, or,
+                                // where the network admits it, an AUTHENTICATION key.
+                                if bound_authentication_supported {
+                                    ui.selectable_value(
+                                        &mut self.purpose,
+                                        Purpose::AUTHENTICATION,
+                                        "AUTHENTICATION",
+                                    );
+                                }
                                 ui.selectable_value(
                                     &mut self.purpose,
                                     Purpose::ENCRYPTION,
@@ -1144,8 +1151,10 @@ impl ScreenLike for AddKeyScreen {
                                 security_level = self.security_level
                             ))
                             .show_ui(ui, |ui| {
-                                if self.enable_contract_bounds {
-                                    // When contract bounds are enabled, only allow MEDIUM
+                                if self.enable_contract_bounds
+                                    && self.purpose != Purpose::AUTHENTICATION
+                                {
+                                    // A bound ENCRYPTION or DECRYPTION key is MEDIUM
                                     ui.selectable_value(
                                         &mut self.security_level,
                                         SecurityLevel::MEDIUM,
@@ -1246,8 +1255,16 @@ impl ScreenLike for AddKeyScreen {
                     let prev_contract_bounds = self.enable_contract_bounds;
                     ui.checkbox(&mut self.enable_contract_bounds, "");
 
-                    // If contract bounds was just enabled, set required values
-                    if self.enable_contract_bounds && !prev_contract_bounds {
+                    // If contract bounds was just enabled, keep the key only if it
+                    // may be bound; otherwise switch to a bound ENCRYPTION key.
+                    if self.enable_contract_bounds
+                        && !prev_contract_bounds
+                        && !contract_bounds_allowed(
+                            self.purpose,
+                            self.security_level,
+                            bound_authentication_supported,
+                        )
+                    {
                         self.purpose = Purpose::ENCRYPTION;
                         self.security_level = SecurityLevel::MEDIUM;
                     }
@@ -1488,6 +1505,70 @@ mod derived_key_tests {
         assert!(key.in_wallet_at_derivation_path.is_none());
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enabled_contract_bounds_refuse_empty_id_before_dispatch() {
+        let (staged, identity) = staged_screen_parts(true).await;
+        for derived in [false, true] {
+            for input in ["", " ", "invalid"] {
+                let mut screen = AddKeyScreen::new(identity.clone(), &staged.ctx);
+                *screen.derivation.derived_mut() = derived;
+                screen.enable_contract_bounds = true;
+                screen.contract_id_input = input.to_owned();
+                assert!(screen.add_blocked_reason().is_some());
+                assert!(matches!(screen.validate_and_add_key(), AppAction::None));
+                assert!(screen.add_key_status == AddKeyStatus::Error);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invalid_document_type_blocks_add_with_its_own_reason() {
+        use crate::model::identity_key_limits::{InvalidBoundDocumentType, InvalidContractBounds};
+        let (staged, identity) = staged_screen_parts(true).await;
+        let mut screen = AddKeyScreen::new(identity, &staged.ctx);
+        screen.enable_contract_bounds = true;
+        screen.contract_id_input = Identifier::from([0x42; 32]).to_string(Encoding::Base58);
+        screen.document_type_input = "bad name".to_owned();
+        let expected = InvalidBoundDocumentType.to_string();
+        assert_eq!(screen.add_blocked_reason(), Some(expected.as_str()));
+        screen.contract_id_input = "invalid".to_owned();
+        let expected = InvalidContractBounds::ContractId.to_string();
+        assert_eq!(screen.add_blocked_reason(), Some(expected.as_str()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enabled_contract_bounds_preserved_in_both_dispatch_paths() {
+        use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
+        let (staged, identity) = staged_screen_parts(true).await;
+        let id = Identifier::from([0x42; 32]);
+        for derived in [false, true] {
+            let mut screen = AddKeyScreen::new(identity.clone(), &staged.ctx);
+            *screen.derivation.derived_mut() = derived;
+            screen.enable_contract_bounds = true;
+            screen.contract_id_input = id.to_string(Encoding::Base58);
+            screen
+                .private_key_input
+                .set_text(hex::encode(crate::test_support::keys::secret_bytes()));
+            assert!(screen.add_blocked_reason().is_none());
+            let AppAction::BackendTaskWithContext {
+                task: BackendTask::IdentityTask(task),
+                ..
+            } = screen.validate_and_add_key()
+            else {
+                panic!("valid bounds must dispatch");
+            };
+            let key = match task {
+                IdentityTask::AddDerivedKeyToIdentity { key, .. } => key,
+                IdentityTask::AddKeyToIdentity(_, key, _) => key,
+                _ => panic!("unexpected task"),
+            };
+            assert_eq!(
+                key.identity_public_key.contract_bounds(),
+                Some(&ContractBounds::SingleContract { id })
+            );
+        }
+    }
+
     /// CALL-001: an identity with no wallet path opens on manual entry, and the
     /// screen says why a wallet key is not offered.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1528,7 +1609,7 @@ mod derived_key_tests {
                 Purpose::AUTHENTICATION,
                 SecurityLevel::HIGH,
                 KeyType::ECDSA_SECP256K1,
-                dash_sdk::dpp::secp256k1::PublicKey::from_slice(&[
+                secp256k1::PublicKey::from_slice(&[
                     0x02, 0x79, 0xBE, 0x66, 0x7E, 0xF9, 0xDC, 0xBB, 0xAC, 0x55, 0xA0, 0x62, 0x95,
                     0xCE, 0x87, 0x0B, 0x07, 0x02, 0x9B, 0xFC, 0xDB, 0x2D, 0xCE, 0x28, 0xD9, 0x59,
                     0xF2, 0x81, 0x5B, 0x16, 0xF8, 0x17, 0x98,
@@ -1819,7 +1900,7 @@ mod derived_key_tests {
     async fn derived_key_id_change_refreshes_and_reselects_the_matching_slot() {
         use dash_sdk::dpp::identity::accessors::IdentitySettersV0;
         use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeySettersV0;
-        use dash_sdk::dpp::secp256k1::{PublicKey, SecretKey};
+        use secp256k1::{PublicKey, SecretKey};
         let secret_9 = crate::test_support::keys::secret_bytes();
 
         let (staged, mut identity) = staged_screen_parts(true).await;

@@ -76,8 +76,9 @@ impl AddTokenByIdScreen {
         let mut action = AppAction::None;
 
         ui.horizontal(|ui| {
-            ui.label("Contract or Token ID:");
-            ui.text_edit_singleline(&mut self.contract_or_token_id_input);
+            let id_label = ui.label("Contract or Token ID:");
+            ui.text_edit_singleline(&mut self.contract_or_token_id_input)
+                .labelled_by(id_label.id);
         });
 
         ui.add_space(10.0);
@@ -118,7 +119,13 @@ impl AddTokenByIdScreen {
         match self.status.clone() {
             // clone → no borrow
             AddTokenStatus::FoundSingle(token) => {
-                ui.label(format!("Found token: {}", token.token_name));
+                ui.label(format!(
+                    "Found token: {}",
+                    crate::model::token::identity_token::token_display_name(
+                        &token.token_name,
+                        &token.token_id
+                    )
+                ));
                 self.selected_token = Some(*token);
             }
             AddTokenStatus::FoundMultiple(tokens) => {
@@ -130,7 +137,14 @@ impl AddTokenByIdScreen {
                         .selectable_value(
                             &mut self.selected_token,
                             Some(tok.clone()),
-                            format!("{} ({})", tok.token_name, tok.token_id),
+                            format!(
+                                "{} ({})",
+                                crate::model::token::identity_token::token_display_name(
+                                    &tok.token_name,
+                                    &tok.token_id
+                                ),
+                                tok.token_id
+                            ),
                         )
                         .clicked()
                     {
@@ -160,7 +174,7 @@ impl AddTokenByIdScreen {
                         None,
                         insert_mode,
                     ))),
-                    BackendTask::TokenTask(Box::new(TokenTask::QueryMyTokenBalances)),
+                    BackendTask::TokenTask(Box::new(post_import_balance_task())),
                 ],
                 crate::app::BackendTasksExecutionMode::Sequential,
             );
@@ -275,7 +289,9 @@ impl ScreenLike for AddTokenByIdScreen {
         // React only to the message *type* here, never to its text.
         match msg_type {
             MessageType::Error | MessageType::Warning => {
-                self.status = AddTokenStatus::Error;
+                if self.status != AddTokenStatus::Complete {
+                    self.status = AddTokenStatus::Error;
+                }
             }
             MessageType::Success | MessageType::Info => {}
         }
@@ -410,6 +426,10 @@ impl ScreenLike for AddTokenByIdScreen {
     }
 }
 
+fn post_import_balance_task() -> TokenTask {
+    TokenTask::QueryMyTokenBalances
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,6 +478,42 @@ mod tests {
     }
 
     #[test]
+    fn imported_token_results_display_clean_names_without_changing_aliases() {
+        use dash_sdk::dpp::data_contract::associated_token::token_configuration::v0::TokenConfigurationV0;
+        use egui_kittest::{Harness, kittest::Queryable};
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::test_app_context(dir.path());
+        let token = TokenInfo {
+            token_id: Identifier::new([8; 32]),
+            token_name: "\u{200b}Apple".into(),
+            data_contract_id: Identifier::new([9; 32]),
+            token_position: 0,
+            token_configuration: TokenConfigurationV0::default_most_restrictive().into(),
+            description: None,
+        };
+        let screen = screen_with(&ctx, AddTokenStatus::FoundSingle(Box::new(token)));
+        let mut harness = Harness::builder().build_ui_state(
+            |ui, screen: &mut AddTokenByIdScreen| screen.render_search_results(ui),
+            screen,
+        );
+        harness.run();
+        assert!(harness.query_by_label("Found token: Apple").is_some());
+        assert_eq!(
+            harness.state().selected_token.as_ref().unwrap().token_name,
+            "\u{200b}Apple"
+        );
+    }
+
+    #[test]
+    fn post_import_balance_failure_is_not_quiet() {
+        let task = BackendTask::TokenTask(Box::new(post_import_balance_task()));
+        assert_ne!(
+            *crate::backend_task::BackendTaskContext::from(&task).operation(),
+            crate::backend_task::BackendTaskContext::TokenBalanceRefreshAfterOperation
+        );
+    }
+
+    #[test]
     fn display_task_result_drives_status_from_typed_variants() {
         with_isolated_dir(|| {
             let ctx = make_ctx();
@@ -497,9 +553,15 @@ mod tests {
             screen.display_task_result(BackendTaskSuccessResult::TokenNotFound);
             assert_eq!(screen.status, AddTokenStatus::Error);
 
+            let mut imported = screen_with(&ctx, AddTokenStatus::Complete);
+            imported.display_message("Balance check failed. Try again.", MessageType::Error);
+            assert_eq!(imported.status, AddTokenStatus::Complete);
+
             // A background balance refresh must not disturb a completed import.
             let mut screen = screen_with(&ctx, AddTokenStatus::Complete);
-            screen.display_task_result(BackendTaskSuccessResult::FetchedTokenBalances);
+            screen.display_task_result(BackendTaskSuccessResult::FetchedTokenBalances {
+                read_identities: vec![],
+            });
             assert_eq!(screen.status, AddTokenStatus::Complete);
         });
     }

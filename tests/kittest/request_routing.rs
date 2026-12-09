@@ -710,7 +710,9 @@ fn token_balance_refresh_settles_on_its_dispatched_result() {
             &mut harness,
             TaskResult::Success {
                 context: refreshes[0].clone(),
-                result: Box::new(BackendTaskSuccessResult::FetchedTokenBalances),
+                result: Box::new(BackendTaskSuccessResult::FetchedTokenBalances {
+                    read_identities: vec![],
+                }),
             },
         );
         assert!(
@@ -859,6 +861,109 @@ fn switch_network(harness: &mut App) {
     }
 }
 
+fn confirmed_registration(
+    context: BackendTaskContext,
+    network: Network,
+    saved: bool,
+) -> TaskResult {
+    use dash_evo_tool::model::token_creator::TokenDraft;
+    use dash_evo_tool::model::token_creator::contract::canonical_contract;
+    use dash_evo_tool::model::token_creator::registration::{
+        RegistrationOutcome, RegistrationRecord, RegistrationStatus,
+    };
+    use dash_sdk::dpp::data_contract::accessors::{
+        v0::DataContractV0Getters, v1::DataContractV1Getters,
+    };
+    use dash_sdk::dpp::serialization::PlatformSerializableWithPlatformVersion;
+    use dash_sdk::dpp::version::PlatformVersion;
+
+    let version = PlatformVersion::latest();
+    let owner = Identifier::from([0x61; 32]);
+    let params = TokenDraft::example(false)
+        .parse(owner, network, version, 0)
+        .unwrap();
+    let contract = canonical_contract(owner, 7, params, version).unwrap();
+    TaskResult::Success {
+        context,
+        result: Box::new(BackendTaskSuccessResult::TokenCreationOutcome(Box::new(
+            RegistrationOutcome {
+                record: RegistrationRecord {
+                    attempt_id: [0x62; 32],
+                    network,
+                    owner,
+                    contract_id: contract.id(),
+                    token_id: contract.token_id(0).unwrap(),
+                    nonce: 7,
+                    key_id: 1,
+                    protocol_version: version.protocol_version,
+                    contract_bytes: contract
+                        .serialize_to_bytes_with_platform_version(version)
+                        .unwrap(),
+                    alias: "Fixture".into(),
+                    status: RegistrationStatus::Confirmed,
+                },
+                local_cache_saved: saved,
+                journal_saved: saved,
+            },
+        ))),
+    }
+}
+
+#[test]
+fn contract_breadcrumb_returns_to_the_same_token_receipt() {
+    in_app(|| {
+        let mut h = mount_app(RootScreenType::RootScreenTokenCreator);
+        h.set_size(egui::vec2(1280.0, 1100.0));
+        h.get_by_label("7  Review").click();
+        h.run_steps(3);
+        let network = h.state().current_app_context().network();
+        let dispatch = token_creator(&mut h).begin_token_registration_for_test();
+        h.state_mut().test_record_visible_dispatch(&dispatch);
+        let result = confirmed_registration(dispatch, network, false);
+        let TaskResult::Success {
+            result: outcome, ..
+        } = &result
+        else {
+            unreachable!()
+        };
+        let BackendTaskSuccessResult::TokenCreationOutcome(outcome) = outcome.as_ref() else {
+            unreachable!()
+        };
+        let receipt_id = format!("Contract ID: {}", outcome.record.contract_id);
+        deliver(&mut h, result);
+        h.get_by_label(&receipt_id);
+
+        h.get_by_label("Open contract").click();
+        h.run_steps(3);
+        assert_eq!(h.state().screen_stack.len(), 1);
+        // Select the button in the same row as the contract breadcrumb, even
+        // when the sidebar also offers a Token Creator destination.
+        let prefix = receipt_id
+            .trim_start_matches("Contract ID: ")
+            .chars()
+            .take(6)
+            .collect::<String>();
+        let contract = h.get_by_label(&format!("Contract {prefix}...")).rect();
+        let crumb = h
+            .get_all_by_label("Token Creator")
+            .filter(|node| {
+                node.rect().y_range().contains(contract.center().y)
+                    && node.rect().right() <= contract.left()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(crumb.len(), 1, "expected the Token Creator breadcrumb");
+        crumb[0].click();
+        h.run_steps(3);
+        assert!(h.state().screen_stack.is_empty());
+        assert_eq!(
+            h.state().selected_main_screen,
+            RootScreenType::RootScreenTokenCreator
+        );
+        h.get_by_label(&receipt_id);
+        h.get_by_label("Restore local receipt · no payment");
+    });
+}
+
 /// A token registration sent on one network whose outcome arrives after a
 /// switch, while the Token Creator registers another token on the new
 /// network, leaves that registration alone: a success neither completes it
@@ -869,9 +974,11 @@ fn switch_network(harness: &mut App) {
 fn a_registration_result_from_the_previous_network_leaves_the_token_creator_alone() {
     use dash_evo_tool::ui::components::message_banner::MessageBanner;
     use dash_evo_tool::ui::tokens::tokens_screen::TokenCreatorStatus;
+
     for fails in [false, true] {
         in_app(|| {
             let mut harness = mount_app(RootScreenType::RootScreenTokenCreator);
+            let previous_network = harness.state().current_app_context().network();
             let previous = token_creator(&mut harness).begin_token_registration_for_test();
             harness.state_mut().test_record_visible_dispatch(&previous);
 
@@ -880,6 +987,11 @@ fn a_registration_result_from_the_previous_network_leaves_the_token_creator_alon
             harness.run_steps(3);
             let ctx = harness.ctx.clone();
             MessageBanner::clear_all_global(&ctx);
+            let current_network = harness.state().current_app_context().network();
+            let other_dispatch = token_creator(&mut harness).begin_token_registration_for_test();
+            harness
+                .state_mut()
+                .test_record_visible_dispatch(&other_dispatch);
             let current = token_creator(&mut harness).begin_token_registration_for_test();
             harness.state_mut().test_record_visible_dispatch(&current);
             harness.run_steps(3);
@@ -890,22 +1002,19 @@ fn a_registration_result_from_the_previous_network_leaves_the_token_creator_alon
                     error: TaskError::TaskManagerShuttingDown,
                 }
             } else {
-                TaskResult::Success {
-                    context: previous,
-                    result: Box::new(BackendTaskSuccessResult::RegisteredTokenContract),
-                }
+                confirmed_registration(previous, previous_network, true)
             };
             deliver(&mut harness, late);
 
             let creator = token_creator(&mut harness);
             assert_eq!(
-                *creator.token_creator_status_for_test(),
+                creator.token_creator_status_for_test(),
                 TokenCreatorStatus::WaitingForResult,
                 "the new network's registration is still waiting (fails: {fails})"
             );
             assert!(
-                creator.registration_banner_live_for_test(),
-                "its progress banner stays (fails: {fails})"
+                creator.token_registration_pending_for_test(),
+                "its pending request stays (fails: {fails})"
             );
             let failure_reported = harness
                 .query_all_by_label_contains(&TaskError::TaskManagerShuttingDown.to_string())
@@ -915,12 +1024,31 @@ fn a_registration_result_from_the_previous_network_leaves_the_token_creator_alon
                 failure_reported, fails,
                 "only the failure raises a banner, as for a closed sender"
             );
+            let receipt_prompt = "Open Token Creator to view the saved receipt.";
+            assert!(harness.query_by_label_contains(receipt_prompt).is_none());
+
+            deliver(
+                &mut harness,
+                confirmed_registration(other_dispatch, current_network, true),
+            );
+            assert!(token_creator(&mut harness).token_registration_pending_for_test());
+
+            MessageBanner::clear_all_global(&ctx);
+            deliver(
+                &mut harness,
+                confirmed_registration(current, current_network, true),
+            );
+            assert_eq!(
+                token_creator(&mut harness).token_creator_status_for_test(),
+                TokenCreatorStatus::Complete
+            );
+            assert!(harness.query_by_label_contains(receipt_prompt).is_some());
         });
     }
 }
 
 /// A failed registration reaches the Token Creator that sent it: the creator
-/// leaves its wait in the error state and drops its progress banner, while the
+/// leaves its wait in the error state and clears its pending request, while the
 /// failure itself is reported by a banner.
 #[test]
 fn a_failed_registration_puts_the_token_creator_in_its_error_state() {
@@ -947,10 +1075,10 @@ fn a_failed_registration_puts_the_token_creator_in_its_error_state() {
 
         let creator = token_creator(&mut harness);
         assert_eq!(
-            *creator.token_creator_status_for_test(),
+            creator.token_creator_status_for_test(),
             TokenCreatorStatus::Error
         );
-        assert!(!creator.registration_banner_live_for_test());
+        assert!(!creator.token_registration_pending_for_test());
         assert!(
             harness
                 .query_all_by_label_contains(&TaskError::TaskManagerShuttingDown.to_string())
@@ -963,7 +1091,7 @@ fn a_failed_registration_puts_the_token_creator_in_its_error_state() {
 
 /// A scheduled-vote sweep that ran on the previous network reaches no screen
 /// of the new one when it ends after a switch. The Token Creator, in view and
-/// registering a token on the new network, keeps its progress banner through
+/// registering a token on the new network, keeps its pending request through
 /// the sweep's failure and its completion. The failure is still reported by
 /// a banner.
 #[test]
@@ -1009,13 +1137,13 @@ fn a_scheduled_vote_sweep_from_the_previous_network_stays_off_the_new_network() 
 
             let creator = token_creator(&mut harness);
             assert_eq!(
-                *creator.token_creator_status_for_test(),
+                creator.token_creator_status_for_test(),
                 TokenCreatorStatus::WaitingForResult,
                 "the new network's registration is still waiting (fails: {fails})"
             );
             assert!(
-                creator.registration_banner_live_for_test(),
-                "its progress banner stays (fails: {fails})"
+                creator.token_registration_pending_for_test(),
+                "its pending request stays (fails: {fails})"
             );
             let failure_reported = harness
                 .query_all_by_label_contains(&failure().to_string())

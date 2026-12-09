@@ -117,7 +117,8 @@ mod tests {
         harness.get_by_label("Cancel file chooser").click();
         harness.run_steps(2);
         let export = harness.state_mut().0.as_mut().unwrap();
-        export.path = "/chosen/contract.json".into();
+        let chosen = std::env::temp_dir().join("chosen").join("contract.json");
+        export.path = chosen.to_string_lossy().into_owned();
         export.path_edited();
         export.result(
             &pending,
@@ -135,7 +136,7 @@ mod tests {
             panic!("Expected save task")
         };
         assert!(
-            matches!(task.as_ref(), TokenTask::SaveTokenContractJson { path, json, replace: false } if path == std::path::Path::new("/chosen/contract.json") && json == "reviewed JSON")
+            matches!(task.as_ref(), TokenTask::SaveTokenContractJson { path, json, replace: false } if *path == chosen && json == "reviewed JSON")
         );
         assert!(
             harness

@@ -1018,333 +1018,351 @@ impl ScreenLike for AddKeyScreen {
         );
 
         action |= island_central_panel(ui, |ui| {
-            let mut inner_action = AppAction::None;
-
-            // Show the success screen if the key was added successfully
-            if self.add_key_status == AddKeyStatus::Complete {
-                inner_action |= self.show_success(ui);
-                return inner_action;
-            }
-            if self.add_key_status == AddKeyStatus::KeyOnNetworkNotSaved {
-                inner_action |= self.show_key_not_saved(ui);
-                return inner_action;
-            }
-            if self.add_key_status == AddKeyStatus::DerivedKeyOnNetworkNotSaved {
-                inner_action |= self.show_derived_key_not_saved(ui);
-                return inner_action;
-            }
-
-            ui.heading("Add New Key");
-            ui.add_space(10.0);
-
-            if self.selected_wallet.is_some()
-                && let Some(wallet) = &self.selected_wallet
-            {
-                if !self.wallet_open_attempted {
-                    if let Err(e) = try_open_wallet_no_password(&self.app_context, wallet) {
-                        MessageBanner::set_global(ui.ctx(), &e, MessageType::Error)
-                            .disable_auto_dismiss();
-                    }
-                    self.wallet_open_attempted = true;
-                }
-                if wallet_needs_unlock(wallet) {
-                    ui.add_space(10.0);
-                    ui.colored_label(
-                        egui::Color32::from_rgb(200, 150, 50),
-                        "Wallet is locked. Please unlock to continue.",
-                    );
-                    ui.add_space(8.0);
-                    if ui.button("Unlock Wallet").clicked() {
-                        self.wallet_unlock_popup.open();
-                    }
-                    return inner_action;
-                }
-            }
-
-            let bound_authentication_supported = true;
-            egui::Grid::new("add_key_grid")
-                .num_columns(2)
-                .spacing([10.0, 10.0])
-                .striped(false)
+            // A tall form scrolls so the Add Key action stays reachable.
+            egui::ScrollArea::vertical()
                 .show(ui, |ui| {
-                    // Purpose
-                    ui.label("Purpose:");
-                    let prev_purpose = self.purpose;
-                    egui::ComboBox::from_id_salt("purpose_selector")
-                        .selected_text(format!("{purpose:?}", purpose = self.purpose))
-                        .show_ui(ui, |ui| {
-                            if self.enable_contract_bounds {
-                                // A bound key is an ENCRYPTION or DECRYPTION key, or,
-                                // where the network admits it, an AUTHENTICATION key.
-                                if bound_authentication_supported {
-                                    ui.selectable_value(
-                                        &mut self.purpose,
-                                        Purpose::AUTHENTICATION,
-                                        "AUTHENTICATION",
-                                    );
-                                }
-                                ui.selectable_value(
-                                    &mut self.purpose,
-                                    Purpose::ENCRYPTION,
-                                    "ENCRYPTION",
-                                );
-                                ui.selectable_value(
-                                    &mut self.purpose,
-                                    Purpose::DECRYPTION,
-                                    "DECRYPTION",
-                                );
-                            } else {
-                                // When contract bounds are disabled, show all purpose options
-                                ui.selectable_value(
-                                    &mut self.purpose,
-                                    Purpose::AUTHENTICATION,
-                                    "AUTHENTICATION",
-                                );
-                                ui.selectable_value(
-                                    &mut self.purpose,
-                                    Purpose::TRANSFER,
-                                    "TRANSFER",
-                                );
-                                ui.selectable_value(
-                                    &mut self.purpose,
-                                    Purpose::ENCRYPTION,
-                                    "ENCRYPTION",
-                                );
-                                ui.selectable_value(
-                                    &mut self.purpose,
-                                    Purpose::DECRYPTION,
-                                    "DECRYPTION",
-                                );
-                            }
-                        });
+                    let mut inner_action = AppAction::None;
 
-                    // Auto-set security level when purpose changes
-                    if self.purpose != prev_purpose {
-                        match self.purpose {
-                            Purpose::ENCRYPTION | Purpose::DECRYPTION => {
-                                self.security_level = SecurityLevel::MEDIUM;
+                    // Show the success screen if the key was added successfully
+                    if self.add_key_status == AddKeyStatus::Complete {
+                        inner_action |= self.show_success(ui);
+                        return inner_action;
+                    }
+                    if self.add_key_status == AddKeyStatus::KeyOnNetworkNotSaved {
+                        inner_action |= self.show_key_not_saved(ui);
+                        return inner_action;
+                    }
+                    if self.add_key_status == AddKeyStatus::DerivedKeyOnNetworkNotSaved {
+                        inner_action |= self.show_derived_key_not_saved(ui);
+                        return inner_action;
+                    }
+
+                    ui.heading("Add New Key");
+                    ui.add_space(10.0);
+
+                    if self.selected_wallet.is_some()
+                        && let Some(wallet) = &self.selected_wallet
+                    {
+                        if !self.wallet_open_attempted {
+                            if let Err(e) = try_open_wallet_no_password(&self.app_context, wallet) {
+                                MessageBanner::set_global(ui.ctx(), &e, MessageType::Error)
+                                    .disable_auto_dismiss();
                             }
-                            Purpose::TRANSFER => {
-                                self.security_level = SecurityLevel::CRITICAL;
+                            self.wallet_open_attempted = true;
+                        }
+                        if wallet_needs_unlock(wallet) {
+                            ui.add_space(10.0);
+                            ui.colored_label(
+                                egui::Color32::from_rgb(200, 150, 50),
+                                "Wallet is locked. Please unlock to continue.",
+                            );
+                            ui.add_space(8.0);
+                            if ui.button("Unlock Wallet").clicked() {
+                                self.wallet_unlock_popup.open();
                             }
-                            // AUTHENTICATION allows multiple levels, keep current if valid
-                            // otherwise default to CRITICAL
-                            Purpose::AUTHENTICATION
-                                if self.security_level != SecurityLevel::CRITICAL
-                                    && self.security_level != SecurityLevel::HIGH
-                                    && self.security_level != SecurityLevel::MEDIUM =>
-                            {
-                                self.security_level = SecurityLevel::CRITICAL;
-                            }
-                            _ => {}
+                            return inner_action;
                         }
                     }
-                    ui.end_row();
 
-                    // Security Level
-                    ui.label("Security Level:");
-                    // Only AUTHENTICATION has multiple security level options
-                    let has_multiple_security_levels = self.purpose == Purpose::AUTHENTICATION;
-                    let inner_response = ui.add_enabled_ui(has_multiple_security_levels, |ui| {
-                        egui::ComboBox::from_id_salt("security_level_selector")
-                            .selected_text(format!(
-                                "{security_level:?}",
-                                security_level = self.security_level
-                            ))
-                            .show_ui(ui, |ui| {
-                                if self.enable_contract_bounds
-                                    && self.purpose != Purpose::AUTHENTICATION
-                                {
-                                    // A bound ENCRYPTION or DECRYPTION key is MEDIUM
-                                    ui.selectable_value(
-                                        &mut self.security_level,
-                                        SecurityLevel::MEDIUM,
-                                        "MEDIUM",
-                                    );
-                                } else if self.purpose == Purpose::AUTHENTICATION {
-                                    ui.selectable_value(
-                                        &mut self.security_level,
-                                        SecurityLevel::CRITICAL,
-                                        "CRITICAL",
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.security_level,
-                                        SecurityLevel::HIGH,
-                                        "HIGH",
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.security_level,
-                                        SecurityLevel::MEDIUM,
-                                        "MEDIUM",
-                                    );
-                                } else if self.purpose == Purpose::ENCRYPTION
-                                    || self.purpose == Purpose::DECRYPTION
-                                {
-                                    // ENCRYPTION and DECRYPTION only allow MEDIUM
-                                    ui.selectable_value(
-                                        &mut self.security_level,
-                                        SecurityLevel::MEDIUM,
-                                        "MEDIUM",
-                                    );
-                                } else {
-                                    // TRANSFER only allows CRITICAL
-                                    ui.selectable_value(
-                                        &mut self.security_level,
-                                        SecurityLevel::CRITICAL,
-                                        "CRITICAL",
-                                    );
+                    let bound_authentication_supported = true;
+                    egui::Grid::new("add_key_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 10.0])
+                        .striped(false)
+                        .show(ui, |ui| {
+                            // Purpose
+                            ui.label("Purpose:");
+                            let prev_purpose = self.purpose;
+                            egui::ComboBox::from_id_salt("purpose_selector")
+                                .selected_text(format!("{purpose:?}", purpose = self.purpose))
+                                .show_ui(ui, |ui| {
+                                    if self.enable_contract_bounds {
+                                        // A bound key is an ENCRYPTION or DECRYPTION key, or,
+                                        // where the network admits it, an AUTHENTICATION key.
+                                        if bound_authentication_supported {
+                                            ui.selectable_value(
+                                                &mut self.purpose,
+                                                Purpose::AUTHENTICATION,
+                                                "AUTHENTICATION",
+                                            );
+                                        }
+                                        ui.selectable_value(
+                                            &mut self.purpose,
+                                            Purpose::ENCRYPTION,
+                                            "ENCRYPTION",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.purpose,
+                                            Purpose::DECRYPTION,
+                                            "DECRYPTION",
+                                        );
+                                    } else {
+                                        // When contract bounds are disabled, show all purpose options
+                                        ui.selectable_value(
+                                            &mut self.purpose,
+                                            Purpose::AUTHENTICATION,
+                                            "AUTHENTICATION",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.purpose,
+                                            Purpose::TRANSFER,
+                                            "TRANSFER",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.purpose,
+                                            Purpose::ENCRYPTION,
+                                            "ENCRYPTION",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.purpose,
+                                            Purpose::DECRYPTION,
+                                            "DECRYPTION",
+                                        );
+                                    }
+                                });
+
+                            // Auto-set security level when purpose changes
+                            if self.purpose != prev_purpose {
+                                match self.purpose {
+                                    Purpose::ENCRYPTION | Purpose::DECRYPTION => {
+                                        self.security_level = SecurityLevel::MEDIUM;
+                                    }
+                                    Purpose::TRANSFER => {
+                                        self.security_level = SecurityLevel::CRITICAL;
+                                    }
+                                    // AUTHENTICATION allows multiple levels, keep current if valid
+                                    // otherwise default to CRITICAL
+                                    Purpose::AUTHENTICATION
+                                        if self.security_level != SecurityLevel::CRITICAL
+                                            && self.security_level != SecurityLevel::HIGH
+                                            && self.security_level != SecurityLevel::MEDIUM =>
+                                    {
+                                        self.security_level = SecurityLevel::CRITICAL;
+                                    }
+                                    _ => {}
                                 }
-                            })
-                    });
-                    if !has_multiple_security_levels {
-                        // Use interact with hover sense to detect hover on disabled widget
-                        let hover_response = ui.interact(
-                            inner_response.response.rect,
-                            egui::Id::unique("security_level_tooltip"),
-                            egui::Sense::hover(),
-                        );
-                        hover_response.info_tooltip(format!(
+                            }
+                            ui.end_row();
+
+                            // Security Level
+                            ui.label("Security Level:");
+                            // Only AUTHENTICATION has multiple security level options
+                            let has_multiple_security_levels =
+                                self.purpose == Purpose::AUTHENTICATION;
+                            let inner_response =
+                                ui.add_enabled_ui(has_multiple_security_levels, |ui| {
+                                    egui::ComboBox::from_id_salt("security_level_selector")
+                                        .selected_text(format!(
+                                            "{security_level:?}",
+                                            security_level = self.security_level
+                                        ))
+                                        .show_ui(ui, |ui| {
+                                            if self.enable_contract_bounds
+                                                && self.purpose != Purpose::AUTHENTICATION
+                                            {
+                                                // A bound ENCRYPTION or DECRYPTION key is MEDIUM
+                                                ui.selectable_value(
+                                                    &mut self.security_level,
+                                                    SecurityLevel::MEDIUM,
+                                                    "MEDIUM",
+                                                );
+                                            } else if self.purpose == Purpose::AUTHENTICATION {
+                                                ui.selectable_value(
+                                                    &mut self.security_level,
+                                                    SecurityLevel::CRITICAL,
+                                                    "CRITICAL",
+                                                );
+                                                ui.selectable_value(
+                                                    &mut self.security_level,
+                                                    SecurityLevel::HIGH,
+                                                    "HIGH",
+                                                );
+                                                ui.selectable_value(
+                                                    &mut self.security_level,
+                                                    SecurityLevel::MEDIUM,
+                                                    "MEDIUM",
+                                                );
+                                            } else if self.purpose == Purpose::ENCRYPTION
+                                                || self.purpose == Purpose::DECRYPTION
+                                            {
+                                                // ENCRYPTION and DECRYPTION only allow MEDIUM
+                                                ui.selectable_value(
+                                                    &mut self.security_level,
+                                                    SecurityLevel::MEDIUM,
+                                                    "MEDIUM",
+                                                );
+                                            } else {
+                                                // TRANSFER only allows CRITICAL
+                                                ui.selectable_value(
+                                                    &mut self.security_level,
+                                                    SecurityLevel::CRITICAL,
+                                                    "CRITICAL",
+                                                );
+                                            }
+                                        })
+                                });
+                            if !has_multiple_security_levels {
+                                // Use interact with hover sense to detect hover on disabled widget
+                                let hover_response = ui.interact(
+                                    inner_response.response.rect,
+                                    egui::Id::unique("security_level_tooltip"),
+                                    egui::Sense::hover(),
+                                );
+                                hover_response.info_tooltip(format!(
                             "{purpose:?} purpose requires {security_level:?} security level",
                             purpose = self.purpose,
                             security_level = self.security_level
                         ));
-                    }
-                    ui.end_row();
+                            }
+                            ui.end_row();
 
-                    // Key Type
-                    ui.label("Key Type:");
-                    let prev_key_type = self.key_type;
-                    egui::ComboBox::from_id_salt("key_type_selector")
-                        .selected_text(format!("{key_type:?}", key_type = self.key_type))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.key_type,
-                                KeyType::ECDSA_SECP256K1,
-                                "ECDSA_SECP256K1",
-                            );
-                            ui.selectable_value(
-                                &mut self.key_type,
-                                KeyType::BLS12_381,
-                                "BLS12_381",
-                            );
-                            ui.selectable_value(
-                                &mut self.key_type,
-                                KeyType::ECDSA_HASH160,
-                                "ECDSA_HASH160",
-                            );
-                            ui.selectable_value(
-                                &mut self.key_type,
-                                KeyType::EDDSA_25519_HASH160,
-                                "EDDSA_25519_HASH160",
-                            );
-                            // ui.selectable_value(
-                            //     &mut self.key_type,
-                            //     KeyType::BIP13_SCRIPT_HASH,
-                            //     "BIP13_SCRIPT_HASH",
-                            // );
+                            // Key Type
+                            ui.label("Key Type:");
+                            let prev_key_type = self.key_type;
+                            egui::ComboBox::from_id_salt("key_type_selector")
+                                .selected_text(format!("{key_type:?}", key_type = self.key_type))
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.key_type,
+                                        KeyType::ECDSA_SECP256K1,
+                                        "ECDSA_SECP256K1",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.key_type,
+                                        KeyType::BLS12_381,
+                                        "BLS12_381",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.key_type,
+                                        KeyType::ECDSA_HASH160,
+                                        "ECDSA_HASH160",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.key_type,
+                                        KeyType::EDDSA_25519_HASH160,
+                                        "EDDSA_25519_HASH160",
+                                    );
+                                    // ui.selectable_value(
+                                    //     &mut self.key_type,
+                                    //     KeyType::BIP13_SCRIPT_HASH,
+                                    //     "BIP13_SCRIPT_HASH",
+                                    // );
+                                });
+                            if self.key_type != prev_key_type {
+                                self.derivation.set_key_type(self.key_type);
+                            }
+                            ui.end_row();
+
+                            self.render_limits_rows(ui);
+                            self.show_key_source(ui);
+
+                            // Contract Bounds Toggle
+                            ui.label("Enable Contract Bounds:");
+                            let prev_contract_bounds = self.enable_contract_bounds;
+                            ui.checkbox(&mut self.enable_contract_bounds, "");
+
+                            // If contract bounds was just enabled, keep the key only if it
+                            // may be bound; otherwise switch to a bound ENCRYPTION key.
+                            if self.enable_contract_bounds
+                                && !prev_contract_bounds
+                                && !contract_bounds_allowed(
+                                    self.purpose,
+                                    self.security_level,
+                                    bound_authentication_supported,
+                                )
+                            {
+                                self.purpose = Purpose::ENCRYPTION;
+                                self.security_level = SecurityLevel::MEDIUM;
+                            }
+                            ui.end_row();
+
+                            // Contract ID Input (only shown if contract bounds are enabled)
+                            if self.enable_contract_bounds {
+                                ui.label("Contract ID:");
+                                ui.horizontal(|ui| {
+                                    ui.add(styled_text_edit_singleline(
+                                        &mut self.contract_id_input,
+                                    ));
+                                    ui.label(
+                                        RichText::new("(required)").size(10.0).color(Color32::GRAY),
+                                    );
+                                });
+                                ui.end_row();
+
+                                // Document Type Input
+                                ui.label("Document Type Name:");
+                                ui.horizontal(|ui| {
+                                    ui.add(styled_text_edit_singleline(
+                                        &mut self.document_type_input,
+                                    ));
+                                    ui.label(
+                                        RichText::new("(optional)").size(10.0).color(Color32::GRAY),
+                                    );
+                                });
+                                ui.end_row();
+                            }
                         });
-                    if self.key_type != prev_key_type {
-                        self.derivation.set_key_type(self.key_type);
-                    }
-                    ui.end_row();
+                    ui.add_space(20.0);
 
-                    self.render_limits_rows(ui);
-                    self.show_key_source(ui);
+                    // Fee estimation display
+                    let fee_estimator = self.app_context.fee_estimator();
+                    let estimated_fee = fee_estimator.estimate_identity_update();
 
-                    // Contract Bounds Toggle
-                    ui.label("Enable Contract Bounds:");
-                    let prev_contract_bounds = self.enable_contract_bounds;
-                    ui.checkbox(&mut self.enable_contract_bounds, "");
-
-                    // If contract bounds was just enabled, keep the key only if it
-                    // may be bound; otherwise switch to a bound ENCRYPTION key.
-                    if self.enable_contract_bounds
-                        && !prev_contract_bounds
-                        && !contract_bounds_allowed(
-                            self.purpose,
-                            self.security_level,
-                            bound_authentication_supported,
-                        )
-                    {
-                        self.purpose = Purpose::ENCRYPTION;
-                        self.security_level = SecurityLevel::MEDIUM;
-                    }
-                    ui.end_row();
-
-                    // Contract ID Input (only shown if contract bounds are enabled)
-                    if self.enable_contract_bounds {
-                        ui.label("Contract ID:");
-                        ui.horizontal(|ui| {
-                            ui.add(styled_text_edit_singleline(&mut self.contract_id_input));
-                            ui.label(RichText::new("(required)").size(10.0).color(Color32::GRAY));
+                    let dark_mode = ui.style().visuals.dark_mode;
+                    Frame::new()
+                        .fill(DashColors::surface(dark_mode))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .corner_radius(5.0)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Estimated fee:")
+                                        .color(DashColors::text_secondary(dark_mode))
+                                        .size(14.0),
+                                );
+                                ui.label(
+                                    RichText::new(format_credits_as_dash(estimated_fee))
+                                        .color(DashColors::text_primary(dark_mode))
+                                        .size(14.0),
+                                );
+                            });
                         });
-                        ui.end_row();
 
-                        // Document Type Input
-                        ui.label("Document Type Name:");
-                        ui.horizontal(|ui| {
-                            ui.add(styled_text_edit_singleline(&mut self.document_type_input));
-                            ui.label(RichText::new("(optional)").size(10.0).color(Color32::GRAY));
-                        });
-                        ui.end_row();
+                    ui.add_space(10.0);
+
+                    // Add Key button
+                    let mut new_style = (**ui.style()).clone();
+                    new_style.spacing.button_padding = egui::vec2(10.0, 5.0);
+                    ui.set_style(new_style);
+                    let button = egui::Button::new(RichText::new("Add Key").color(Color32::WHITE))
+                        .fill(DashColors::DASH_BLUE)
+                        .frame(true)
+                        .corner_radius(3.0);
+                    let blocked_reason = self.add_blocked_reason();
+                    let add_response = ui.add_enabled(blocked_reason.is_none(), button);
+                    let add_response = match blocked_reason {
+                        Some(reason) => add_response.disabled_tooltip(reason),
+                        None => add_response,
+                    };
+                    if add_response.clicked() {
+                        let validation_action = self.validate_and_add_key();
+                        if matches!(&validation_action, AppAction::BackendTaskWithContext { .. }) {
+                            self.add_key_status = AddKeyStatus::WaitingForResult;
+                            let handle = MessageBanner::set_global(
+                                ui.ctx(),
+                                "Adding key...",
+                                MessageType::Info,
+                            );
+                            handle.with_elapsed();
+                            self.refresh_banner = Some(handle);
+                        }
+                        inner_action |= validation_action;
                     }
-                });
-            ui.add_space(20.0);
+                    // Status display is handled by the global MessageBanner
 
-            // Fee estimation display
-            let fee_estimator = self.app_context.fee_estimator();
-            let estimated_fee = fee_estimator.estimate_identity_update();
-
-            let dark_mode = ui.style().visuals.dark_mode;
-            Frame::new()
-                .fill(DashColors::surface(dark_mode))
-                .inner_margin(Margin::symmetric(10, 8))
-                .corner_radius(5.0)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Estimated fee:")
-                                .color(DashColors::text_secondary(dark_mode))
-                                .size(14.0),
-                        );
-                        ui.label(
-                            RichText::new(format_credits_as_dash(estimated_fee))
-                                .color(DashColors::text_primary(dark_mode))
-                                .size(14.0),
-                        );
-                    });
-                });
-
-            ui.add_space(10.0);
-
-            // Add Key button
-            let mut new_style = (**ui.style()).clone();
-            new_style.spacing.button_padding = egui::vec2(10.0, 5.0);
-            ui.set_style(new_style);
-            let button = egui::Button::new(RichText::new("Add Key").color(Color32::WHITE))
-                .fill(DashColors::DASH_BLUE)
-                .frame(true)
-                .corner_radius(3.0);
-            let blocked_reason = self.add_blocked_reason();
-            let add_response = ui.add_enabled(blocked_reason.is_none(), button);
-            let add_response = match blocked_reason {
-                Some(reason) => add_response.disabled_tooltip(reason),
-                None => add_response,
-            };
-            if add_response.clicked() {
-                let validation_action = self.validate_and_add_key();
-                if matches!(&validation_action, AppAction::BackendTaskWithContext { .. }) {
-                    self.add_key_status = AddKeyStatus::WaitingForResult;
-                    let handle =
-                        MessageBanner::set_global(ui.ctx(), "Adding key...", MessageType::Info);
-                    handle.with_elapsed();
-                    self.refresh_banner = Some(handle);
-                }
-                inner_action |= validation_action;
-            }
-            // Status display is handled by the global MessageBanner
-
-            inner_action
+                    inner_action
+                })
+                .inner
         });
 
         // Chooser follow-ups go out only on an otherwise idle frame:
@@ -2249,6 +2267,78 @@ mod derived_key_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With contract bounds on and no wallet to derive from, the manual-entry
+    /// form is taller than an 800x600 window; it scrolls so its Add Key action
+    /// can be brought into view, and clicking it there dispatches nothing while
+    /// the form is incomplete.
+    #[test]
+    fn contract_bound_form_scrolls_to_its_add_key_action() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let identity = crate::context::test_support::bare_user_identity(
+            Identifier::random(),
+            dash_sdk::dpp::dashcore::Network::Testnet,
+        );
+        let mut screen = AddKeyScreen::new(identity, &context);
+        screen.enable_contract_bounds = true;
+        // Unnamed key-type, purpose and security-level controls predate this
+        // test; naming them is not this change.
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(800.0, 600.0))
+            .with_accessibility_check(false)
+            .with_context_setup(|ctx| {
+                ctx.set_fonts(crate::bundled::fonts().expect("bundled fonts load"));
+                crate::ui::theme::apply_theme(ctx, crate::ui::theme::ThemeMode::Light);
+            })
+            .build_ui_state(
+                |ui, (screen, actions): &mut (AddKeyScreen, Vec<AppAction>)| {
+                    actions.push(screen.ui(ui));
+                },
+                (screen, Vec::new()),
+            );
+        harness.run_steps(3);
+        let action = |harness: &egui_kittest::Harness<'_, (AddKeyScreen, Vec<AppAction>)>| {
+            harness
+                .query_all_by_role_and_label(Role::Button, "Add Key")
+                .filter(|node| node.rect().top() > 100.0)
+                .last()
+                .expect("the form's Add Key action, below the breadcrumb")
+                .rect()
+        };
+        harness
+            .query_all_by_role_and_label(Role::Button, "Add Key")
+            .filter(|node| node.rect().top() > 100.0)
+            .last()
+            .expect("the form's Add Key action")
+            .scroll_to_me();
+        harness.run_steps(3);
+        let rect = action(&harness);
+        assert!(
+            harness.ctx.content_rect().contains_rect(rect),
+            "Add Key must be scrolled fully into view: {rect:?}"
+        );
+        harness
+            .query_all_by_role_and_label(Role::Button, "Add Key")
+            .filter(|node| node.rect().top() > 100.0)
+            .last()
+            .expect("the form's Add Key action")
+            .click();
+        harness.run_steps(3);
+        assert!(
+            !harness.state().1.iter().any(|action| matches!(
+                action,
+                AppAction::BackendTask(_)
+                    | AppAction::BackendTasks(..)
+                    | AppAction::BackendTaskWithContext { .. }
+                    | AppAction::BackendTasksWithContexts(..)
+            )),
+            "an incomplete form must not dispatch a task"
+        );
+    }
 
     #[test]
     fn limit_fields_stay_available_before_protocol_verification() {

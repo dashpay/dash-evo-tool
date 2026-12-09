@@ -1885,7 +1885,19 @@ pub enum TaskError {
         source: std::io::Error,
     },
 
-    #[error("This destination cannot be replaced safely. Choose a different filename outside the application's data folder and try again.")]
+    #[error("Enter the full file path, including all of its folders, or choose a location with Browse.")]
+    TokenJsonPathNotAbsolute,
+
+    #[error("This path is a folder. Add a file name, such as contract.json, to the end of the path and save again.")]
+    TokenJsonDestinationIsFolder,
+
+    #[error("This file name is reserved because it matches, or could stand for, one of the application's own files. Choose a different file name and save again.")]
+    TokenJsonDestinationProtected {
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("This destination is a link or a special file and cannot be replaced safely. Choose a different file name and save again.")]
     TokenJsonDestinationRefused {
         #[source]
         source: std::io::Error,

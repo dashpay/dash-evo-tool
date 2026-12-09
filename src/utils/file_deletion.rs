@@ -85,6 +85,7 @@ impl From<DeletionRefused> for std::io::Error {
 }
 
 /// Refuse protected application files and aliases before an export creates or replaces a file.
+/// A folder is reported as [`std::io::ErrorKind::IsADirectory`].
 /// As with deletion, a concurrent directory rename between validation and replacement is out of scope.
 pub(crate) fn check_export_destination(path: &Path, data_dir: &Path) -> std::io::Result<()> {
     let refused =
@@ -102,6 +103,9 @@ pub(crate) fn check_export_destination(path: &Path, data_dir: &Path) -> std::io:
         Err(error) => return Err(error),
     };
     if let Some(metadata) = &metadata {
+        if metadata.is_dir() {
+            return Err(std::io::ErrorKind::IsADirectory.into());
+        }
         if !metadata.is_file() {
             return Err(refused(|path| DeletionRefused::NotRegularFile { path }));
         }

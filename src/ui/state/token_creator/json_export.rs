@@ -41,6 +41,11 @@ impl ContractJsonExport {
             .unwrap_or_else(|| PathBuf::from(&self.path))
     }
 
+    /// Whether the destination is a full path the export accepts.
+    pub fn path_is_complete(&self) -> bool {
+        crate::model::token_creator::json_export::is_complete_export_path(&self.file_path())
+    }
+
     /// Invalidates native path bytes and replacement approval after a text edit.
     pub fn path_edited(&mut self) {
         self.native_path = None;

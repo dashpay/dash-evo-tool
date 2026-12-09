@@ -59,14 +59,20 @@ pub(super) async fn save(
 }
 
 fn check_destination(path: &Path, data_dir: &Path) -> Result<(), TaskError> {
+    use crate::utils::file_deletion::DeletionRefused;
     crate::utils::file_deletion::check_export_destination(path, data_dir).map_err(|source| {
-        if source
+        if source.kind() == std::io::ErrorKind::IsADirectory {
+            return TaskError::TokenJsonDestinationIsFolder;
+        }
+        match source
             .get_ref()
-            .is_some_and(|error| error.is::<crate::utils::file_deletion::DeletionRefused>())
+            .and_then(|error| error.downcast_ref::<DeletionRefused>())
         {
-            TaskError::TokenJsonDestinationRefused { source }
-        } else {
-            TaskError::TokenJsonSaveFailed { source }
+            Some(DeletionRefused::ProtectedFile { .. }) => {
+                TaskError::TokenJsonDestinationProtected { source }
+            }
+            Some(_) => TaskError::TokenJsonDestinationRefused { source },
+            None => TaskError::TokenJsonSaveFailed { source },
         }
     })
 }
@@ -77,6 +83,9 @@ fn save_file(
     json: &str,
     replace: bool,
 ) -> Result<BackendTaskSuccessResult, TaskError> {
+    if !crate::model::token_creator::json_export::is_complete_export_path(&path) {
+        return Err(TaskError::TokenJsonPathNotAbsolute);
+    }
     check_destination(&path, data_dir)?;
     if !replace
         && path
@@ -205,7 +214,10 @@ mod tests {
         std::fs::write(&target, "original").unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let result = save(dir.path().to_owned(), link, "replacement".into(), true).await;
-        assert!(result.is_err(), "An export must refuse a symbolic link");
+        assert!(
+            matches!(result, Err(TaskError::TokenJsonDestinationRefused { .. })),
+            "An export must refuse a symbolic link"
+        );
         assert_eq!(std::fs::read(&target).unwrap(), b"original");
     }
 
@@ -220,20 +232,64 @@ mod tests {
             "secrets.pwsvault",
         ] {
             let path = dir.path().join(name);
-            std::fs::write(&path, "original").unwrap();
-            assert!(
-                save(
-                    dir.path().to_owned(),
-                    path.clone(),
-                    "replacement".into(),
-                    true
-                )
-                .await
-                .is_err(),
-                "Protected destination: {name}"
-            );
+            for exists in [false, true] {
+                if exists {
+                    std::fs::write(&path, "original").unwrap();
+                }
+                assert!(
+                    matches!(
+                        save(
+                            dir.path().to_owned(),
+                            path.clone(),
+                            "replacement".into(),
+                            true
+                        )
+                        .await,
+                        Err(TaskError::TokenJsonDestinationProtected { .. })
+                    ),
+                    "Protected destination: {name}, exists: {exists}"
+                );
+            }
             assert_eq!(std::fs::read(&path).unwrap(), b"original");
         }
+        let elsewhere = tempfile::tempdir().unwrap();
+        let path = elsewhere.path().join("data.db");
+        assert!(matches!(
+            save(dir.path().to_owned(), path.clone(), "{}".into(), false).await,
+            Err(TaskError::TokenJsonDestinationProtected { .. })
+        ));
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn token_json_export_refuses_incomplete_paths_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("det-export-{}.json", std::process::id());
+        for path in [PathBuf::from(&name), PathBuf::from("~").join(&name)] {
+            assert!(matches!(
+                save(dir.path().to_owned(), path.clone(), "{}".into(), false).await,
+                Err(TaskError::TokenJsonPathNotAbsolute)
+            ));
+            assert!(!path.exists(), "Nothing may be written for {path:?}");
+        }
+        assert!(!Path::new("~").exists());
+    }
+
+    #[tokio::test]
+    async fn token_json_export_explains_that_a_folder_needs_a_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("exports");
+        std::fs::create_dir(&folder).unwrap();
+        let mut trailing = folder.clone().into_os_string();
+        trailing.push(std::path::MAIN_SEPARATOR_STR);
+        for path in [folder.clone(), PathBuf::from(trailing)] {
+            let error = save(dir.path().to_owned(), path, "{}".into(), true)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, TaskError::TokenJsonDestinationIsFolder));
+            assert!(error.to_string().contains("is a folder"));
+        }
+        assert!(folder.is_dir());
     }
 
     #[cfg(unix)]

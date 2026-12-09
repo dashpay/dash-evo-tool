@@ -5,6 +5,7 @@ pub mod contract;
 pub mod distributions;
 mod document_json;
 pub mod groups;
+pub mod json_export;
 mod parse;
 pub mod registration;
 pub mod rules;

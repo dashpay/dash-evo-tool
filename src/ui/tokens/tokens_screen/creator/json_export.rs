@@ -37,6 +37,10 @@ pub(super) fn show(
             }
         }
         if let Some(notice) = &state.notice { ui.label(notice); }
+        let complete = state.path_is_complete();
+        if !state.path.is_empty() && !complete {
+            ui.label(crate::backend_task::error::TaskError::TokenJsonPathNotAbsolute.to_string());
+        }
         if let Some(path) = &state.replacement {
             ui.label(format!("A file already exists at {path}. Replace its contents?", path = path.display()));
         }
@@ -46,7 +50,7 @@ pub(super) fn show(
         }
         ui.add_space(Spacing::MD);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_enabled_ui(!saving && state.picker.is_none() && !state.path.is_empty(), |ui| {
+            ui.add_enabled_ui(!saving && state.picker.is_none() && complete, |ui| {
                 if state.replacement.is_some() {
                     if ComponentStyles::add_danger_button(ui, "Replace file").clicked() { action = state.save(network, true); }
                 } else if ComponentStyles::add_primary_button(ui, "Save").clicked() {
@@ -69,6 +73,22 @@ mod tests {
     use super::*;
     use crate::backend_task::{BackendTask, BackendTaskSuccessResult, tokens::TokenTask};
     use egui_kittest::kittest::{NodeT, Queryable};
+
+    #[test]
+    fn token_json_export_incomplete_path_disables_save_and_says_what_to_enter() {
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui, state: &mut Option<ContractJsonExport>| {
+                show(ui.ctx(), state, Network::Testnet);
+            },
+            Some(ContractJsonExport::new("{}".into())),
+        );
+        harness.state_mut().as_mut().unwrap().path = "~/contract.json".into();
+        harness.run_steps(2);
+        assert!(harness.get_by_label("Save").accesskit_node().is_disabled());
+        harness.get_by_label(
+            &crate::backend_task::error::TaskError::TokenJsonPathNotAbsolute.to_string(),
+        );
+    }
 
     #[test]
     fn token_json_export_pending_chooser_can_be_cancelled_to_save_directly() {

@@ -1131,7 +1131,7 @@ mod tests {
         );
     }
 
-    /// SEC-002: a note the user cleared, or a contact they unhid, must not
+    /// A note the user cleared, or a contact they unhid, must not
     /// come back from an old legacy document — nor be saved again by the
     /// next edit, which keeps these details for every field it leaves alone.
     #[test]
@@ -1195,7 +1195,7 @@ mod tests {
         assert!(!holds_details(None, None));
     }
 
-    /// SEC-003: Platform's DIP-0015 document is the latest saved state from
+    /// Platform's DIP-0015 document is the latest saved state from
     /// any device, so it wins over this device's details and legacy ones —
     /// and a save keeps it for the fields it does not replace.
     #[test]
@@ -1241,7 +1241,7 @@ mod tests {
         (id, document)
     }
 
-    /// SEC-001: after the owner withdraws their request, a reply from the
+    /// After the owner withdraws their request, a reply from the
     /// other person does not make them a contact.
     #[test]
     fn a_reply_to_a_withdrawn_request_is_not_a_contact() {

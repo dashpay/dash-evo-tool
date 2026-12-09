@@ -678,7 +678,8 @@ async fn finish_send(
 
 /// `owner`'s request-action lock for `peer`, or `None` when `held` already
 /// is that lock: it is not reentrant, so a caller holding it hands it down.
-/// Callers take it only around local writes, never across a network call.
+/// It serializes one person's request actions and may be held across their
+/// network reads; code running under it receives it as a [`HeldPeerLock`].
 async fn lock_peer_unless_held(
     backend: &crate::wallet_backend::WalletBackend,
     owner: Identifier,
@@ -965,6 +966,9 @@ impl ReEngageOps for PlatformReEngage<'_> {
     async fn re_engage(&self) -> Result<(), TaskError> {
         // The ignore first: the withdrawal keeps the person out of the lists
         // until it is lifted, so a failure here leaves a retry possible.
+        // TODO(upstream): https://github.com/dashpay/platform/issues/6812 — a
+        // retried un-ignore after a failed store reports success without
+        // storing it, so the markers below are cleared while the ignore stays.
         self.backend
             .dashpay_unignore_contact_sender(&self.owner, &self.peer)
             .await?;
@@ -2210,7 +2214,7 @@ mod tests {
         assert!(*ops.withdrawn.lock().unwrap());
         assert!(
             *ops.ignored.lock().unwrap(),
-            "SEC-001: a later reply must not establish the contact on its own"
+            "a later reply must not establish the contact on its own"
         );
         assert!(
             *ops.phase_cleared.lock().unwrap(),

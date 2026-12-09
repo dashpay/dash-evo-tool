@@ -1993,3 +1993,57 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod focus_ring_tests {
+    use super::*;
+    use egui_kittest::kittest::Queryable;
+
+    fn rings(shape: &egui::Shape, rect: egui::Rect, color: Color32) -> bool {
+        match shape {
+            egui::Shape::Rect(painted) => {
+                painted.stroke.color == color
+                    && painted.stroke.width > 0.0
+                    && painted.rect.expand(1.0).contains_rect(rect)
+                    && (painted.rect.size() - rect.size()).length() < 16.0
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().any(|s| rings(s, rect, color)),
+            _ => false,
+        }
+    }
+
+    /// Keyboard focus is visible on a shared action whether it is added with a
+    /// helper or as a bare `ComponentStyles` builder.
+    #[test]
+    fn shared_actions_show_keyboard_focus_however_they_are_added() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let dark = mode == ThemeMode::Dark;
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(600.0, 300.0))
+                .with_context_setup(move |ctx| {
+                    ctx.set_fonts(crate::bundled::fonts().expect("bundled fonts load"));
+                    apply_theme(ctx, mode);
+                })
+                .build_ui(move |ui| {
+                    ComponentStyles::add_secondary_button(ui, "Helper action", dark);
+                    ui.add(ComponentStyles::secondary_button("Bare secondary", dark));
+                    ui.add(ComponentStyles::primary_button("Bare primary"));
+                });
+            harness.run_steps(2);
+            let color = ComponentStyles::focus_stroke(dark).color;
+            for label in ["Helper action", "Bare secondary", "Bare primary"] {
+                harness.get_by_label(label).focus();
+                harness.run_steps(2);
+                let rect = harness.get_by_label(label).rect();
+                assert!(
+                    harness.output().shapes.iter().any(|clipped| rings(
+                        &clipped.shape,
+                        rect,
+                        color
+                    )),
+                    "{mode:?}: {label} shows no keyboard focus ring"
+                );
+            }
+        }
+    }
+}

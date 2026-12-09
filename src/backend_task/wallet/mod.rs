@@ -24,6 +24,8 @@ use dash_sdk::dpp::dashcore::{OutPoint, PrivateKey};
 use dash_sdk::dpp::identity::core_script::CoreScript;
 use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeyGettersV0;
 use dash_sdk::dpp::identity::{KeyID, KeyType};
+#[cfg(test)]
+use dash_sdk::dpp::key_wallet::ChildIndex;
 use dash_sdk::dpp::key_wallet::bip32::DerivationPath;
 use dash_sdk::platform::Identifier;
 use std::collections::BTreeMap;
@@ -403,8 +405,8 @@ mod tests {
     use dash_sdk::dpp::identity::{Identity, Purpose, SecurityLevel};
     use dash_sdk::dpp::key_wallet::bip32::ChildNumber;
     use dash_sdk::dpp::platform_value::BinaryData;
-    use dash_sdk::dpp::secp256k1::{PublicKey, SecretKey};
     use dash_sdk::dpp::version::PlatformVersion;
+    use secp256k1::{PublicKey, SecretKey};
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::mpsc::Receiver;
 
@@ -462,11 +464,11 @@ mod tests {
     /// A BIP-44 external (receive) path `m/44'/1'/0'/0/index` on testnet.
     fn bip44_external(index: u32) -> DerivationPath {
         DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 44 },
-            ChildNumber::Hardened { index: 1 },
-            ChildNumber::Hardened { index: 0 },
-            ChildNumber::Normal { index: 0 },
-            ChildNumber::Normal { index },
+            ChildNumber::Hardened(ChildIndex::new_const(44)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Hardened(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::new(index).unwrap()),
         ])
     }
 
@@ -551,8 +553,8 @@ mod tests {
     /// did not change when signing moved to `EcdsaSecretKey`.
     #[test]
     fn the_envelope_keeps_its_byte_layout() {
-        use dash_sdk::dpp::secp256k1::Message;
-        use dash_sdk::dpp::secp256k1::ecdsa::RecoverableSignature;
+        use secp256k1::Message;
+        use secp256k1::ecdsa::RecoverableSignature;
         let secret_42 = crate::test_support::keys::secret_bytes();
         let message = "Bilby was here";
         let reference_key = SecretKey::from_secret_bytes(secret_42).expect("valid secret");

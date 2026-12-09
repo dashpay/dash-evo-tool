@@ -4547,10 +4547,10 @@ mod tests {
     use crate::wallet_backend::AssetLockInputState;
     use dash_sdk::dashcore_rpc::dashcore::{Network, PrivateKey, PublicKey};
     use dash_sdk::dpp::dashcore::{OutPoint, Txid};
-    use dash_sdk::dpp::key_wallet::bip32::{ChildNumber, DerivationPath};
-    use dash_sdk::dpp::secp256k1::SecretKey;
+    use dash_sdk::dpp::key_wallet::bip32::{ChildIndex, ChildNumber, DerivationPath};
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
+    use secp256k1::SecretKey;
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -4626,11 +4626,11 @@ mod tests {
     fn bip44_receive_path(index: u32) -> DerivationPath {
         DerivationPath::from(
             [
-                ChildNumber::Hardened { index: 44 },
-                ChildNumber::Hardened { index: 1 },
-                ChildNumber::Hardened { index: 0 },
-                ChildNumber::Normal { index: 0 },
-                ChildNumber::Normal { index },
+                ChildNumber::Hardened(ChildIndex::new_const(44)),
+                ChildNumber::Hardened(ChildIndex::new_const(1)),
+                ChildNumber::Hardened(ChildIndex::ZERO),
+                ChildNumber::Normal(ChildIndex::ZERO),
+                ChildNumber::Normal(ChildIndex::new(index).unwrap()),
             ]
             .as_slice(),
         )

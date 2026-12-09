@@ -3275,7 +3275,7 @@ mod tests {
     fn any_core_address() -> Address {
         use dash_sdk::dpp::dashcore::Network;
         use dash_sdk::dpp::dashcore::PublicKey;
-        use dash_sdk::dpp::secp256k1::{PublicKey as SecpPublicKey, SecretKey};
+        use secp256k1::{PublicKey as SecpPublicKey, SecretKey};
 
         let sk = SecretKey::from_secret_bytes(crate::test_support::keys::secret_bytes())
             .expect("valid secret key");

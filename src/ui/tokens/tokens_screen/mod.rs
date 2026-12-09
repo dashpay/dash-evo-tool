@@ -115,8 +115,7 @@ fn completes_pending_operation(
     }
 
     match result {
-        BackendTaskSuccessResult::FetchedTokenBalances
-        | BackendTaskSuccessResult::TokenBalanceRefreshAlreadyInFlight => {
+        BackendTaskSuccessResult::FetchedTokenBalances { .. } => {
             *result_context.operation() == BackendTaskContext::TokenBalanceRefresh
         }
         BackendTaskSuccessResult::TokenEstimatedNonClaimedPerpetualDistributionAmountWithExplanation(
@@ -1400,7 +1399,9 @@ impl ScreenLike for TokensScreen {
             }
             TokensSubscreen::SearchTokens => {
                 if msg_type == MessageType::Error {
-                    self.contract_search_status = ContractSearchStatus::Error;
+                    if self.contract_search_status == ContractSearchStatus::WaitingForResult {
+                        self.contract_search_status = ContractSearchStatus::Error;
+                    }
                     // Clear adding status on error
                     self.adding_token_start_time = None;
                     self.adding_token_name = None;
@@ -1499,8 +1500,7 @@ impl ScreenLike for TokensScreen {
                     &self.token_pricing_data,
                 );
             }
-            BackendTaskSuccessResult::FetchedTokenBalances
-            | BackendTaskSuccessResult::TokenBalanceRefreshAlreadyInFlight => {
+            BackendTaskSuccessResult::FetchedTokenBalances { .. } => {
                 if completes_pending {
                     self.refreshing_status = RefreshingStatus::NotRefreshing;
                     self.pending_operation_context = None;
@@ -1569,7 +1569,9 @@ mod tests {
     #[test]
     fn token_balance_success_requires_the_refresh_task_context() {
         let pending = BackendTaskContext::TokenBalanceRefresh;
-        let result = BackendTaskSuccessResult::FetchedTokenBalances;
+        let result = BackendTaskSuccessResult::FetchedTokenBalances {
+            read_identities: vec![],
+        };
 
         assert!(completes_pending_operation(
             Some(&pending),
@@ -1638,6 +1640,46 @@ mod tests {
             screen.token_action_availability.get(&arrived),
             Some(&TokenActionAvailability::WalletNotOpen)
         );
+    }
+
+    #[test]
+    fn search_import_saves_the_token_before_an_explicit_balance_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::test_app_context(tmp.path());
+        let mut screen = TokensScreen::new(&ctx, TokensSubscreen::SearchTokens);
+        let token = TokenInfo {
+            token_id: Identifier::from([1; 32]),
+            data_contract_id: Identifier::from([2; 32]),
+            token_name: "Coffee".into(),
+            token_position: 0,
+            token_configuration: TokenConfiguration::V0(
+                TokenConfigurationV0::default_most_restrictive(),
+            ),
+            description: None,
+        };
+        let action = screen.add_token_to_tracked_tokens(token.clone()).unwrap();
+        let AppAction::BackendTasks(tasks, BackendTasksExecutionMode::Sequential) = action else {
+            panic!("expected sequential import tasks");
+        };
+        assert!(
+            matches!(tasks.as_slice(), [_, BackendTask::TokenTask(save), BackendTask::TokenTask(check)]
+            if matches!(save.as_ref(), TokenTask::SaveTokenLocally(saved) if saved == &token)
+                && matches!(check.as_ref(), TokenTask::QueryMyTokenBalances))
+        );
+    }
+
+    #[test]
+    fn search_import_balance_failure_preserves_completed_search() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::test_app_context(tmp.path());
+        let mut screen = TokensScreen::new(&ctx, TokensSubscreen::SearchTokens);
+        screen.contract_search_status = ContractSearchStatus::Complete;
+
+        let error = TaskError::TokenBalanceRefreshDisconnected;
+        screen.display_backend_task_error(&BackendTaskContext::TokenBalanceRefresh, &error);
+        screen.display_message(&error.to_string(), MessageType::Error);
+
+        assert!(screen.contract_search_status == ContractSearchStatus::Complete);
     }
 
     #[test]

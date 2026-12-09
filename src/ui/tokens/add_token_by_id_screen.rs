@@ -76,8 +76,9 @@ impl AddTokenByIdScreen {
         let mut action = AppAction::None;
 
         ui.horizontal(|ui| {
-            ui.label("Contract or Token ID:");
-            ui.text_edit_singleline(&mut self.contract_or_token_id_input);
+            let id_label = ui.label("Contract or Token ID:");
+            ui.text_edit_singleline(&mut self.contract_or_token_id_input)
+                .labelled_by(id_label.id);
         });
 
         ui.add_space(10.0);
@@ -173,7 +174,7 @@ impl AddTokenByIdScreen {
                         None,
                         insert_mode,
                     ))),
-                    BackendTask::TokenTask(Box::new(TokenTask::QueryMyTokenBalances)),
+                    BackendTask::TokenTask(Box::new(post_import_balance_task())),
                 ],
                 crate::app::BackendTasksExecutionMode::Sequential,
             );
@@ -288,7 +289,9 @@ impl ScreenLike for AddTokenByIdScreen {
         // React only to the message *type* here, never to its text.
         match msg_type {
             MessageType::Error | MessageType::Warning => {
-                self.status = AddTokenStatus::Error;
+                if self.status != AddTokenStatus::Complete {
+                    self.status = AddTokenStatus::Error;
+                }
             }
             MessageType::Success | MessageType::Info => {}
         }
@@ -423,6 +426,10 @@ impl ScreenLike for AddTokenByIdScreen {
     }
 }
 
+fn post_import_balance_task() -> TokenTask {
+    TokenTask::QueryMyTokenBalances
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,6 +505,15 @@ mod tests {
     }
 
     #[test]
+    fn post_import_balance_failure_is_not_quiet() {
+        let task = BackendTask::TokenTask(Box::new(post_import_balance_task()));
+        assert_ne!(
+            *crate::backend_task::BackendTaskContext::from(&task).operation(),
+            crate::backend_task::BackendTaskContext::TokenBalanceRefreshAfterOperation
+        );
+    }
+
+    #[test]
     fn display_task_result_drives_status_from_typed_variants() {
         with_isolated_dir(|| {
             let ctx = make_ctx();
@@ -537,9 +553,15 @@ mod tests {
             screen.display_task_result(BackendTaskSuccessResult::TokenNotFound);
             assert_eq!(screen.status, AddTokenStatus::Error);
 
+            let mut imported = screen_with(&ctx, AddTokenStatus::Complete);
+            imported.display_message("Balance check failed. Try again.", MessageType::Error);
+            assert_eq!(imported.status, AddTokenStatus::Complete);
+
             // A background balance refresh must not disturb a completed import.
             let mut screen = screen_with(&ctx, AddTokenStatus::Complete);
-            screen.display_task_result(BackendTaskSuccessResult::FetchedTokenBalances);
+            screen.display_task_result(BackendTaskSuccessResult::FetchedTokenBalances {
+                read_identities: vec![],
+            });
             assert_eq!(screen.status, AddTokenStatus::Complete);
         });
     }

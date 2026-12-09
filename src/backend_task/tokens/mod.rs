@@ -51,6 +51,7 @@ mod mint_tokens;
 mod pause_tokens;
 mod purchase_tokens;
 mod query_my_token_balances;
+pub(crate) use query_my_token_balances::TokenBalanceRefreshScope;
 mod query_token_non_claimed_perpetual_distribution_rewards;
 mod query_token_pricing;
 mod query_tokens;
@@ -86,7 +87,13 @@ pub enum TokenTask {
         params: Box<TokenContractParams>,
     },
     QueryMyTokenBalances,
-    QueryIdentityTokenBalance(IdentityTokenIdentifier),
+    /// [`Self::QueryMyTokenBalances`] after a token operation that already
+    /// published its proof-derived balance. Its failure is not reported.
+    RefreshBalancesAfterOperation,
+    /// Track these `(identity, token)` balances again after a "stop tracking":
+    /// forget every dismissal, then refresh the identities' balances in one
+    /// pass under the app-wide refresh guard.
+    TrackTokenBalancesAgain(Vec<IdentityTokenIdentifier>),
     /// Stop tracking one `(identity, token)` balance: un-watch it upstream so
     /// the background sync stops fetching it, drop it from the My Tokens
     /// ordering so the row disappears, and record the dismissal so later
@@ -316,7 +323,9 @@ impl AppContext {
                 .await
                 .map(|_| BackendTaskSuccessResult::RegisteredTokenContract)
             }
-            TokenTask::QueryMyTokenBalances => self.query_my_token_balances(sender).await,
+            TokenTask::QueryMyTokenBalances | TokenTask::RefreshBalancesAfterOperation => {
+                self.query_my_token_balances(sender).await
+            }
             TokenTask::MintTokens {
                 sending_identity,
                 data_contract,
@@ -516,9 +525,8 @@ impl AppContext {
                 )
                 .await
             }
-            TokenTask::QueryIdentityTokenBalance(identity_token_pair) => {
-                self.query_token_balance(sdk, identity_token_pair, sender)
-                    .await
+            TokenTask::TrackTokenBalancesAgain(pairs) => {
+                self.track_token_balances_again(sdk, pairs, sender).await
             }
             TokenTask::StopTrackingTokenBalance(identity_token_pair) => {
                 self.stop_tracking_token_balance(identity_token_pair, sender)
@@ -845,7 +853,7 @@ mod tests {
             error,
             TaskError::TokenBalanceRefreshTimeout { .. }
         ));
-        assert!(error.to_string().contains("refresh the Tokens screen"));
+        assert!(error.to_string().contains("refresh the balances"));
     }
 
     #[tokio::test]
@@ -883,6 +891,7 @@ mod tests {
     #[tokio::test]
     async fn prepared_token_contract_is_the_exact_payload_signed_by_sdk() {
         use dash_sdk::dpp::address_funds::AddressWitness;
+        use dash_sdk::dpp::data_contract::accessors::v0::DataContractV0Setters;
         use dash_sdk::dpp::data_contract::serialized_version::DataContractInSerializationFormat;
         use dash_sdk::dpp::identity::{
             PartialIdentity, Purpose, SecurityLevel, identity_public_key::v0::IdentityPublicKeyV0,
@@ -896,7 +905,7 @@ mod tests {
                 methods::DataContractCreateTransitionMethodsV0,
             },
         };
-        use dash_sdk::dpp::version::{PlatformVersion, TryFromPlatformVersioned};
+        use dash_sdk::dpp::version::PlatformVersion;
         #[derive(Debug)]
         struct RecordingSigner;
         #[async_trait::async_trait]
@@ -923,22 +932,6 @@ mod tests {
         }
         let owner = Identifier::from([7; 32]);
         let nonce = 17;
-        let version = PlatformVersion::latest();
-        let params = crate::model::token_creator::TokenDraft::example(false)
-            .parse(
-                owner,
-                dash_sdk::dpp::dashcore::Network::Testnet,
-                version,
-                1000,
-            )
-            .unwrap();
-        let reviewed = crate::model::token_creator::contract::canonical_contract(
-            owner, nonce, params, version,
-        )
-        .unwrap();
-        let expected =
-            DataContractInSerializationFormat::try_from_platform_versioned(&reviewed, version)
-                .unwrap();
         let key = IdentityPublicKey::V0(IdentityPublicKeyV0 {
             id: 1,
             purpose: Purpose::AUTHENTICATION,
@@ -953,25 +946,61 @@ mod tests {
             revision: None,
             not_found_public_keys: Default::default(),
         };
-        let transition = DataContractCreateTransition::new_from_data_contract(
-            reviewed,
-            nonce,
-            &partial,
-            1,
-            &RecordingSigner,
-            version,
-            None,
-        )
-        .await
-        .unwrap();
-        let StateTransition::DataContractCreate(creation) = transition else {
-            panic!("wrong transition family")
-        };
-        assert_eq!(
-            creation.data_contract(),
-            &expected,
-            "SDK signing must not replace the reviewed ID or any reviewed field"
-        );
+        for protocol in [15, 16] {
+            let version = PlatformVersion::get(protocol).expect("known protocol version");
+            let params = crate::model::token_creator::TokenDraft::example(false)
+                .parse(
+                    owner,
+                    dash_sdk::dpp::dashcore::Network::Testnet,
+                    version,
+                    1000,
+                )
+                .unwrap();
+            let mut reviewed = crate::model::token_creator::contract::canonical_contract(
+                owner, nonce, params, version,
+            )
+            .unwrap();
+            let reviewed_json =
+                crate::model::token_creator::registration::review_json(&reviewed, version).unwrap();
+            let expected: DataContractInSerializationFormat = serde_json::from_str(&reviewed_json)
+                .expect("the complete review JSON is a platform contract");
+            let transition = DataContractCreateTransition::new_from_data_contract(
+                reviewed.clone(),
+                nonce,
+                &partial,
+                1,
+                &RecordingSigner,
+                version,
+                None,
+            )
+            .await
+            .unwrap();
+            creator_registration::ensure_signed_contract_matches_review(
+                &transition,
+                &reviewed,
+                version,
+            )
+            .unwrap_or_else(|error| {
+                panic!("the submission guard rejected protocol {protocol}: {error:?}")
+            });
+            reviewed.set_id(Identifier::from([9; 32]));
+            assert!(matches!(
+                creator_registration::ensure_signed_contract_matches_review(
+                    &transition,
+                    &reviewed,
+                    version
+                ),
+                Err(TaskError::TokenCreatorChanged)
+            ));
+            let StateTransition::DataContractCreate(creation) = transition else {
+                panic!("wrong transition family")
+            };
+            assert_eq!(
+                creation.data_contract(),
+                &expected,
+                "SDK signing must not replace the reviewed ID or any reviewed field"
+            );
+        }
     }
 }
 

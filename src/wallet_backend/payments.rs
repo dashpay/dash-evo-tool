@@ -20,6 +20,7 @@ use dash_sdk::dpp::dashcore::blockdata::constants::MAX_MONEY;
 use dash_sdk::dpp::dashcore::blockdata::transaction::special_transaction::TransactionPayload;
 use dash_sdk::dpp::dashcore::blockdata::transaction::special_transaction::asset_lock::AssetLockPayload;
 use dash_sdk::dpp::dashcore::{ScriptBuf, TxOut, Txid};
+use dash_sdk::dpp::key_wallet::ChildIndex;
 use dash_sdk::dpp::key_wallet::Utxo;
 use dash_sdk::dpp::key_wallet::account::{Account, AccountType};
 use dash_sdk::dpp::key_wallet::managed_account::ManagedCoreFundsAccount;
@@ -166,7 +167,7 @@ fn pooled_funding_account_types(
     wallet: &Wallet,
     accounts: &ManagedAccountCollection,
     sources: &[AccountTypePreference],
-    account_index: u32,
+    account_index: ChildIndex,
 ) -> Vec<AccountType> {
     first_occurrences(sources.iter().flat_map(|preference| -> Vec<AccountType> {
         match preference {
@@ -195,7 +196,7 @@ fn pooled_funding_accounts(
     wallet: &Wallet,
     accounts: &ManagedAccountCollection,
     sources: &[AccountTypePreference],
-    account_index: u32,
+    account_index: ChildIndex,
 ) -> Vec<(ManagedCoreFundsAccount, Account)> {
     pooled_funding_account_refs(wallet, accounts, sources, account_index)
         .into_iter()
@@ -208,7 +209,7 @@ fn pooled_funding_account_refs<'a>(
     wallet: &'a Wallet,
     accounts: &'a ManagedAccountCollection,
     sources: &[AccountTypePreference],
-    account_index: u32,
+    account_index: ChildIndex,
 ) -> Vec<(&'a ManagedCoreFundsAccount, &'a Account)> {
     pooled_funding_account_types(wallet, accounts, sources, account_index)
         .into_iter()
@@ -231,7 +232,7 @@ pub(super) fn pooled_send_utxos<'a>(
         wallet,
         &info.accounts,
         &platform_wallet::SEND_FUNDING_SOURCES,
-        DEFAULT_BIP44_ACCOUNT,
+        ChildIndex::ZERO,
     )
     .into_iter()
     .filter_map(|account_type| info.accounts.funds_account(&account_type))
@@ -296,7 +297,7 @@ impl AssetLockFundingPool {
                 wallet,
                 &info.accounts,
                 &platform_wallet::ASSET_LOCK_FUNDING_SOURCES,
-                DEFAULT_BIP44_ACCOUNT,
+                ChildIndex::ZERO,
             ),
             asset_lock_builder_height(info),
         )
@@ -393,8 +394,8 @@ fn dry_run_asset_lock_amount(
 // `core_payment_builder`). The aggregate quotes still have a deadline because
 // they perform many individually bounded selections under a write lock.
 // Confirmed present: this crate's `Cargo.toml` pins `platform` to rev
-// d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3, whose workspace pins rust-dashcore
-// (`key-wallet`) to rev f0ddfd45f78e639e0caed3312515ac72b28ea823, and that
+// 9b3bb433708daa33e0118be2c80ad056796b074c, whose workspace pins rust-dashcore
+// (`key-wallet`) to rev 1f28b686623c72b517e6620050d06da1945f973f, and that
 // rev's `key-wallet/src/wallet/managed_wallet_info/coin_selection.rs` carries
 // the prune and the budget. Re-verify whenever either pin moves — the
 // key-wallet reference is a rev, so it cannot drift on its own.
@@ -816,7 +817,8 @@ impl WalletBackend {
                     .pooled_max_sendable(
                         &platform_wallet::SEND_FUNDING_SOURCES,
                         DEFAULT_BIP44_ACCOUNT,
-                        None,
+                        // The finalizer receives our key-wallet builder, which uses its default rate.
+                        Some(FeeRate::default()),
                     )
                     .await
                     .map_err(quote_failed)?;
@@ -1480,7 +1482,7 @@ impl PooledScratch {
             wallet,
             &info.accounts,
             &platform_wallet::SEND_FUNDING_SOURCES,
-            DEFAULT_BIP44_ACCOUNT,
+            ChildIndex::ZERO,
         );
         // As `TransactionBuilder::add_funding` asks: each account in turn,
         // until one has a change address.
@@ -1741,14 +1743,29 @@ pub(super) fn map_asset_lock_refusal_or(
     source: platform_wallet::error::PlatformWalletError,
     other: impl FnOnce(platform_wallet::error::PlatformWalletError) -> TaskError,
 ) -> TaskError {
+    use platform_wallet::error::PlatformWalletError as P;
     match source {
-        platform_wallet::error::PlatformWalletError::AssetLockTooManyInputs { count, max } => {
-            TaskError::AssetLockTransferTooManyInputs {
-                count,
-                max,
-                source: Box::new(source),
-            }
-        }
+        P::PaymentAlreadyDispatched {
+            held_lock: Some(_), ..
+        } => TaskError::WalletPaymentFundingLockHeld {
+            source: Box::new(source),
+        },
+        P::PaymentAlreadyDispatched {
+            held_lock: None, ..
+        } => TaskError::TransactionConfirmationUnknown {
+            txid: None,
+            source: Box::new(source),
+        },
+        P::RefusedBeforeDispatch { .. } => TaskError::WalletPaymentRefusedBeforeDispatch {
+            source: Box::new(source),
+        },
+        platform_wallet::error::PlatformWalletError::AssetLockTooManyInputs {
+            count, max, ..
+        } => TaskError::AssetLockTransferTooManyInputs {
+            count,
+            max,
+            source: Box::new(source),
+        },
         // Only coins that are not final yet could fund the lock. Nothing was
         // built for the wire, and the same request works once they confirm.
         platform_wallet::error::PlatformWalletError::AssetLockFundsAwaitingFinality { waiting } => {
@@ -1812,10 +1829,10 @@ pub(super) fn map_core_broadcast_error(
 #[cfg(test)]
 mod tests {
     use super::{
-        ASSET_LOCK_FEE_PER_KB, AssetLockDryRun, AssetLockFundingPool, MAX_MONEY, ProbeDeadline,
-        asset_lock_builder_height, asset_lock_max_amount_from_pool, asset_lock_max_with_input_cap,
-        dry_run_asset_lock_amount, map_core_broadcast_error, map_core_finalize_error,
-        unbound_topup_lock_eligible,
+        ASSET_LOCK_FEE_PER_KB, AssetLockDryRun, AssetLockFundingPool, ChildIndex, MAX_MONEY,
+        ProbeDeadline, asset_lock_builder_height, asset_lock_max_amount_from_pool,
+        asset_lock_max_with_input_cap, dry_run_asset_lock_amount, map_core_broadcast_error,
+        map_core_finalize_error, unbound_topup_lock_eligible,
     };
     use crate::backend_task::error::TaskError;
     use crate::model::fee_estimation::estimate_core_send_fee_duffs;
@@ -1892,11 +1909,13 @@ mod tests {
                     .expect("test wallet");
             let mut wallet_info =
                 ManagedWalletInfo::from_wallet_with_name(&wallet, "Test".to_string(), 0);
-            let account = wallet.get_bip44_account(0).expect("BIP44 account");
+            let account = wallet
+                .get_bip44_account(ChildIndex::ZERO)
+                .expect("BIP44 account");
             let managed_account = wallet_info
                 .accounts
                 .standard_bip44_accounts
-                .get_mut(&0)
+                .get_mut(&ChildIndex::ZERO)
                 .expect("managed BIP44 account");
             let funding_address = managed_account
                 .next_receive_address(Some(&account.account_xpub))
@@ -1950,11 +1969,13 @@ mod tests {
             .expect("test wallet");
         let mut info = ManagedWalletInfo::from_wallet_with_name(&wallet, "Test".to_string(), 0);
         info.update_last_processed_height(CURRENT_HEIGHT);
-        let bip44 = wallet.get_bip44_account(0).expect("BIP44 account");
+        let bip44 = wallet
+            .get_bip44_account(ChildIndex::ZERO)
+            .expect("BIP44 account");
         let bip32 = wallet
             .accounts
             .standard_bip32_accounts
-            .get(&0)
+            .get(&ChildIndex::ZERO)
             .expect("BIP32 account");
         let coin = |address: Address, tag: u8, value: u64| {
             let outpoint = OutPoint::new(Txid::from_byte_array([tag; 32]), 0);
@@ -1974,7 +1995,7 @@ mod tests {
         let bip44_managed = info
             .accounts
             .standard_bip44_accounts
-            .get_mut(&0)
+            .get_mut(&ChildIndex::ZERO)
             .expect("managed BIP44 account");
         for (tag, value) in [(1, COIN_DUFFS), (2, COIN_DUFFS), (3, DUST_DUFFS)] {
             let address = bip44_managed
@@ -1986,7 +2007,7 @@ mod tests {
         let bip32_managed = info
             .accounts
             .standard_bip32_accounts
-            .get_mut(&0)
+            .get_mut(&ChildIndex::ZERO)
             .expect("managed BIP32 account");
         let address = bip32_managed
             .next_receive_address(Some(&bip32.account_xpub))
@@ -2001,7 +2022,7 @@ mod tests {
         let (outpoint, utxo) = coin(elsewhere.clone(), 5, COIN_DUFFS);
         info.accounts
             .coinjoin_accounts
-            .get_mut(&0)
+            .get_mut(&ChildIndex::ZERO)
             .expect("managed CoinJoin account")
             .utxos
             .insert(outpoint, utxo);
@@ -2029,11 +2050,13 @@ mod tests {
             .expect("test wallet");
         let mut info = ManagedWalletInfo::from_wallet_with_name(&wallet, "Test".to_string(), 0);
         info.update_last_processed_height(CURRENT_HEIGHT);
-        let bip44 = wallet.get_bip44_account(0).expect("BIP44 account");
+        let bip44 = wallet
+            .get_bip44_account(ChildIndex::ZERO)
+            .expect("BIP44 account");
         let managed = info
             .accounts
             .standard_bip44_accounts
-            .get_mut(&0)
+            .get_mut(&ChildIndex::ZERO)
             .expect("managed BIP44 account");
         let address = managed
             .next_receive_address(Some(&bip44.account_xpub))
@@ -2078,11 +2101,13 @@ mod tests {
             .expect("test wallet");
         let mut info = ManagedWalletInfo::from_wallet_with_name(&wallet, "Test".to_string(), 0);
         info.update_last_processed_height(CURRENT_HEIGHT);
-        let bip44 = wallet.get_bip44_account(0).expect("BIP44 account");
+        let bip44 = wallet
+            .get_bip44_account(ChildIndex::ZERO)
+            .expect("BIP44 account");
         let managed = info
             .accounts
             .standard_bip44_accounts
-            .get_mut(&0)
+            .get_mut(&ChildIndex::ZERO)
             .expect("managed BIP44 account");
         let address = managed
             .next_receive_address(Some(&bip44.account_xpub))
@@ -2238,11 +2263,13 @@ mod tests {
             .expect("test wallet");
         let mut info = ManagedWalletInfo::from_wallet_with_name(&wallet, "Test".to_string(), 0);
         info.update_last_processed_height(200);
-        let bip44 = wallet.get_bip44_account(0).expect("BIP44 account");
+        let bip44 = wallet
+            .get_bip44_account(ChildIndex::ZERO)
+            .expect("BIP44 account");
         let managed = info
             .accounts
             .standard_bip44_accounts
-            .get_mut(&0)
+            .get_mut(&ChildIndex::ZERO)
             .expect("managed BIP44 account");
         let address = managed
             .next_receive_address(Some(&bip44.account_xpub))
@@ -2392,7 +2419,7 @@ mod tests {
             wallet,
             &info.accounts,
             &platform_wallet::SEND_FUNDING_SOURCES,
-            super::DEFAULT_BIP44_ACCOUNT,
+            ChildIndex::ZERO,
         );
         let mut builder = super::core_payment_builder(&[(recipient, amount)])
             .set_current_height(asset_lock_builder_height(info));
@@ -2426,11 +2453,13 @@ mod tests {
             .expect("test wallet");
         let mut info = ManagedWalletInfo::from_wallet_with_name(&wallet, "Test".to_string(), 0);
         info.update_last_processed_height(CURRENT_HEIGHT);
-        let bip44 = wallet.get_bip44_account(0).expect("BIP44 account");
+        let bip44 = wallet
+            .get_bip44_account(ChildIndex::ZERO)
+            .expect("BIP44 account");
         let managed = info
             .accounts
             .standard_bip44_accounts
-            .get_mut(&0)
+            .get_mut(&ChildIndex::ZERO)
             .expect("managed BIP44 account");
         let address = managed
             .next_receive_address(Some(&bip44.account_xpub))
@@ -2530,11 +2559,13 @@ mod tests {
             .expect("test wallet");
         let mut wallet_info =
             ManagedWalletInfo::from_wallet_with_name(&wallet, "Test".to_string(), 0);
-        let account = wallet.get_bip44_account(0).expect("BIP44 account");
+        let account = wallet
+            .get_bip44_account(ChildIndex::ZERO)
+            .expect("BIP44 account");
         let managed_account = wallet_info
             .accounts
             .standard_bip44_accounts
-            .get_mut(&0)
+            .get_mut(&ChildIndex::ZERO)
             .expect("managed BIP44 account");
         let funding_address = managed_account
             .next_receive_address(Some(&account.account_xpub))
@@ -2693,11 +2724,13 @@ mod tests {
             .expect("test wallet");
         let mut wallet_info =
             ManagedWalletInfo::from_wallet_with_name(&wallet, "Test".to_string(), 0);
-        let account = wallet.get_bip44_account(0).expect("BIP44 account");
+        let account = wallet
+            .get_bip44_account(ChildIndex::ZERO)
+            .expect("BIP44 account");
         let managed_account = wallet_info
             .accounts
             .standard_bip44_accounts
-            .get_mut(&0)
+            .get_mut(&ChildIndex::ZERO)
             .expect("managed BIP44 account");
         let funding_address = managed_account
             .next_receive_address(Some(&account.account_xpub))
@@ -2951,7 +2984,7 @@ mod tests {
             let mut manager = platform_wallet.wallet_manager().write().await;
             let account = manager
                 .get_wallet_and_info(&wallet_id)
-                .and_then(|(key_wallet, _)| key_wallet.get_bip44_account(0))
+                .and_then(|(key_wallet, _)| key_wallet.get_bip44_account(ChildIndex::ZERO))
                 .expect("BIP44 account")
                 .clone();
             let info = manager
@@ -2962,7 +2995,7 @@ mod tests {
                 .core_wallet
                 .accounts
                 .standard_bip44_accounts
-                .get_mut(&0)
+                .get_mut(&ChildIndex::ZERO)
                 .expect("managed account");
             let funding_address = managed_account
                 .next_receive_address(Some(&account.account_xpub))
@@ -3237,14 +3270,16 @@ mod tests {
         use dash_sdk::dpp::key_wallet::account::{AccountType, StandardAccountType};
 
         let bip44 = AccountType::Standard {
-            index: 0,
+            index: ChildIndex::ZERO,
             standard_account_type: StandardAccountType::BIP44Account,
         };
         let bip32 = AccountType::Standard {
-            index: 0,
+            index: ChildIndex::ZERO,
             standard_account_type: StandardAccountType::BIP32Account,
         };
-        let coinjoin = AccountType::CoinJoin { index: 0 };
+        let coinjoin = AccountType::CoinJoin {
+            index: ChildIndex::ZERO,
+        };
 
         assert_eq!(
             super::first_occurrences([bip32, bip44, bip32, coinjoin, bip44, bip32]),
@@ -3307,7 +3342,7 @@ mod tests {
         fund_account(
             &platform_wallet,
             AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP32Account,
             },
             0x62,
@@ -3344,7 +3379,7 @@ mod tests {
         fund_account(
             &platform_wallet,
             AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             },
             0x64,
@@ -3378,7 +3413,7 @@ mod tests {
         use dash_sdk::dpp::key_wallet::account::{AccountType, StandardAccountType};
         const PENDING_DUFFS: u64 = 1_000_000;
         let account_type = AccountType::Standard {
-            index: 0,
+            index: ChildIndex::ZERO,
             standard_account_type: StandardAccountType::BIP44Account,
         };
 
@@ -3411,6 +3446,7 @@ mod tests {
         let funding = platform_wallet::wallet::asset_lock::AssetLockFunding::FromWalletBalance {
             amount_duffs: PENDING_DUFFS / 2,
             account_index: 0,
+            max_fee_duffs: None,
         };
         let refused = backend
             .ensure_asset_lock_within_input_cap(&seed_hash, &funding)
@@ -3439,7 +3475,7 @@ mod tests {
         fund_account(
             &platform_wallet,
             AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             },
             0x66,
@@ -3450,6 +3486,7 @@ mod tests {
         let within = platform_wallet::wallet::asset_lock::AssetLockFunding::FromWalletBalance {
             amount_duffs: 50 * UTXO_DUFFS,
             account_index: 0,
+            max_fee_duffs: None,
         };
         backend
             .ensure_asset_lock_within_input_cap(&seed_hash, &within)
@@ -3485,7 +3522,7 @@ mod tests {
         fund_account(
             &platform_wallet,
             AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             },
             0x71,
@@ -3691,7 +3728,9 @@ mod tests {
     async fn core_send_max_names_coinjoin_only_funds_as_nothing_spendable() {
         use crate::model::spend_limit::CoreSendShortfall;
         use dash_sdk::dpp::key_wallet::account::AccountType;
-        let coinjoin = AccountType::CoinJoin { index: 0 };
+        let coinjoin = AccountType::CoinJoin {
+            index: ChildIndex::ZERO,
+        };
         let (_dir, _ctx, backend, seed_hash, platform_wallet) =
             backend_with_registered_wallet().await;
         {
@@ -3747,7 +3786,7 @@ mod tests {
         use crate::model::spend_limit::CoreSendShortfall;
         use dash_sdk::dpp::key_wallet::account::{AccountType, StandardAccountType};
         let bip44 = AccountType::Standard {
-            index: 0,
+            index: ChildIndex::ZERO,
             standard_account_type: StandardAccountType::BIP44Account,
         };
         let quote = core_send_max_refusal(bip44, &[100, 120]).await;
@@ -3769,7 +3808,7 @@ mod tests {
         use crate::model::spend_limit::{CoreSendShortfall, SpendLimitKind};
         use dash_sdk::dpp::key_wallet::account::{AccountType, StandardAccountType};
         let bip44 = AccountType::Standard {
-            index: 0,
+            index: ChildIndex::ZERO,
             standard_account_type: StandardAccountType::BIP44Account,
         };
         let (_dir, _ctx, backend, seed_hash, platform_wallet) =
@@ -3837,7 +3876,7 @@ mod tests {
     async fn core_send_quote_revision_follows_the_coins_not_the_events() {
         use dash_sdk::dpp::key_wallet::account::{AccountType, StandardAccountType};
         let bip44 = AccountType::Standard {
-            index: 0,
+            index: ChildIndex::ZERO,
             standard_account_type: StandardAccountType::BIP44Account,
         };
         let (_dir, _ctx, backend, seed_hash, platform_wallet) =
@@ -3876,7 +3915,7 @@ mod tests {
         fund_account(
             &platform_wallet,
             AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             },
             0x72,
@@ -3924,7 +3963,7 @@ mod tests {
         fund_account(
             &platform_wallet,
             AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             },
             0x74,
@@ -3963,7 +4002,7 @@ mod tests {
         fund_account(
             &platform_wallet,
             AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             },
             0x73,
@@ -4017,7 +4056,7 @@ mod tests {
         fund_account(
             &platform_wallet,
             AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             },
             0x70,
@@ -4100,7 +4139,7 @@ mod tests {
         // With the large UTXO about 22 inputs; without it about 121.
         const AMOUNT_DUFFS: u64 = 12_000_000;
         let bip44 = AccountType::Standard {
-            index: 0,
+            index: ChildIndex::ZERO,
             standard_account_type: StandardAccountType::BIP44Account,
         };
 
@@ -4204,7 +4243,7 @@ mod tests {
         fund_account(
             &platform_wallet,
             AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             },
             0x68,
@@ -4214,7 +4253,7 @@ mod tests {
         fund_account(
             &platform_wallet,
             AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP32Account,
             },
             0x69,
@@ -4262,7 +4301,7 @@ mod tests {
         const RESERVED_DUFFS: u64 = 1_234_567;
         const FREE_DUFFS: u64 = 700_000;
         let bip44 = AccountType::Standard {
-            index: 0,
+            index: ChildIndex::ZERO,
             standard_account_type: StandardAccountType::BIP44Account,
         };
 
@@ -4343,7 +4382,7 @@ mod tests {
         // Above its own input's fee, but nets below the P2PKH dust threshold.
         const FREE_DUFFS: u64 = 700;
         let bip44 = AccountType::Standard {
-            index: 0,
+            index: ChildIndex::ZERO,
             standard_account_type: StandardAccountType::BIP44Account,
         };
 
@@ -4437,7 +4476,7 @@ mod tests {
         fund_account(
             &platform_wallet,
             AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP32Account,
             },
             0x6d,
@@ -4485,7 +4524,7 @@ mod tests {
         fund_account(
             &platform_wallet,
             AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP32Account,
             },
             0x6b,

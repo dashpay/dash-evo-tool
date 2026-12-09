@@ -244,7 +244,9 @@ mod backend_task_join_tests {
 
         let result = TaskResult::from_backend_task_result(
             BackendTaskContext::from(&task),
-            Ok(BackendTaskSuccessResult::FetchedTokenBalances),
+            Ok(BackendTaskSuccessResult::FetchedTokenBalances {
+                read_identities: vec![],
+            }),
         );
 
         let TaskResult::Success { context, result } = result else {
@@ -253,7 +255,7 @@ mod backend_task_join_tests {
         assert_eq!(context, BackendTaskContext::TokenBalanceRefresh);
         assert!(matches!(
             *result,
-            BackendTaskSuccessResult::FetchedTokenBalances
+            BackendTaskSuccessResult::FetchedTokenBalances { .. }
         ));
     }
 
@@ -2515,7 +2517,8 @@ impl App for AppState {
                             TaskError::WalletStorageNotReady => {
                                 self.migration.track_storage_startup_error(handle);
                             }
-                            TaskError::MasternodeListNotReady { .. } => {
+                            TaskError::MasternodeListNotReady { .. }
+                            | TaskError::MasternodeListSyncPending => {
                                 self.connection_banner.track_quorum_startup_error(handle);
                             }
                             TaskError::WalletIdentityDiscoveryNotReady => {

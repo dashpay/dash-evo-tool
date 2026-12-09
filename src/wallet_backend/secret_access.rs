@@ -296,10 +296,11 @@ impl std::fmt::Debug for VerifiedIdentityPassword {
 }
 
 impl SecretAccess {
-    /// Build a chokepoint over `secret_store`, prompting through `prompt`.
-    ///
-    /// Standalone instances start with unnamed metadata. Backend instances
-    /// share WalletContext so displays and prompts use the same labels.
+    /// Build a standalone chokepoint over `secret_store`, prompting through
+    /// `prompt`, with unnamed metadata and its own Clear Database exclusion.
+    /// Test-only: production code uses `WalletBackend::secret_access()`, whose
+    /// instance shares the backend's labels and Clear exclusion.
+    #[cfg(test)]
     pub fn new(
         secret_store: Arc<SecretStore>,
         prompt: Arc<dyn SecretPrompt>,

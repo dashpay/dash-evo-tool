@@ -76,7 +76,8 @@ impl AppContext {
     /// "Unlock" gesture: signing already decrypts just-in-time through the
     /// secret chokepoint, so the map entry can stay closed while the user gets
     /// confirmation that their passphrase is correct. Returns
-    /// [`TaskError::SingleKeyPassphraseIncorrect`] on a wrong passphrase.
+    /// [`TaskError::SingleKeyPassphraseIncorrect`] on a wrong passphrase, and
+    /// [`TaskError::WalletUnlockDuringClear`] while Clear Database runs.
     pub fn verify_single_key_passphrase(
         self: &Arc<Self>,
         address: &str,
@@ -84,8 +85,10 @@ impl AppContext {
     ) -> Result<(), TaskError> {
         // The unlock gesture also lazy re-wraps a protected entry to Tier-2
         // (verify_passphrase re-seals it under the same password). Protection is
-        // KEPT, so there is no downgrade to disclose — no notice.
+        // KEPT, so there is no downgrade to disclose — no notice. Keep Clear
+        // Database out until the re-wrap is written.
         let backend = self.wallet_backend()?;
+        let _admission = backend.try_admit_wallet_unlock()?;
         backend
             .single_key()
             .verify_passphrase(address, passphrase)?;

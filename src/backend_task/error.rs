@@ -463,12 +463,12 @@ pub enum TaskError {
     WalletUnlockDuringClear,
 
     /// Clearing saved wallet data was refused before anything was deleted: a
-    /// wallet unlock, bootstrap, shielded bind, payment, legacy secret re-wrap
-    /// or sync was still running. `source` is upstream's refusal, absent
+    /// wallet unlock, bootstrap, shielded bind, payment, signing that re-wraps
+    /// a legacy secret, or sync was still running. `source` is upstream's refusal, absent
     /// when DET's own operation gate refused. Clearing again once it has
     /// finished deletes everything.
     #[error(
-        "A wallet setup, unlock, shielded transaction or shielded balance update is still running, so nothing was cleared. Wait for it to finish, then clear your data again."
+        "Another wallet task is still running, so nothing was cleared. Wait for it to finish, then clear your data again."
     )]
     WalletDataClearShieldedBusy {
         #[source]

@@ -410,7 +410,9 @@ impl<'a> SingleKeyView<'a> {
     /// object-password envelope under the same password (protection KEPT;
     /// `has_passphrase` stays true) — so there is no downgrade to surface and no
     /// notice to show. An already-Tier-2 entry is verified by unsealing and
-    /// needs no re-wrap.
+    /// needs no re-wrap. Callers hold the Clear Database admission
+    /// (`WalletBackend::try_admit_wallet_unlock`) so a re-wrap never lands
+    /// after Clear deleted the entry.
     pub fn verify_passphrase(&self, address: &str, passphrase: &str) -> Result<(), TaskError> {
         let label = label_for_address(address);
         match SecretSeam::new(self.secret_store).scheme(&single_key_namespace_id(), &label)? {

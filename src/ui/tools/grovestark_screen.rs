@@ -11,7 +11,7 @@ use crate::ui::components::styled::island_central_panel;
 use crate::ui::components::styled::{styled_text_edit_multiline, styled_text_edit_singleline};
 use crate::ui::components::tools_subscreen_chooser_panel::add_tools_subscreen_chooser_panel;
 use crate::ui::components::top_panel::add_top_panel;
-use crate::ui::theme::{DashColors, Shape, Spacing, Typography};
+use crate::ui::theme::{ComponentStyles, DashColors, Shape, Spacing, Typography};
 use crate::ui::{MessageType, RootScreenType};
 use dash_sdk::dpp::data_contract::accessors::v0::DataContractV0Getters;
 use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeyGettersV0;
@@ -812,10 +812,7 @@ impl GroveSTARKScreen {
         ui.horizontal(|ui| {
             if self.is_generating {
                 // Use Dash blue spinner instead of default
-                ui.add(
-                    egui::widgets::Spinner::new()
-                        .color(DashColors::info_color(ui.visuals().dark_mode)),
-                );
+                ui.add(ComponentStyles::spinner(ui));
                 ui.vertical(|ui| {
                     ui.label("Generating ZK proof...");
                 });
@@ -904,10 +901,7 @@ impl GroveSTARKScreen {
         ui.horizontal(|ui| {
             if self.is_verifying {
                 // Use Dash blue spinner instead of default
-                ui.add(
-                    egui::widgets::Spinner::new()
-                        .color(DashColors::info_color(ui.visuals().dark_mode)),
-                );
+                ui.add(ComponentStyles::spinner(ui));
                 ui.label("Verifying ZK proof...");
             } else if ui
                 .add_enabled(!debug_build && can_verify, Button::new("✅ Verify Proof"))

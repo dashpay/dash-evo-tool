@@ -1231,6 +1231,11 @@ impl ComponentStyles {
         response
     }
 
+    /// A spinner in the accent colour; egui's default follows the text colour.
+    pub fn spinner(ui: &egui::Ui) -> egui::Spinner {
+        egui::Spinner::new().color(DashColors::info_color(ui.visuals().dark_mode))
+    }
+
     /// Outlines `response` while it has keyboard focus: the shared actions set
     /// their own fill and stroke, which hide egui's focus visuals.
     pub fn paint_focus_ring(ui: &egui::Ui, response: &egui::Response) {

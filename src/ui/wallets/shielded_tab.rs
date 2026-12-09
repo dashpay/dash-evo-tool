@@ -10,7 +10,7 @@ use crate::model::wallet::WalletSeedHash;
 use crate::ui::ScreenType;
 use crate::ui::components::wallet_unlock_popup::wallet_needs_unlock;
 use crate::ui::helpers::copy_text_to_clipboard;
-use crate::ui::theme::DashColors;
+use crate::ui::theme::{ComponentStyles, DashColors};
 use crate::ui::wallets::send_screen::SendFlow;
 use eframe::egui::{self, Ui};
 use egui::{Color32, Frame, Margin, RichText};
@@ -407,11 +407,7 @@ impl ShieldedTabView {
             .show(ui, |ui| {
                 if let Some(s) = sync {
                     ui.horizontal(|ui| {
-                        ui.add(
-                            egui::Spinner::new()
-                                .size(14.0)
-                                .color(DashColors::info_color(ui.visuals().dark_mode)),
-                        );
+                        ui.add(ComponentStyles::spinner(ui).size(14.0));
                         ui.label(
                             RichText::new(format!(
                                 "Scanning shielded notes: {} scanned (block {}).",
@@ -442,11 +438,7 @@ impl ShieldedTabView {
                         });
                     } else {
                         ui.horizontal(|ui| {
-                            ui.add(
-                                egui::Spinner::new()
-                                    .size(14.0)
-                                    .color(DashColors::info_color(ui.visuals().dark_mode)),
-                            );
+                            ui.add(ComponentStyles::spinner(ui).size(14.0));
                             ui.label(
                                 RichText::new(format!(
                                     "Checking shielded notes: {} committed.",
@@ -559,9 +551,7 @@ impl ShieldedTabView {
         if !self.is_initialized {
             if self.initializing {
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::Spinner::new().color(DashColors::info_color(ui.visuals().dark_mode)),
-                    );
+                    ui.add(ComponentStyles::spinner(ui));
                     ui.label("Initializing shielded wallet (deriving ZIP32 keys)...");
                 });
             } else {
@@ -578,10 +568,7 @@ impl ShieldedTabView {
                     );
                 } else {
                     ui.horizontal(|ui| {
-                        ui.add(
-                            egui::Spinner::new()
-                                .color(DashColors::info_color(ui.visuals().dark_mode)),
-                        );
+                        ui.add(ComponentStyles::spinner(ui));
                         ui.label("Preparing shielded wallet...");
                     });
                 }
@@ -620,10 +607,7 @@ impl ShieldedTabView {
                     ShieldedIndicator::Verifying => {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            ui.add(
-                                egui::Spinner::new()
-                                    .color(DashColors::info_color(ui.visuals().dark_mode)),
-                            );
+                            ui.add(ComponentStyles::spinner(ui));
                             ui.label(
                                 RichText::new(SHIELDED_VERIFYING_LABEL)
                                     .size(12.0)

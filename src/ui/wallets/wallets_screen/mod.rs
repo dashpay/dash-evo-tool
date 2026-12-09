@@ -1162,7 +1162,7 @@ impl WalletsBalancesScreen {
             }
 
             if self.refreshing {
-                ui.add(egui::Spinner::new().color(DashColors::info_color(ui.visuals().dark_mode)));
+                ui.add(ComponentStyles::spinner(ui));
             }
 
             // Expert-only buttons: right-aligned, filling all remaining space

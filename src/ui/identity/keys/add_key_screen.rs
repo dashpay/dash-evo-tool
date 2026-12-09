@@ -29,7 +29,7 @@ use crate::ui::components::{BannerHandle, MessageBanner, OptionBannerExt, Result
 use crate::ui::identity::get_selected_wallet;
 use crate::ui::state::PendingRequest;
 use crate::ui::state::derived_key_chooser::{ChooserStatus, DerivedKeyChooser};
-use crate::ui::theme::{DashColors, ResponseExt};
+use crate::ui::theme::{ComponentStyles, DashColors, ResponseExt};
 use crate::ui::{MessageType, ScreenLike};
 use bip39::rand::{SeedableRng, rngs::StdRng};
 use dash_sdk::dpp::data_contract::accessors::v0::DataContractV0Getters;
@@ -611,13 +611,13 @@ impl AddKeyScreen {
                 }
                 ChooserStatus::RefreshingIdentity => {
                     ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().color(DashColors::info_color(ui.visuals().dark_mode)));
+                        ui.add(ComponentStyles::spinner(ui));
                         ui.label("Updating this identity from the network…");
                     });
                 }
                 ChooserStatus::Loading => {
                     ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().color(DashColors::info_color(ui.visuals().dark_mode)));
+                        ui.add(ComponentStyles::spinner(ui));
                         ui.label("Loading wallet key slots…");
                     });
                 }

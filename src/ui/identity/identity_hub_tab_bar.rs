@@ -26,7 +26,7 @@ use crate::ui::components::component_trait::ComponentResponse;
 use crate::ui::components::subscreen_chooser_panel::nav_button;
 use crate::ui::identity::IdentityHubTab;
 use crate::ui::theme::{DashColors, ResponseExt, Spacing};
-use eframe::egui::{self, Stroke, Ui, Vec2};
+use eframe::egui::{Stroke, Ui, Vec2};
 
 /// Response returned by [`IdentityHubTabBar::show`].
 ///
@@ -223,7 +223,7 @@ mod tests {
         use egui_kittest::kittest::Queryable;
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             let mut harness = egui_kittest::Harness::builder()
-                .with_size(egui::vec2(800.0, 200.0))
+                .with_size(Vec2::new(800.0, 200.0))
                 .with_context_setup(move |ctx| {
                     ctx.set_fonts(crate::bundled::fonts().expect("bundled fonts load"));
                     apply_theme(ctx, mode);

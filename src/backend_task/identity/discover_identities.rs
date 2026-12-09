@@ -11,6 +11,7 @@ use crate::model::identity_discovery::{
 use crate::model::wallet::{Wallet, WalletSeedHash};
 use crate::utils::egui_mpsc::SenderAsync;
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
+use dash_sdk::dpp::key_wallet::ChildIndex;
 use std::sync::{Arc, RwLock};
 
 /// Number of authentication-key indices probed per identity index before
@@ -479,10 +480,9 @@ impl AppContext {
                 let derivation_path = DerivationPath::identity_authentication_path(
                     self.network,
                     KeyDerivationType::ECDSA,
-                    identity_index,
-                    matched_index,
-                )
-                .ok()?;
+                    ChildIndex::new(identity_index).ok()?,
+                    ChildIndex::new(matched_index).ok()?,
+                );
 
                 let wallet_derivation_path = WalletDerivationPath {
                     wallet_seed_hash: seed_hash,

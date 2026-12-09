@@ -19,7 +19,8 @@ qrcode = "0.14.1"
 nix = { version = "0.32.0", features = ["signal"] }
 eframe = { version = "0.37.0", features = ["persistence", "wgpu"] }
 base64 = "0.23.1"
-dash-sdk = { git = "https://github.com/dashpay/platform", rev = "d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3", features = [
+secp256k1 = { version = "=0.33.1", features = ["recovery"] }
+dash-sdk = { git = "https://github.com/dashpay/platform", rev = "9b3bb433708daa33e0118be2c80ad056796b074c", features = [
     "core_key_wallet",
     "core_key_wallet_manager",
     "core_bincode",
@@ -29,21 +30,21 @@ dash-sdk = { git = "https://github.com/dashpay/platform", rev = "d6556f982cffbe1
     "core_spv",
     "shielded",
 ] }
-rs-sdk-trusted-context-provider = { git = "https://github.com/dashpay/platform", rev = "d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3" }
-platform-wallet = { git = "https://github.com/dashpay/platform", rev = "d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3", features = [
+rs-sdk-trusted-context-provider = { git = "https://github.com/dashpay/platform", rev = "9b3bb433708daa33e0118be2c80ad056796b074c" }
+platform-wallet = { git = "https://github.com/dashpay/platform", rev = "9b3bb433708daa33e0118be2c80ad056796b074c", features = [
     "serde",
     "shielded",
 ] }
 # `serde` backs `model::secret::Secret`'s `Deserialize`: the upstream
 # visitor copies a borrowed `&str` straight into guarded memory instead of
 # routing through a transient `String`. Secret schemas are included by `secrets`.
-platform-wallet-storage = { git = "https://github.com/dashpay/platform", rev = "d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3", features = [
+platform-wallet-storage = { git = "https://github.com/dashpay/platform", rev = "9b3bb433708daa33e0118be2c80ad056796b074c", features = [
     "shielded",
     "serde",
 ] }
 # Names `ShutdownReport`/`WorkerStatus` (returned by `platform-wallet`) so
 # their panic text can be redacted before logging.
-dash-async = { git = "https://github.com/dashpay/platform", rev = "d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3" }
+dash-async = { git = "https://github.com/dashpay/platform", rev = "9b3bb433708daa33e0118be2c80ad056796b074c" }
 grovestark = { git = "https://www.github.com/dashpay/grovestark", rev = "5b9e289cca54c79b1305d5f4f40bf1148f1eb0e3" }
 rayon = "1.12.0"
 thiserror = "2.0.21"

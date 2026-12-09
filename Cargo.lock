@@ -339,8 +339,8 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "app-connect-contract"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "platform-value",
  "platform-version",
@@ -789,6 +789,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4c7f02d4ea65f2c1853089ffd8d2787bdbc63de2f0d29dedbcf8ccdfa0ccd4cf"
 
 [[package]]
+name = "base16ct"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd307490d624467aa6f74b0eabb77633d1f758a7b25f12bceb0b22e08d9726f6"
+
+[[package]]
 name = "base58ck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -930,15 +936,6 @@ dependencies = [
 
 [[package]]
 name = "bit-set"
-version = "0.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0700ddab506f33b20a03b13996eccd309a48e5ff77d0d95926aa0210fb4e95f1"
-dependencies = [
- "bit-vec 0.6.3",
-]
-
-[[package]]
-name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "08807e080ed7f9d5433fa9b275196cfc35414f66a0c79d864dc51a0d825231a3"
@@ -954,12 +951,6 @@ checksum = "09ec2f926cc3060f09db9ebc5b52823d85268d24bb917e472c0c4bea35780a7d"
 dependencies = [
  "bit-vec 0.9.1",
 ]
-
-[[package]]
-name = "bit-vec"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "349f9b6a179ed607305526ca489b34ad0a41aed5f7980fa90eb03160b69598fb"
 
 [[package]]
 name = "bit-vec"
@@ -1194,6 +1185,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -1282,12 +1274,6 @@ name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
-
-[[package]]
-name = "bytecount"
-version = "0.6.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "175812e0be2bccb6abe50bb8d566126198344f707e304f45c648fd8f2cc0365e"
 
 [[package]]
 name = "bytemuck"
@@ -1923,6 +1909,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
+name = "crypto-bigint"
+version = "0.7.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c20ddcb723ddbfd26159cd407e040dcfd3b07b1021a0d9548a8a63d3bdd47ddd"
+dependencies = [
+ "cpubits",
+ "ctutils",
+ "hybrid-array",
+ "num-traits",
+ "rand_core 0.10.1",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1960,6 +1961,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "261af4dc7a06ea8a527a8717d8cbba3417530d6ea14e1edb3de6b67806be474f"
 dependencies = [
  "cmov",
+ "subtle",
 ]
 
 [[package]]
@@ -2014,9 +2016,10 @@ dependencies = [
 
 [[package]]
 name = "dapi-grpc"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
+ "bytes",
  "dash-platform-macros",
  "futures-core",
  "getrandom 0.2.17",
@@ -2120,8 +2123,8 @@ dependencies = [
 
 [[package]]
 name = "dash-async"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "futures",
  "thiserror 2.0.21",
@@ -2132,8 +2135,8 @@ dependencies = [
 
 [[package]]
 name = "dash-context-provider"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "arc-swap",
  "dash-async",
@@ -2147,8 +2150,8 @@ dependencies = [
 
 [[package]]
 name = "dash-core-proof"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "blst",
  "hex",
@@ -2213,6 +2216,7 @@ dependencies = [
  "rs-sdk-trusted-context-provider",
  "rusqlite",
  "rust-embed",
+ "secp256k1 0.33.1",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -2237,7 +2241,7 @@ dependencies = [
 [[package]]
 name = "dash-network"
 version = "0.47.0"
-source = "git+https://github.com/dashpay/rust-dashcore?rev=f0ddfd45f78e639e0caed3312515ac72b28ea823#f0ddfd45f78e639e0caed3312515ac72b28ea823"
+source = "git+https://github.com/dashpay/rust-dashcore?rev=1f28b686623c72b517e6620050d06da1945f973f#1f28b686623c72b517e6620050d06da1945f973f"
 dependencies = [
  "dash-params",
  "grovedb-bincode",
@@ -2248,7 +2252,7 @@ dependencies = [
 [[package]]
 name = "dash-network-seeds"
 version = "0.47.0"
-source = "git+https://github.com/dashpay/rust-dashcore?rev=f0ddfd45f78e639e0caed3312515ac72b28ea823#f0ddfd45f78e639e0caed3312515ac72b28ea823"
+source = "git+https://github.com/dashpay/rust-dashcore?rev=1f28b686623c72b517e6620050d06da1945f973f#1f28b686623c72b517e6620050d06da1945f973f"
 dependencies = [
  "dash-network",
 ]
@@ -2308,8 +2312,8 @@ dependencies = [
 
 [[package]]
 name = "dash-platform-macros"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "heck",
  "quote",
@@ -2318,8 +2322,8 @@ dependencies = [
 
 [[package]]
 name = "dash-platform-queries"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "dapi-grpc",
  "dash-context-provider",
@@ -2346,8 +2350,8 @@ dependencies = [
 
 [[package]]
 name = "dash-sdk"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2374,19 +2378,21 @@ dependencies = [
  "lru",
  "platform-encryption",
  "rs-dapi-client",
+ "secp256k1 0.33.1",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
+ "web-time",
  "zeroize",
 ]
 
 [[package]]
 name = "dash-spv"
 version = "0.47.0"
-source = "git+https://github.com/dashpay/rust-dashcore?rev=f0ddfd45f78e639e0caed3312515ac72b28ea823#f0ddfd45f78e639e0caed3312515ac72b28ea823"
+source = "git+https://github.com/dashpay/rust-dashcore?rev=1f28b686623c72b517e6620050d06da1945f973f#1f28b686623c72b517e6620050d06da1945f973f"
 dependencies = [
  "async-trait",
  "bip324",
@@ -2429,7 +2435,7 @@ dependencies = [
 [[package]]
 name = "dashcore"
 version = "0.47.0"
-source = "git+https://github.com/dashpay/rust-dashcore?rev=f0ddfd45f78e639e0caed3312515ac72b28ea823#f0ddfd45f78e639e0caed3312515ac72b28ea823"
+source = "git+https://github.com/dashpay/rust-dashcore?rev=1f28b686623c72b517e6620050d06da1945f973f#1f28b686623c72b517e6620050d06da1945f973f"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2455,7 +2461,7 @@ dependencies = [
 [[package]]
 name = "dashcore-crypto"
 version = "0.47.0"
-source = "git+https://github.com/dashpay/rust-dashcore?rev=f0ddfd45f78e639e0caed3312515ac72b28ea823#f0ddfd45f78e639e0caed3312515ac72b28ea823"
+source = "git+https://github.com/dashpay/rust-dashcore?rev=1f28b686623c72b517e6620050d06da1945f973f#1f28b686623c72b517e6620050d06da1945f973f"
 dependencies = [
  "base58ck",
  "bitcoin-crypto",
@@ -2468,7 +2474,11 @@ dependencies = [
  "grovedb-bincode",
  "grovedb-bincode-derive",
  "hex-conservative 1.3.0",
+ "ml-dsa",
+ "ml-kem",
+ "p384",
  "serde",
+ "slh-dsa",
  "thiserror 2.0.21",
  "tracing",
  "zeroize",
@@ -2477,12 +2487,12 @@ dependencies = [
 [[package]]
 name = "dashcore-private"
 version = "0.47.0"
-source = "git+https://github.com/dashpay/rust-dashcore?rev=f0ddfd45f78e639e0caed3312515ac72b28ea823#f0ddfd45f78e639e0caed3312515ac72b28ea823"
+source = "git+https://github.com/dashpay/rust-dashcore?rev=1f28b686623c72b517e6620050d06da1945f973f#1f28b686623c72b517e6620050d06da1945f973f"
 
 [[package]]
 name = "dashcore-rpc"
 version = "0.47.0"
-source = "git+https://github.com/dashpay/rust-dashcore?rev=f0ddfd45f78e639e0caed3312515ac72b28ea823#f0ddfd45f78e639e0caed3312515ac72b28ea823"
+source = "git+https://github.com/dashpay/rust-dashcore?rev=1f28b686623c72b517e6620050d06da1945f973f#1f28b686623c72b517e6620050d06da1945f973f"
 dependencies = [
  "dashcore-rpc-json",
  "hex-conservative 1.3.0",
@@ -2495,7 +2505,7 @@ dependencies = [
 [[package]]
 name = "dashcore-rpc-json"
 version = "0.47.0"
-source = "git+https://github.com/dashpay/rust-dashcore?rev=f0ddfd45f78e639e0caed3312515ac72b28ea823#f0ddfd45f78e639e0caed3312515ac72b28ea823"
+source = "git+https://github.com/dashpay/rust-dashcore?rev=1f28b686623c72b517e6620050d06da1945f973f#1f28b686623c72b517e6620050d06da1945f973f"
 dependencies = [
  "dashcore",
  "grovedb-bincode",
@@ -2510,7 +2520,7 @@ dependencies = [
 [[package]]
 name = "dashcore_hashes"
 version = "0.47.0"
-source = "git+https://github.com/dashpay/rust-dashcore?rev=f0ddfd45f78e639e0caed3312515ac72b28ea823#f0ddfd45f78e639e0caed3312515ac72b28ea823"
+source = "git+https://github.com/dashpay/rust-dashcore?rev=1f28b686623c72b517e6620050d06da1945f973f#1f28b686623c72b517e6620050d06da1945f973f"
 dependencies = [
  "bitcoin_hashes 1.2.0",
  "dash-pow",
@@ -2521,8 +2531,8 @@ dependencies = [
 
 [[package]]
 name = "dashpay-contract"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "platform-value",
  "platform-version",
@@ -2532,8 +2542,8 @@ dependencies = [
 
 [[package]]
 name = "data-contracts"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "app-connect-contract",
  "dashpay-contract",
@@ -2601,8 +2611,8 @@ dependencies = [
 
 [[package]]
 name = "decision-proposals-contract"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "platform-value",
  "platform-version",
@@ -2628,6 +2638,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
 dependencies = [
  "const-oid 0.9.6",
+ "zeroize",
+]
+
+[[package]]
+name = "der"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004"
+dependencies = [
+ "const-oid 0.10.3",
  "zeroize",
 ]
 
@@ -2757,6 +2777,7 @@ dependencies = [
  "const-oid 0.10.3",
  "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -2829,8 +2850,8 @@ dependencies = [
 
 [[package]]
 name = "document-history-contract"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "platform-value",
  "platform-version",
@@ -2858,8 +2879,8 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
 name = "dpns-contract"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "platform-value",
  "platform-version",
@@ -2869,8 +2890,8 @@ dependencies = [
 
 [[package]]
 name = "dpp"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2906,7 +2927,6 @@ dependencies = [
  "integer-encoding",
  "itertools 0.15.0",
  "json-schema-compatibility-validator",
- "jsonschema",
  "key-wallet",
  "key-wallet-manager",
  "lazy_static",
@@ -2915,6 +2935,7 @@ dependencies = [
  "num-cmp",
  "num_enum",
  "once_cell",
+ "percent-encoding",
  "platform-serialization",
  "platform-serialization-derive",
  "platform-value",
@@ -2923,7 +2944,6 @@ dependencies = [
  "rand 0.8.8",
  "regex",
  "regex-syntax",
- "secp256k1 0.33.1",
  "serde",
  "serde_json",
  "serde_repr",
@@ -2938,8 +2958,8 @@ dependencies = [
 
 [[package]]
 name = "dpp-json-convertible-derive"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2948,8 +2968,8 @@ dependencies = [
 
 [[package]]
 name = "drive"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "byteorder",
  "derive_more 1.0.0",
@@ -2975,8 +2995,8 @@ dependencies = [
 
 [[package]]
 name = "drive-proof-verifier"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "dapi-grpc",
  "dash-context-provider",
@@ -3006,6 +3026,20 @@ name = "dyn-clone"
 version = "1.0.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
+
+[[package]]
+name = "ecdsa"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+dependencies = [
+ "der 0.8.3",
+ "digest 0.11.3",
+ "elliptic-curve",
+ "rfc6979",
+ "signature 3.0.0",
+ "zeroize",
+]
 
 [[package]]
 name = "ecolor"
@@ -3045,7 +3079,7 @@ version = "2.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
 dependencies = [
- "pkcs8",
+ "pkcs8 0.10.2",
  "serde",
  "signature 2.2.0",
 ]
@@ -3286,6 +3320,25 @@ name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
+name = "elliptic-curve"
+version = "0.14.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "900f37e7e18d74a2347389af6cd69e3a30d5cc9e697f40004865679aa75e9c7c"
+dependencies = [
+ "base16ct 1.0.0",
+ "crypto-bigint",
+ "crypto-common 0.2.2",
+ "digest 0.11.3",
+ "ff 0.14.0",
+ "group 0.14.0",
+ "hybrid-array",
+ "rand_core 0.10.1",
+ "sec1",
+ "subtle",
+ "zeroize",
+]
 
 [[package]]
 name = "emath"
@@ -3534,17 +3587,6 @@ name = "fallible-streaming-iterator"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
-
-[[package]]
-name = "fancy-regex"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "531e46835a22af56d1e3b66f04844bed63158bc094a628bec1d321d9b4c44bf2"
-dependencies = [
- "bit-set 0.5.3",
- "regex-automata",
- "regex-syntax",
-]
 
 [[package]]
 name = "fancy-regex"
@@ -4063,7 +4105,7 @@ dependencies = [
 [[package]]
 name = "git-state"
 version = "0.47.0"
-source = "git+https://github.com/dashpay/rust-dashcore?rev=f0ddfd45f78e639e0caed3312515ac72b28ea823#f0ddfd45f78e639e0caed3312515ac72b28ea823"
+source = "git+https://github.com/dashpay/rust-dashcore?rev=1f28b686623c72b517e6620050d06da1945f973f#1f28b686623c72b517e6620050d06da1945f973f"
 
 [[package]]
 name = "gl_generator"
@@ -4251,7 +4293,7 @@ dependencies = [
 [[package]]
 name = "grovedb"
 version = "7.0.0"
-source = "git+https://github.com/dashpay/grovedb?rev=5a39eaafe677632273aaac930cfab1712758dd3f#5a39eaafe677632273aaac930cfab1712758dd3f"
+source = "git+https://github.com/dashpay/grovedb?tag=v7.0.0#5a39eaafe677632273aaac930cfab1712758dd3f"
 dependencies = [
  "blake3",
  "grovedb-bincode",
@@ -4295,7 +4337,7 @@ dependencies = [
 [[package]]
 name = "grovedb-bulk-append-tree"
 version = "7.0.0"
-source = "git+https://github.com/dashpay/grovedb?rev=5a39eaafe677632273aaac930cfab1712758dd3f#5a39eaafe677632273aaac930cfab1712758dd3f"
+source = "git+https://github.com/dashpay/grovedb?tag=v7.0.0#5a39eaafe677632273aaac930cfab1712758dd3f"
 dependencies = [
  "blake3",
  "grovedb-bincode",
@@ -4312,7 +4354,7 @@ dependencies = [
 [[package]]
 name = "grovedb-commitment-tree"
 version = "7.0.0"
-source = "git+https://github.com/dashpay/grovedb?rev=5a39eaafe677632273aaac930cfab1712758dd3f#5a39eaafe677632273aaac930cfab1712758dd3f"
+source = "git+https://github.com/dashpay/grovedb?tag=v7.0.0#5a39eaafe677632273aaac930cfab1712758dd3f"
 dependencies = [
  "blake3",
  "grovedb-bulk-append-tree",
@@ -4338,7 +4380,7 @@ dependencies = [
 [[package]]
 name = "grovedb-costs"
 version = "7.0.0"
-source = "git+https://github.com/dashpay/grovedb?rev=5a39eaafe677632273aaac930cfab1712758dd3f#5a39eaafe677632273aaac930cfab1712758dd3f"
+source = "git+https://github.com/dashpay/grovedb?tag=v7.0.0#5a39eaafe677632273aaac930cfab1712758dd3f"
 dependencies = [
  "integer-encoding",
  "intmap",
@@ -4348,7 +4390,7 @@ dependencies = [
 [[package]]
 name = "grovedb-dense-fixed-sized-merkle-tree"
 version = "7.0.0"
-source = "git+https://github.com/dashpay/grovedb?rev=5a39eaafe677632273aaac930cfab1712758dd3f#5a39eaafe677632273aaac930cfab1712758dd3f"
+source = "git+https://github.com/dashpay/grovedb?tag=v7.0.0#5a39eaafe677632273aaac930cfab1712758dd3f"
 dependencies = [
  "blake3",
  "grovedb-bincode",
@@ -4375,7 +4417,7 @@ dependencies = [
 [[package]]
 name = "grovedb-element"
 version = "7.0.0"
-source = "git+https://github.com/dashpay/grovedb?rev=5a39eaafe677632273aaac930cfab1712758dd3f#5a39eaafe677632273aaac930cfab1712758dd3f"
+source = "git+https://github.com/dashpay/grovedb?tag=v7.0.0#5a39eaafe677632273aaac930cfab1712758dd3f"
 dependencies = [
  "grovedb-bincode",
  "grovedb-bincode-derive",
@@ -4390,7 +4432,7 @@ dependencies = [
 [[package]]
 name = "grovedb-epoch-based-storage-flags"
 version = "7.0.0"
-source = "git+https://github.com/dashpay/grovedb?rev=5a39eaafe677632273aaac930cfab1712758dd3f#5a39eaafe677632273aaac930cfab1712758dd3f"
+source = "git+https://github.com/dashpay/grovedb?tag=v7.0.0#5a39eaafe677632273aaac930cfab1712758dd3f"
 dependencies = [
  "grovedb-costs 7.0.0",
  "hex",
@@ -4423,7 +4465,7 @@ dependencies = [
 [[package]]
 name = "grovedb-merk"
 version = "7.0.0"
-source = "git+https://github.com/dashpay/grovedb?rev=5a39eaafe677632273aaac930cfab1712758dd3f#5a39eaafe677632273aaac930cfab1712758dd3f"
+source = "git+https://github.com/dashpay/grovedb?tag=v7.0.0#5a39eaafe677632273aaac930cfab1712758dd3f"
 dependencies = [
  "blake3",
  "byteorder",
@@ -4445,7 +4487,7 @@ dependencies = [
 [[package]]
 name = "grovedb-merkle-mountain-range"
 version = "7.0.0"
-source = "git+https://github.com/dashpay/grovedb?rev=5a39eaafe677632273aaac930cfab1712758dd3f#5a39eaafe677632273aaac930cfab1712758dd3f"
+source = "git+https://github.com/dashpay/grovedb?tag=v7.0.0#5a39eaafe677632273aaac930cfab1712758dd3f"
 dependencies = [
  "blake3",
  "grovedb-bincode",
@@ -4464,7 +4506,7 @@ dependencies = [
 [[package]]
 name = "grovedb-path"
 version = "7.0.0"
-source = "git+https://github.com/dashpay/grovedb?rev=5a39eaafe677632273aaac930cfab1712758dd3f#5a39eaafe677632273aaac930cfab1712758dd3f"
+source = "git+https://github.com/dashpay/grovedb?tag=v7.0.0#5a39eaafe677632273aaac930cfab1712758dd3f"
 dependencies = [
  "hex",
 ]
@@ -4472,7 +4514,7 @@ dependencies = [
 [[package]]
 name = "grovedb-private-document-store"
 version = "7.0.0"
-source = "git+https://github.com/dashpay/grovedb?rev=5a39eaafe677632273aaac930cfab1712758dd3f#5a39eaafe677632273aaac930cfab1712758dd3f"
+source = "git+https://github.com/dashpay/grovedb?tag=v7.0.0#5a39eaafe677632273aaac930cfab1712758dd3f"
 dependencies = [
  "blake3",
  "grovedb-bulk-append-tree",
@@ -4484,7 +4526,7 @@ dependencies = [
 [[package]]
 name = "grovedb-query"
 version = "7.0.0"
-source = "git+https://github.com/dashpay/grovedb?rev=5a39eaafe677632273aaac930cfab1712758dd3f#5a39eaafe677632273aaac930cfab1712758dd3f"
+source = "git+https://github.com/dashpay/grovedb?tag=v7.0.0#5a39eaafe677632273aaac930cfab1712758dd3f"
 dependencies = [
  "byteorder",
  "ed",
@@ -4507,7 +4549,7 @@ dependencies = [
 [[package]]
 name = "grovedb-version"
 version = "7.0.0"
-source = "git+https://github.com/dashpay/grovedb?rev=5a39eaafe677632273aaac930cfab1712758dd3f#5a39eaafe677632273aaac930cfab1712758dd3f"
+source = "git+https://github.com/dashpay/grovedb?tag=v7.0.0#5a39eaafe677632273aaac930cfab1712758dd3f"
 dependencies = [
  "thiserror 2.0.21",
  "versioned-feature-core",
@@ -4525,7 +4567,7 @@ dependencies = [
 [[package]]
 name = "grovedb-visualize"
 version = "7.0.0"
-source = "git+https://github.com/dashpay/grovedb?rev=5a39eaafe677632273aaac930cfab1712758dd3f#5a39eaafe677632273aaac930cfab1712758dd3f"
+source = "git+https://github.com/dashpay/grovedb?tag=v7.0.0#5a39eaafe677632273aaac930cfab1712758dd3f"
 dependencies = [
  "hex",
  "itertools 0.14.0",
@@ -4812,7 +4854,7 @@ version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7b5f8eb2ad728638ea2c7d47a21db23b7b58a72ed6a38256b8a1849f15fbbdf7"
 dependencies = [
- "hmac",
+ "hmac 0.12.1",
 ]
 
 [[package]]
@@ -4822,6 +4864,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
 dependencies = [
  "digest 0.10.7",
+]
+
+[[package]]
+name = "hmac"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
+dependencies = [
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -4900,7 +4951,10 @@ version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
 dependencies = [
+ "ctutils",
+ "subtle",
  "typenum",
+ "zeroize",
 ]
 
 [[package]]
@@ -5243,15 +5297,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
-name = "iso8601"
-version = "0.6.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ffd3254cf2b0fc53e38414bdba99719f3e269db8a6519731b68a3a90040c41b"
-dependencies = [
- "nom 8.0.0",
-]
-
-[[package]]
 name = "itertools"
 version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5489,8 +5534,8 @@ dependencies = [
 
 [[package]]
 name = "json-schema-compatibility-validator"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "json-patch",
  "once_cell",
@@ -5507,33 +5552,6 @@ dependencies = [
  "base64 0.22.1",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "jsonschema"
-version = "0.18.0"
-source = "git+https://github.com/dashpay/jsonschema-rs?rev=aacc1ab5140daac30eb65d376852f01f5381979d#aacc1ab5140daac30eb65d376852f01f5381979d"
-dependencies = [
- "ahash",
- "anyhow",
- "base64 0.22.1",
- "bytecount",
- "fancy-regex 0.13.0",
- "fraction",
- "getrandom 0.3.4",
- "iso8601",
- "itoa",
- "memchr",
- "num-cmp",
- "once_cell",
- "parking_lot",
- "percent-encoding",
- "regex",
- "serde",
- "serde_json",
- "time",
- "url",
- "uuid",
 ]
 
 [[package]]
@@ -5560,14 +5578,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "keccak"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+]
+
+[[package]]
+name = "kem"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
+dependencies = [
+ "crypto-common 0.2.2",
+ "rand_core 0.10.1",
+]
+
+[[package]]
 name = "key-wallet"
 version = "0.47.0"
-source = "git+https://github.com/dashpay/rust-dashcore?rev=f0ddfd45f78e639e0caed3312515ac72b28ea823#f0ddfd45f78e639e0caed3312515ac72b28ea823"
+source = "git+https://github.com/dashpay/rust-dashcore?rev=1f28b686623c72b517e6620050d06da1945f973f#1f28b686623c72b517e6620050d06da1945f973f"
 dependencies = [
  "async-trait",
  "bip39 3.0.0",
  "bitflags 2.13.2",
  "dashcore",
+ "dashcore-crypto",
  "dashcore_hashes",
  "getrandom 0.4.3",
  "hex-conservative 1.3.0",
@@ -5581,7 +5620,7 @@ dependencies = [
 [[package]]
 name = "key-wallet-manager"
 version = "0.47.0"
-source = "git+https://github.com/dashpay/rust-dashcore?rev=f0ddfd45f78e639e0caed3312515ac72b28ea823#f0ddfd45f78e639e0caed3312515ac72b28ea823"
+source = "git+https://github.com/dashpay/rust-dashcore?rev=1f28b686623c72b517e6620050d06da1945f973f#1f28b686623c72b517e6620050d06da1945f973f"
 dependencies = [
  "async-trait",
  "dashcore",
@@ -5604,8 +5643,8 @@ dependencies = [
 
 [[package]]
 name = "keyword-search-contract"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "platform-value",
  "platform-version",
@@ -5799,8 +5838,8 @@ dependencies = [
 
 [[package]]
 name = "masternode-reward-shares-contract"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "platform-value",
  "platform-version",
@@ -5881,7 +5920,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "58c38e2799fc0978b65dfff8023ec7843e2330bb462f19198840b34b6582397d"
 dependencies = [
  "byteorder",
- "keccak",
+ "keccak 0.1.6",
  "rand_core 0.6.4",
  "zeroize",
 ]
@@ -5952,14 +5991,56 @@ dependencies = [
 ]
 
 [[package]]
+name = "ml-dsa"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f6d49c3f3f0e10e18ca975ffda66f8da0ec36521c1d911adcbc521bf0743f5c"
+dependencies = [
+ "crypto-common 0.2.2",
+ "ctutils",
+ "hybrid-array",
+ "module-lattice",
+ "shake",
+ "signature 3.0.0",
+ "zeroize",
+]
+
+[[package]]
+name = "ml-kem"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84ca78b66f46050d49fa21693ae8adab2081d8101b65d8067316b6b70b64a0d1"
+dependencies = [
+ "hybrid-array",
+ "kem",
+ "module-lattice",
+ "rand_core 0.10.1",
+ "sha3 0.12.0",
+ "shake",
+ "zeroize",
+]
+
+[[package]]
 name = "moderation-charters-contract"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "platform-value",
  "platform-version",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "module-lattice"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4a1e412c8ee83a1c678f427806219c49c96b2511b9f07497514f0e43fb26155"
+dependencies = [
+ "ctutils",
+ "hybrid-array",
+ "num-traits",
+ "zeroize",
 ]
 
 [[package]]
@@ -6777,6 +6858,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "p384"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d17b851e6b3e378ab4ecb07fa2ed23f4d15f075735f8fec9fa1e7bdce5f8301f"
+dependencies = [
+ "ecdsa",
+ "elliptic-curve",
+ "fiat-crypto 0.3.0",
+ "primefield",
+ "primeorder",
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "page_size"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7070,8 +7165,18 @@ version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f950b2377845cebe5cf8b5165cb3cc1a5e0fa5cfa3e1f7f55707d8fd82e0a7b7"
 dependencies = [
- "der",
- "spki",
+ "der 0.7.10",
+ "spki 0.7.3",
+]
+
+[[package]]
+name = "pkcs8"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "451913da69c775a56034ea8d9003d27ee8948e12443eae7c038ba100a4f21cb7"
+dependencies = [
+ "der 0.8.3",
+ "spki 0.8.1",
 ]
 
 [[package]]
@@ -7088,13 +7193,13 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "platform-encryption"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "aes 0.8.4",
  "cbc 0.1.2",
  "chacha20poly1305",
- "hmac",
+ "hmac 0.12.1",
  "secp256k1 0.33.1",
  "sha2 0.10.9",
  "thiserror 2.0.21",
@@ -7102,8 +7207,8 @@ dependencies = [
 
 [[package]]
 name = "platform-serialization"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "grovedb-bincode",
  "platform-version",
@@ -7111,8 +7216,8 @@ dependencies = [
 
 [[package]]
 name = "platform-serialization-derive"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7122,8 +7227,8 @@ dependencies = [
 
 [[package]]
 name = "platform-value"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "base64 0.22.1",
  "bs58",
@@ -7142,8 +7247,8 @@ dependencies = [
 
 [[package]]
 name = "platform-version"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "grovedb-bincode",
  "grovedb-version 7.0.0",
@@ -7153,8 +7258,8 @@ dependencies = [
 
 [[package]]
 name = "platform-versioning"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7163,8 +7268,8 @@ dependencies = [
 
 [[package]]
 name = "platform-wallet"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -7185,6 +7290,7 @@ dependencies = [
  "orchard",
  "platform-encryption",
  "rusqlite",
+ "secp256k1 0.33.1",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -7198,8 +7304,8 @@ dependencies = [
 
 [[package]]
 name = "platform-wallet-storage"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "apple-native-keyring-store",
  "argon2 0.5.3",
@@ -7415,6 +7521,31 @@ checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
 dependencies = [
  "proc-macro2",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "primefield"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c555a6e4eb7d4e158fcb028c835c3b8642206ddc279b5c6b202ef9a8bdb592f4"
+dependencies = [
+ "crypto-bigint",
+ "crypto-common 0.2.2",
+ "ff 0.14.0",
+ "rand_core 0.10.1",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "primeorder"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c9f42978c78a00e3d68f69fc03e57a234debae69da4020a4fb588fcdcd07b06"
+dependencies = [
+ "elliptic-curve",
+ "primefield",
+ "wnaf",
 ]
 
 [[package]]
@@ -8062,6 +8193,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rfc6979"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b4a459cddafb3fe76b31fd8f1108007566c40301feb64dc7b54656eb7388172b"
+dependencies = [
+ "crypto-bigint",
+ "hmac 0.13.0",
+]
+
+[[package]]
 name = "rfd"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8190,8 +8331,8 @@ dependencies = [
 
 [[package]]
 name = "rs-dapi-client"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "backon",
  "chrono",
@@ -8219,8 +8360,8 @@ dependencies = [
 
 [[package]]
 name = "rs-sdk-trusted-context-provider"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "arc-swap",
  "dash-async",
@@ -8545,6 +8686,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sec1"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d56d437c2f19203ce5f7122e507831de96f3d2d4d3be5af44a0b0a09d8a80e4d"
+dependencies = [
+ "base16ct 1.0.0",
+ "ctutils",
+ "der 0.8.3",
+ "hybrid-array",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "secp256k1"
 version = "0.29.100"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8786,7 +8941,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a84f14a19e9a014bb9f4512488d9829a68e04ecabffb0f9904cd1ace94598177"
 dependencies = [
- "base16ct",
+ "base16ct 0.2.0",
  "serde",
 ]
 
@@ -8819,7 +8974,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77fd7028345d415a4034cf8777cd4f8ab1851274233b45f84e3d955502d93874"
 dependencies = [
  "digest 0.10.7",
- "keccak",
+ "keccak 0.1.6",
+]
+
+[[package]]
+name = "sha3"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc9bad02c26382724b2d2692c6f179285e4b54eeecd7968f52a50059c3c11759"
+dependencies = [
+ "digest 0.11.3",
+ "keccak 0.2.2",
+ "sponge-cursor",
+]
+
+[[package]]
+name = "shake"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09057cb2149ad4cbd2da1e26b351f9a4c354219421229c69c3063e6f61947c4a"
+dependencies = [
+ "digest 0.11.3",
+ "keccak 0.2.2",
+ "sponge-cursor",
 ]
 
 [[package]]
@@ -8880,6 +9057,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
 dependencies = [
+ "digest 0.11.3",
  "rand_core 0.10.1",
 ]
 
@@ -8959,6 +9137,26 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
+
+[[package]]
+name = "slh-dsa"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0dd7976c8380341ee0de5d3f492465e8dd7d4f8a8d77819676346de9143313a8"
+dependencies = [
+ "const-oid 0.10.3",
+ "digest 0.11.3",
+ "hmac 0.13.0",
+ "hybrid-array",
+ "pkcs8 0.11.0",
+ "rand_core 0.10.1",
+ "sha2 0.11.1",
+ "shake",
+ "signature 3.0.0",
+ "typenum",
+ "zerocopy",
+ "zeroize",
+]
 
 [[package]]
 name = "slotmap"
@@ -9085,7 +9283,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d91ed6c858b01f942cd56b37a94b3e0a1798290327d1236e4d9cf4eaca44d29d"
 dependencies = [
  "base64ct",
- "der",
+ "der 0.7.10",
+]
+
+[[package]]
+name = "spki"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
+dependencies = [
+ "der 0.8.3",
+]
+
+[[package]]
+name = "sponge-cursor"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
+dependencies = [
+ "zeroize",
 ]
 
 [[package]]
@@ -9534,8 +9750,8 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "token-history-contract"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "platform-value",
  "platform-version",
@@ -9545,8 +9761,8 @@ dependencies = [
 
 [[package]]
 name = "token-market-contract"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "platform-value",
  "platform-version",
@@ -9724,6 +9940,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bytes",
+ "flate2",
  "h2",
  "http",
  "http-body",
@@ -10319,8 +10536,8 @@ dependencies = [
 
 [[package]]
 name = "wallet-utils-contract"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "platform-value",
  "platform-version",
@@ -11292,7 +11509,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1cdb247bc142438798edb04067ab72a22cf815f57abbd7b78a6fa986fc101db8"
 dependencies = [
  "blake3",
- "sha3",
+ "sha3 0.10.9",
  "winter-math",
  "winter-utils",
 ]
@@ -11383,8 +11600,8 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "withdrawals-contract"
-version = "5.1.0-rc.1"
-source = "git+https://github.com/dashpay/platform?rev=d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3#d6556f982cffbe1dc1e1a4e8e8eca1af4017b7d3"
+version = "5.1.1"
+source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
 dependencies = [
  "num_enum",
  "platform-value",
@@ -11411,6 +11628,18 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
+]
+
+[[package]]
+name = "wnaf"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "795ca18b3fdb5e62bf982199278341ddcf7ebf7d32e25e212ad05d496e95f6fa"
+dependencies = [
+ "ff 0.14.0",
+ "group 0.14.0",
+ "hybrid-array",
+ "primefield",
 ]
 
 [[package]]

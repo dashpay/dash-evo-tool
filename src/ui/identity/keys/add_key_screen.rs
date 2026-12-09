@@ -1628,7 +1628,7 @@ mod derived_key_tests {
                 Purpose::AUTHENTICATION,
                 SecurityLevel::HIGH,
                 KeyType::ECDSA_SECP256K1,
-                dash_sdk::dpp::secp256k1::PublicKey::from_slice(&[
+                secp256k1::PublicKey::from_slice(&[
                     0x02, 0x79, 0xBE, 0x66, 0x7E, 0xF9, 0xDC, 0xBB, 0xAC, 0x55, 0xA0, 0x62, 0x95,
                     0xCE, 0x87, 0x0B, 0x07, 0x02, 0x9B, 0xFC, 0xDB, 0x2D, 0xCE, 0x28, 0xD9, 0x59,
                     0xF2, 0x81, 0x5B, 0x16, 0xF8, 0x17, 0x98,
@@ -1919,7 +1919,7 @@ mod derived_key_tests {
     async fn derived_key_id_change_refreshes_and_reselects_the_matching_slot() {
         use dash_sdk::dpp::identity::accessors::IdentitySettersV0;
         use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeySettersV0;
-        use dash_sdk::dpp::secp256k1::{PublicKey, SecretKey};
+        use secp256k1::{PublicKey, SecretKey};
         let secret_9 = crate::test_support::keys::secret_bytes();
 
         let (staged, mut identity) = staged_screen_parts(true).await;

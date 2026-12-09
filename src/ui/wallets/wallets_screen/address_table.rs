@@ -89,7 +89,7 @@ fn address_type_label(path: Option<&DerivationPath>, network: Network) -> String
 fn address_index(path: Option<&DerivationPath>) -> Option<u32> {
     let last = path?.into_iter().last()?;
     match last {
-        ChildNumber::Normal { index } | ChildNumber::Hardened { index } => Some(*index),
+        ChildNumber::Normal(index) | ChildNumber::Hardened(index) => Some(index.get()),
         _ => None,
     }
 }
@@ -573,7 +573,8 @@ impl WalletsBalancesScreen {
 mod tests {
     use super::*;
     use dash_sdk::dpp::dashcore::PublicKey;
-    use dash_sdk::dpp::secp256k1::SecretKey;
+    use dash_sdk::dpp::key_wallet::bip32::ChildIndex;
+    use secp256k1::SecretKey;
 
     /// A distinct testnet p2pkh address keyed off `n` (derived from a valid
     /// secret key so the pubkey is a real curve point).
@@ -590,11 +591,11 @@ mod tests {
     /// A BIP-44 external (receive) path `m/44'/1'/0'/0/index` on testnet.
     fn bip44_external(index: u32) -> DerivationPath {
         DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 44 },
-            ChildNumber::Hardened { index: 1 },
-            ChildNumber::Hardened { index: 0 },
-            ChildNumber::Normal { index: 0 },
-            ChildNumber::Normal { index },
+            ChildNumber::Hardened(ChildIndex::new_const(44)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Hardened(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::new(index).unwrap()),
         ])
     }
 
@@ -748,8 +749,8 @@ mod tests {
     #[test]
     fn hardened_last_component_reports_its_index() {
         let path = DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 9 },
-            ChildNumber::Hardened { index: 3 },
+            ChildNumber::Hardened(ChildIndex::new_const(9)),
+            ChildNumber::Hardened(ChildIndex::new_const(3)),
         ]);
         assert_eq!(address_index(Some(&path)), Some(3));
     }

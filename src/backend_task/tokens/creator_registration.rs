@@ -28,7 +28,7 @@ use dash_sdk::dpp::{
             methods::DataContractCreateTransitionMethodsV0,
         },
     },
-    version::TryFromPlatformVersioned,
+    version::PlatformVersion,
 };
 use dash_sdk::platform::transition::{
     broadcast::BroadcastStateTransition, put_settings::PutSettings,
@@ -70,6 +70,23 @@ fn settings() -> Option<PutSettings> {
 }
 fn protocol(source: impl Into<Box<ProtocolError>>) -> TaskError {
     TaskError::from(dash_sdk::Error::Protocol(*source.into()))
+}
+
+pub(super) fn ensure_signed_contract_matches_review(
+    transition: &StateTransition,
+    reviewed: &DataContract,
+    version: &PlatformVersion,
+) -> Result<(), TaskError> {
+    let StateTransition::DataContractCreate(creation) = transition else {
+        return Err(TaskError::TokenCreatorChanged);
+    };
+    let expected =
+        DataContractInSerializationFormat::try_from_data_contract_for_transition(reviewed, version)
+            .map_err(protocol)?;
+    if creation.data_contract() != &expected {
+        return Err(TaskError::TokenCreatorChanged);
+    }
+    Ok(())
 }
 
 async fn reserve_reviewed_nonce(
@@ -314,11 +331,6 @@ impl AppContext {
         if version.protocol_version != prepared.protocol_version {
             return Err(TaskError::TokenCreatorChanged);
         }
-        let expected = DataContractInSerializationFormat::try_from_platform_versioned(
-            &prepared.contract,
-            version,
-        )
-        .map_err(protocol)?;
         let partial = PartialIdentity {
             id: owner,
             loaded_public_keys: BTreeMap::from([(prepared.key.id(), prepared.key.clone())]),
@@ -338,12 +350,7 @@ impl AppContext {
         )
         .await
         .map_err(protocol)?;
-        let StateTransition::DataContractCreate(creation) = &transition else {
-            return Err(TaskError::TokenCreatorChanged);
-        };
-        if creation.data_contract() != &expected {
-            return Err(TaskError::TokenCreatorChanged);
-        }
+        ensure_signed_contract_matches_review(&transition, &prepared.contract, version)?;
         let contract_bytes = prepared
             .contract
             .serialize_to_bytes_with_platform_version(version)
@@ -642,7 +649,60 @@ mod tests {
         };
         (record, contract)
     }
-    use dash_sdk::dpp::version::PlatformVersion;
+
+    #[tokio::test]
+    async fn token_contract_recovery_accepts_the_signed_document_definition() {
+        use dash_sdk::dpp::data_contract::accessors::v1::DataContractV1Setters;
+
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let (mut record, _) = fixture(&context);
+        let version = PlatformVersion::get(16).unwrap();
+        let mut draft = TokenDraft::example(false);
+        draft.documents = serde_json::json!({
+            "note": {
+                "type": "object",
+                "properties": {"author": {"type": "identifier", "position": 0}},
+                "required": ["author"],
+                "additionalProperties": false
+            }
+        })
+        .to_string();
+        let params = draft
+            .parse(record.owner, context.network, version, 0)
+            .unwrap();
+        let reviewed = canonical_contract(record.owner, record.nonce, params, version).unwrap();
+        record.contract_bytes = reviewed
+            .serialize_to_bytes_with_platform_version(version)
+            .unwrap();
+        let signed = DataContractInSerializationFormat::try_from_data_contract_for_transition(
+            &reviewed, version,
+        )
+        .unwrap();
+        let mut accepted =
+            DataContract::try_from_platform_versioned(signed, false, &mut vec![], version).unwrap();
+        accepted.set_created_at(Some(1234));
+        context
+            .token_registration_journal()
+            .unwrap()
+            .claim(&record)
+            .unwrap();
+        let mut sdk = mock_sdk();
+        sdk.mock()
+            .expect_fetch(record.contract_id, Some(accepted))
+            .await
+            .unwrap();
+        let result = context.check_token_creation(&sdk).await;
+        assert!(
+            matches!(result, Ok(BackendTaskSuccessResult::TokenCreationOutcome(ref outcome))
+            if outcome.record.status == RegistrationStatus::Confirmed),
+            "{result:?}"
+        );
+        assert_eq!(
+            context.token_registration_record().unwrap().unwrap().status,
+            RegistrationStatus::Confirmed
+        );
+    }
 
     #[tokio::test]
     async fn allocation_expiring_during_preflight_never_claims_or_broadcasts() {

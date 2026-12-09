@@ -33,11 +33,11 @@ pub enum ReportedContractIssue {
     #[error("The network reports that your identity had {balance} available and registration required {cost}. Top up your identity if needed.", balance = format_credits_as_dash(*available), cost = format_credits_as_dash(*required))]
     InsufficientBalance { available: u64, required: u64 },
     #[error(
-        "The network reported an invalid character in the token name. Remove spaces and control characters from the name."
+        "The network found an invalid character in a token name, its singular or plural form, or a language code. Remove spaces and control characters from the affected entry."
     )]
     NameCharacters,
     #[error(
-        "The network reported that the token name has an invalid length. Use a name between {min} and {max} characters long."
+        "The network rejected the length of a token name, its singular or plural form, or a language code. Edit the affected entry to use {min} to {max} UTF-8 bytes."
     )]
     NameLength { min: usize, max: usize },
     #[error(
@@ -311,6 +311,20 @@ mod tests {
         };
         (record, contract)
     }
+    #[test]
+    fn reported_localization_errors_cover_names_and_language_codes() {
+        let length = ReportedContractIssue::NameLength { min: 2, max: 12 }.to_string();
+        for message in [&length, &ReportedContractIssue::NameCharacters.to_string()] {
+            assert!(
+                message.contains("token name")
+                    && message.contains("singular or plural form")
+                    && message.contains("language code"),
+                "{message}"
+            );
+        }
+        assert!(length.contains("2 to 12 UTF-8 bytes"), "{length}");
+    }
+
     #[test]
     fn token_registration_same_id_different_payload_is_a_conflict() {
         let (record, mut other) = fixture();

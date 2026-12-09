@@ -3,8 +3,9 @@
 //! Renders the four top-level tabs — `Home`, `Contacts`, `Tokens`, `Profile`
 //! — as a selectable button strip that sits directly beneath the
 //! identity summary on every hub tab. The selected tab uses the project's
-//! theme-aware selected fill; unselected tabs use the transparent /
-//! border-light treatment shared with the existing subscreen chooser panels.
+//! theme-aware selected fill; unselected tabs are transparent with a
+//! border-light outline, so the strip reads as tabs. Keyboard focus draws the
+//! shared focus ring.
 //!
 //! This component is **not** a replacement for the per-section chooser panels
 //! under `src/ui/components/*_subscreen_chooser_panel.rs` — those continue to

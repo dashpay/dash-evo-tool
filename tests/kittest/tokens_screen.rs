@@ -2188,11 +2188,10 @@ fn island_screens_keep_their_primary_action_reachable_in_a_small_window() {
         let find = |harness: &Harness<'static, dash_evo_tool::app::AppState>| {
             harness
                 .query_all_by_role(role)
-                .filter(|node| {
+                .rfind(|node| {
                     label
                         .is_none_or(|label| node.accesskit_node().label().as_deref() == Some(label))
                 })
-                .last()
                 .map(|node| node.rect())
         };
         let rect = find(harness).unwrap_or_else(|| panic!("{screen}: no {label:?} {role:?}"));

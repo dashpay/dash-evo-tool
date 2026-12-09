@@ -1053,6 +1053,11 @@ impl ActionButton {
         Self(button)
     }
 
+    /// Mark the button selected for assistive technology, as [`Button::selected`].
+    pub fn selected(self, selected: bool) -> Self {
+        Self(self.0.selected(selected))
+    }
+
     /// Set the outline, as [`Button::stroke`].
     pub fn stroke(self, stroke: impl Into<Stroke>) -> Self {
         Self(self.0.stroke(stroke))

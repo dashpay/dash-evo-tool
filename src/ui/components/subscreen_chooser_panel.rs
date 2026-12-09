@@ -47,7 +47,6 @@ pub fn nav_button(label: &str, is_active: bool, dark_mode: bool) -> ActionButton
                 .size(Typography::SCALE_SM),
         )
         .wrap_mode(egui::TextWrapMode::Extend)
-        .selected(is_active)
         .fill(fill)
         .stroke(stroke)
         .corner_radius(egui::CornerRadius::same(Shape::RADIUS_MD)),
@@ -84,7 +83,10 @@ pub fn add_subscreen_chooser_panel(
                     ui.add_space(Spacing::SM);
                     for item in items {
                         let clicked = ui
-                            .add(nav_button(&item.label, item.is_active, dark_mode))
+                            .add(
+                                nav_button(&item.label, item.is_active, dark_mode)
+                                    .selected(item.is_active),
+                            )
                             .clicked();
                         ui.add_space(Spacing::SM);
                         if clicked {

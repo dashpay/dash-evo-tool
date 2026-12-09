@@ -58,11 +58,14 @@ impl TokensScreen {
                 ui.horizontal(|ui| {
                     for (index, section) in Section::ALL.into_iter().enumerate() {
                         let selected = self.creator_workspace.section == section;
-                        let response = ui.add(nav_button(
-                            &format!("{}  {}", index + 1, section.label()),
-                            selected,
-                            dark_mode,
-                        ));
+                        let response = ui.add(
+                            nav_button(
+                                &format!("{}  {}", index + 1, section.label()),
+                                selected,
+                                dark_mode,
+                            )
+                            .selected(selected),
+                        );
                         if response.clicked() {
                             self.creator_workspace.section = section;
                         }

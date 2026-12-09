@@ -297,6 +297,9 @@ pub struct WalletSendScreen {
     validated_destination: Option<ValidatedAddress>,
     amount: Option<Amount>,
     amount_input: Option<AmountInput>,
+    /// The wallet and private-spend revision a Max from the private balance
+    /// was filled under; another payment from that balance moves it.
+    private_max_revision: Option<(WalletSeedHash, u64)>,
 
     // Choices on the form, and this frame's resolution of them.
     form: SendFormState,
@@ -501,6 +504,7 @@ impl WalletSendScreen {
             validated_destination: None,
             amount: None,
             amount_input: None,
+            private_max_revision: None,
             form: SendFormState::new(form_start(SendFlow::General, None)),
             typed_destination: None,
             pending_typed_address: None,
@@ -6431,6 +6435,98 @@ mod tests {
             field_text.is_empty(),
             "the field is empty, got {field_text:?}"
         );
+    }
+
+    /// A private payment by another window or tool that opens and settles
+    /// between two frames still clears a private Max and its amount, with
+    /// Pay from Shielded and with Auto; the next quote fills nothing in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_private_payment_between_frames_clears_the_private_max() {
+        use crate::context::migration_status::MigrationState;
+        use crate::model::send_route::PayFromKind;
+        use dash_sdk::dpp::version::feature_initial_protocol_versions::SHIELDED_POOL_INITIAL_PROTOCOL_VERSION;
+        const BALANCE_CREDITS: u64 = 100_000_000 * CREDITS_PER_DUFF;
+        const QUOTE_CREDITS: u64 = 99_000_000 * CREDITS_PER_DUFF;
+        for explicit in [true, false] {
+            let (mut screen, _temp_dir) = funded_send_screen();
+            screen.app_context.set_user_role(UserRole::Power);
+            screen
+                .app_context
+                .migration_status()
+                .set_state(MigrationState::Success);
+            crate::context::test_support::prove_protocol_version(
+                &screen.app_context,
+                SHIELDED_POOL_INITIAL_PROTOCOL_VERSION,
+            );
+            screen.set_balances_for_test(SendBalances {
+                core_duffs: 0,
+                core_addresses: vec![],
+                platform: vec![],
+                shielded_credits: BALANCE_CREDITS,
+            });
+            let (sender, _receiver) = tokio::sync::mpsc::channel::<crate::app::TaskResult>(16);
+            screen
+                .app_context
+                .ensure_wallet_backend(crate::utils::egui_mpsc::SenderAsync::new(
+                    sender,
+                    egui::Context::default(),
+                ))
+                .await
+                .expect("wallet backend");
+            let backend = screen.app_context.wallet_backend().expect("wallet backend");
+            let seed_hash = screen
+                .selected_wallet_seed_hash
+                .expect("selected wallet seed hash");
+            screen.typed_destination = Some(foreign_shielded_destination());
+            if explicit {
+                screen
+                    .form
+                    .choose_pay_from(PayFrom::Shielded, PayFromKind::Shielded);
+            }
+            screen.form.press_max();
+            screen.sync_route();
+            let requests = screen.route_requests();
+            reply_to_private_quote(&mut screen, requests, QUOTE_CREDITS);
+            let mut harness = crate::test_support::harness_builder_with_app_fonts()
+                .with_size(egui::vec2(900.0, 900.0))
+                .build_ui_state(
+                    |ui, screen: &mut WalletSendScreen| {
+                        let _ = screen.render_form(ui);
+                    },
+                    screen,
+                );
+            harness.run();
+            assert_eq!(
+                harness.state().amount.as_ref().map(Amount::value),
+                Some(QUOTE_CREDITS),
+                "explicit {explicit}: precondition: Max fills the quote"
+            );
+
+            drop(backend.begin_private_spend(&seed_hash));
+            let screen = harness.state_mut();
+            screen.sync_route();
+            let requests = screen.route_requests();
+            reply_to_private_quote(screen, requests, QUOTE_CREDITS - 1_000_000);
+            harness.run();
+
+            assert!(
+                !harness.state().form.max_intent(),
+                "explicit {explicit}: Max is cleared"
+            );
+            assert_eq!(
+                harness.state().amount,
+                None,
+                "explicit {explicit}: amount cleared"
+            );
+            let field_text = harness
+                .get_by_role(egui::accesskit::Role::TextInput)
+                .value()
+                .unwrap_or_default();
+            assert!(
+                field_text.is_empty(),
+                "explicit {explicit}: field shows {field_text:?}"
+            );
+        }
     }
 
     /// The shield planner decides which Platform addresses it may spend, so

@@ -1300,17 +1300,18 @@ impl WalletSendScreen {
                     AutoMax::Checking { .. } | AutoMax::Withheld { .. } | AutoMax::QuoteFailed { .. }
                 )
             );
-        // Another payment from the private balance changes what Max covers:
-        // Max and its amount are cleared, and the user chooses again.
-        if self.form.max_intent()
-            && matches!(self.selected_source, Some(SourceSelection::Shielded(..)))
-            && limits
-                .as_ref()
-                .is_some_and(|limits| limits.quote == QuoteState::Busy)
+        // Another payment from the private balance changes what a private Max
+        // covers: Max and its amount are cleared, and the user chooses again.
+        if let Some((seed_hash, revision)) = self.private_max_revision
+            && (!self.form.max_intent()
+                || self.app_context.private_spend_quote_revision(&seed_hash) != revision)
         {
-            self.form.amount_edited();
-            self.amount = None;
-            self.amount_input = None;
+            self.private_max_revision = None;
+            if self.form.max_intent() {
+                self.form.amount_edited();
+                self.amount = None;
+                self.amount_input = None;
+            }
         }
         let amount_input = self.amount_input.get_or_insert_with(Self::new_amount_input);
         amount_input.set_max_amount(max_credits);
@@ -1320,6 +1321,15 @@ impl WalletSendScreen {
         // Max is an intent: it follows the source's maximum until the amount
         // is edited (spec §6).
         if self.form.max_intent() {
+            if let (Some(SourceSelection::Shielded(seed_hash, _)), Some(_)) =
+                (&self.selected_source, max_credits)
+                && self
+                    .private_max_revision
+                    .is_none_or(|(recorded, _)| recorded != *seed_hash)
+            {
+                let revision = self.app_context.private_spend_quote_revision(seed_hash);
+                self.private_max_revision = Some((*seed_hash, revision));
+            }
             match max_credits {
                 Some(max) if self.amount.as_ref().map(Amount::value) != Some(max) => {
                     let amount = Amount::new(max, DASH_DECIMAL_PLACES).with_unit_name("DASH");

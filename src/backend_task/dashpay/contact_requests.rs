@@ -1015,9 +1015,17 @@ trait RejectOps {
     /// Whether platform-wallet already ignores the sender, e.g. after a
     /// withdrawal of the owner's request to them.
     fn is_ignored(&self) -> impl Future<Output = Result<bool, TaskError>> + Send;
+    /// Whether the owner declined the sender's request before.
+    fn is_declined(&self) -> Result<bool, TaskError>;
+    /// Whether the owner withdrew their own request to the sender.
+    fn is_withdrawn(&self) -> Result<bool, TaskError>;
     /// Ignore the sender in platform-wallet (local only), unless the contact
-    /// is already established there; returns whether the ignore stands.
-    fn ignore_sender(&self) -> impl Future<Output = Result<bool, TaskError>> + Send;
+    /// is already established there and not `even_if_established`; returns
+    /// whether the ignore stands.
+    fn ignore_sender(
+        &self,
+        even_if_established: bool,
+    ) -> impl Future<Output = Result<bool, TaskError>> + Send;
     /// Undo [`Self::ignore_sender`] when the decline cannot be recorded.
     fn unignore_sender(&self) -> impl Future<Output = Result<(), TaskError>> + Send;
     fn mark_declined(&self) -> Result<(), TaskError>;
@@ -1078,8 +1086,13 @@ fn forget_phase(cleared: Result<(), TaskError>) {
 
 async fn reject_flow<O: RejectOps>(ops: &O) -> Result<BackendTaskSuccessResult, TaskError> {
     let _action_guard = ops.lock_action().await?;
-    let was_ignored = ops.is_ignored().await?;
-    let result = if ops.ignore_sender().await? {
+    let withdrawn = ops.is_withdrawn()?;
+    // An ignore without a marker belongs to no decision: platform-wallet
+    // keeps an ignore in memory when storing it fails.
+    let was_ignored = ops.is_ignored().await? && (withdrawn || ops.is_declined()?);
+    // After a withdrawal the sender's request is a new one, so a contact
+    // platform-wallet established from it is not the owner's answer.
+    let result = if ops.ignore_sender(withdrawn).await? {
         let recorded =
             record_or_unignore(ops.mark_declined(), was_ignored, || ops.unignore_sender()).await;
         complete_rejection(ops.request_id(), || recorded)?
@@ -1128,9 +1141,27 @@ impl RejectOps for PlatformRejectOps<'_> {
             .await)
     }
 
-    async fn ignore_sender(&self) -> Result<bool, TaskError> {
+    fn is_declined(&self) -> Result<bool, TaskError> {
         self.app_context
             .wallet_backend()?
+            .dashpay_decline_recorded(&self.owner_id, &self.from_identity_id)
+    }
+
+    fn is_withdrawn(&self) -> Result<bool, TaskError> {
+        self.app_context
+            .wallet_backend()?
+            .dashpay_withdrawal_recorded(&self.owner_id, &self.from_identity_id)
+    }
+
+    async fn ignore_sender(&self, even_if_established: bool) -> Result<bool, TaskError> {
+        let backend = self.app_context.wallet_backend()?;
+        if even_if_established {
+            backend
+                .dashpay_ignore_contact_sender(&self.owner_id, &self.from_identity_id)
+                .await?;
+            return Ok(true);
+        }
+        backend
             .dashpay_ignore_unless_established(&self.owner_id, &self.from_identity_id)
             .await
     }
@@ -1201,6 +1232,9 @@ trait CancelOps {
     /// request does not make the pair a contact.
     fn is_declined(&self) -> Result<bool, TaskError>;
 
+    /// Whether the owner withdrew this request before.
+    fn is_withdrawn(&self) -> Result<bool, TaskError>;
+
     /// Whether platform-wallet already ignores the recipient, e.g. after a
     /// decline of their request.
     fn is_ignored(&self) -> impl Future<Output = Result<bool, TaskError>> + Send;
@@ -1208,8 +1242,12 @@ trait CancelOps {
     /// Ignore the recipient in platform-wallet (local only), so a reply to
     /// the withdrawn request cannot establish the contact on its own; returns
     /// whether the ignore stands, which it does not when the reply was taken
-    /// in first and the contact is already established.
-    fn ignore_recipient(&self) -> impl Future<Output = Result<bool, TaskError>> + Send;
+    /// in first and the contact is already established, unless
+    /// `even_if_established`.
+    fn ignore_recipient(
+        &self,
+        even_if_established: bool,
+    ) -> impl Future<Output = Result<bool, TaskError>> + Send;
 
     /// Undo [`Self::ignore_recipient`] when the withdrawal cannot be recorded.
     fn unignore_recipient(&self) -> impl Future<Output = Result<(), TaskError>> + Send;
@@ -1229,10 +1267,15 @@ trait CancelOps {
 /// nothing is published.
 async fn cancel_flow<O: CancelOps>(ops: &O) -> Result<CancelOutcome, TaskError> {
     let _action_guard = ops.lock_action().await?;
-    let was_ignored = ops.is_ignored().await?;
-    let outcome = if ops.reciprocal_request_exists().await? && !ops.is_declined()? {
+    let declined = ops.is_declined()?;
+    // An ignore without a marker belongs to no decision: platform-wallet
+    // keeps an ignore in memory when storing it fails.
+    let was_ignored = ops.is_ignored().await? && (declined || ops.is_withdrawn()?);
+    // A declined request is not an answer, nor is a contact platform-wallet
+    // established from it (a decline recorded without an ignore allows that).
+    let outcome = if !declined && ops.reciprocal_request_exists().await? {
         CancelOutcome::AlreadyEstablished
-    } else if ops.ignore_recipient().await? {
+    } else if ops.ignore_recipient(declined).await? {
         record_or_unignore(ops.mark_withdrawn(), was_ignored, || {
             ops.unignore_recipient()
         })
@@ -1314,9 +1357,21 @@ impl CancelOps for PlatformCancelOps<'_> {
             .dashpay_mark_withdrawn(&self.owner_id, &self.to_identity_id)
     }
 
-    async fn ignore_recipient(&self) -> Result<bool, TaskError> {
+    fn is_withdrawn(&self) -> Result<bool, TaskError> {
         self.app_context
             .wallet_backend()?
+            .dashpay_withdrawal_recorded(&self.owner_id, &self.to_identity_id)
+    }
+
+    async fn ignore_recipient(&self, even_if_established: bool) -> Result<bool, TaskError> {
+        let backend = self.app_context.wallet_backend()?;
+        if even_if_established {
+            backend
+                .dashpay_ignore_contact_sender(&self.owner_id, &self.to_identity_id)
+                .await?;
+            return Ok(true);
+        }
+        backend
             .dashpay_ignore_unless_established(&self.owner_id, &self.to_identity_id)
             .await
     }
@@ -2091,13 +2146,18 @@ mod tests {
             Ok(self.declined)
         }
 
+        fn is_withdrawn(&self) -> Result<bool, TaskError> {
+            Ok(*self.withdrawn.lock().unwrap())
+        }
+
         async fn is_ignored(&self) -> Result<bool, TaskError> {
             Ok(*self.ignored.lock().unwrap())
         }
 
-        async fn ignore_recipient(&self) -> Result<bool, TaskError> {
-            *self.ignored.lock().unwrap() = !self.established_meanwhile;
-            Ok(!self.established_meanwhile)
+        async fn ignore_recipient(&self, even_if_established: bool) -> Result<bool, TaskError> {
+            let stands = even_if_established || !self.established_meanwhile;
+            *self.ignored.lock().unwrap() = stands;
+            Ok(stands)
         }
 
         async fn unignore_recipient(&self) -> Result<(), TaskError> {
@@ -2273,6 +2333,8 @@ mod tests {
         unignore_fails: bool,
         unignored: Mutex<bool>,
         declined: Mutex<bool>,
+        /// The owner withdrew their own request to the sender.
+        withdrawn: bool,
     }
 
     impl RejectOps for ScriptedRejectOps {
@@ -2293,11 +2355,19 @@ mod tests {
             Ok(self.already_ignored)
         }
 
-        async fn ignore_sender(&self) -> Result<bool, TaskError> {
+        fn is_declined(&self) -> Result<bool, TaskError> {
+            Ok(*self.declined.lock().unwrap())
+        }
+
+        fn is_withdrawn(&self) -> Result<bool, TaskError> {
+            Ok(self.withdrawn)
+        }
+
+        async fn ignore_sender(&self, even_if_established: bool) -> Result<bool, TaskError> {
             if self.ignore_fails {
                 return Err(TaskError::WalletStateInconsistent);
             }
-            if self.established_meanwhile {
+            if self.established_meanwhile && !even_if_established {
                 return Ok(false);
             }
             *self.ignored.lock().unwrap() += 1;
@@ -2449,6 +2519,7 @@ mod tests {
         let ops = ScriptedOps {
             withdraw_fails: true,
             ignored: Mutex::new(true),
+            declined: true,
             ..Default::default()
         };
 
@@ -2465,6 +2536,7 @@ mod tests {
         let ops = ScriptedRejectOps {
             decline_fails: true,
             already_ignored: true,
+            withdrawn: true,
             ..Default::default()
         };
 
@@ -2476,5 +2548,78 @@ mod tests {
             !*ops.unignored.lock().unwrap(),
             "the withdrawal's ignore stands"
         );
+    }
+
+    /// An ignore with neither marker belongs to no decision: a failed
+    /// platform-wallet store keeps it in memory, and a retry that stores it
+    /// must lift it again when its own marker cannot be written.
+    #[tokio::test]
+    async fn a_failed_withdrawal_record_lifts_an_ignore_no_decision_owns() {
+        let ops = ScriptedOps {
+            withdraw_fails: true,
+            ignored: Mutex::new(true),
+            ..Default::default()
+        };
+
+        assert!(matches!(
+            cancel_flow(&ops).await,
+            Err(TaskError::DashPayRequestDecisionNotRecorded { .. })
+        ));
+        assert!(!*ops.ignored.lock().unwrap());
+    }
+
+    /// The decline twin of
+    /// `a_failed_withdrawal_record_lifts_an_ignore_no_decision_owns`.
+    #[tokio::test]
+    async fn a_failed_decline_record_lifts_an_ignore_no_decision_owns() {
+        let ops = ScriptedRejectOps {
+            decline_fails: true,
+            already_ignored: true,
+            ..Default::default()
+        };
+
+        assert!(matches!(
+            reject_flow(&ops).await,
+            Err(TaskError::DashPayRequestDecisionNotRecorded { .. })
+        ));
+        assert!(*ops.unignored.lock().unwrap());
+    }
+
+    /// A decline recorded without an ignore (by an older version, or a
+    /// re-engagement that did not finish) lets platform-wallet establish the
+    /// pair; the decline still stands, so cancelling withdraws the request.
+    #[tokio::test]
+    async fn a_declined_reply_established_in_the_wallet_does_not_block_withdrawing() {
+        let ops = ScriptedOps {
+            reciprocal: true,
+            declined: true,
+            established_meanwhile: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            cancel_flow(&ops).await.expect("cancel"),
+            CancelOutcome::Withdrawn
+        );
+        assert!(*ops.withdrawn.lock().unwrap());
+        assert!(*ops.ignored.lock().unwrap());
+    }
+
+    /// The decline twin: a withdrawal recorded without an ignore lets the
+    /// recipient's reply establish the pair, yet the reply is a new request
+    /// and declining it is recorded.
+    #[tokio::test]
+    async fn a_reply_to_a_withdrawn_request_established_in_the_wallet_can_be_declined() {
+        let ops = ScriptedRejectOps {
+            withdrawn: true,
+            established_meanwhile: true,
+            ..Default::default()
+        };
+
+        assert!(matches!(
+            reject_flow(&ops).await,
+            Ok(BackendTaskSuccessResult::DashPayContactRequestRejected(request)) if request == id(7)
+        ));
+        assert!(*ops.declined.lock().unwrap());
     }
 }

@@ -135,6 +135,8 @@ pub struct MasternodeDetailView {
     /// Height the votes section (heading and rows) needed last frame, which
     /// decides how much room the pinned area above it may take.
     votes_height: Option<f32>,
+    /// Height of the votes heading above the rows, measured last frame.
+    votes_heading_height: Option<f32>,
     voter_key_prompt: Option<PasswordInput>,
     /// The `Add voting key` merge this view dispatched and has not yet seen
     /// finish. Gates Save so a re-click cannot discard the key typed into a
@@ -230,7 +232,8 @@ fn collapsible_section<R>(
             DashColors::text_primary(dark_mode),
         )
     };
-    egui::Frame::group(ui.style())
+    let was_open = *open;
+    let shown = egui::Frame::group(ui.style())
         .fill(DashColors::surface(dark_mode))
         .stroke(egui::Stroke::new(1.0, stroke))
         .corner_radius(egui::CornerRadius::same(6))
@@ -247,8 +250,13 @@ fn collapsible_section<R>(
                 ui.add_space(4.0);
                 body(ui)
             })
-        })
-        .inner
+        });
+    if *open && !was_open {
+        // The pinned area scrolls to a section just opened, so its controls do
+        // not open below the area's edge.
+        ui.scroll_to_rect(shown.response.rect, None);
+    }
+    shown.inner
 }
 
 /// A section header: arrow and title as one control — one keyboard stop, named
@@ -366,6 +374,7 @@ impl MasternodeDetailView {
             remove_dialog: None,
             danger_zone_open: false,
             votes_height: None,
+            votes_heading_height: None,
             voter_key_prompt: None,
             pending_voter_key_load: None,
             recovery,
@@ -538,10 +547,15 @@ impl MasternodeDetailView {
         // votes keep what they need up to the share the pinned area leaves
         // them; beyond its limit the pinned area scrolls on its own.
         let available = ui.available_height();
+        // However short the window, the heading and one vote row stay on screen.
+        let one_row = self.votes_heading_height.unwrap_or(0.0)
+            + ui.text_style_height(&egui::TextStyle::Body)
+            + ui.spacing().item_spacing.y;
         let votes_reserve = self
             .votes_height
             .unwrap_or(f32::INFINITY)
-            .min(available * (1.0 - PINNED_MAX_SHARE))
+            .min((available * (1.0 - PINNED_MAX_SHARE)).max(one_row))
+            .min(available)
             .max(0.0);
         let pinned = egui::ScrollArea::vertical()
             .id_salt("masternode_detail_pinned")
@@ -579,6 +593,7 @@ impl MasternodeDetailView {
         }
         ui.add_space(6.0);
         let rows_top = ui.cursor().top();
+        self.votes_heading_height = Some(rows_top - votes_top);
         let votes_height = rows_top - votes_top + self.render_vote_rows(ui);
         if self
             .votes_height
@@ -1075,6 +1090,8 @@ impl MasternodeDetailView {
                     ui.label("There are no open name contests right now.");
                 }
                 Some(rows) => {
+                    // Text rows, not controls: they keep a text line's height.
+                    ui.spacing_mut().interact_size.y = ui.text_style_height(&egui::TextStyle::Body);
                     let now = now_ms();
                     let column_width =
                         ((ui.available_width() - 3.0 * ui.spacing().item_spacing.x) / 4.0).max(0.0);

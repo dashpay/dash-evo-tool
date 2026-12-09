@@ -10,14 +10,16 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
             ui,
             "Enter amounts in tokens or base units. Changing precision preserves the displayed token amount.",
         );
+        // Keyed above the layout choice, so a focused field survives a reflow.
+        let scope = ui.id();
         if ui.available_width() >= 440.0 {
             ui.columns(2, |columns| {
-                initial_supply(&mut columns[0], state);
-                maximum_supply(&mut columns[1], state);
+                initial_supply(&mut columns[0], scope, state);
+                maximum_supply(&mut columns[1], scope, state);
             });
         } else {
-            initial_supply(ui, state);
-            maximum_supply(ui, state);
+            initial_supply(ui, scope, state);
+            maximum_supply(ui, scope, state);
         }
         hint(
             ui,
@@ -206,9 +208,10 @@ pub(super) fn cap_consequence(draft: &crate::model::token_creator::TokenDraft) -
     }
 }
 
-fn initial_supply(ui: &mut Ui, state: &mut CreatorWorkspace) {
-    amount(
+fn initial_supply(ui: &mut Ui, scope: egui::Id, state: &mut CreatorWorkspace) {
+    scoped_amount(
         ui,
+        scope,
         "Initial supply",
         "initial",
         &mut state.draft.initial,
@@ -217,10 +220,11 @@ fn initial_supply(ui: &mut Ui, state: &mut CreatorWorkspace) {
     );
 }
 
-fn maximum_supply(ui: &mut Ui, state: &mut CreatorWorkspace) {
+fn maximum_supply(ui: &mut Ui, scope: egui::Id, state: &mut CreatorWorkspace) {
     ui.add_enabled_ui(!state.draft.no_maximum, |ui| {
-        amount(
+        scoped_amount(
             ui,
+            scope,
             "Maximum outstanding supply",
             "maximum",
             &mut state.draft.maximum,

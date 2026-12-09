@@ -420,6 +420,22 @@ fn amount(
     decimals: u8,
     topic: &mut Option<String>,
 ) {
+    let scope = ui.id();
+    scoped_amount(ui, scope, caption, key, value, decimals, topic);
+}
+
+/// [`amount`] with its field keyed under `scope`, so a caller that moves the
+/// field between layouts (columns or stacked) keeps its focus and cursor.
+fn scoped_amount(
+    ui: &mut Ui,
+    scope: egui::Id,
+    caption: &str,
+    key: &str,
+    value: &mut TokenAmountInput,
+    decimals: u8,
+    topic: &mut Option<String>,
+) {
+    let field_id = scope.with((caption, key));
     let caption_response = label(ui, caption, key, topic);
     let inline_units = ui.available_width() >= 320.0;
     let input_width = if inline_units {
@@ -430,7 +446,7 @@ fn amount(
     let render = |ui: &mut Ui| {
         ui.add(
             styled_text_edit_singleline(&mut value.text)
-                .id_salt((caption, key))
+                .id(field_id)
                 .desired_width(input_width),
         )
         .labelled_by(caption_response.id);

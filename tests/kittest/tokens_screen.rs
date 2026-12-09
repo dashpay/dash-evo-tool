@@ -2089,6 +2089,55 @@ fn token_creator_field_keeps_focus_across_responsive_layouts() {
     });
 }
 
+/// A focused supply field keeps receiving typing while the window width moves
+/// the supply fields between side-by-side columns and a stacked layout.
+#[test]
+fn token_creator_supply_field_keeps_focus_across_width_breakpoints() {
+    use egui::accesskit::Role;
+    with_isolated_data_dir(|| {
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let _guard = rt.enter();
+        let mut h = mount_app(RootScreenType::RootScreenTokenCreator);
+        h.set_size(egui::vec2(1800.0, 900.0));
+        h.run_steps(3);
+        h.get_by_label_contains("Continue:").click();
+        h.run_steps(3);
+        let value = |h: &Harness<'static, dash_evo_tool::app::AppState>| {
+            h.get_by_role_and_label(Role::TextInput, "Initial supply")
+                .accesskit_node()
+                .value()
+                .unwrap_or_default()
+        };
+        let side_by_side = |h: &Harness<'static, dash_evo_tool::app::AppState>| {
+            let initial = h
+                .get_by_role_and_label(Role::TextInput, "Initial supply")
+                .rect();
+            let maximum = h
+                .get_by_role_and_label(Role::TextInput, "Maximum outstanding supply")
+                .rect();
+            (initial.top() - maximum.top()).abs() < 1.0
+        };
+        let before = value(&h);
+        h.get_by_role_and_label(Role::TextInput, "Initial supply")
+            .focus();
+        h.run_steps(2);
+        let mut layouts = Vec::new();
+        let widths = [1800.0, 1500.0, 1300.0, 1150.0, 1000.0, 900.0, 1800.0];
+        for width in widths {
+            h.set_size(egui::vec2(width, 900.0));
+            h.run_steps(3);
+            layouts.push(side_by_side(&h));
+            h.event(egui::Event::Text("1".into()));
+            h.run_steps(2);
+        }
+        assert!(
+            layouts.contains(&true) && layouts.contains(&false),
+            "the widths must cross the supply column breakpoint: {layouts:?}"
+        );
+        assert_eq!(value(&h), format!("{before}{}", "1".repeat(widths.len())));
+    });
+}
+
 /// A rejected unit switch explains itself beneath the amount controls, where
 /// the message can wrap, instead of past the end of the field's row.
 #[test]

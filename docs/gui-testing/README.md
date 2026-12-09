@@ -164,6 +164,10 @@ POST also lists the wallet bindings in DET. For each burner-owned identity it re
 balance from Testnet Platform Explorer. A balance within the payout cap can
 fund one withdrawal to the faucet, rounded down to whole duffs after reserving
 400 million credits for fees. Amounts below the withdrawal minimum are skipped.
+POST never reads or refunds an identity without a link to the burner wallet,
+such as a public identity loaded read-only or one with an imported key: its
+owner is unconfirmed. The report lists these as not reconciled. A malformed
+identity record leaves the run incomplete.
 If the connection drops, POST closes the old server. It can start one replacement
 and verify the active Testnet wallet list includes the burner before continuing.
 It can repeat an interrupted balance or identity-list read and make first attempts
@@ -193,7 +197,8 @@ A PASS covers only the refunds the controller planned and observed. POST reads
 each balance once: a fresh CLI process can report zero before its first wallet
 balance snapshot, and a GUI withdrawal to the burner can arrive after the final
 read. Funds in either case stay in the disposable wallet even when the run
-passes.
+passes. A PASS also does not prove recovery of funds held by identities without
+a wallet link.
 
 Claude uses pinned CLI `2.1.331`, `--permission-mode default`, 600 turns and a
 130-minute process timeout inside a 132-minute agent step and a 220-minute review

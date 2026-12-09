@@ -620,6 +620,19 @@ def _finish():
             from wallet import REFUND_WARNING
 
             output.write(f"\nWARNING: {REFUND_WARNING}\n")
+        unlinked = wallet.get("unlinked_identities")
+        if isinstance(unlinked, list):
+            ids = [
+                key
+                for key in unlinked
+                if isinstance(key, str)
+                and re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{32,44}", key)
+            ]
+            listed = f" ({', '.join(ids)})" if ids else ""
+            output.write(
+                "\nIdentities without a wallet link were not reconciled: "
+                f"{len(ids)}{listed}.\n"
+            )
     export_report(value)
 
 

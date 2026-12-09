@@ -61,6 +61,7 @@ def submit_refunds(state, call, ready, save, deadline):
             ]
             if not isinstance(entries, list):
                 raise ValueError("Invalid DET identity list")
+            state["unlinked_identities"] = []
         except ERRORS:
             entries = []
             complete = False
@@ -88,15 +89,24 @@ def submit_refunds(state, call, ready, save, deadline):
 
     for entry in entries:
         try:
-            key = entry["id"]
-            if entry["wallet_seed_hashes"] != [wallet_id]:
-                raise ValueError("Foreign identity")
+            key, links = entry["id"], entry["wallet_seed_hashes"]
             if (
                 not isinstance(key, str)
                 or not 32 <= len(key) <= 44
                 or len(b58decode(key)) != 32
             ):
                 raise ValueError("Invalid identity ID")
+            if (
+                not isinstance(links, list)
+                or len(links) > 1
+                or not all(isinstance(link, str) for link in links)
+            ):
+                raise ValueError("Invalid identity wallet link")
+            if links != [wallet_id]:
+                # Public or independently keyed: the owner is unconfirmed, so never refund.
+                if key not in state["unlinked_identities"]:
+                    state["unlinked_identities"].append(key)
+                continue
             if key in records:
                 continue
             data = insight.read_json(

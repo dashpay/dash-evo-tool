@@ -171,6 +171,49 @@ class FixtureRefundTests(unittest.TestCase):
         self.assertEqual(self.run_post()["refund"], "unknown")
         self.assertEqual(self.writes, [])
 
+    def test_unlinked_identities_are_reported_but_never_read_or_refunded(self):
+        public, imported = "1" * 31 + "3", "1" * 31 + "4"
+        self.entries += [
+            {"id": public, "wallet_seed_hashes": []},
+            {"id": imported, "wallet_seed_hashes": ["other"]},
+            {"id": public, "wallet_seed_hashes": []},
+        ]
+        saved = self.run_post()
+        self.assertEqual(saved["refund"], "sent")
+        self.assertEqual(self.writes, ["core", FIRST, SECOND])
+        self.assertCountEqual(self.observed, self.writes)
+        self.assertEqual(saved["unlinked_identities"], [public, imported])
+
+    def test_unlinked_identity_keeps_the_payout_cap_on_linked_ones(self):
+        public = "1" * 31 + "3"
+        self.entries.append({"id": public, "wallet_seed_hashes": []})
+        self.balances[SECOND] = self.initial["payout_duffs"] * 1000 + 1
+        saved = self.run_post()
+        self.assertEqual(saved["refund"], "unknown")
+        self.assertEqual(self.writes, ["core", FIRST])
+        self.assertEqual(saved["unlinked_identities"], [public])
+
+    def test_malformed_identity_records_fail_closed(self):
+        valid = "1" * 31 + "3"
+        for entry in (
+            {"id": "0" * 32, "wallet_seed_hashes": []},
+            {"id": 1, "wallet_seed_hashes": []},
+            {"id": valid},
+            {"id": valid, "wallet_seed_hashes": None},
+            {"id": valid, "wallet_seed_hashes": "burner"},
+            {"id": valid, "wallet_seed_hashes": [None]},
+            {"id": valid, "wallet_seed_hashes": ["burner", "other"]},
+            valid,
+        ):
+            with self.subTest(entry=entry):
+                self.writes.clear()
+                self.observed.clear()
+                self.entries = [entry]
+                saved = self.run_post()
+                self.assertEqual(saved["refund"], "unknown")
+                self.assertEqual(self.writes, ["core"])
+                self.assertEqual(saved.get("unlinked_identities"), [])
+
     def test_zero_ready_balance_has_no_refund(self):
         self.core = 0
         self.balances = {FIRST: 0, SECOND: 399_000_000}

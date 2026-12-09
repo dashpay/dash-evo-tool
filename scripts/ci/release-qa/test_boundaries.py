@@ -407,6 +407,26 @@ class WorkflowTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    def test_report_counts_identities_without_a_wallet_link(self):
+        public = "1" * 31 + "3"
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.dict(os.environ, QA_ROOT=temp),
+        ):
+            import run
+
+            root, out = Path(temp), Path(temp) / "report"
+            out.mkdir()
+            (root / "wallet.json").write_text(
+                json.dumps({"unlinked_identities": [public, "<b>x</b>"]})
+            )
+            with patch.object(run, "ROOT", root), patch.object(run, "OUT", out):
+                run.finish()
+            self.assertIn(
+                f"Identities without a wallet link were not reconciled: 1 ({public}).",
+                (out / "report.md").read_text(),
+            )
+
     def test_missing_evidence_and_unreturned_funds_hold_draft(self):
         with (
             tempfile.TemporaryDirectory() as temp,

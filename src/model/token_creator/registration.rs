@@ -179,16 +179,16 @@ impl RegistrationStatus {
     pub(crate) fn pending_message(self, network: Network, contract_id: Identifier) -> String {
         match self {
             Self::ReportedMissingGroupMember(member) => format!(
-                "The network reported that group member {member} could not be found. Check the status of contract {contract_id} on {network} before paying again."
+                "The network reported that group member {member} could not be found. Check status to see whether contract {contract_id} was created on {network}. While this registration is unresolved, the app does not start another paid creation on {network}."
             ),
             Self::ReportedExistingContract => format!(
                 "The network reports that contract {contract_id} already exists on {network}. Check its status to see whether it matches your token before paying again."
             ),
             Self::ReportedContractIssue(issue) => format!(
-                "{issue} Check the status of contract {contract_id} on {network} before paying again."
+                "{issue} Check status to see whether contract {contract_id} was created on {network}. While this registration is unresolved, the app does not start another paid creation on {network}."
             ),
             Self::ReportedRejection => format!(
-                "The network reported that it rejected the registration. Check the status of contract {contract_id} on {network} before paying again."
+                "The network reported that it rejected the registration. Check status to see whether contract {contract_id} was created on {network}. While this registration is unresolved, the app does not start another paid creation on {network}."
             ),
             _ => format!(
                 "Token creation is not yet confirmed for contract {contract_id} on {network}. Check its status before making another creation attempt."
@@ -311,6 +311,28 @@ mod tests {
         };
         (record, contract)
     }
+    /// A check can only find the contract; it never reopens paid creation.
+    #[test]
+    fn reported_refusals_do_not_promise_another_payment() {
+        let contract = Identifier::from([2; 32]);
+        for status in [
+            RegistrationStatus::ReportedRejection,
+            RegistrationStatus::ReportedMissingGroupMember(Identifier::from([4; 32])),
+            RegistrationStatus::ReportedContractIssue(ReportedContractIssue::ModeratorFee),
+        ] {
+            let message = status.pending_message(Network::Testnet, contract);
+            assert!(!message.contains("paying again"), "{message}");
+            assert!(
+                message.contains("Check status to see whether contract"),
+                "{message}"
+            );
+            assert!(
+                message.contains("does not start another paid creation"),
+                "{message}"
+            );
+        }
+    }
+
     #[test]
     fn reported_localization_errors_cover_names_and_language_codes() {
         let length = ReportedContractIssue::NameLength { min: 2, max: 12 }.to_string();

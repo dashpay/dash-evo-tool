@@ -2772,8 +2772,8 @@ pub enum TaskError {
 
     /// The token name length is outside the allowed range.
     #[error(
-        "The token {form} is {actual} characters long, but must be between {min} and {max}. \
-         Please adjust the name length and try again."
+        "The token {form} is {actual} UTF-8 bytes long, but must be {min} to {max} UTF-8 bytes. \
+         Please adjust its length and try again."
     )]
     InvalidTokenNameLength {
         form: String,
@@ -8902,6 +8902,17 @@ mod tests {
             msg.contains("adjust"),
             "Expected actionable guidance, got: {msg}"
         );
+    }
+
+    /// Platform measures token names and language codes in UTF-8 bytes.
+    #[test]
+    fn invalid_token_name_length_counts_utf8_bytes() {
+        let consensus =
+            ConsensusError::from(InvalidTokenNameLengthError::new(30, 3, 25, "singular form"));
+        let msg = TaskError::from(SdkError::from(consensus)).to_string();
+        assert!(msg.contains("singular form"), "{msg}");
+        assert!(msg.contains("30 UTF-8 bytes"), "{msg}");
+        assert!(msg.contains("3 to 25 UTF-8 bytes"), "{msg}");
     }
 
     #[test]

@@ -203,13 +203,24 @@ impl DomainFeedback for TokensFeedback {
                     return true;
                 }
             }
-            _ => {
+            // Only the creator's own failures: a shared text may be another screen's too.
+            TaskError::TokenCreatorReadTimeout { .. }
+            | TaskError::TokenCreatorChanged
+            | TaskError::TokenCreatorOwnerNotFound
+            | TaskError::TokenCreatorKeyUnavailable
+            | TaskError::TokenCreatorInsufficientCredits { .. }
+            | TaskError::TokenCreatorBusy
+            | TaskError::TokenCreatorRepairRequired { .. }
+            | TaskError::TokenCreatorJournal { .. }
+            | TaskError::TokenCreatorLock { .. }
+            | TaskError::TokenCreatorNotSent { .. } => {
                 if let Some(network) = attempt {
                     feedback.ctx.data_mut(|data| {
                         data.insert_temp(attempt_error_key(network), error.to_string())
                     });
                 }
             }
+            _ => {}
         }
         false
     }
@@ -333,6 +344,28 @@ mod tests {
                 .any(|text| text.contains("credits") || text.contains("changed")),
             "{texts:?}"
         );
+    }
+
+    /// A failure another screen shares, word for word, is not the creator's to retire.
+    #[test]
+    fn a_creator_success_keeps_another_screens_banner_with_the_same_text() {
+        let ctx = egui::Context::default();
+        let owner = Identifier::from([9; 32]);
+        let shared = TaskError::from(dash_sdk::Error::Generic("connection lost".into()));
+        let submit = BackendTaskContext::TokenCreatorDraft {
+            network: Network::Testnet,
+            owner,
+        };
+        MessageBanner::set_global(&ctx, shared.to_string(), MessageType::Error);
+        fail(&ctx, &submit, &shared);
+        react_with(&ctx, false, &confirmed(owner));
+        assert!(global_banner_texts(&ctx).contains(&shared.to_string()));
+
+        let ctx = egui::Context::default();
+        fail(&ctx, &submit, &shared);
+        MessageBanner::set_global(&ctx, shared.to_string(), MessageType::Error);
+        react_with(&ctx, false, &confirmed(owner));
+        assert!(global_banner_texts(&ctx).contains(&shared.to_string()));
     }
 }
 

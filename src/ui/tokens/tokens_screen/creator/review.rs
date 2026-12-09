@@ -430,14 +430,17 @@ impl TokensScreen {
             self.creator_workspace.notice = Some(format!("{}: {source}", source.field));
             self.creator_workspace.error_section = Some(source.section);
         }
-        // Only a refusal of the checked draft belongs to it; payment and status warnings stay.
-        if !matches!(
-            context.operation(),
-            BackendTaskContext::TokenCreatorDraft { .. }
-        ) || matches!(
-            error,
-            TaskError::TokenCreatorUnconfirmed { .. } | TaskError::TokenCreatorConflict { .. }
-        ) {
+        // Only a refusal of the checked draft belongs to it, even when a status check
+        // delivers it; payment and status warnings stay.
+        if !matches!(error, TaskError::TokenCreatorRejected { .. })
+            && (!matches!(
+                context.operation(),
+                BackendTaskContext::TokenCreatorDraft { .. }
+            ) || matches!(
+                error,
+                TaskError::TokenCreatorUnconfirmed { .. } | TaskError::TokenCreatorConflict { .. }
+            ))
+        {
             self.creator_workspace.pending_draft = None;
         }
         // A creation Platform already confirmed stays shown; the journal may still lag it.
@@ -1295,6 +1298,7 @@ mod tests {
 
     /// Fails a submission as AppState does and renders the workspace with its notice.
     fn failed_submission(
+        via_status_check: bool,
         error: impl FnOnce(
             &crate::model::token_creator::registration::PreparedRegistration,
         ) -> TaskError,
@@ -1319,8 +1323,12 @@ mod tests {
             screen.creator_workspace.draft.clone(),
         ));
         let error = error(&prepared);
-        let task = BackendTask::TokenTask(Box::new(TokenTask::SubmitTokenCreation {
-            prepared: Box::new(prepared),
+        let task = BackendTask::TokenTask(Box::new(if via_status_check {
+            TokenTask::CheckTokenCreation
+        } else {
+            TokenTask::SubmitTokenCreation {
+                prepared: Box::new(prepared),
+            }
         }));
         let request = BackendTaskContext::for_dispatch_on(&task, context.network);
         screen.creator_workspace.pending = Some(request.clone());
@@ -1368,9 +1376,13 @@ mod tests {
     }
 
     fn assert_hint_retired_after(change: impl FnOnce(&mut TokensScreen)) {
+        assert_hint_retired(false, change);
+    }
+
+    fn assert_hint_retired(via_status_check: bool, change: impl FnOnce(&mut TokensScreen)) {
         use crate::ui::components::message_banner::global_banner_texts;
         use egui_kittest::kittest::Queryable;
-        let (mut harness, hint, _dir) = failed_submission(rejected);
+        let (mut harness, hint, _dir) = failed_submission(via_status_check, rejected);
         harness.get_by_label(&hint);
         assert!(global_banner_texts(&harness.ctx).contains(&hint));
         change(harness.state_mut());
@@ -1378,6 +1390,15 @@ mod tests {
         assert!(harness.query_by_label(&hint).is_none());
         let texts = global_banner_texts(&harness.ctx);
         assert_eq!(texts, vec!["Independent notice".to_string()]);
+    }
+
+    /// A refusal that a status check delivers, after the submission's save failed,
+    /// still belongs to the submitted draft.
+    #[test]
+    fn a_rejection_from_a_status_check_is_retired_after_a_draft_change() {
+        assert_hint_retired(true, |screen| {
+            screen.creator_workspace.draft.names[0].singular = "Edited".into();
+        });
     }
 
     #[test]
@@ -1404,7 +1425,7 @@ mod tests {
         use crate::ui::components::message_banner::global_banner_texts;
         use egui_kittest::kittest::Queryable;
         let (mut harness, warning, _dir) =
-            failed_submission(|prepared| TaskError::TokenCreatorUnconfirmed {
+            failed_submission(false, |prepared| TaskError::TokenCreatorUnconfirmed {
                 network: prepared.network,
                 contract_id: prepared.contract.id(),
                 source: Box::new(dash_sdk::Error::Generic("response lost".into())),

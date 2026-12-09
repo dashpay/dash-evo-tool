@@ -2040,23 +2040,10 @@ mod tests {
 }
 
 #[cfg(test)]
-pub(crate) mod focus_ring_tests {
+mod focus_ring_tests {
     use super::*;
+    use crate::test_support::shapes::outlines;
     use egui_kittest::kittest::Queryable;
-
-    /// Whether `shape` strokes an outline of `color` around `rect`.
-    pub(crate) fn rings(shape: &egui::Shape, rect: egui::Rect, color: Color32) -> bool {
-        match shape {
-            egui::Shape::Rect(painted) => {
-                painted.stroke.color == color
-                    && painted.stroke.width > 0.0
-                    && painted.rect.expand(1.0).contains_rect(rect)
-                    && (painted.rect.size() - rect.size()).length() < 16.0
-            }
-            egui::Shape::Vec(shapes) => shapes.iter().any(|s| rings(s, rect, color)),
-            _ => false,
-        }
-    }
 
     /// Keyboard focus is visible on a shared action whether it is added with a
     /// helper or as a bare `ComponentStyles` builder.
@@ -2082,10 +2069,10 @@ pub(crate) mod focus_ring_tests {
                 harness.run_steps(2);
                 let rect = harness.get_by_label(label).rect();
                 assert!(
-                    harness.output().shapes.iter().any(|clipped| rings(
+                    harness.output().shapes.iter().any(|clipped| outlines(
                         &clipped.shape,
                         rect,
-                        color
+                        Some(color)
                     )),
                     "{mode:?}: {label} shows no keyboard focus ring"
                 );
@@ -2114,11 +2101,11 @@ pub(crate) mod focus_ring_tests {
             let rect = harness.get_by_label("Filled action").rect();
             let color = ComponentStyles::focus_stroke(dark).color;
             assert!(
-                harness
-                    .output()
-                    .shapes
-                    .iter()
-                    .any(|clipped| rings(&clipped.shape, rect, color)),
+                harness.output().shapes.iter().any(|clipped| outlines(
+                    &clipped.shape,
+                    rect,
+                    Some(color)
+                )),
                 "{mode:?}: a filled button shows no keyboard focus ring"
             );
         }

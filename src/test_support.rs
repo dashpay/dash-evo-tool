@@ -1,6 +1,7 @@
 //! Shared support for unit tests and builds with the `testing` or `bench` features.
 
 pub mod keys;
+pub mod shapes;
 
 #[cfg(test)]
 use std::sync::Mutex;

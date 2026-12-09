@@ -1,28 +1,9 @@
 use crate::support::{mount_app, with_isolated_data_dir};
+use dash_evo_tool::test_support::shapes::{outlines, text_colors};
 use dash_evo_tool::ui::RootScreenType;
 use dash_evo_tool::ui::theme::{DashColors, ThemeMode, apply_theme};
 use egui::{Color32, Shape};
 use egui_kittest::kittest::{NodeT, Queryable};
-
-fn text_colors(shape: &Shape, label: &str, colors: &mut Vec<Color32>) {
-    match shape {
-        Shape::Text(text) if text.galley.job.text == label => {
-            for section in &text.galley.job.sections {
-                colors.push(text.override_text_color.unwrap_or_else(|| {
-                    if section.format.color == Color32::PLACEHOLDER {
-                        text.fallback_color
-                    } else {
-                        section.format.color
-                    }
-                }));
-            }
-        }
-        Shape::Vec(shapes) => shapes
-            .iter()
-            .for_each(|shape| text_colors(shape, label, colors)),
-        _ => {}
-    }
-}
 
 #[test]
 fn design_system_wallet_navigation_text_is_readable_in_both_themes() {
@@ -722,7 +703,7 @@ fn design_system_keyboard_focus_is_visible_on_actions_and_navigation() {
                         .output()
                         .shapes
                         .iter()
-                        .any(|clipped| crate::support::outlines(&clipped.shape, rect, Some(ring))),
+                        .any(|clipped| { outlines(&clipped.shape, rect, Some(ring),) }),
                     "{mode:?}: the focused {label:?} button must draw a focus outline"
                 );
             }

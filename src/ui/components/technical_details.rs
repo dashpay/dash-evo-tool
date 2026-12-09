@@ -97,20 +97,8 @@ impl<'a> TechnicalDetails<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::shapes::text_colors;
     use crate::ui::theme::{ThemeMode, apply_theme};
-
-    fn text_color(shape: &egui::Shape, text: &str) -> Option<egui::Color32> {
-        match shape {
-            egui::Shape::Text(painted) if painted.galley.job.text == text => painted
-                .galley
-                .job
-                .sections
-                .first()
-                .map(|section| section.format.color),
-            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| text_color(shape, text)),
-            _ => None,
-        }
-    }
 
     /// The Copy details link reads at 4.5:1 or better on the page and on a surface.
     #[test]
@@ -124,12 +112,11 @@ mod tests {
                     TechnicalDetails::new("details", "boom").show(ui);
                 });
             harness.run_steps(2);
-            let color = harness
-                .output()
-                .shapes
-                .iter()
-                .find_map(|clipped| text_color(&clipped.shape, "Copy details"))
-                .expect("Copy details is painted");
+            let mut colors = Vec::new();
+            for clipped in &harness.output().shapes {
+                text_colors(&clipped.shape, "Copy details", &mut colors);
+            }
+            let color = *colors.first().expect("Copy details is painted");
             for background in [DashColors::background(dark), DashColors::surface(dark)] {
                 assert!(
                     DashColors::contrast_ratio(color, background) >= 4.5,

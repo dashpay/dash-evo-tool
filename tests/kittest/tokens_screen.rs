@@ -2023,7 +2023,7 @@ fn token_creator_step_keyboard_focus_is_visible_without_selecting_it() {
         )
         .color;
         let outlines = |shape: &egui::Shape, rect: egui::Rect| {
-            crate::support::outlines(shape, rect, Some(ring))
+            dash_evo_tool::test_support::shapes::outlines(shape, rect, Some(ring))
         };
         let unfocused = h.get_by_label("2  Supply & permissions").rect();
         assert!(

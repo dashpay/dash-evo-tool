@@ -218,7 +218,8 @@ mod tests {
     #[test]
     fn focused_tab_shows_the_focus_ring() {
         use crate::model::settings::ThemeMode;
-        use crate::ui::theme::{ComponentStyles, apply_theme, focus_ring_tests::rings};
+        use crate::test_support::shapes::outlines;
+        use crate::ui::theme::{ComponentStyles, apply_theme};
         use egui_kittest::kittest::Queryable;
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             let mut harness = egui_kittest::Harness::builder()
@@ -237,11 +238,11 @@ mod tests {
             let rect = harness.get_by_label(label).rect();
             let color = ComponentStyles::focus_stroke(mode == ThemeMode::Dark).color;
             assert!(
-                harness
-                    .output()
-                    .shapes
-                    .iter()
-                    .any(|clipped| rings(&clipped.shape, rect, color)),
+                harness.output().shapes.iter().any(|clipped| outlines(
+                    &clipped.shape,
+                    rect,
+                    Some(color)
+                )),
                 "{mode:?}: the focused tab shows no focus ring"
             );
         }

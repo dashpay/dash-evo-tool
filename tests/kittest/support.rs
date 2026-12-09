@@ -21,21 +21,6 @@ pub fn builder_with_app_theme<State>() -> HarnessBuilder<State> {
     })
 }
 
-/// Whether `shape` strokes an outline around `rect`: of `color` when given,
-/// otherwise of any visible colour.
-pub fn outlines(shape: &egui::Shape, rect: egui::Rect, color: Option<egui::Color32>) -> bool {
-    match shape {
-        egui::Shape::Rect(painted) => {
-            !painted.stroke.is_empty()
-                && color.is_none_or(|color| painted.stroke.color == color)
-                && painted.rect.expand(1.0).contains_rect(rect)
-                && (painted.rect.size() - rect.size()).length() < 16.0
-        }
-        egui::Shape::Vec(shapes) => shapes.iter().any(|shape| outlines(shape, rect, color)),
-        _ => false,
-    }
-}
-
 /// How long storage preparation may go **without visible progress** before a
 /// mount helper gives up.
 ///

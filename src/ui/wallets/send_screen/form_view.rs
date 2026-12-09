@@ -450,6 +450,9 @@ impl WalletSendScreen {
                     ),
                 ),
                 AutoMax::QuoteFailed { kind } => self.render_auto_quote_failed(ui, kind),
+                AutoMax::NoFunds if self.route.auto_shortfall.is_some() => {
+                    status_line(ui, self.route.auto_shortfall.unwrap_or_default())
+                }
                 AutoMax::NoFunds if self.auto_waits_for_shielded() => {
                     status_line(ui, "Auto: your private balance is still being checked.")
                 }
@@ -500,13 +503,9 @@ impl WalletSendScreen {
                     "Auto: another transaction from {wallet} is still in progress. Wait for it to finish, or choose a balance under Pay from."
                 ),
             ),
-            Some(AutoSource::NoFunds) if self.route.auto_shortfall.is_some() => status_line(
-                ui,
-                self.route
-                    .auto_shortfall
-                    .map(CoreSendShortfall::message)
-                    .unwrap_or_default(),
-            ),
+            Some(AutoSource::NoFunds) if self.route.auto_shortfall.is_some() => {
+                status_line(ui, self.route.auto_shortfall.unwrap_or_default())
+            }
             Some(AutoSource::NoFunds) if self.auto_waits_for_shielded() => {
                 status_line(ui, "Auto: your private balance is still being checked.")
             }
@@ -1329,7 +1328,11 @@ impl WalletSendScreen {
         }
         response.inner.update(&mut self.amount);
         if fee_not_covered {
-            inline_warning(ui, FUNDING_FEE_NOT_COVERED);
+            let message = match self.selected_source {
+                Some(SourceSelection::Shielded(..)) => PRIVATE_PAYMENT_TOO_SMALL,
+                _ => FUNDING_FEE_NOT_COVERED,
+            };
+            inline_warning(ui, message);
         }
         if self.form.max_intent()
             && let (Some(source), Some(max)) = (&self.selected_source, max_credits)
@@ -1466,13 +1469,7 @@ impl WalletSendScreen {
                 None
             }
             Some(AmountProblem::NoFunds) if self.route.auto_shortfall.is_some() => {
-                inline_warning(
-                    ui,
-                    self.route
-                        .auto_shortfall
-                        .map(CoreSendShortfall::message)
-                        .unwrap_or_default(),
-                );
+                inline_warning(ui, self.route.auto_shortfall.unwrap_or_default());
                 None
             }
             Some(AmountProblem::NoFunds) if self.paying_identities().is_empty() => {

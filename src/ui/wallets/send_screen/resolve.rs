@@ -86,8 +86,8 @@ pub(super) struct RouteView {
     pub auto: Option<AutoSource>,
     /// Max-with-Auto's outcome, when Pay from is Auto and Max is on.
     pub auto_max: Option<AutoMax>,
-    /// Why the wallet said Core can send nothing, when it did.
-    pub auto_shortfall: Option<CoreSendShortfall>,
+    /// Why a balance Auto may use cannot pay, when that is known.
+    pub auto_shortfall: Option<&'static str>,
     /// The destination Auto resolved against.
     pub destination: Option<AutoDestination>,
     pub destination_status: DestinationStatus,
@@ -961,7 +961,7 @@ impl WalletSendScreen {
     fn candidate_maxima(
         &self,
         destination: &AutoDestination,
-    ) -> (CandidateMaxima, Option<CoreSendShortfall>) {
+    ) -> (CandidateMaxima, Option<&'static str>) {
         if self.selected_wallet.is_none() {
             return (CandidateMaxima::default(), None);
         }
@@ -977,11 +977,22 @@ impl WalletSendScreen {
         }
         let several = self.form.has_several_recipients();
         let destination_value = self.validated_destination.as_ref();
+        let usable = crate::model::send_route::usable_candidates(destination);
         let shortfall = std::cell::Cell::new(None);
         let max_of = |source: &SourceSelection| {
             let limits = self.amount_limits_for(source, destination_value);
-            if let QuoteState::Shortfall(reason) = limits.quote {
-                shortfall.set(Some(reason));
+            match (&limits.quote, source) {
+                (QuoteState::Shortfall(reason), _) => shortfall.set(Some(reason.message())),
+                // A private balance that holds something but cannot pay.
+                (_, SourceSelection::Shielded(_, balance))
+                    if limits.fee_not_covered
+                        && *balance > 0
+                        && usable.contains(&PayFromKind::Shielded)
+                        && shortfall.get().is_none() =>
+                {
+                    shortfall.set(Some(PRIVATE_PAYMENT_TOO_SMALL))
+                }
+                _ => {}
             }
             limits.candidate_max()
         };

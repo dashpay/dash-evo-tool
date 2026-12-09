@@ -440,6 +440,9 @@ fn form_start(flow: SendFlow, identity_mode: Option<IdentitySendMode>) -> FormSt
 /// Refusal of Core or Platform funds paying someone else's private address.
 const SHIELDED_NOT_OWN_POOL: &str = "Core and Platform funds can only move into your own private balance. To pay this private address, choose Shielded under Pay from.";
 
+/// A nonempty private balance whose payment cannot cover its minimum and fee.
+const PRIVATE_PAYMENT_TOO_SMALL: &str = "Your private balance cannot cover the minimum payment and the network fee. Add more Dash to your private balance and try again.";
+
 /// Refusal of several recipients while a row lacks its address or amount.
 const RECIPIENT_ROWS_INCOMPLETE: &str =
     "Enter an address and an amount for every recipient, or remove the rows you don't need.";
@@ -6301,6 +6304,64 @@ mod tests {
                 .is_some()
         );
         assert!(harness.query_by_label(&format!("Use {quoted}")).is_some());
+    }
+
+    /// Auto paying someone else's private address says when a nonempty
+    /// private balance cannot cover the fee; an empty one still "holds
+    /// nothing".
+    #[test]
+    fn auto_says_when_a_private_balance_cannot_cover_the_fee() {
+        use crate::context::migration_status::MigrationState;
+        use dash_sdk::dpp::version::feature_initial_protocol_versions::SHIELDED_POOL_INITIAL_PROTOCOL_VERSION;
+        const TOO_SMALL: &str = "cannot cover the minimum payment and the network fee";
+        const EMPTY: &str = "it holds nothing";
+        for (shielded_credits, shown, hidden) in
+            [(100_000, TOO_SMALL, EMPTY), (0, EMPTY, TOO_SMALL)]
+        {
+            let (mut screen, _temp_dir) = funded_send_screen();
+            screen.app_context.set_user_role(UserRole::Power);
+            screen
+                .app_context
+                .migration_status()
+                .set_state(MigrationState::Success);
+            crate::context::test_support::prove_protocol_version(
+                &screen.app_context,
+                SHIELDED_POOL_INITIAL_PROTOCOL_VERSION,
+            );
+            screen.set_balances_for_test(SendBalances {
+                core_duffs: 0,
+                core_addresses: vec![],
+                platform: vec![],
+                shielded_credits,
+            });
+            screen.typed_destination = Some(foreign_shielded_destination());
+            screen.amount = Some(Amount::new_dash(0.5));
+            let mut amount_input = WalletSendScreen::new_amount_input();
+            amount_input.set_value(Amount::new_dash(0.5));
+            screen.amount_input = Some(amount_input);
+            screen.sync_route();
+            if shielded_credits > 0 {
+                let requests = screen.route_requests();
+                reply_to_private_quote(&mut screen, requests, 0);
+            }
+            let mut harness = crate::test_support::harness_builder_with_app_fonts()
+                .with_size(egui::vec2(900.0, 900.0))
+                .build_ui_state(
+                    |ui, screen: &mut WalletSendScreen| {
+                        let _ = screen.render_form(ui);
+                    },
+                    screen,
+                );
+            harness.run();
+            assert!(
+                harness.query_all_by_label_contains(shown).next().is_some(),
+                "{shielded_credits}: shows {shown:?}"
+            );
+            assert!(
+                harness.query_all_by_label_contains(hidden).next().is_none(),
+                "{shielded_credits}: hides {hidden:?}"
+            );
+        }
     }
 
     /// The shield planner decides which Platform addresses it may spend, so

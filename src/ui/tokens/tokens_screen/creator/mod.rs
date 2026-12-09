@@ -289,22 +289,20 @@ const HELP_BUTTON_SIZE: f32 = 32.0;
 
 fn help(ui: &mut Ui, topic: &mut Option<String>, key: &str) {
     let name = format!("Help: {}", dialogs::topic_title(key));
-    let response = ui
-        .scope(|ui| {
-            ui.spacing_mut().button_padding = egui::Vec2::ZERO;
-            ui.spacing_mut().interact_size = egui::Vec2::splat(HELP_BUTTON_SIZE);
-            ui.add_sized(
-                egui::Vec2::splat(HELP_BUTTON_SIZE),
-                egui::Button::new(
-                    RichText::new("?")
-                        .size(15.0)
-                        .color(DashColors::info_color(ui.visuals().dark_mode)),
-                )
-                .corner_radius(Shape::RADIUS_FULL),
-            )
-        })
-        .inner
-        .on_hover_text(&name);
+    // Added to the caller's layout itself, not a child scope, so a wrapping row
+    // moves the button to the next line when it does not fit.
+    let padding = std::mem::replace(&mut ui.spacing_mut().button_padding, egui::Vec2::ZERO);
+    let response = ui.add_sized(
+        egui::Vec2::splat(HELP_BUTTON_SIZE),
+        egui::Button::new(
+            RichText::new("?")
+                .size(15.0)
+                .color(DashColors::info_color(ui.visuals().dark_mode)),
+        )
+        .corner_radius(Shape::RADIUS_FULL),
+    );
+    ui.spacing_mut().button_padding = padding;
+    let response = response.on_hover_text(&name);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &name));
     let restore = ui.ctx().data(|data| {
         data.get_temp::<bool>(egui::Id::unique("creator_restore_help_focus")) == Some(true)

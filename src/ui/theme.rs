@@ -1025,6 +1025,27 @@ impl Shadow {
 }
 
 /// Component style definitions
+/// A shared action button (from [`ComponentStyles::primary_button`] and its
+/// siblings) that rings keyboard focus however it is added: its own fill and
+/// stroke hide egui's focus visuals.
+#[must_use = "add it with `ui.add`"]
+pub struct ActionButton(Button<'static>);
+
+impl ActionButton {
+    /// Set the minimum size, as [`Button::min_size`].
+    pub fn min_size(self, min_size: Vec2) -> Self {
+        Self(self.0.min_size(min_size))
+    }
+}
+
+impl egui::Widget for ActionButton {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        let response = ui.add(self.0);
+        ComponentStyles::paint_focus_ring(ui, &response);
+        response
+    }
+}
+
 pub struct ComponentStyles;
 
 impl ComponentStyles {
@@ -1123,37 +1144,43 @@ impl ComponentStyles {
     /// Accepts any label type (`&str`, `String`, `RichText`, `WidgetText`).
     /// When a `RichText` is passed, its existing formatting (e.g. font size) is
     /// preserved and only `strong` + text color are applied on top.
-    pub fn primary_button(label: impl Into<WidgetText>) -> Button<'static> {
+    pub fn primary_button(label: impl Into<WidgetText>) -> ActionButton {
         let text = Self::primary_text(label);
-        Button::new(text)
-            .fill(Self::primary_button_fill())
-            .stroke(Self::primary_button_stroke())
-            .corner_radius(egui::CornerRadius::same(Shape::RADIUS_MD))
-            .min_size(Self::DIALOG_BUTTON_MIN_SIZE)
+        ActionButton(
+            Button::new(text)
+                .fill(Self::primary_button_fill())
+                .stroke(Self::primary_button_stroke())
+                .corner_radius(egui::CornerRadius::same(Shape::RADIUS_MD))
+                .min_size(Self::DIALOG_BUTTON_MIN_SIZE),
+        )
     }
 
     /// Returns a fully styled secondary (cancel/close) button with theme-aware colors.
     ///
     /// Accepts any label type (`&str`, `String`, `RichText`, `WidgetText`).
-    pub fn secondary_button(label: impl Into<WidgetText>, dark_mode: bool) -> Button<'static> {
+    pub fn secondary_button(label: impl Into<WidgetText>, dark_mode: bool) -> ActionButton {
         let text = Self::secondary_text(label, dark_mode);
-        Button::new(text)
-            .fill(Self::secondary_button_fill(dark_mode))
-            .stroke(Self::secondary_button_stroke(dark_mode))
-            .corner_radius(egui::CornerRadius::same(Shape::RADIUS_MD))
-            .min_size(Self::DIALOG_BUTTON_MIN_SIZE)
+        ActionButton(
+            Button::new(text)
+                .fill(Self::secondary_button_fill(dark_mode))
+                .stroke(Self::secondary_button_stroke(dark_mode))
+                .corner_radius(egui::CornerRadius::same(Shape::RADIUS_MD))
+                .min_size(Self::DIALOG_BUTTON_MIN_SIZE),
+        )
     }
 
     /// Returns a fully styled danger (destructive action) button with red fill and white text.
     ///
     /// Accepts any label type (`&str`, `String`, `RichText`, `WidgetText`).
-    pub fn danger_button(label: impl Into<WidgetText>) -> Button<'static> {
+    pub fn danger_button(label: impl Into<WidgetText>) -> ActionButton {
         let text = Self::danger_text(label);
-        Button::new(text)
-            .fill(Self::danger_button_fill())
-            .stroke(egui::Stroke::NONE)
-            .corner_radius(egui::CornerRadius::same(Shape::RADIUS_MD))
-            .min_size(Self::DIALOG_BUTTON_MIN_SIZE)
+        ActionButton(
+            Button::new(text)
+                .fill(Self::danger_button_fill())
+                .stroke(egui::Stroke::NONE)
+                .corner_radius(egui::CornerRadius::same(Shape::RADIUS_MD))
+                .min_size(Self::DIALOG_BUTTON_MIN_SIZE),
+        )
     }
 
     /// Add `button` with its label centered, at least `min_size` large.
@@ -1255,7 +1282,7 @@ impl ComponentStyles {
     /// The label is centered; see [`Self::add_centered_button`].
     pub fn add_primary_button(ui: &mut egui::Ui, label: impl Into<WidgetText>) -> egui::Response {
         let text = Self::primary_text(label);
-        let button = Self::primary_button(text.clone());
+        let button = Self::primary_button(text.clone()).0;
         Self::add_centered_button(ui, &text, button, Self::DIALOG_BUTTON_MIN_SIZE)
             .on_hover_cursor(CursorIcon::PointingHand)
     }
@@ -1296,7 +1323,7 @@ impl ComponentStyles {
         dark_mode: bool,
     ) -> egui::Response {
         let text = Self::secondary_text(label, dark_mode);
-        let button = Self::secondary_button(text.clone(), dark_mode);
+        let button = Self::secondary_button(text.clone(), dark_mode).0;
         Self::add_centered_button(ui, &text, button, Self::DIALOG_BUTTON_MIN_SIZE)
             .on_hover_cursor(CursorIcon::PointingHand)
     }
@@ -1306,7 +1333,7 @@ impl ComponentStyles {
     /// The label is centered; see [`Self::add_centered_button`].
     pub fn add_danger_button(ui: &mut egui::Ui, label: impl Into<WidgetText>) -> egui::Response {
         let text = Self::danger_text(label);
-        let button = Self::danger_button(text.clone());
+        let button = Self::danger_button(text.clone()).0;
         Self::add_centered_button(ui, &text, button, Self::DIALOG_BUTTON_MIN_SIZE)
             .on_hover_cursor(CursorIcon::PointingHand)
     }
@@ -1330,14 +1357,16 @@ impl ComponentStyles {
     ///
     /// Used for top-panel action buttons (Register Name, Refresh, Documents, etc.)
     /// whose fill color depends on the active network.
-    pub fn toolbar_button(label: impl Into<WidgetText>, fill: egui::Color32) -> Button<'static> {
+    pub fn toolbar_button(label: impl Into<WidgetText>, fill: egui::Color32) -> ActionButton {
         let text = Self::toolbar_text(label, fill);
-        Button::new(text)
-            .fill(fill)
-            .frame(true)
-            .corner_radius(egui::CornerRadius::same(Shape::RADIUS_MD))
-            .stroke(egui::Stroke::NONE)
-            .min_size(Self::TOOLBAR_BUTTON_MIN_SIZE)
+        ActionButton(
+            Button::new(text)
+                .fill(fill)
+                .frame(true)
+                .corner_radius(egui::CornerRadius::same(Shape::RADIUS_MD))
+                .stroke(egui::Stroke::NONE)
+                .min_size(Self::TOOLBAR_BUTTON_MIN_SIZE),
+        )
     }
 
     /// Add a toolbar menu button with a clearly visible dropdown indicator.
@@ -1376,7 +1405,7 @@ impl ComponentStyles {
         fill: egui::Color32,
     ) -> egui::Response {
         let text = Self::toolbar_text(label, fill);
-        let button = Self::toolbar_button(text.clone(), fill);
+        let button = Self::toolbar_button(text.clone(), fill).0;
         Self::add_centered_button(ui, &text, button, Self::TOOLBAR_BUTTON_MIN_SIZE)
             .on_hover_cursor(CursorIcon::PointingHand)
     }
@@ -1996,11 +2025,12 @@ mod tests {
 }
 
 #[cfg(test)]
-mod focus_ring_tests {
+pub(crate) mod focus_ring_tests {
     use super::*;
     use egui_kittest::kittest::Queryable;
 
-    fn rings(shape: &egui::Shape, rect: egui::Rect, color: Color32) -> bool {
+    /// Whether `shape` strokes an outline of `color` around `rect`.
+    pub(crate) fn rings(shape: &egui::Shape, rect: egui::Rect, color: Color32) -> bool {
         match shape {
             egui::Shape::Rect(painted) => {
                 painted.stroke.color == color

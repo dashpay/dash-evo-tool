@@ -23,7 +23,7 @@
 
 use crate::ui::components::component_trait::ComponentResponse;
 use crate::ui::identity::IdentityHubTab;
-use crate::ui::theme::{DashColors, ResponseExt, Shape, Spacing, Typography};
+use crate::ui::theme::{ComponentStyles, DashColors, ResponseExt, Shape, Spacing, Typography};
 use eframe::egui::{self, CornerRadius, RichText, Stroke, Ui, Vec2};
 
 /// Response returned by [`IdentityHubTabBar::show`].
@@ -135,8 +135,9 @@ impl IdentityHubTabBar {
                     .min_size(Vec2::new(self.min_button_width, Spacing::CONTROL_HEIGHT))
                 };
 
-                let clicked = ui
-                    .add(button)
+                let tab_response = ui.add(button);
+                ComponentStyles::paint_focus_ring(ui, &tab_response);
+                let clicked = tab_response
                     .clickable_tooltip(tab.accessible_description())
                     .clicked();
                 if clicked && !is_selected {
@@ -225,5 +226,38 @@ mod tests {
         // the screen's source of truth.
         let bar = IdentityHubTabBar::new(selected);
         assert_eq!(bar.selected(), IdentityHubTab::Contacts);
+    }
+
+    /// Keyboard focus on a tab draws the shared focus outline.
+    #[test]
+    fn focused_tab_shows_the_focus_ring() {
+        use crate::model::settings::ThemeMode;
+        use crate::ui::theme::{ComponentStyles, apply_theme, focus_ring_tests::rings};
+        use egui_kittest::kittest::Queryable;
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(800.0, 200.0))
+                .with_context_setup(move |ctx| {
+                    ctx.set_fonts(crate::bundled::fonts().expect("bundled fonts load"));
+                    apply_theme(ctx, mode);
+                })
+                .build_ui(|ui| {
+                    IdentityHubTabBar::new(IdentityHubTab::Home).show(ui);
+                });
+            harness.run_steps(2);
+            let label = IdentityHubTab::Contacts.label();
+            harness.get_by_label(label).focus();
+            harness.run_steps(2);
+            let rect = harness.get_by_label(label).rect();
+            let color = ComponentStyles::focus_stroke(mode == ThemeMode::Dark).color;
+            assert!(
+                harness
+                    .output()
+                    .shapes
+                    .iter()
+                    .any(|clipped| rings(&clipped.shape, rect, color)),
+                "{mode:?}: the focused tab shows no focus ring"
+            );
+        }
     }
 }

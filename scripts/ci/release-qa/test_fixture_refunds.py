@@ -193,6 +193,20 @@ class FixtureRefundTests(unittest.TestCase):
         self.assertEqual(self.writes, ["core", FIRST])
         self.assertEqual(saved["unlinked_identities"], [public])
 
+    def test_interrupted_post_records_no_unlinked_count(self):
+        def crash(key):
+            if key == FIRST:
+                raise KeyboardInterrupt
+
+        self.entries.insert(0, {"id": "1" * 31 + "3", "wallet_seed_hashes": []})
+        self.on_write = crash
+        self.path.write_text(json.dumps(self.initial))
+        with self.assertRaises(KeyboardInterrupt):
+            wallet.refund()
+        wallet.refund()
+        self.assertEqual(self.writes, ["core", FIRST])
+        self.assertNotIn("unlinked_identities", self.saved())
+
     def test_malformed_identity_records_fail_closed(self):
         valid = "1" * 31 + "3"
         for entry in (
@@ -201,6 +215,8 @@ class FixtureRefundTests(unittest.TestCase):
             {"id": valid},
             {"id": valid, "wallet_seed_hashes": None},
             {"id": valid, "wallet_seed_hashes": "burner"},
+            {"id": valid, "wallet_seed_hashes": ""},
+            {"id": valid, "wallet_seed_hashes": {}},
             {"id": valid, "wallet_seed_hashes": [None]},
             {"id": valid, "wallet_seed_hashes": ["burner", "other"]},
             valid,

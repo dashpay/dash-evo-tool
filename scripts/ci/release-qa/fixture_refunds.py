@@ -52,7 +52,7 @@ def submit_refunds(state, call, ready, save, deadline):
             pass  # The journal remains authoritative even if dispatch was unavailable.
 
     complete = True
-    entries = []
+    entries, unlinked = [], None
     funded_gui = state.get("fixture_ready") is True
     if funded_gui:
         try:
@@ -61,7 +61,7 @@ def submit_refunds(state, call, ready, save, deadline):
             ]
             if not isinstance(entries, list):
                 raise ValueError("Invalid DET identity list")
-            state["unlinked_identities"] = []
+            unlinked = []
         except ERRORS:
             entries = []
             complete = False
@@ -104,8 +104,8 @@ def submit_refunds(state, call, ready, save, deadline):
                 raise ValueError("Invalid identity wallet link")
             if links != [wallet_id]:
                 # Public or independently keyed: the owner is unconfirmed, so never refund.
-                if key not in state["unlinked_identities"]:
-                    state["unlinked_identities"].append(key)
+                if key not in unlinked:
+                    unlinked.append(key)
                 continue
             if key in records:
                 continue
@@ -130,6 +130,9 @@ def submit_refunds(state, call, ready, save, deadline):
                 )
         except ERRORS:
             complete = False
+    if unlinked is not None:
+        # Recorded only once every record was classified.
+        state["unlinked_identities"] = unlinked
     return complete
 
 

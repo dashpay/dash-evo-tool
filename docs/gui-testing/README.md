@@ -209,7 +209,8 @@ use a new forced manual dispatch when rebuilding an existing draft. Standalone r
 publish the retained draft after inspecting the new report.
 
 Download and extract `release-qa-report` for `report.json`, Markdown, the verified
-changelog, the approved scenario plan, checklists, screenshots and GUI logs.
+changelog, the approved scenario plan, the chunk source map (`chunks/sources.json`: chunk IDs to
+source and line range), checklists, screenshots and GUI logs.
 Open `index.html` in the extracted directory to view the spotlight gallery.
 `result.json` is the controller's effective verdict, also recorded in
 `report.json.summary`. The controller validates the planned scenario results,

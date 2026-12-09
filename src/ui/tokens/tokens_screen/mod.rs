@@ -862,6 +862,11 @@ impl TokensScreen {
             let context = BackendTaskContext::for_dispatch_on(&task, network);
             (task, context)
         };
+        // The token's name keeps adds on different screens from sharing a banner.
+        let progress = format!(
+            "Adding {token_name} to My Tokens...",
+            token_name = token_info.token_name
+        );
         let fetch = dispatch(BackendTask::ContractTask(Box::new(
             ContractTask::FetchContracts(vec![token_info.data_contract_id]),
         )));
@@ -870,11 +875,8 @@ impl TokensScreen {
         )));
         // Retire the earlier add first: set_global reuses a banner with the same text.
         self.adding_token = None;
-        let banner = MessageBanner::set_global(
-            self.app_context.egui_ctx(),
-            "Adding token...",
-            MessageType::Info,
-        );
+        let banner =
+            MessageBanner::set_global(self.app_context.egui_ctx(), progress, MessageType::Info);
         banner.with_elapsed();
         self.adding_token = Some(PendingTokenAdd {
             fetch: fetch.1.clone(),
@@ -1716,10 +1718,19 @@ mod tests {
     /// Starts "Add to My Tokens" for a token and returns the tasks the frame
     /// loop would send, each with the context its outcome comes back under.
     fn start_token_add(screen: &mut TokensScreen) -> Vec<(BackendTask, BackendTaskContext)> {
+        start_add_of(screen, "Coffee", 1)
+    }
+
+    /// Like [`start_token_add`], for the token named `name` with IDs from `id`.
+    fn start_add_of(
+        screen: &mut TokensScreen,
+        name: &str,
+        id: u8,
+    ) -> Vec<(BackendTask, BackendTaskContext)> {
         let token = TokenInfo {
-            token_id: Identifier::from([1; 32]),
-            data_contract_id: Identifier::from([2; 32]),
-            token_name: "Coffee".into(),
+            token_id: Identifier::from([id; 32]),
+            data_contract_id: Identifier::from([id.wrapping_add(1); 32]),
+            token_name: name.into(),
             token_position: 0,
             token_configuration: TokenConfiguration::V0(
                 TokenConfigurationV0::default_most_restrictive(),
@@ -1753,9 +1764,13 @@ mod tests {
     }
 
     fn adding_token_banner_shown(screen: &TokensScreen) -> bool {
-        crate::ui::components::message_banner::global_banner_texts(screen.app_context.egui_ctx())
-            .iter()
-            .any(|text| text == "Adding token...")
+        adding_banner_shown(&screen.app_context, "Coffee")
+    }
+
+    fn adding_banner_shown(ctx: &AppContext, token_name: &str) -> bool {
+        let progress = format!("Adding {token_name} to My Tokens...");
+        crate::ui::components::message_banner::global_banner_texts(ctx.egui_ctx())
+            .contains(&progress)
     }
 
     #[test]
@@ -1790,7 +1805,7 @@ mod tests {
     }
 
     /// Only the import's own save settles it: another save, its contract fetch
-    /// failing, or any balance refresh leaves "Adding token..." up.
+    /// failing, or any balance refresh leaves its progress banner up.
     #[test]
     fn adding_token_banner_ignores_other_outcomes() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1859,8 +1874,8 @@ mod tests {
         assert!(search.is_live());
     }
 
-    /// A second add, or a double click, while one runs keeps "Adding token..."
-    /// up until the latest add's save reports.
+    /// A second add, or a double click, while one runs keeps the progress
+    /// banner up until the latest add's save reports.
     #[test]
     fn a_second_add_keeps_the_adding_token_banner() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1895,11 +1910,35 @@ mod tests {
 
         drop(screen);
 
-        assert!(
-            !crate::ui::components::message_banner::global_banner_texts(ctx.egui_ctx())
-                .iter()
-                .any(|text| text == "Adding token...")
+        assert!(!adding_banner_shown(&ctx, "Coffee"));
+    }
+
+    /// Adds running on two screens at once each keep their own progress
+    /// banner until their own save reports.
+    #[test]
+    fn concurrent_adds_on_two_screens_keep_each_banner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = crate::context::test_support::test_app_context(tmp.path());
+        let mut search = TokensScreen::new(&ctx, TokensSubscreen::SearchTokens);
+        let mut stacked = TokensScreen::new(&ctx, TokensSubscreen::SearchTokens);
+        let first = start_add_of(&mut search, "Coffee", 1);
+        let second = start_add_of(&mut stacked, "Tea", 3);
+
+        search.display_backend_task_result(
+            &token_add_step(&first, is_token_save),
+            BackendTaskSuccessResult::SavedToken,
         );
+        assert!(!adding_banner_shown(&ctx, "Coffee"));
+        assert!(
+            adding_banner_shown(&ctx, "Tea"),
+            "the other screen's add is still running"
+        );
+
+        stacked.display_backend_task_result(
+            &token_add_step(&second, is_token_save),
+            BackendTaskSuccessResult::SavedToken,
+        );
+        assert!(!adding_banner_shown(&ctx, "Tea"));
     }
 
     /// My Tokens lists a saved token only once its contract is stored, so the

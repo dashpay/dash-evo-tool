@@ -49,10 +49,10 @@ impl WalletBackend {
     ) -> Result<(), TaskError> {
         use dash_sdk::dpp::key_wallet::KeySource;
         use dash_sdk::dpp::key_wallet::account::account_collection::PlatformPaymentAccountKey;
-        use dash_sdk::dpp::key_wallet::bip32::ChildNumber;
+        use dash_sdk::dpp::key_wallet::bip32::{ChildIndex, ChildNumber};
 
         let mut required = Vec::new();
-        let mut account_highest = BTreeMap::<u32, u32>::new();
+        let mut account_highest = BTreeMap::<ChildIndex, u32>::new();
         for address in addresses {
             let Some(path) = path_index.path_for(&address) else {
                 continue; // Foreign outputs are not this wallet's slots.
@@ -62,18 +62,19 @@ impl WalletBackend {
                 _,
                 _,
                 _,
-                ChildNumber::Hardened { index: account },
-                ChildNumber::Hardened { index: 0 },
-                ChildNumber::Normal { index },
+                ChildNumber::Hardened(account),
+                ChildNumber::Hardened(ChildIndex::ZERO),
+                ChildNumber::Normal(index),
             ] = children.as_slice()
             else {
                 return Err(TaskError::WalletStateInconsistent);
             };
+            let index = index.get();
             account_highest
                 .entry(*account)
-                .and_modify(|current| *current = (*current).max(*index))
-                .or_insert(*index);
-            required.push((address, *account, *index));
+                .and_modify(|current| *current = (*current).max(index))
+                .or_insert(index);
+            required.push((address, *account, index));
         }
         if required.is_empty() {
             return Ok(());
@@ -88,7 +89,7 @@ impl WalletBackend {
         for (account_index, highest) in account_highest {
             let key = PlatformPaymentAccountKey {
                 account: account_index,
-                key_class: 0,
+                key_class: ChildIndex::ZERO,
             };
             let xpub = public_wallet
                 .accounts
@@ -852,7 +853,9 @@ mod tests {
             let owned =
                 PlatformAddress::try_from(last.expect("slot 20")).expect("platform address");
             wallet.apply_pinned_platform_address_info(
-                owned.to_address_with_network(Network::Testnet),
+                owned
+                    .to_address_with_network(Network::Testnet)
+                    .expect("P2PKH converts"),
                 1_000_000,
                 1,
                 500,
@@ -894,7 +897,11 @@ mod tests {
             wallet_arc
                 .read()
                 .expect("wallet")
-                .get_platform_address_info(&owned.to_address_with_network(Network::Testnet))
+                .get_platform_address_info(
+                    &owned
+                        .to_address_with_network(Network::Testnet)
+                        .expect("P2PKH converts")
+                )
                 .expect("debit")
                 .balance,
             750_000
@@ -1002,7 +1009,9 @@ mod tests {
         assert_eq!(upstream.get(&owned), Some(&41_000));
         assert!(!upstream.contains_key(&foreign));
 
-        let core_owned = owned.to_address_with_network(Network::Testnet);
+        let core_owned = owned
+            .to_address_with_network(Network::Testnet)
+            .expect("P2PKH converts");
         let wallet = wallet_arc.read().expect("wallet lock");
         let det = wallet
             .platform_address_info
@@ -1103,7 +1112,9 @@ mod tests {
         assert_eq!(upstream.get(&owned), Some(&41_000));
         assert!(!upstream.contains_key(&foreign));
 
-        let core_owned = owned.to_address_with_network(Network::Testnet);
+        let core_owned = owned
+            .to_address_with_network(Network::Testnet)
+            .expect("P2PKH converts");
         let wallet = wallet_arc.read().expect("wallet lock");
         let det = wallet
             .platform_address_info
@@ -1115,9 +1126,11 @@ mod tests {
             "the coordinator pass merges into this pin"
         );
         assert!(
-            !wallet
-                .platform_address_info
-                .contains_key(&foreign.to_address_with_network(Network::Testnet)),
+            !wallet.platform_address_info.contains_key(
+                &foreign
+                    .to_address_with_network(Network::Testnet)
+                    .expect("P2PKH converts")
+            ),
             "a foreign recipient stays out of DET's model"
         );
     }

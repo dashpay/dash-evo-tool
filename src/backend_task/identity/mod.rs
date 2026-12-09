@@ -2,6 +2,7 @@ mod add_key_to_identity;
 mod auth_pubkey_resolve;
 mod discover_identities;
 mod dpns_usernames;
+mod key_limits;
 mod load_identity;
 mod load_identity_by_dpns_name;
 mod load_identity_from_wallet;
@@ -40,6 +41,7 @@ use dash_sdk::dpp::identity::identity_public_key::accessors::v0::{
 use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
 use dash_sdk::dpp::identity::identity_public_key::v0::IdentityPublicKeyV0;
 use dash_sdk::dpp::identity::{KeyID, KeyType, Purpose, SecurityLevel};
+use dash_sdk::dpp::key_wallet::ChildIndex;
 use dash_sdk::dpp::key_wallet::bip32::{DerivationPath, Error as Bip32Error, KeyDerivationType};
 use dash_sdk::dpp::version::PlatformVersion;
 use dash_sdk::platform::{Identifier, Identity, IdentityPublicKey};
@@ -136,9 +138,9 @@ impl IdentityKeyEntry {
         let derivation_path = DerivationPath::identity_authentication_path(
             network,
             KeyDerivationType::ECDSA,
-            identity_index,
-            key_index,
-        )?;
+            ChildIndex::new(identity_index)?,
+            ChildIndex::new(key_index)?,
+        );
         Ok(Self {
             public_key,
             derivation_path,
@@ -565,6 +567,19 @@ pub enum IdentityTask {
     },
     RefreshIdentity(QualifiedIdentity),
     RefreshLoadedIdentitiesOwnedDPNSNames,
+    /// Read what is left of the budgets of `key_ids` of `identity_id`
+    /// (protocol version 14 key limits). Read-only.
+    FetchKeyRemainingBudgets {
+        identity_id: Identifier,
+        key_ids: Vec<KeyID>,
+    },
+    /// Raise the limits of one of the identity's keys (protocol version 14)
+    /// exactly as the user reviewed them: refused, not recomputed, when the
+    /// key's limits moved meanwhile.
+    RaiseKeyLimits {
+        identity: Box<QualifiedIdentity>,
+        raise: crate::model::identity_key_limits::KeyLimitsRaise,
+    },
     /// Check whether a username label can be requested right now.
     CheckUsernameAvailability {
         /// The identity that would request it.
@@ -994,6 +1009,16 @@ impl AppContext {
             } => self.unprotect_identity_keys(identity_id, password),
             IdentityTask::CheckLegacyRecovery { identity_id } => {
                 self.check_legacy_recovery(identity_id)
+            }
+            IdentityTask::FetchKeyRemainingBudgets {
+                identity_id,
+                key_ids,
+            } => {
+                self.fetch_key_remaining_budgets(sdk, identity_id, key_ids)
+                    .await
+            }
+            IdentityTask::RaiseKeyLimits { identity, raise } => {
+                self.raise_key_limits(sdk, *identity, raise).await
             }
             IdentityTask::RecoverLegacyIdentityData {
                 identity_id,
@@ -1661,7 +1686,7 @@ mod tests {
             .expect("resolve master")
             .expect("master present");
         // The resolved private key's public key must match the spec's public key.
-        let resolved_pub = dash_sdk::dpp::secp256k1::SecretKey::from_secret_bytes(*stored.1)
+        let resolved_pub = secp256k1::SecretKey::from_secret_bytes(*stored.1)
             .expect("secret")
             .public_key();
         assert_eq!(
@@ -1758,12 +1783,10 @@ mod tests {
         );
     }
 
-    /// IDKEY-V0-001: under protocol versions 14 and 15 the spec set's keys,
-    /// in both the public keys map and the key storage, are the V0 keys the
-    /// hand-built literals produced, so the identity-create encoding is
-    /// unchanged.
+    /// Unlimited identity keys use V0 on both supported protocols, in the
+    /// public key map and in local key storage.
     #[test]
-    fn identity_key_specs_build_v0_keys_at_supported_protocols() {
+    fn identity_key_specs_build_v0_keys_at_protocols_14_and_15() {
         let seed = crate::test_support::keys::seed();
         let network = Network::Testnet;
         let wallet = Wallet::new_from_seed(seed, network, None, None).expect("build wallet");

@@ -12,6 +12,8 @@
 //! in `backend_task/identity` (DET Module Placement Policy: pure decision logic
 //! in `model/`, async business logic in `backend_task/`).
 
+use crate::model::spv_status::SpvStatus;
+
 /// Number of consecutive empty trailing indices the scan keeps probing past the
 /// highest index that produced an identity. A higher value finds identities
 /// registered after larger gaps at the cost of more network round-trips.
@@ -102,18 +104,139 @@ impl DiscoveryIntent {
 ///
 /// `found` is the number of indices that resolved to an on-chain identity;
 /// `stored` is how many of those were newly inserted or refreshed in the local
-/// database. A wallet skipped because it was locked reports zero of each.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// database. Only a pass that searched every index it meant to reports one.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DiscoverySummary {
     /// Indices that resolved to an on-chain identity during this pass.
     pub found: u32,
     /// Identities newly stored or refreshed in the local database.
     pub stored: u32,
+    /// Confirmed nodes skipped by this scan.
+    pub skipped_nodes: u32,
+    /// First skipped node, retained for the interactive import handoff.
+    pub first_node: Option<(
+        dash_sdk::platform::Identifier,
+        crate::model::qualified_identity::IdentityType,
+    )>,
+}
+
+impl DiscoverySummary {
+    /// Keep interactive handoff information; background scans remain silent.
+    pub fn record_skipped_node(
+        &mut self,
+        intent: DiscoveryIntent,
+        identity_id: dash_sdk::platform::Identifier,
+        node_type: crate::model::qualified_identity::IdentityType,
+    ) {
+        if intent == DiscoveryIntent::UserRequested {
+            self.skipped_nodes += 1;
+            self.first_node.get_or_insert((identity_id, node_type));
+        }
+    }
+}
+
+#[cfg(test)]
+mod node_import_discovery_tests {
+    use super::*;
+    use crate::model::qualified_identity::IdentityType;
+    use dash_sdk::platform::Identifier;
+
+    #[test]
+    fn node_import_automatic_discovery_remains_silent() {
+        let mut summary = DiscoverySummary::default();
+        summary.record_skipped_node(
+            DiscoveryIntent::Automatic,
+            Identifier::from([42; 32]),
+            IdentityType::Evonode,
+        );
+        assert_eq!(summary, DiscoverySummary::default());
+    }
+
+    #[test]
+    fn node_import_interactive_discovery_keeps_first_node() {
+        let mut summary = DiscoverySummary::default();
+        let first = Identifier::from([42; 32]);
+        summary.record_skipped_node(DiscoveryIntent::UserRequested, first, IdentityType::Evonode);
+        summary.record_skipped_node(
+            DiscoveryIntent::UserRequested,
+            Identifier::from([43; 32]),
+            IdentityType::Masternode,
+        );
+        assert_eq!(summary.skipped_nodes, 2);
+        assert_eq!(summary.first_node, Some((first, IdentityType::Evonode)));
+        assert_eq!(summary.stored, 0);
+    }
+}
+
+/// Whether wallet identity discovery can run its proof-verified lookups now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoveryReadiness {
+    /// Identity lookups can be proof-verified.
+    Ready,
+    /// Chain sync is running but cannot verify identity lookups yet.
+    Syncing,
+    /// Chain sync is not running, so readiness will not arrive on its own.
+    SyncStopped,
+}
+
+impl DiscoveryReadiness {
+    /// Classify readiness from whether this network verifies proofs and from
+    /// the chain-sync status.
+    pub fn assess(proofs_ready: bool, spv_status: SpvStatus) -> Self {
+        if proofs_ready {
+            Self::Ready
+        } else if matches!(
+            spv_status,
+            SpvStatus::Starting | SpvStatus::Syncing | SpvStatus::Running
+        ) {
+            Self::Syncing
+        } else {
+            Self::SyncStopped
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readiness_follows_proofs_then_sync_state() {
+        for status in [
+            SpvStatus::Idle,
+            SpvStatus::Starting,
+            SpvStatus::Syncing,
+            SpvStatus::Running,
+            SpvStatus::Stopping,
+            SpvStatus::Stopped,
+            SpvStatus::Error,
+        ] {
+            assert_eq!(
+                DiscoveryReadiness::assess(true, status),
+                DiscoveryReadiness::Ready,
+                "verifiable proofs make discovery ready whatever the sync state ({status:?})",
+            );
+        }
+        for status in [SpvStatus::Starting, SpvStatus::Syncing, SpvStatus::Running] {
+            assert_eq!(
+                DiscoveryReadiness::assess(false, status),
+                DiscoveryReadiness::Syncing,
+                "running sync without proofs is still syncing ({status:?})",
+            );
+        }
+        for status in [
+            SpvStatus::Idle,
+            SpvStatus::Stopping,
+            SpvStatus::Stopped,
+            SpvStatus::Error,
+        ] {
+            assert_eq!(
+                DiscoveryReadiness::assess(false, status),
+                DiscoveryReadiness::SyncStopped,
+                "sync that is not running will not become ready by waiting ({status:?})",
+            );
+        }
+    }
 
     /// Collect every index a scan would probe, given the indices at which an
     /// identity is "found". Mirrors the real loop: start at 0, advance by 1,

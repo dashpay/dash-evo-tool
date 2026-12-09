@@ -8,10 +8,15 @@ description: "This skill should be used when preparing to QA a dash-evo-tool nig
 ## CI mode (GUI only)
 
 When invoked by `release-qa.yml`, this section overrides the interactive procedure
-below. Read `ci-prompt.md`. Inputs are `context/inputs.json` (NEW tag/SHA,
-published baseline tag/SHA, repository), `changes.diff`, `commits.txt`, PR context,
-the verified release zip and an output directory. Use these pinned inputs;
-do not resolve a development HEAD, fetch, build, create worktrees or run OLD.
+below. Read `ci-prompt.md`. Use the supplied `context/inputs.json`, `changes.diff`,
+`commits.txt`, PR context, verified zip and output directory. The JSON identifies
+the repository, baseline ref and SHA, and NEW commit (`new_sha`). For a source
+build, report the dispatched ref (`new_ref`) and commit. Its `new_version` is the
+Cargo package version, also stored in `new_tag` for older controllers. For a
+release build, `new_tag` is the actual release tag. The controller checkout
+supplies the standing scenarios and stories from `v1.0-dev`. Use the pinned
+diff for changes in NEW. Do not resolve a development HEAD, fetch, build,
+create worktrees or run OLD.
 
 - Scope: verified changelog, functional GUI testing of NEW, and `visual-diff`.
   Skip Phase 2 entirely. Reading the diff establishes expected GUI changes and
@@ -530,7 +535,10 @@ testing over every image and caption first: once inlined, a leaked secret travel
 the page. Save it to your artifacts location.
 Then produce the visual diff with the `visual-diff` skill in its default NEW-only mode: one
 spotlight image per changed NEW screen, annotated from the diff, plus the commit-coverage table
-(pair mode only after an A/B). Reuse Phase 4's NEW captures where they show the change.
+(pair mode only after an A/B). Reuse Phase 4's NEW captures where they show the change. Mark a
+Phase 4 defect visible on a captured screen with the `defect` kind; set `pre_existing` only on the
+evidence visual-diff §5 names, and keep the introduced vs pre-existing/unknown classification in the
+report.
 Merge Phase 4's findings into Phase 2's report as an additional section, re-validate the combined
 report against whatever schema/format it uses, and re-render any human-readable version. The
 combined report is then ready to hand to the user for triage — code-review and GUI-regression

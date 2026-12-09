@@ -1,3 +1,4 @@
+use dash_sdk::dpp::data_contract::GroupContractPosition;
 pub mod events;
 use crate::backend_task::contested_names::ContestedResourceTask;
 use crate::backend_task::contract::ContractTask;
@@ -17,6 +18,7 @@ use crate::model::dpns_voting::{
 use crate::model::grovestark_prover::ProofDataOutput;
 use crate::model::masternode_input::decode_identity_id;
 use crate::model::qualified_identity::QualifiedIdentity;
+use crate::model::token_creator::registration::RegistrationStatus;
 use crate::model::wallet::WalletSeedHash;
 use crate::ui::tokens::tokens_screen::{
     ContractDescriptionInfo, IdentityTokenIdentifier, TokenInfo,
@@ -53,6 +55,7 @@ use tokens::TokenTask;
 pub mod broadcast_state_transition;
 pub mod contested_names;
 pub mod contract;
+pub mod contract_fee_pots;
 pub mod core;
 pub mod dapi_discovery;
 pub mod dashpay;
@@ -251,13 +254,12 @@ fn identity_load_ticket(task: &BackendTask) -> Option<(Identifier, IdentityLoadT
     Some((identity_id, token))
 }
 
-/// Whether a wallet-backend build error is terminal (storage written by a
-/// newer/incompatible app build, an unwritable data folder, or data only an
-/// earlier release can upgrade). These
-/// must surface their actionable message instead of being logged-and-discarded
-/// as a transient deferral (F50); retrying cannot fix them. Every other init
-/// error is retried by the cold-boot bridge.
+/// Whether retrying in the app cannot fix a storage-open failure.
+/// An in-use lineage check can be retried once the other connection finishes.
 pub(crate) fn is_terminal_storage_open_error(error: &TaskError) -> bool {
+    if matches!(error, TaskError::WalletDataCheckFailed { .. }) {
+        return !error.is_wallet_data_check_in_use();
+    }
     matches!(
         error,
         TaskError::WalletDataTooNew { .. }
@@ -267,6 +269,9 @@ pub(crate) fn is_terminal_storage_open_error(error: &TaskError) -> bool {
             | TaskError::SecretStoreAccessDenied { .. }
             | TaskError::WalletDataNeedsUpgradeRelease { .. }
             | TaskError::AppDataNeedsUpgradeRelease { .. }
+            | TaskError::WalletDataCheckCorrupt { .. }
+            | TaskError::AppDataCheckCorrupt { .. }
+            | TaskError::WalletDataJournalRecoveryFailed { .. }
     )
 }
 
@@ -344,8 +349,12 @@ impl BackendTask {
     // Known limit: two overlapping paid tasks for the same payer can store
     // the older read last; there is no ordering guard until that migration.
     pub(crate) fn fee_payer(&self) -> Option<Identifier> {
+        use dash_sdk::dpp::data_contract::accessors::v0::DataContractV0Getters;
         let payer = match self {
             Self::TokenTask(task) => match task.as_ref() {
+                TokenTask::SubmitTokenCreation { prepared } => {
+                    return Some(prepared.contract.owner_id());
+                }
                 TokenTask::RegisterTokenContract { identity, .. }
                 | TokenTask::PurchaseTokens { identity, .. }
                 | TokenTask::SetDirectPurchasePrice { identity, .. } => identity,
@@ -366,8 +375,12 @@ impl BackendTask {
                     identity_token_info,
                     ..
                 } => &identity_token_info.identity,
-                TokenTask::QueryMyTokenBalances
-                | TokenTask::QueryIdentityTokenBalance(_)
+                TokenTask::PrepareTokenCreation { .. }
+                | TokenTask::CheckTokenCreation
+                | TokenTask::SaveConfirmedTokenCreation { .. }
+                | TokenTask::QueryMyTokenBalances
+                | TokenTask::RefreshBalancesAfterOperation
+                | TokenTask::TrackTokenBalancesAgain(_)
                 | TokenTask::StopTrackingTokenBalance(_)
                 | TokenTask::ClearOncePerIdentityClaimHint(_)
                 | TokenTask::QueryDescriptionsByKeyword(..)
@@ -385,6 +398,10 @@ impl BackendTask {
                 | ContractTask::FetchActiveGroupActions(..)
                 | ContractTask::RemoveContract(_)
                 | ContractTask::SaveDataContract(..) => return None,
+                // Claims persist all paid balances from their proof themselves.
+                ContractTask::FetchContractFeePots(_) | ContractTask::ClaimContractFees { .. } => {
+                    return None;
+                }
             },
             Self::DocumentTask(task) => match task.as_ref() {
                 DocumentTask::BroadcastDocument {
@@ -469,6 +486,8 @@ pub enum BackendTaskContext {
     FetchDocumentsPage(Box<DocumentQuery>),
     /// A refresh of all tracked token balances.
     TokenBalanceRefresh,
+    /// A refresh of all tracked token balances after a token operation.
+    TokenBalanceRefreshAfterOperation,
     /// A DashPay social-profile update for one identity.
     DashPayProfileUpdate(Identifier),
     /// A direct contact-details write, including failures before its handler runs.
@@ -534,6 +553,13 @@ pub enum BackendTaskContext {
     LegacyRecoveryCheck(Identifier),
     /// The restore of one identity's approved legacy-recovery items.
     LegacyRecoveryRestore(Identifier),
+    /// The read of what is left of one identity's key budgets.
+    KeyRemainingBudgets(Identifier),
+    /// The raise of one identity key's limits.
+    RaiseKeyLimits {
+        identity_id: Identifier,
+        key_id: dash_sdk::dpp::identity::KeyID,
+    },
     /// Warming the identity-auth public-key cache for one wallet identity
     /// index, so a screen can tell its own failed warm from other errors.
     IdentityAuthPubkeyWarm {
@@ -820,6 +846,29 @@ impl BackendTaskContext {
         }
     }
 
+    /// The identity whose key budgets this operation read, or `None` for
+    /// anything else.
+    pub(crate) fn key_remaining_budgets_identity(&self) -> Option<Identifier> {
+        match self.operation() {
+            Self::KeyRemainingBudgets(identity_id) => Some(*identity_id),
+            _ => None,
+        }
+    }
+
+    /// The identity key whose limits this operation raised, or `None` for
+    /// anything else.
+    pub(crate) fn raise_key_limits_target(
+        &self,
+    ) -> Option<(Identifier, dash_sdk::dpp::identity::KeyID)> {
+        match self.operation() {
+            Self::RaiseKeyLimits {
+                identity_id,
+                key_id,
+            } => Some((*identity_id, *key_id)),
+            _ => None,
+        }
+    }
+
     /// The identity whose legacy-recovery offer this operation belongs to, or
     /// `None` for anything else. A screen showing the recovery affordance uses
     /// it to tell its own failed check or restore from any other task's error
@@ -881,6 +930,11 @@ impl From<&BackendTask> for BackendTaskContext {
             {
                 Self::TokenBalanceRefresh
             }
+            BackendTask::TokenTask(task)
+                if matches!(task.as_ref(), TokenTask::RefreshBalancesAfterOperation) =>
+            {
+                Self::TokenBalanceRefreshAfterOperation
+            }
             BackendTask::TokenTask(task) => match task.as_ref() {
                 TokenTask::EstimatePerpetualTokenRewardsWithExplanation {
                     identity_id,
@@ -922,6 +976,16 @@ impl From<&BackendTask> for BackendTaskContext {
                 identity_id,
                 ..
             }) => Self::LegacyRecoveryRestore(*identity_id),
+            BackendTask::IdentityTask(IdentityTask::FetchKeyRemainingBudgets {
+                identity_id,
+                ..
+            }) => Self::KeyRemainingBudgets(*identity_id),
+            BackendTask::IdentityTask(IdentityTask::RaiseKeyLimits { identity, raise }) => {
+                Self::RaiseKeyLimits {
+                    identity_id: identity.identity.id(),
+                    key_id: raise.key_id,
+                }
+            }
             BackendTask::IdentityTask(IdentityTask::RefreshIdentity(identity)) => {
                 Self::IdentityRefresh(identity.identity.id())
             }
@@ -1074,7 +1138,7 @@ pub enum BackendTaskSuccessResult {
     ContractsWithDescriptions(
         BTreeMap<Identifier, (Option<ContractDescriptionInfo>, Vec<TokenInfo>)>,
     ),
-    ActiveGroupActions(IndexMap<Identifier, GroupAction>),
+    ActiveGroupActions(IndexMap<Identifier, (GroupContractPosition, GroupAction)>),
     TokenPricing {
         token_id: Identifier,
         prices: Option<TokenPricingSchedule>,
@@ -1287,10 +1351,9 @@ pub enum BackendTaskSuccessResult {
     /// The config item that was updated, the fee, and whether the update took
     /// effect or was recorded as a group proposal.
     UpdatedTokenConfig(String, FeeResult, crate::model::token::ConfigUpdateOutcome),
-    FetchedTokenBalances,
-    /// A requested foreground refresh found the upstream balance sync already
-    /// running, so no second pass was started.
-    TokenBalanceRefreshAlreadyInFlight,
+    FetchedTokenBalances {
+        read_identities: Vec<Identifier>,
+    },
     SavedToken,
 
     // Identity operation results (replacing string messages)
@@ -1347,6 +1410,40 @@ pub enum BackendTaskSuccessResult {
         /// The identity whose key protection was removed.
         identity_id: Identifier,
     },
+    /// Both fee pots of a contract, as Platform holds them.
+    ContractFeePots {
+        contract_id: Identifier,
+        contract: Arc<dash_sdk::platform::DataContract>,
+        pots: dash_sdk::platform::contract_fee_pots::ContractFeePots,
+        /// The seated moderation team, which claims an elected contract's
+        /// moderators pot instead of its interim team.
+        seated_moderators: crate::model::contract_fee_pots::SeatedModerators,
+    },
+    /// A contract fee pot was paid out. `claimant_balance` is the claiming
+    /// identity's balance after the claim, `remaining_credits` what is left
+    /// in the pot.
+    ContractFeesClaimed {
+        contract_id: Identifier,
+        pot: dash_sdk::dpp::data_contract::document_type::action_fees::ContractFeePot,
+        claimant_balance: Option<dash_sdk::dpp::fee::Credits>,
+        remaining_credits: dash_sdk::dpp::fee::Credits,
+    },
+    /// What is left of the budgets of an identity's keys, one entry per
+    /// requested key: `Some(credits)` for a budgeted key (zero means spent),
+    /// `None` for a key without a budget.
+    IdentityKeyRemainingBudgets {
+        identity_id: Identifier,
+        budgets: std::collections::BTreeMap<
+            dash_sdk::dpp::identity::KeyID,
+            Option<dash_sdk::dpp::fee::Credits>,
+        >,
+    },
+    /// The limits of an identity key were raised; `key` is the key as
+    /// Platform now stores it.
+    IdentityKeyLimitsRaised {
+        identity_id: Identifier,
+        key: dash_sdk::dpp::identity::IdentityPublicKey,
+    },
     /// What the preserved legacy database could restore for this identity.
     /// Descriptors only — public key metadata, never key bytes. An empty plan
     /// means there is nothing to offer and the recovery affordance stays hidden.
@@ -1385,6 +1482,8 @@ pub enum BackendTaskSuccessResult {
     FetchedNonce,
     RegisteredContract(FeeResult),
     RegisteredTokenContract,
+    TokenCreationPrepared(Box<crate::model::token_creator::registration::PreparedRegistration>),
+    TokenCreationOutcome(Box<crate::model::token_creator::registration::RegistrationOutcome>),
     SavedContract,
     ContractNotFound,
     TokenNotFound,
@@ -1594,6 +1693,13 @@ impl AppContext {
         let result = self
             .run_backend_task_inner(task, sender.clone(), task_sdk.as_ref())
             .await;
+        // Recovery confirms the payment even when the local token cache cannot be saved.
+        let fee_payer = match &result {
+            Ok(BackendTaskSuccessResult::TokenCreationOutcome(outcome)) => (outcome.record.status
+                == RegistrationStatus::Confirmed)
+                .then_some(outcome.record.owner),
+            _ => fee_payer,
+        };
         // The inner run has dropped every guard and claim the task held, so the
         // balance read below delays neither the result nor a retry of the action.
         if let (Ok(_), Some(payer)) = (&result, fee_payer) {
@@ -2973,9 +3079,8 @@ mod tests {
     /// its stored balance is read back after the task; reads name nobody.
     #[test]
     fn paid_tasks_name_the_identity_that_pays_for_them() {
-        use crate::backend_task::dashpay::auto_accept_proof::AutoAcceptProofData;
         use crate::backend_task::tokens::TokenContractParams;
-        use crate::model::dashpay::{ContactInfoUpdate, UnreadableContactInfoPolicy};
+        use crate::model::dashpay::{ContactInfoUpdate, ContactQr, UnreadableContactInfoPolicy};
         use crate::model::qualified_contract::QualifiedContract;
         use crate::ui::tokens::tokens_screen::IdentityTokenInfo;
         use dash_sdk::dpp::data_contract::TokenConfiguration;
@@ -3172,6 +3277,7 @@ mod tests {
             document_task(DocumentTask::BroadcastDocument {
                 document: document.clone(),
                 token_payment_info: None,
+                action_fee_agreement: None,
                 entropy: [0; 32],
                 document_type: document_type.clone(),
                 data_contract: contract.clone(),
@@ -3180,6 +3286,7 @@ mod tests {
             }),
             document_task(DocumentTask::DeleteDocument {
                 document_id: other,
+                action_fee_agreement: None,
                 document_type: document_type.clone(),
                 data_contract: contract.clone(),
                 qualified_identity: payer.clone(),
@@ -3188,6 +3295,7 @@ mod tests {
             }),
             document_task(DocumentTask::ReplaceDocument {
                 document,
+                action_fee_agreement: None,
                 document_type: document_type.clone(),
                 data_contract: contract.clone(),
                 qualified_identity: payer.clone(),
@@ -3196,6 +3304,7 @@ mod tests {
             }),
             document_task(DocumentTask::TransferDocument {
                 document_id: other,
+                action_fee_agreement: None,
                 new_owner_id: bystander.identity.id(),
                 document_type: document_type.clone(),
                 data_contract: contract.clone(),
@@ -3205,6 +3314,7 @@ mod tests {
             }),
             document_task(DocumentTask::PurchaseDocument {
                 price: 1,
+                action_fee_agreement: None,
                 document_id: other,
                 document_type: document_type.clone(),
                 data_contract: contract.clone(),
@@ -3214,6 +3324,7 @@ mod tests {
             }),
             document_task(DocumentTask::SetDocumentPrice {
                 price: 1,
+                action_fee_agreement: None,
                 document_id: other,
                 document_type,
                 data_contract: contract.clone(),
@@ -3236,13 +3347,19 @@ mod tests {
             dashpay(DashPayTask::SendContactRequestWithProof {
                 identity: payer.clone(),
                 signing_key: key.clone(),
-                to_identity_id: other,
-                account_label: None,
-                qr_auto_accept: AutoAcceptProofData {
-                    identity_id: other,
-                    proof_key: [0; 32],
-                    account_reference: 0,
-                    expires_at: 0,
+                qr: {
+                    use platform_wallet::wallet::identity::crypto::auto_accept::{
+                        encode_auto_accept_key_blob, encode_dashpay_contact_uri,
+                    };
+                    let key = dash_sdk::dpp::dashcore::ecdsa::EcdsaSecretKey::from_bytes(
+                        &crate::test_support::keys::secret_bytes(),
+                    )
+                    .expect("valid test key");
+                    let uri = encode_dashpay_contact_uri(
+                        "bob",
+                        &encode_auto_accept_key_blob(&key, u32::MAX),
+                    );
+                    ContactQr::parse(&uri, 0).expect("a contact QR code")
                 },
             }),
             dashpay(DashPayTask::AcceptContactRequest {
@@ -3271,7 +3388,21 @@ mod tests {
 
         let free = [
             token(TokenTask::QueryMyTokenBalances),
+            token(TokenTask::TrackTokenBalancesAgain(vec![
+                crate::model::token::IdentityTokenIdentifier {
+                    identity_id: payer_id,
+                    token_id: other,
+                },
+            ])),
             contract_task(ContractTask::FetchContracts(vec![contract.id()])),
+            contract_task(ContractTask::FetchContractFeePots(contract.id())),
+            // Fee claims already persist the balances proved by the payout.
+            contract_task(ContractTask::ClaimContractFees {
+                contract_id: contract.id(),
+                pot:
+                    dash_sdk::dpp::data_contract::document_type::action_fees::ContractFeePot::Owner,
+                identity: Box::new(payer.clone()),
+            }),
             contract_task(ContractTask::FetchActiveGroupActions(
                 QualifiedContract {
                     contract: contract.as_ref().clone(),
@@ -3721,6 +3852,12 @@ mod tests {
                 database: std::path::PathBuf::from("det-app.sqlite"),
             }
         ));
+        assert!(is_terminal_storage_open_error(
+            &TaskError::WalletDataCheckFailed {
+                database: std::path::PathBuf::from("det-testnet.sqlite"),
+                source: rusqlite::Error::InvalidQuery.into(),
+            }
+        ));
         // A transient pre-wire state must NOT be treated as terminal.
         assert!(!is_terminal_storage_open_error(
             &TaskError::WalletBackendNotYetWired
@@ -3728,6 +3865,18 @@ mod tests {
         assert!(!is_terminal_storage_open_error(
             &TaskError::WalletStorageNotReady
         ));
+    }
+
+    #[test]
+    fn pinned_lineage_sqlite_contention_can_be_retried() {
+        for code in [rusqlite::ffi::SQLITE_BUSY, rusqlite::ffi::SQLITE_LOCKED] {
+            let error = TaskError::WalletDataCheckFailed {
+                database: std::path::PathBuf::from("det-testnet.sqlite"),
+                source: rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None)
+                    .into(),
+            };
+            assert!(!is_terminal_storage_open_error(&error), "{error:?}");
+        }
     }
 
     #[test]

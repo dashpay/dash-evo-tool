@@ -21,6 +21,8 @@ pub(crate) struct ResultDelivery {
 /// What every domain is told about a result, beyond the result itself.
 pub(crate) struct Feedback<'a> {
     pub ctx: &'a egui::Context,
+    /// The network whose screens are active when the result is shown.
+    pub active_network: Network,
     /// Every network's context, for a result that names its network.
     pub contexts: &'a BTreeMap<Network, Arc<AppContext>>,
     pub delivery: ResultDelivery,
@@ -55,11 +57,12 @@ pub(crate) trait DomainFeedback {
 
 /// Every domain, in the order their reactions run.
 const DOMAINS: &[&dyn DomainFeedback] = &[
+    &crate::ui::contracts_documents::task_feedback::ContractsFeedback,
     &crate::ui::identity::task_feedback::IdentityFeedback,
     &crate::ui::wallets::task_feedback::WalletsFeedback,
-    &crate::ui::tokens::task_feedback::TokensFeedback,
     &crate::ui::network_chooser_screen::task_feedback::SettingsFeedback,
     &crate::ui::dpns::task_feedback::DpnsFeedback,
+    &crate::ui::tokens::task_feedback::TokensFeedback,
 ];
 
 /// Feedback on a successful result, with the cache changes it implies.

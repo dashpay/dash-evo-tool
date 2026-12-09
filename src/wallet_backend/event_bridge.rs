@@ -663,6 +663,7 @@ fn summary_ok_balances(summary: &ShieldedSyncPassSummary) -> Vec<([u8; 32], u64)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dash_sdk::dpp::key_wallet::ChildIndex;
 
     /// Shorthand for the shielded-balance snapshot handle the helpers wire.
     type ShieldedBalancesHandle = Arc<Mutex<HashMap<WalletSeedHash, u64>>>;
@@ -836,7 +837,7 @@ mod tests {
         TransactionRecord::new(
             tx,
             AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             },
             TransactionContext::Mempool,
@@ -1180,7 +1181,7 @@ mod tests {
             wallet_id: [9; 32],
             txids: vec![txid],
             superseded_by: retained.txid,
-            winner_mined_height: None,
+            winner_block: None,
             released_outpoints: Vec::new(),
             balance: WalletCoreBalance::default(),
             account_balances: BTreeMap::new(),

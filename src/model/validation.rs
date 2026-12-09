@@ -22,3 +22,35 @@ pub(crate) fn validate_char_count(
         Err(TextLengthError { actual, min, max })
     }
 }
+
+/// A shielded withdrawal does not cover the protocol floor and Core fee.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("withdrawal requires at least {minimum} credits")]
+pub struct ShieldedWithdrawalAmountError {
+    pub minimum: u64,
+}
+
+/// Check the reserved Core amount; the builder adds the Platform fee separately.
+pub fn validate_shielded_withdrawal_amount(
+    amount: u64,
+    version: &dash_sdk::dpp::version::PlatformVersion,
+) -> Result<(), ShieldedWithdrawalAmountError> {
+    let minimum = dash_sdk::dpp::withdrawal::min_withdrawal_amount_with_core_fee(1, version);
+    if amount < minimum {
+        Err(ShieldedWithdrawalAmountError { minimum })
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod shielded_withdrawal_tests {
+    #[test]
+    fn permanent_shielded_withdrawal_minimum_boundary() {
+        let version = dash_sdk::dpp::version::PlatformVersion::latest();
+        let minimum = dash_sdk::dpp::withdrawal::min_withdrawal_amount_with_core_fee(1, version);
+        assert!(super::validate_shielded_withdrawal_amount(minimum - 1, version).is_err());
+        assert!(super::validate_shielded_withdrawal_amount(minimum, version).is_ok());
+        assert!(super::validate_shielded_withdrawal_amount(minimum + 1, version).is_ok());
+    }
+}

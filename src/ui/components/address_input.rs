@@ -1532,7 +1532,7 @@ fn row_accessible_label(entry: &AddressEntry, address_display: &str, balance_str
 mod tests {
     use super::*;
     use dash_sdk::dashcore_rpc::dashcore::{PrivateKey, PublicKey};
-    use dash_sdk::dpp::secp256k1::SecretKey;
+    use secp256k1::SecretKey;
 
     /// Generate a valid testnet P2PKH address for testing.
     fn testnet_core_address() -> (String, Address) {
@@ -1547,14 +1547,14 @@ mod tests {
 
     /// A testnet BIP-44 external (receive) path `m/44'/1'/0'/0/index`.
     fn bip44_receive_path(index: u32) -> DerivationPath {
-        use dash_sdk::dpp::key_wallet::bip32::ChildNumber;
+        use dash_sdk::dpp::key_wallet::bip32::{ChildIndex, ChildNumber};
         DerivationPath::from(
             [
-                ChildNumber::Hardened { index: 44 },
-                ChildNumber::Hardened { index: 1 },
-                ChildNumber::Hardened { index: 0 },
-                ChildNumber::Normal { index: 0 },
-                ChildNumber::Normal { index },
+                ChildNumber::Hardened(ChildIndex::new_const(44)),
+                ChildNumber::Hardened(ChildIndex::new_const(1)),
+                ChildNumber::Hardened(ChildIndex::ZERO),
+                ChildNumber::Normal(ChildIndex::ZERO),
+                ChildNumber::Normal(ChildIndex::new(index).unwrap()),
             ]
             .as_slice(),
         )
@@ -1697,6 +1697,41 @@ mod tests {
                 "This address belongs to a different network. Please check you are using the correct network."
             )
         );
+    }
+
+    #[test]
+    fn shielded_address_uppercase_accepted_and_mixed_case_rejected() {
+        use crate::model::address::parse_shielded_recipient;
+        for network in [Network::Mainnet, Network::Testnet] {
+            let keys = platform_wallet::wallet::shielded::OrchardKeySet::from_seed(
+                &crate::test_support::keys::seed(),
+                network,
+                0,
+            )
+            .unwrap();
+            let raw = keys.address_at(0).to_raw_address_bytes();
+            let lower = crate::model::address::encode_shielded_address(&raw, network).unwrap();
+            let upper = lower.to_ascii_uppercase();
+            assert_eq!(
+                parse_shielded_recipient(&upper),
+                parse_shielded_recipient(&lower)
+            );
+            assert_eq!(
+                parse_shielded_recipient(&upper).as_deref(),
+                Some(raw.as_slice())
+            );
+            let mut input = AddressInput::new(network);
+            for address in [&lower, &upper] {
+                input.input_text = address.clone();
+                let (error, value) = input.validate_input();
+                assert!(error.is_none(), "{error:?}");
+                assert_eq!(value, Some(ValidatedAddress::Shielded(address.clone())));
+            }
+            let mixed = format!("{}{}", &upper[..1], &lower[1..]);
+            input.input_text = mixed.clone();
+            assert!(input.validate_input().1.is_none());
+            assert_eq!(parse_shielded_recipient(&mixed), None);
+        }
     }
 
     #[test]
@@ -2336,14 +2371,14 @@ mod tests {
 
     /// A testnet BIP-44 change path `m/44'/1'/0'/1/0` (components[3] == Normal(1)).
     fn bip44_change_path() -> DerivationPath {
-        use dash_sdk::dpp::key_wallet::bip32::ChildNumber;
+        use dash_sdk::dpp::key_wallet::bip32::{ChildIndex, ChildNumber};
         DerivationPath::from(
             [
-                ChildNumber::Hardened { index: 44 },
-                ChildNumber::Hardened { index: 1 },
-                ChildNumber::Hardened { index: 0 },
-                ChildNumber::Normal { index: 1 },
-                ChildNumber::Normal { index: 0 },
+                ChildNumber::Hardened(ChildIndex::new_const(44)),
+                ChildNumber::Hardened(ChildIndex::new_const(1)),
+                ChildNumber::Hardened(ChildIndex::ZERO),
+                ChildNumber::Normal(ChildIndex::new_const(1)),
+                ChildNumber::Normal(ChildIndex::ZERO),
             ]
             .as_slice(),
         )
@@ -2449,7 +2484,7 @@ mod tests {
             .to_bech32m_string(Network::Testnet);
         let paths = BTreeMap::from([(
             address,
-            DerivationPath::platform_payment_path(Network::Testnet, 0, 0, 0),
+            DerivationPath::platform_payment_path(Network::Testnet, 0, 0, 0).unwrap(),
         )]);
 
         let input = AddressInput::new(Network::Testnet).with_wallets(&[(
@@ -2489,7 +2524,8 @@ mod tests {
             "precondition: the legacy map is populated, so this test can prove it is ignored"
         );
         let (_, address) = testnet_core_address();
-        let platform_path = DerivationPath::platform_payment_path(Network::Testnet, 0, 0, 0);
+        let platform_path =
+            DerivationPath::platform_payment_path(Network::Testnet, 0, 0, 0).unwrap();
         wallet.watched_addresses.insert(
             platform_path.clone(),
             AddressInfo {

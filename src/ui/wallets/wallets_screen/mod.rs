@@ -2982,7 +2982,11 @@ impl ScreenLike for WalletsBalancesScreen {
                 // Schedule a refresh of platform address balances to update the UI
                 self.pending_platform_balance_refresh = Some(seed_hash);
             }
-            crate::ui::BackendTaskSuccessResult::PlatformAddressBalances { network, .. } => {
+            crate::ui::BackendTaskSuccessResult::PlatformAddressBalances {
+                balances,
+                network,
+                ..
+            } => {
                 self.refreshing = false;
                 // Skip stale results from a different network
                 if network != self.app_context.network {
@@ -2996,11 +3000,21 @@ impl ScreenLike for WalletsBalancesScreen {
                 // The backend task already applied the scan to the wallet, by
                 // height; replaying this unversioned copy could undo a spend
                 // that landed since.
-                MessageBanner::set_global(
-                    self.app_context.egui_ctx(),
-                    "Successfully synced Platform balances",
-                    MessageType::Success,
-                );
+                let unsupported_address = balances
+                    .keys()
+                    .any(|address| address.to_address_with_network(network).is_none());
+                let (message, kind) = if unsupported_address {
+                    (
+                        "Some synced addresses are unsupported. Use a compatible wallet to view their balances.",
+                        MessageType::Warning,
+                    )
+                } else {
+                    (
+                        "Successfully synced Platform balances",
+                        MessageType::Success,
+                    )
+                };
+                MessageBanner::set_global(self.app_context.egui_ctx(), message, kind);
             }
             crate::ui::BackendTaskSuccessResult::Message(msg) => {
                 self.refreshing = false;

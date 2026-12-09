@@ -9,6 +9,7 @@ use crate::model::secret::Secret;
 use crate::utils::egui_mpsc::SenderAsync;
 use crate::utils::tasks::TaskManager;
 use crate::wallet_backend::wallet_database_path;
+use dash_sdk::dpp::key_wallet::ChildIndex;
 use platform_wallet::changeset::PersistenceErrorKind;
 
 /// Build an offline `AppContext` for testnet in an isolated temp dir. No
@@ -2388,7 +2389,7 @@ async fn clear_network_database_wipes_wallet_meta_and_seed_envelope() {
 async fn clear_network_database_removes_an_auth_pubkey_cache_rewritten_mid_clear() {
     use crate::backend_task::system_task::SystemTask;
     use dash_sdk::dpp::dashcore::PublicKey;
-    use dash_sdk::dpp::secp256k1::SecretKey;
+    use secp256k1::SecretKey;
 
     let (ctx, sender, _tmp) = offline_testnet_context();
     ctx.ensure_wallet_backend(sender.clone())
@@ -2810,6 +2811,7 @@ async fn shielded_payments_wait_while_clear_database_excludes_them() {
                 platform_wallet::wallet::asset_lock::AssetLockFunding::FromWalletBalance {
                     amount_duffs: 100_000,
                     account_index: 0,
+                    max_fee_duffs: None,
                 };
             Box::pin(async move {
                 backend
@@ -5350,7 +5352,9 @@ async fn a_provisioned_identity_topup_account_survives_a_restart() {
     let source_dir = tempfile::tempdir().expect("source tempdir");
     let seed = crate::test_support::keys::seed();
     let registration_index = 7u32;
-    let account_type = dash_sdk::dpp::key_wallet::AccountType::IdentityTopUp { registration_index };
+    let account_type = dash_sdk::dpp::key_wallet::AccountType::IdentityTopUp {
+        registration_index: ChildIndex::new(registration_index).unwrap(),
+    };
 
     let (seed_hash, provisioned) = {
         let wallet =
@@ -5768,7 +5772,7 @@ async fn cold_boot_surfaces_typed_error_when_persisted_transaction_txid_is_corru
     let record = TransactionRecord::new(
         transaction,
         AccountType::Standard {
-            index: 0,
+            index: ChildIndex::ZERO,
             standard_account_type: StandardAccountType::BIP44Account,
         },
         dash_sdk::dpp::key_wallet::transaction_checking::TransactionContext::InBlock(
@@ -8389,7 +8393,7 @@ const FAULT_TOPUP_INDEX: u32 = 11;
 
 fn fault_topup_account_type() -> dash_sdk::dpp::key_wallet::AccountType {
     dash_sdk::dpp::key_wallet::AccountType::IdentityTopUp {
-        registration_index: FAULT_TOPUP_INDEX,
+        registration_index: ChildIndex::new_const(FAULT_TOPUP_INDEX),
     }
 }
 

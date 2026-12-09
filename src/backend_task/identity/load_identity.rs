@@ -25,6 +25,7 @@ use dash_sdk::dpp::identity::KeyType;
 use dash_sdk::dpp::identity::SecurityLevel;
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
 use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeyGettersV0;
+use dash_sdk::dpp::key_wallet::ChildIndex;
 use dash_sdk::dpp::key_wallet::bip32::{DerivationPath, KeyDerivationType};
 use dash_sdk::platform::transition::masternode_vote_keys::{select_voting_key, voter_identity_id};
 use dash_sdk::platform::{Fetch, Identity};
@@ -1038,10 +1039,9 @@ impl AppContext {
                 let derivation_path = DerivationPath::identity_authentication_path(
                     self.network,
                     KeyDerivationType::ECDSA,
-                    identity_index,
-                    index,
-                )
-                .ok()?;
+                    ChildIndex::new(identity_index).ok()?,
+                    ChildIndex::new(index).ok()?,
+                );
 
                 let wallet_derivation_path = WalletDerivationPath {
                     wallet_seed_hash,

@@ -28,6 +28,7 @@ use dash_sdk::dpp::identity::identity_public_key::accessors::v0::{
     IdentityPublicKeyGettersV0, IdentityPublicKeySettersV0,
 };
 use dash_sdk::dpp::identity::identity_public_key::accessors::v1::IdentityPublicKeyGettersV1;
+use dash_sdk::dpp::key_wallet::ChildIndex;
 use dash_sdk::dpp::key_wallet::bip32::{DerivationPath, KeyDerivationType};
 use dash_sdk::dpp::prelude::UserFeeIncrease;
 use dash_sdk::dpp::state_transition::identity_update_transition::IdentityUpdateTransition;
@@ -228,10 +229,9 @@ impl AppContext {
             derivation_path: DerivationPath::identity_authentication_path(
                 self.network,
                 KeyDerivationType::ECDSA,
-                identity_index,
-                index,
-            )
-            .map_err(|e| TaskError::from(crate::database::WalletError::from(e)))?,
+                ChildIndex::new(identity_index).map_err(crate::database::WalletError::from)?,
+                ChildIndex::new(index).map_err(crate::database::WalletError::from)?,
+            ),
         });
         Ok((identity, key))
     }
@@ -741,7 +741,7 @@ mod tests {
     async fn derived_key_persists_as_path_and_signs_after_reload() {
         use crate::context::test_staging::stage_identity_with_vaulted_keys;
         use crate::model::derived_identity_key::test_support::fixture;
-        use dash_sdk::dpp::secp256k1::{Message, SecretKey};
+        use secp256k1::{Message, SecretKey};
         let secret_aa = crate::test_support::keys::secret_bytes();
         let secret_bb = crate::test_support::keys::secret_bytes();
 
@@ -765,10 +765,9 @@ mod tests {
             derivation_path: DerivationPath::identity_authentication_path(
                 Network::Testnet,
                 KeyDerivationType::ECDSA,
-                0,
-                3,
-            )
-            .unwrap(),
+                ChildIndex::ZERO,
+                ChildIndex::new_const(3),
+            ),
         });
         insert_derived_key(&mut identity, &key).unwrap();
         identity
@@ -815,8 +814,8 @@ mod tests {
             .unwrap();
         let secret = SecretKey::from_secret_bytes(*bytes).unwrap();
         let message = Message::from_digest([1; 32]);
-        let signature = dash_sdk::dpp::secp256k1::ecdsa::sign(message, &secret);
-        dash_sdk::dpp::secp256k1::ecdsa::verify(
+        let signature = secp256k1::ecdsa::sign(message, &secret);
+        secp256k1::ecdsa::verify(
             &signature,
             message,
             &cache.get(Network::Testnet, 0, 3).unwrap().inner.into(),
@@ -938,7 +937,7 @@ mod tests {
     /// The stage's identity as published after another device added a key
     /// (not from this wallet) at key id 1.
     fn network_record_with_foreign_key(stage: &DerivedStage) -> Identity {
-        use dash_sdk::dpp::secp256k1::{PublicKey, SecretKey};
+        use secp256k1::{PublicKey, SecretKey};
         let secret_9 = crate::test_support::keys::secret_bytes();
         let mut record = stage.identity.identity.clone();
         let mut foreign = record.public_keys()[&0].clone();
@@ -1209,10 +1208,9 @@ mod tests {
             derivation_path: DerivationPath::identity_authentication_path(
                 Network::Testnet,
                 KeyDerivationType::ECDSA,
-                1,
-                1,
-            )
-            .unwrap(),
+                ChildIndex::new_const(1),
+                ChildIndex::new_const(1),
+            ),
         };
         stray.in_wallet_at_derivation_path = Some(stray_path.clone());
         identity
@@ -1329,10 +1327,9 @@ mod tests {
                 derivation_path: DerivationPath::identity_authentication_path(
                     Network::Testnet,
                     KeyDerivationType::ECDSA,
-                    0,
-                    3,
-                )
-                .unwrap(),
+                    ChildIndex::ZERO,
+                    ChildIndex::new_const(3),
+                ),
             })
         );
     }
@@ -1889,10 +1886,9 @@ mod tests {
             derivation_path: DerivationPath::identity_authentication_path(
                 Network::Testnet,
                 KeyDerivationType::ECDSA,
-                0,
-                3,
-            )
-            .unwrap(),
+                ChildIndex::ZERO,
+                ChildIndex::new_const(3),
+            ),
         });
         insert_derived_key(&mut snapshot, &key).expect("file the derived key");
         snapshot

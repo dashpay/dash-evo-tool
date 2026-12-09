@@ -1377,7 +1377,7 @@ mod tests {
         use dash_sdk::dpp::data_contract::group::Group;
         use dash_sdk::dpp::data_contract::group::v0::GroupV0;
         use dash_sdk::dpp::data_contract::serialized_version::DataContractInSerializationFormat;
-        use dash_sdk::dpp::data_contract::document_type::DocumentType;
+        use dash_sdk::dpp::data_contract::document_type::{DocumentType, HeldSchemaDefs};
         use dash_sdk::dpp::data_contract::v1::DataContractV1;
         use dash_sdk::dpp::platform_value::platform_value;
         use dash_sdk::dpp::version::TryFromPlatformVersioned;
@@ -1477,7 +1477,7 @@ mod tests {
             owner_id: owner,
             document_types: BTreeMap::from([("name".to_string(), name)]),
             config,
-            schema_defs: Some(schema_defs),
+            schema_defs: Some(HeldSchemaDefs::Schemas(schema_defs)),
             groups: BTreeMap::from([(
                 0,
                 Group::V0(GroupV0 {

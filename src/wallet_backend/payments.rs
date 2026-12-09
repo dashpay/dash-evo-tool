@@ -1518,20 +1518,25 @@ impl PooledScratch {
 }
 
 /// The largest amount upstream note selection funds from `unspent` for a
-/// private payment of kind `fee`: the model's Max, confirmed with the
-/// selection a payment runs, or else the largest amount below it that the
-/// selection accepts.
+/// private payment of kind `fee`, from no more notes than one transition
+/// fits: the model's Max, confirmed with the selection a payment runs, or
+/// else the largest amount below it that the selection accepts, if it is
+/// at least the payment's minimum.
 fn shielded_spend_max(
     unspent: &[platform_wallet::wallet::shielded::ShieldedNote],
     fee: ShieldedSpendFee,
     platform_version: &PlatformVersion,
 ) -> Result<u64, Box<dash_sdk::dpp::ProtocolError>> {
-    use crate::model::fee_estimation::{SHIELDED_SPEND_MIN_ACTIONS, shielded_spend_max_credits};
+    use crate::model::fee_estimation::{
+        SHIELDED_SPEND_MIN_ACTIONS, shielded_spend_max_credits, shielded_spend_max_notes,
+    };
     use platform_wallet::wallet::shielded::note_selection::{
         ShieldedFeeKind, select_notes_with_fee,
     };
     let values: Vec<u64> = unspent.iter().map(|note| note.value).collect();
     let max = shielded_spend_max_credits(&values, fee, platform_version)?;
+    // Upstream selection does not bound the notes; the network does.
+    let max_notes = shielded_spend_max_notes(fee, platform_version)?;
     let fee_kind = match fee {
         ShieldedSpendFee::Transfer => ShieldedFeeKind::Base,
         ShieldedSpendFee::Unshield => ShieldedFeeKind::Unshield,
@@ -1545,7 +1550,7 @@ fn shielded_spend_max(
             fee_kind,
             platform_version,
         )
-        .is_ok()
+        .is_ok_and(|(selected, ..)| selected.len() <= max_notes)
     };
     if max == 0 || funds(max) {
         return Ok(max);
@@ -1560,7 +1565,11 @@ fn shielded_spend_max(
             high = candidate - 1;
         }
     }
-    Ok(low)
+    Ok(if low < fee.min_amount_credits(platform_version) {
+        0
+    } else {
+        low
+    })
 }
 
 /// The largest single payment of at most `upper_duffs` the pooled send
@@ -2320,52 +2329,40 @@ mod tests {
         }
     }
 
-    /// Upstream note selection gives up after a few re-selections, so with
-    /// many notes each worth a little more than the fee its action adds it
-    /// cannot reach the model's Max; the quote then falls back to an amount
-    /// the selection funds, at least what the large note alone pays.
+    /// Upstream selection takes as many notes as an amount needs, but one
+    /// transition carries at most six (a seven-note unshield is over the
+    /// 20,480-byte limit, dashpay/platform#5573). With more notes, Max is
+    /// an amount selection funds from at most six, and one credit more is not.
     #[test]
-    fn shielded_spend_max_falls_back_to_what_note_selection_funds() {
-        use crate::model::fee_estimation::{
-            SHIELDED_SPEND_MIN_ACTIONS, shielded_spend_max_credits,
-        };
+    fn shielded_spend_max_is_funded_by_the_notes_one_transition_carries() {
+        use crate::model::fee_estimation::SHIELDED_SPEND_MIN_ACTIONS;
         use crate::model::spend_limit::ShieldedSpendFee;
-        use dash_sdk::dpp::shielded::compute_minimum_shielded_fee;
         use platform_wallet::wallet::shielded::note_selection::{
             ShieldedFeeKind, select_notes_with_fee,
         };
+        const NOTES_PER_TRANSITION: usize = 6;
         let pv = dash_sdk::dpp::version::PlatformVersion::latest();
-        let fee_of = |actions| compute_minimum_shielded_fee(actions, pv).expect("fee formula");
-        let per_action = fee_of(3) - fee_of(2);
-        const LARGE_NOTE: u64 = 100_000_000_000;
-        let mut values = vec![per_action + per_action / 20; 200];
-        values.push(LARGE_NOTE);
-        let notes: Vec<_> = values.iter().copied().map(shielded_note).collect();
-        let funds = |amount| {
-            select_notes_with_fee(
-                &notes,
-                amount,
-                SHIELDED_SPEND_MIN_ACTIONS,
-                ShieldedFeeKind::Base,
-                pv,
-            )
-            .is_ok()
-        };
-        let model_max = shielded_spend_max_credits(&values, ShieldedSpendFee::Transfer, pv)
-            .expect("fee formula");
-        assert!(
-            !funds(model_max),
-            "precondition: selection gives up before the model's Max {model_max}"
-        );
-
-        let max =
-            super::shielded_spend_max(&notes, ShieldedSpendFee::Transfer, pv).expect("fee formula");
-        assert!(max < model_max, "fallback Max {max}");
-        assert!(funds(max), "the fallback Max {max} is funded");
-        assert!(
-            max >= LARGE_NOTE - fee_of(SHIELDED_SPEND_MIN_ACTIONS),
-            "the fallback Max {max} keeps what the large note alone funds"
-        );
+        let notes: Vec<_> = [10_000_000_000; 9].into_iter().map(shielded_note).collect();
+        for (fee, kind) in [
+            (ShieldedSpendFee::Transfer, ShieldedFeeKind::Base),
+            (ShieldedSpendFee::Unshield, ShieldedFeeKind::Unshield),
+            (ShieldedSpendFee::Withdrawal, ShieldedFeeKind::Withdrawal),
+        ] {
+            let notes_for = |amount| {
+                select_notes_with_fee(&notes, amount, SHIELDED_SPEND_MIN_ACTIONS, kind, pv)
+                    .map(|(selected, ..)| selected.len())
+            };
+            let max = super::shielded_spend_max(&notes, fee, pv).expect("fee formula");
+            assert!(
+                notes_for(max).is_ok_and(|count| count <= NOTES_PER_TRANSITION),
+                "{fee:?}: Max {max} from {:?} notes",
+                notes_for(max).ok()
+            );
+            assert!(
+                !notes_for(max + 1).is_ok_and(|count| count <= NOTES_PER_TRANSITION),
+                "{fee:?}: Max {max} + 1"
+            );
+        }
     }
 
     /// Build a payment of `amount` to `recipient` the way the pooled send

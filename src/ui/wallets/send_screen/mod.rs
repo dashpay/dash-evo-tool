@@ -901,8 +901,11 @@ impl WalletSendScreen {
             (Some(Platform), Some(Shielded)) => {
                 Some(SpendLimitKind::ShieldFromPlatform.min_amount_credits())
             }
-            (Some(Shielded), Some(Shielded)) => Some(platform_min),
-            (Some(Shielded), Some(Platform)) => Some(platform_min),
+            // The minimum the wallet's private Max is held to.
+            (Some(Shielded), Some(kind @ (Shielded | Platform | Core))) => {
+                ShieldedSpendFee::for_destination(kind)
+                    .map(|fee| fee.min_amount_credits(self.app_context.platform_version()))
+            }
             (Some(Shielded), _) => Some(platform_min),
             (_, Some(Shielded)) => Some(platform_min),
             (Some(Identity), _) | (_, Some(Identity)) => Some(platform_min),
@@ -6147,6 +6150,28 @@ mod tests {
         let limits = screen.amount_limits_for(&source, Some(&destination));
         assert_eq!(limits.max_credits, Some(QUOTE_CREDITS));
         assert_eq!(limits.quote, resolve::QuoteState::Ready);
+    }
+
+    /// The form asks a private withdrawal for the network's withdrawal
+    /// minimum, the same one its Max is held to.
+    #[test]
+    fn private_withdrawal_asks_for_the_network_withdrawal_minimum() {
+        let (screen, _temp_dir) = send_screen();
+        let seed_hash = screen
+            .selected_wallet_seed_hash
+            .expect("selected wallet seed hash");
+        let source = SourceSelection::Shielded(seed_hash, 300_000_000_000);
+        let destination = ValidatedAddress::Core(testnet_core_address(47));
+        let minimum = dash_sdk::dpp::withdrawal::min_withdrawal_amount_with_core_fee(
+            1,
+            screen.app_context.platform_version(),
+        );
+        assert_eq!(
+            screen
+                .amount_limits_for(&source, Some(&destination))
+                .min_credits,
+            Some(minimum)
+        );
     }
 
     /// Without a usable private quote the balance still bounds the amount:

@@ -30,12 +30,18 @@ pub struct ShieldedWithdrawalAmountError {
     pub minimum: u64,
 }
 
+/// The smallest reserved Core amount, in credits, a shielded withdrawal at
+/// DET's Core fee rate of 1 accepts.
+pub fn shielded_withdrawal_min_credits(version: &dash_sdk::dpp::version::PlatformVersion) -> u64 {
+    dash_sdk::dpp::withdrawal::min_withdrawal_amount_with_core_fee(1, version)
+}
+
 /// Check the reserved Core amount; the builder adds the Platform fee separately.
 pub fn validate_shielded_withdrawal_amount(
     amount: u64,
     version: &dash_sdk::dpp::version::PlatformVersion,
 ) -> Result<(), ShieldedWithdrawalAmountError> {
-    let minimum = dash_sdk::dpp::withdrawal::min_withdrawal_amount_with_core_fee(1, version);
+    let minimum = shielded_withdrawal_min_credits(version);
     if amount < minimum {
         Err(ShieldedWithdrawalAmountError { minimum })
     } else {

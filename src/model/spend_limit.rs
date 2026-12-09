@@ -113,6 +113,27 @@ impl ShieldedSpendFee {
             AddressKind::Identity => None,
         }
     }
+
+    /// Smallest amount, in credits, this private-balance payment accepts at
+    /// `platform_version`: the network's withdrawal minimum for a withdrawal,
+    /// the Platform output minimum otherwise.
+    pub fn min_amount_credits(
+        self,
+        platform_version: &dash_sdk::dpp::version::PlatformVersion,
+    ) -> dash_sdk::dpp::balances::credits::Credits {
+        match self {
+            Self::Withdrawal => {
+                crate::model::validation::shielded_withdrawal_min_credits(platform_version)
+            }
+            Self::Transfer | Self::Unshield => {
+                platform_version
+                    .dpp
+                    .state_transitions
+                    .address_funds
+                    .min_output_amount
+            }
+        }
+    }
 }
 
 impl SpendLimitKind {
@@ -126,8 +147,8 @@ impl SpendLimitKind {
             // The shield transition and planner only require a positive
             // amount; the Platform-address output minimum does not apply.
             Self::ShieldFromPlatform => 1,
-            // A positive amount; the route's own output minimum applies
-            // separately.
+            // A positive amount; the route's own minimum, which depends on
+            // the protocol version, is `ShieldedSpendFee::min_amount_credits`.
             Self::ShieldedSpend { .. } => 1,
         }
     }

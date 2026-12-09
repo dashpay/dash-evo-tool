@@ -554,10 +554,7 @@ impl ContactRequests {
                 // Loading indicator
                 if self.loading {
                     ui.horizontal(|ui| {
-                        ui.add(
-                            egui::widgets::Spinner::default()
-                                .color(DashColors::info_color(ui.visuals().dark_mode)),
-                        );
+                        ui.add(ComponentStyles::spinner(ui));
                         ui.label("Loading...");
                     });
                 } else {
@@ -740,10 +737,7 @@ impl ContactRequests {
                 // Loading indicator
                 if self.loading {
                     ui.horizontal(|ui| {
-                        ui.add(
-                            egui::widgets::Spinner::default()
-                                .color(DashColors::info_color(ui.visuals().dark_mode)),
-                        );
+                        ui.add(ComponentStyles::spinner(ui));
                         ui.label("Loading...");
                     });
                 } else {

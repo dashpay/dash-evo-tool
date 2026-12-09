@@ -22,7 +22,7 @@ use crate::ui::dashpay::DashPaySubscreen;
 use crate::ui::helpers::{TransactionType, add_key_chooser};
 use crate::ui::identity::keys::add_key_screen::AddKeyScreen;
 use crate::ui::identity::wallet_for_signing_key;
-use crate::ui::theme::{DashColors, Typography};
+use crate::ui::theme::{ComponentStyles, DashColors, Typography};
 use crate::ui::{MessageType, RootScreenType, Screen, ScreenLike};
 use dash_sdk::dpp::data_contract::accessors::v0::DataContractV0Getters;
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
@@ -362,10 +362,7 @@ impl ScreenLike for AddContactScreen {
             if matches!(self.status, ContactRequestStatus::Sending) {
                 ui.horizontal(|ui| {
                     let dark_mode = ui.style().visuals.dark_mode;
-                    ui.add(
-                        egui::widgets::Spinner::default()
-                            .color(DashColors::info_color(ui.visuals().dark_mode)),
-                    );
+                    ui.add(ComponentStyles::spinner(ui));
                     ui.label(
                         RichText::new("Sending contact request...")
                             .color(DashColors::text_primary(dark_mode)),

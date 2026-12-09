@@ -501,10 +501,7 @@ impl ContactsList {
         // Loading indicator
         if self.loading {
             ui.horizontal(|ui| {
-                ui.add(
-                    egui::widgets::Spinner::default()
-                        .color(DashColors::info_color(ui.visuals().dark_mode)),
-                );
+                ui.add(ComponentStyles::spinner(ui));
                 ui.label("Loading contacts...");
             });
             return action;

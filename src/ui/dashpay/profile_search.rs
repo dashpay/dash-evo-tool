@@ -10,7 +10,7 @@ use crate::ui::components::styled::island_central_panel;
 use crate::ui::components::styled::styled_text_edit_singleline;
 use crate::ui::components::top_panel::add_top_panel;
 use crate::ui::dashpay::dashpay_screen::DashPaySubscreen;
-use crate::ui::theme::DashColors;
+use crate::ui::theme::{ComponentStyles, DashColors};
 use crate::ui::{MessageType, RootScreenType, ScreenLike, ScreenType};
 
 use dash_sdk::platform::{Document, Identifier};
@@ -156,7 +156,7 @@ impl ProfileSearchScreen {
             // Loading indicator
             if self.loading {
                 ui.horizontal(|ui| {
-                    ui.add(egui::widgets::Spinner::default().color(DashColors::info_color(ui.visuals().dark_mode)));
+                    ui.add(ComponentStyles::spinner(ui));
                     ui.label("Searching...");
                 });
                 return;

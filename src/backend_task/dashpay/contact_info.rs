@@ -983,9 +983,8 @@ mod tests {
         let details = super::super::contacts::legacy_details_across(
             &documents,
             &[owner_key, older_choice_key],
-            |key, _| ready(Ok((Zeroizing::new(key), Zeroizing::new(key)))),
+            |key, _| Ok((Zeroizing::new(key), Zeroizing::new(key))),
         )
-        .await
         .expect("loaded");
 
         assert_eq!(
@@ -995,13 +994,12 @@ mod tests {
     }
 
     /// The legacy details read from `documents` with keys from `derive_keys`.
-    async fn legacy_load<D, DF>(
+    async fn legacy_load<D>(
         documents: Vec<Document>,
         derive_keys: D,
     ) -> Result<std::collections::HashMap<Identifier, super::super::contacts::ContactData>, TaskError>
     where
-        D: FnMut(u32) -> DF,
-        DF: Future<Output = Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>), TaskError>>,
+        D: FnMut(u32) -> Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>), TaskError>,
     {
         let contract =
             load_system_data_contract(SystemDataContract::Dashpay, PlatformVersion::latest())
@@ -1021,7 +1019,7 @@ mod tests {
     #[tokio::test]
     async fn a_cancelled_legacy_key_prompt_fails_the_read() {
         let result = legacy_load(vec![saved_note_document(1, id(201), "n")], |_| {
-            ready(Err(TaskError::SecretPromptCancelled))
+            Err(TaskError::SecretPromptCancelled)
         })
         .await;
 
@@ -1036,7 +1034,7 @@ mod tests {
         let mut bad = saved_note_document(2, unreadable, "x");
         bad.set("derivationEncryptionKeyIndex", Value::U32(u32::MAX));
         let details = legacy_load(vec![saved_note_document(1, readable, "n"), bad], |index| {
-            ready(if index == u32::MAX {
+            if index == u32::MAX {
                 Err(TaskError::ContactKeyDerivationFailed {
                     source: Box::new(
                         dash_sdk::dpp::key_wallet::bip32::ChildIndex::new(index)
@@ -1045,7 +1043,7 @@ mod tests {
                 })
             } else {
                 Ok((Zeroizing::new(key()), Zeroizing::new(key())))
-            })
+            }
         })
         .await
         .expect("loaded");
@@ -1080,7 +1078,7 @@ mod tests {
                     .any(|clause| clause.field == "$updatedAt" && clause.ascending);
                 ready(Ok::<_, TaskError>(pages.pop_front().unwrap_or_default()))
             },
-            |_| ready(Ok((Zeroizing::new(key()), Zeroizing::new(key())))),
+            |_| Ok((Zeroizing::new(key()), Zeroizing::new(key()))),
         )
         .await
         .expect("contact details load");
@@ -1396,7 +1394,7 @@ mod tests {
 
         let details = legacy_load(
             vec![legacy_plaintext_document(1, owner, &plaintext)],
-            |_| ready(Ok((Zeroizing::new(key()), Zeroizing::new(key())))),
+            |_| Ok((Zeroizing::new(key()), Zeroizing::new(key()))),
         )
         .await
         .expect("loaded");
@@ -1602,7 +1600,7 @@ mod tests {
 
             let owner = id(202);
             let details = legacy_load(vec![legacy_plaintext_document(1, owner, &payload)], |_| {
-                ready(Ok((Zeroizing::new(key()), Zeroizing::new(key()))))
+                Ok((Zeroizing::new(key()), Zeroizing::new(key())))
             })
             .await
             .expect("loaded");

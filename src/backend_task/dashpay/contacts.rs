@@ -5,7 +5,7 @@ use crate::backend_task::error::TaskError;
 use crate::context::AppContext;
 use crate::model::dashpay::{ContactDetails, contact_request_recipient};
 use crate::model::qualified_identity::QualifiedIdentity;
-use crate::wallet_backend::{LegacyKeys, PreparedContactInfoSave};
+use crate::wallet_backend::{LegacyKeyPair, LegacyKeys, PreparedContactInfoSave};
 use dash_sdk::Sdk;
 use dash_sdk::dpp::data_contract::DataContract;
 use dash_sdk::dpp::document::DocumentV0Getters;
@@ -19,7 +19,6 @@ use platform_wallet::wallet::identity::crypto::ContactInfoPrivateData;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
-use zeroize::Zeroizing;
 
 // DashPay contract ID from the platform repo
 pub const DASHPAY_CONTRACT_ID: [u8; 32] = [
@@ -98,7 +97,7 @@ pub(super) fn decrypt_private_data(
 /// a contact replaces an earlier one, so the newest document wins. The test
 /// seam over [`stored_contact_details`]'s legacy half.
 #[cfg(test)]
-pub(super) async fn load_contact_details<P, PF, D, DF>(
+pub(super) async fn load_contact_details<P, PF, D>(
     query: DocumentQuery,
     fetch_page: P,
     derive_keys: D,
@@ -106,12 +105,11 @@ pub(super) async fn load_contact_details<P, PF, D, DF>(
 where
     P: FnMut(DocumentQuery) -> PF,
     PF: Future<Output = Result<Documents, TaskError>>,
-    D: FnMut(u32) -> DF,
-    DF: Future<Output = Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>), TaskError>>,
+    D: FnMut(u32) -> Result<LegacyKeyPair, TaskError>,
 {
     let documents = fetch_contact_info_documents(query, fetch_page).await?;
     let mut derive_keys = derive_keys;
-    legacy_details_across(&documents, &[()], |(), index| derive_keys(index)).await
+    legacy_details_across(&documents, &[()], |(), index| derive_keys(index))
 }
 
 /// Every page of the owner's `contactInfo` documents, oldest first by
@@ -144,19 +142,18 @@ where
 ///
 /// The keys could not be derived for a reason that holds for every
 /// document, such as a cancelled password prompt.
-pub(super) async fn legacy_details_across<W, D, DF>(
+pub(super) fn legacy_details_across<W, D>(
     documents: &[Document],
     wallets: &[W],
     mut derive_keys: D,
 ) -> Result<HashMap<Identifier, ContactData>, TaskError>
 where
     W: Copy,
-    D: FnMut(W, u32) -> DF,
-    DF: Future<Output = Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>), TaskError>>,
+    D: FnMut(W, u32) -> Result<LegacyKeyPair, TaskError>,
 {
     let mut details: HashMap<Identifier, (usize, ContactData)> = HashMap::new();
     for &wallet in wallets {
-        let found = legacy_details_from(documents, |index| derive_keys(wallet, index)).await?;
+        let found = legacy_details_from(documents, |index| derive_keys(wallet, index))?;
         for (contact_id, entry) in found {
             match details.entry(contact_id) {
                 std::collections::hash_map::Entry::Occupied(mut kept) => {
@@ -178,13 +175,12 @@ where
 
 /// [`legacy_details_across`] for one wallet, with each entry's document
 /// position.
-async fn legacy_details_from<D, DF>(
+fn legacy_details_from<D>(
     documents: &[Document],
     mut derive_keys: D,
 ) -> Result<HashMap<Identifier, (usize, ContactData)>, TaskError>
 where
-    D: FnMut(u32) -> DF,
-    DF: Future<Output = Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>), TaskError>>,
+    D: FnMut(u32) -> Result<LegacyKeyPair, TaskError>,
 {
     let mut contact_info_map: HashMap<Identifier, (usize, ContactData)> = HashMap::new();
     for (position, doc) in documents.iter().enumerate() {
@@ -195,7 +191,7 @@ where
         else {
             continue;
         };
-        let (enc_user_id_key, private_data_key) = match derive_keys(deriv_idx).await {
+        let (enc_user_id_key, private_data_key) = match derive_keys(deriv_idx) {
             Ok(keys) => keys,
             // The document's own index cannot be derived.
             Err(TaskError::ContactKeyDerivationFailed { .. }) => continue,
@@ -353,9 +349,8 @@ pub(super) async fn stored_details_of(
         Ok(wallets) => {
             let wallets: Vec<&LegacyKeys> = wallets.iter().collect();
             legacy_details_across(documents, &wallets, |keys, derivation_index| {
-                std::future::ready(keys.get(derivation_index))
+                keys.get(derivation_index)
             })
-            .await
         }
         Err(error) => Err(error),
     };

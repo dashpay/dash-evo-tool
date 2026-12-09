@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use dash_sdk::dpp::ProtocolError;
 use dash_sdk::dpp::address_funds::AddressWitness;
@@ -335,7 +336,7 @@ impl WalletBackend {
                         .then(|| prepare_signing_key(identity, seed_hash, seed))
                         .flatten();
                     Ok((
-                        LegacyKeys::derive(seed, network, &indices)?,
+                        LegacyKeys::derive(seed, network, &indices),
                         crypto,
                         signing_key,
                     ))
@@ -429,26 +430,21 @@ pub(crate) struct PreparedContactInfoSave {
 
 /// One wallet's legacy-root key pairs (encToUserId, privateData), by
 /// derivation index.
-pub(crate) struct LegacyKeys(BTreeMap<u32, Result<LegacyKeyPair, Bip32Error>>);
+pub(crate) struct LegacyKeys(BTreeMap<u32, Option<Box<LegacyKeyPair>>>);
 
-type LegacyKeyPair = (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>);
+/// A legacy-root (encToUserId, privateData) key pair.
+pub(crate) type LegacyKeyPair = (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>);
 
 impl LegacyKeys {
-    fn derive(
-        seed: &[u8; 64],
-        network: Network,
-        indices: &BTreeSet<u32>,
-    ) -> Result<Self, TaskError> {
-        let mut keys = BTreeMap::new();
-        for &index in indices {
-            let pair = match super::derive_contact_info_encryption_keys(seed, network, index) {
-                Ok(pair) => Ok(pair),
-                Err(TaskError::ContactKeyDerivationFailed { source }) => Err(*source),
-                Err(error) => return Err(error),
-            };
-            keys.insert(index, pair);
-        }
-        Ok(Self(keys))
+    /// The pairs of `indices`; `None` where one cannot be derived.
+    fn derive(seed: &[u8; 64], network: Network, indices: &BTreeSet<u32>) -> Self {
+        let pair = |index| super::derive_contact_info_encryption_keys(seed, network, index);
+        Self(
+            indices
+                .iter()
+                .map(|&index| (index, pair(index).ok().map(Box::new)))
+                .collect(),
+        )
     }
 
     /// The key pair for `derivation_index`.
@@ -459,11 +455,8 @@ impl LegacyKeys {
     /// derived.
     pub(crate) fn get(&self, derivation_index: u32) -> Result<LegacyKeyPair, TaskError> {
         match self.0.get(&derivation_index) {
-            Some(Ok(pair)) => Ok(pair.clone()),
-            Some(Err(source)) => Err(TaskError::ContactKeyDerivationFailed {
-                source: Box::new(source.clone()),
-            }),
-            None => Err(TaskError::ContactKeyDerivationFailed {
+            Some(Some(pair)) => Ok((**pair).clone()),
+            _ => Err(TaskError::ContactKeyDerivationFailed {
                 source: Box::new(Bip32Error::InvalidChildNumber(derivation_index)),
             }),
         }
@@ -710,15 +703,14 @@ impl<'a> StoredContactInfo<'a> {
         use dash_sdk::dpp::document::DocumentV0Getters;
         use dash_sdk::dpp::platform_value::Value;
         let properties = document.properties();
-        let index = |name: &str| properties.get(name)?.to_integer::<u32>().ok();
         let bytes = |name: &str| match properties.get(name)? {
             Value::Bytes(bytes) => Some(bytes.as_slice()),
             Value::Bytes32(bytes) => Some(bytes.as_slice()),
             _ => None,
         };
         Some(Self {
-            root_index: index("rootEncryptionKeyIndex")?,
-            derivation_index: index("derivationEncryptionKeyIndex")?,
+            root_index: document_index(document, "rootEncryptionKeyIndex")?,
+            derivation_index: document_index(document, "derivationEncryptionKeyIndex")?,
             enc_to_user_id: bytes("encToUserId")?.try_into().ok()?,
             private_data: bytes("privateData")?,
         })
@@ -743,12 +735,19 @@ fn contact_info_write_index(
 pub(crate) struct ContactInfoCrypto {
     network: Network,
     identity_index: u32,
-    /// By (root key id, derivation index); `None` where derivation failed.
-    keys: std::sync::Mutex<BTreeMap<(u32, u32), Option<ContactInfoKeys>>>,
-    /// For a save: the managing wallet, which derives a coordinate not
-    /// derived up front in one more secret session.
+    keys: std::sync::Mutex<KeyMap>,
+    /// For a save: the managing wallet, which derives a slot not derived up
+    /// front, and the next few at its root, in one more secret session.
     fallback: Option<(SecretAccess, WalletSeedHash)>,
+    /// Set once a fallback session fails, a cancelled prompt included.
+    fallback_failed: AtomicBool,
 }
+
+/// Keys by (root key id, derivation index); `None` where derivation failed.
+type KeyMap = BTreeMap<(u32, u32), Option<Box<ContactInfoKeys>>>;
+
+/// How many slots one fallback session derives at a root.
+const FALLBACK_SLOTS: u32 = 4;
 
 impl ContactInfoCrypto {
     /// Derive the keys of every `(root key id, derivation index)` in
@@ -764,6 +763,7 @@ impl ContactInfoCrypto {
             identity_index,
             keys: std::sync::Mutex::new(derive_keys(seed, network, identity_index, coordinates)),
             fallback: None,
+            fallback_failed: AtomicBool::new(false),
         }
     }
 
@@ -807,8 +807,14 @@ impl ContactInfoCrypto {
         }
         let coordinate = (key_id, derivation_index);
         let known = self.lock_keys().contains_key(&coordinate);
-        if !known && let Some((access, seed_hash)) = &self.fallback {
-            // A document stored after this save's fetch: one more session.
+        let fallback = (!self.fallback_failed.load(Ordering::Relaxed))
+            .then_some(self.fallback.as_ref())
+            .flatten();
+        if !known && let Some((access, seed_hash)) = fallback {
+            // Documents stored after this save's fetch take the next slots at
+            // a root: one more session derives this one and the few after it.
+            let next = derivation_index..derivation_index.saturating_add(FALLBACK_SLOTS);
+            let coordinates = next.map(|index| (key_id, index));
             let derived = access
                 .with_secret(
                     &SecretScope::HdSeed {
@@ -822,13 +828,19 @@ impl ContactInfoCrypto {
                             seed,
                             self.network,
                             self.identity_index,
-                            [coordinate],
+                            coordinates,
                         ))
                     },
                 )
-                .await
-                .map_err(|error| PlatformWalletError::KeyDerivation(error.to_string()))?;
-            self.lock_keys().extend(derived);
+                .await;
+            match derived {
+                Ok(derived) => self.lock_keys().extend(derived),
+                // The user's answer for this save: never asked again.
+                Err(error) => {
+                    self.fallback_failed.store(true, Ordering::Relaxed);
+                    return Err(PlatformWalletError::KeyDerivation(error.to_string()));
+                }
+            }
         }
         self.lock_keys()
             .get(&coordinate)
@@ -844,9 +856,7 @@ impl ContactInfoCrypto {
             })
     }
 
-    fn lock_keys(
-        &self,
-    ) -> std::sync::MutexGuard<'_, BTreeMap<(u32, u32), Option<ContactInfoKeys>>> {
+    fn lock_keys(&self) -> std::sync::MutexGuard<'_, KeyMap> {
         self.keys
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -860,7 +870,7 @@ fn derive_keys(
     network: Network,
     identity_index: u32,
     coordinates: impl IntoIterator<Item = (u32, u32)>,
-) -> BTreeMap<(u32, u32), Option<ContactInfoKeys>> {
+) -> KeyMap {
     let wallet = Wallet::from_seed_bytes(*seed, network, WalletAccountCreationOptions::None).ok();
     coordinates
         .into_iter()
@@ -868,6 +878,8 @@ fn derive_keys(
             let keys = wallet.as_ref().and_then(|wallet| {
                 derive_contact_info_keys(wallet, network, identity_index, root, index).ok()
             });
+            // Boxed, so map reshuffles move a pointer, not key bytes.
+            let keys = keys.map(Box::new);
             ((root, index), keys)
         })
         .collect()
@@ -1401,51 +1413,146 @@ mod tests {
         );
     }
 
+    use crate::wallet_backend::secret_prompt::test_support::{ScriptedAnswer, TestPrompt};
+
+    const PASSWORD: &str = "contact-prepare-password";
+
+    /// A wired backend holding one locked wallet of `seed`, protected with
+    /// [`PASSWORD`], whose password prompts `answers` reply to in order.
+    struct ProtectedWallet {
+        prompt: Arc<TestPrompt>,
+        backend: Arc<WalletBackend>,
+        seed_hash: WalletSeedHash,
+        handle: Arc<std::sync::RwLock<crate::model::wallet::Wallet>>,
+    }
+
+    impl ProtectedWallet {
+        async fn new(
+            dir: &std::path::Path,
+            seed: [u8; 64],
+            answers: impl IntoIterator<Item = ScriptedAnswer>,
+        ) -> Self {
+            use crate::model::secret::Secret;
+            use crate::model::wallet::Wallet as DetWallet;
+            use crate::model::wallet::birth_height::WalletOrigin;
+            let context = crate::context::test_support::test_app_context(dir);
+            let prompt = Arc::new(TestPrompt::new(answers));
+            context.install_secret_prompt(prompt.clone());
+            let (tx, _rx) = tokio::sync::mpsc::channel(32);
+            context
+                .ensure_wallet_backend(crate::utils::egui_mpsc::SenderAsync::new(
+                    tx,
+                    context.egui_ctx().clone(),
+                ))
+                .await
+                .expect("wire wallet backend");
+            let backend = context.wallet_backend().expect("backend wired");
+            let password = Secret::new(PASSWORD);
+            let wallet = DetWallet::new_from_seed(seed, NETWORK, Some("a".into()), Some(&password))
+                .expect("wallet");
+            let (seed_hash, handle) = context
+                .register_wallet(wallet, &seed, WalletOrigin::Imported)
+                .expect("register wallet");
+            backend
+                .register_wallet_from_seed(&seed_hash, &seed, Some(0))
+                .await
+                .expect("register upstream wallet");
+            // Registration keeps the seed unlocked; the tests start locked.
+            backend
+                .secret_access()
+                .forget(&SecretScope::HdSeed { seed_hash });
+            Self {
+                prompt,
+                backend,
+                seed_hash,
+                handle,
+            }
+        }
+
+        /// A save's crypto with no keys derived up front, so every request
+        /// goes to the fallback session.
+        fn empty_crypto(&self) -> ContactInfoCrypto {
+            ContactInfoCrypto::derive(&[0; 64], NETWORK, IDENTITY_INDEX, [])
+                .with_fallback(Some((self.backend.secret_access().clone(), self.seed_hash)))
+        }
+    }
+
+    /// Documents another device stores during a save take the next slots at
+    /// one root; one fallback session derives them all, so platform-wallet
+    /// opening one and sealing the next asks for the password once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_fallback_session_serves_the_next_slots() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let seed = crate::test_support::keys::seed();
+        let wallet = ProtectedWallet::new(
+            dir.path(),
+            seed,
+            std::iter::repeat_with(|| ScriptedAnswer::once(PASSWORD)).take(4),
+        )
+        .await;
+        let crypto = wallet.empty_crypto();
+        let asked_before = wallet.prompt.ask_count();
+
+        let stored = crypto
+            .contact_info_seal(&root(IDENTITY_INDEX, 2), 5, &[7; 32], b"", &[0; 16])
+            .await
+            .expect("seal the stored slot");
+        crypto
+            .contact_info_open(
+                &root(IDENTITY_INDEX, 2),
+                5,
+                &stored.enc_to_user_id,
+                &stored.private_data,
+            )
+            .await
+            .expect("open it");
+        crypto
+            .contact_info_seal(&root(IDENTITY_INDEX, 2), 6, &[8; 32], b"", &[0; 16])
+            .await
+            .expect("seal the next slot");
+
+        assert_eq!(wallet.prompt.ask_count() - asked_before, 1);
+    }
+
+    /// A cancelled fallback prompt is the user's answer for the whole save:
+    /// it is not asked again, so a skipped open cannot lead platform-wallet
+    /// to seal a second document for the contact.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_fallback_prompt_is_not_asked_again() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let seed = crate::test_support::keys::seed();
+        let answers = [ScriptedAnswer::Cancel, ScriptedAnswer::once(PASSWORD)];
+        let wallet = ProtectedWallet::new(dir.path(), seed, answers).await;
+        let crypto = wallet.empty_crypto();
+        let asked_before = wallet.prompt.ask_count();
+
+        let opened = crypto
+            .contact_info_open(&root(IDENTITY_INDEX, 2), 5, &[0; 32], &[0; 48])
+            .await;
+        let sealed = crypto
+            .contact_info_seal(&root(IDENTITY_INDEX, 3), 0, &[8; 32], b"", &[0; 16])
+            .await;
+
+        assert!(opened.is_err() && sealed.is_err());
+        assert_eq!(wallet.prompt.ask_count() - asked_before, 1);
+    }
+
     /// A save's read prepares, in the managing wallet's one session, the keys
     /// of the slot a new document takes and the identity signing key, so
     /// sealing a new document and signing it ask for no password again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_save_read_prepares_the_new_slot_and_the_signing_key() {
-        use crate::model::secret::Secret;
-        use crate::model::wallet::Wallet as DetWallet;
-        use crate::model::wallet::birth_height::WalletOrigin;
-        use crate::wallet_backend::secret_prompt::test_support::{ScriptedAnswer, TestPrompt};
         use dash_sdk::dpp::version::PlatformVersion;
-        const PASSWORD: &str = "contact-prepare-password";
-
         let dir = tempfile::tempdir().expect("temp dir");
-        let context = crate::context::test_support::test_app_context(dir.path());
-        let prompt = Arc::new(TestPrompt::new(
-            std::iter::repeat_with(|| ScriptedAnswer::once(PASSWORD)).take(8),
-        ));
-        context.install_secret_prompt(prompt.clone());
-        let (tx, _rx) = tokio::sync::mpsc::channel(32);
-        context
-            .ensure_wallet_backend(crate::utils::egui_mpsc::SenderAsync::new(
-                tx,
-                context.egui_ctx().clone(),
-            ))
-            .await
-            .expect("wire wallet backend");
-        let backend = context.wallet_backend().expect("backend wired");
         let seed = crate::test_support::keys::seed();
-        let wallet = DetWallet::new_from_seed(
+        let wallet = ProtectedWallet::new(
+            dir.path(),
             seed,
-            NETWORK,
-            Some("a".into()),
-            Some(&Secret::new(PASSWORD)),
+            std::iter::repeat_with(|| ScriptedAnswer::once(PASSWORD)).take(8),
         )
-        .expect("wallet");
-        let (seed_hash, handle) = context
-            .register_wallet(wallet, &seed, WalletOrigin::Imported)
-            .expect("register wallet");
-        backend
-            .register_wallet_from_seed(&seed_hash, &seed, Some(0))
-            .await
-            .expect("register upstream wallet");
-        backend
-            .secret_access()
-            .forget(&SecretScope::HdSeed { seed_hash });
+        .await;
+        let (prompt, backend, seed_hash) = (&wallet.prompt, &wallet.backend, wallet.seed_hash);
+        let handle = wallet.handle.clone();
         let owner = Identifier::from([0x11; 32]);
         let platform_identity =
             Identity::create_basic_identity(owner, PlatformVersion::latest()).expect("identity");

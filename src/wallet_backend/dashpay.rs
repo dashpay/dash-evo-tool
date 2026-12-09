@@ -137,10 +137,9 @@ pub(crate) fn derive_contact_xpub_material(
 /// - **Key2** (`privateData`): `root/(2^16 + 1)'/index'`
 ///
 /// The coin type is selected per network so testnet keys match the
-/// spec-compliant counterparty. Both `contacts` (decrypt) and `contact_info`
-/// (encrypt) callers derive through this single helper, so the BIP-32
-/// derivation lives in exactly one place and the raw seed never leaves the
-/// `wallet_backend` seam.
+/// spec-compliant counterparty. These are the legacy-root keys older versions
+/// sealed `contactInfo` with; only `LegacyKeys::derive` in `contact_info` reads
+/// with them, and the raw seed never leaves the `wallet_backend` seam.
 ///
 /// * `seed_bytes`       - The wallet's 64-byte BIP-39 HD seed (borrowed).
 /// * `network`          - Network for coin-type selection in the path.

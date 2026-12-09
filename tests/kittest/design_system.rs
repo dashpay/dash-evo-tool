@@ -2,7 +2,7 @@ use crate::support::{mount_app, with_isolated_data_dir};
 use dash_evo_tool::ui::RootScreenType;
 use dash_evo_tool::ui::theme::{DashColors, ThemeMode, apply_theme};
 use egui::{Color32, Shape};
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 
 fn contrast(a: Color32, b: Color32) -> f32 {
     fn luminance(color: Color32) -> f32 {
@@ -663,4 +663,33 @@ fn design_system_recurring_authority_warning_precedes_expanded_fields() {
             );
         });
     }
+}
+
+/// Shared actions render their label in the semibold face their width is
+/// measured with.
+#[test]
+fn design_system_shared_actions_render_in_the_strong_family() {
+    with_isolated_data_dir(|| {
+        let mut harness = mount_app(RootScreenType::RootScreenTokenCreator);
+        harness.set_size(egui::vec2(1260.0, 900.0));
+        harness.run_steps(5);
+        let label = harness
+            .get_by_label_contains("Continue:")
+            .accesskit_node()
+            .label()
+            .expect("Continue has a label")
+            .to_string();
+        let mut fonts = Vec::new();
+        for shape in &harness.output().shapes {
+            rendered_fonts(&shape.shape, &label, &mut fonts);
+        }
+        assert!(!fonts.is_empty(), "{label} must actually render");
+        for font in fonts {
+            assert_eq!(
+                font.family,
+                egui::FontFamily::Name("noto_sans_semibold".into()),
+                "{label} must render in the semibold face"
+            );
+        }
+    });
 }

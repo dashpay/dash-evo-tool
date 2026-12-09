@@ -1228,6 +1228,9 @@ impl ComponentStyles {
             }
             other => RichText::new(other.text().to_string()),
         };
+        // Render in the button style the label is measured with, unless the
+        // caller chose a style.
+        let rt = rt.fallback_text_style(egui::TextStyle::Button);
         let rt = if strong { rt.strong() } else { rt };
         rt.color(color).into()
     }

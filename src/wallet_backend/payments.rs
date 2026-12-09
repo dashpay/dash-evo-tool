@@ -2350,16 +2350,17 @@ mod tests {
         ] {
             let notes_for = |amount| {
                 select_notes_with_fee(&notes, amount, SHIELDED_SPEND_MIN_ACTIONS, kind, pv)
+                    .ok()
                     .map(|(selected, ..)| selected.len())
             };
             let max = super::shielded_spend_max(&notes, fee, pv).expect("fee formula");
             assert!(
-                notes_for(max).is_ok_and(|count| count <= NOTES_PER_TRANSITION),
+                notes_for(max).is_some_and(|count| count <= NOTES_PER_TRANSITION),
                 "{fee:?}: Max {max} from {:?} notes",
-                notes_for(max).ok()
+                notes_for(max)
             );
             assert!(
-                !notes_for(max + 1).is_ok_and(|count| count <= NOTES_PER_TRANSITION),
+                !notes_for(max + 1).is_some_and(|count| count <= NOTES_PER_TRANSITION),
                 "{fee:?}: Max {max} + 1"
             );
         }

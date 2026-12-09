@@ -76,3 +76,18 @@ for line in sys.stdin:
                 with self.assertRaises(ValueError):
                     call("core-funds-send", timeout=1)
             self.assertEqual((root / "writes").read_text(), "attempt\n")
+
+    def test_unanswered_initialize_raises_connection_error(self):
+        from det_session import session
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            program = root / "app/dash-evo-tool/det-cli"
+            program.parent.mkdir(parents=True)
+            program.write_text(
+                "#!/usr/bin/python3\nimport sys\nfor _ in sys.stdin:\n    pass\n"
+            )
+            program.chmod(0o755)
+            with self.assertRaises(ConnectionError):
+                with session(root, time.monotonic() + 1):
+                    self.fail("The session must not open without an initialize reply")

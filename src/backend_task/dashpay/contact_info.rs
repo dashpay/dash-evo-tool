@@ -11,11 +11,11 @@ use crate::backend_task::error::TaskError;
 use crate::context::AppContext;
 use crate::model::dashpay::{ContactDetails, ContactInfoUpdate, validate_contact_note};
 use crate::model::qualified_identity::QualifiedIdentity;
-use crate::wallet_backend::WalletBackend;
+use crate::wallet_backend::{PreparedContactInfoSave, WalletBackend};
 use dash_sdk::Sdk;
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
 use dash_sdk::platform::proto::get_documents_request::get_documents_request_v0::Start;
-use dash_sdk::platform::{DocumentQuery, Identifier};
+use dash_sdk::platform::{Document, DocumentQuery, Identifier};
 use dash_sdk::query_types::Documents;
 use platform_wallet::wallet::identity::crypto::ContactInfoPrivateData;
 use platform_wallet::wallet::identity::crypto::contact_info::encode_private_data_bounded;
@@ -143,12 +143,37 @@ async fn shown_details_for(
     identity: &QualifiedIdentity,
     contact_id: &Identifier,
 ) -> Result<(ContactDetails, bool), TaskError> {
+    let documents =
+        super::contacts::owner_contact_info_documents(app_context, sdk, identity).await?;
+    let (details, unreadable, _) = shown_details_from(
+        app_context,
+        backend,
+        identity,
+        contact_id,
+        &documents,
+        false,
+    )
+    .await?;
+    Ok((details, unreadable))
+}
+
+/// [`shown_details_for`] from the owner's `documents`, oldest first, and with
+/// `save` the keys the save publishes with.
+async fn shown_details_from(
+    app_context: &Arc<AppContext>,
+    backend: &WalletBackend,
+    identity: &QualifiedIdentity,
+    contact_id: &Identifier,
+    documents: &[Document],
+    save: bool,
+) -> Result<(ContactDetails, bool, PreparedContactInfoSave), TaskError> {
     let owner = identity.identity.id();
     let local = backend
         .dashpay_contact_details(&owner)
         .await
         .remove(contact_id);
-    let stored = super::contacts::stored_contact_details(app_context, sdk, identity).await?;
+    let (stored, prepared) =
+        super::contacts::stored_details_of(app_context, identity, documents, save).await;
     let (published, published_unreadable) = match stored.published?.take(contact_id) {
         Some((details, unreadable)) => (Some(details), unreadable),
         None => (None, false),
@@ -168,6 +193,7 @@ async fn shown_details_for(
     Ok((
         super::contacts::shown_contact_details(published, local, synced_before, legacy),
         unreadable,
+        prepared,
     ))
 }
 
@@ -189,12 +215,18 @@ fn baseline_unreadable(
 /// The reads and writes one contact details save performs, behind a trait so
 /// their order and failures can be driven in tests.
 trait SaveOps {
-    /// The details shown for the contact now, the fields an update keeps, and
-    /// whether they are a stand-in for saved details that could not be read.
-    fn current(&self) -> impl Future<Output = Result<(ContactDetails, bool), TaskError>> + Send;
+    /// What [`Self::current`] prepares for [`Self::publish`].
+    type Prepared: Send;
+    /// The details shown for the contact now, the fields an update keeps,
+    /// whether they are a stand-in for saved details that could not be read,
+    /// and what the publish needs.
+    fn current(
+        &self,
+    ) -> impl Future<Output = Result<(ContactDetails, bool, Self::Prepared), TaskError>> + Send;
     fn publish(
         &self,
         details: ContactDetails,
+        prepared: Self::Prepared,
     ) -> impl Future<Output = Result<ContactInfoPublishOutcome, TaskError>> + Send;
     /// Record that platform-wallet holds the contact's details, so a legacy
     /// document no longer stands in for them.
@@ -216,7 +248,7 @@ async fn save_contact_details<O: SaveOps>(
     ops: &O,
     update: &ContactInfoUpdate,
 ) -> Result<bool, TaskError> {
-    let (current, unreadable) = ops.current().await?;
+    let (current, unreadable, prepared) = ops.current().await?;
     // Unreadable saved details are not empty ones: a text field the update
     // keeps would be published as empty, and the saved one lost. Unhiding
     // replaces them on purpose, as the hidden list says.
@@ -249,7 +281,7 @@ async fn save_contact_details<O: SaveOps>(
     // a legacy document, the legacy details again). Once platform-wallet rolls
     // the local change back or reports it in a typed outcome, nothing here
     // needs to change for the rollback; a typed outcome gets its own arm.
-    let outcome = ops.publish(details).await?;
+    let outcome = ops.publish(details, prepared).await?;
     match ops.mark_synced() {
         Ok(()) => {}
         // A deferred save published nothing, so the storage error's claim
@@ -280,32 +312,52 @@ struct PlatformSaveOps<'a> {
     contact_id: Identifier,
 }
 
+impl PlatformSaveOps<'_> {
+    /// [`SaveOps::current`] from the owner's `documents`, oldest first.
+    async fn current_from(
+        &self,
+        documents: &[Document],
+    ) -> Result<(ContactDetails, bool, PreparedContactInfoSave), TaskError> {
+        shown_details_from(
+            self.app_context,
+            &self.backend,
+            self.identity,
+            &self.contact_id,
+            documents,
+            true,
+        )
+        .await
+    }
+}
+
 impl SaveOps for PlatformSaveOps<'_> {
-    async fn current(&self) -> Result<(ContactDetails, bool), TaskError> {
+    type Prepared = PreparedContactInfoSave;
+
+    async fn current(&self) -> Result<(ContactDetails, bool, PreparedContactInfoSave), TaskError> {
         // The save holds the owner's write lock, so this sync cannot race one.
         self.backend
             .dashpay_sync_contact_infos(&self.identity.identity.id())
             .await?;
-        shown_details_for(
+        let documents = super::contacts::owner_contact_info_documents(
             self.app_context,
             self.sdk,
-            &self.backend,
             self.identity,
-            &self.contact_id,
         )
-        .await
+        .await?;
+        self.current_from(&documents).await
     }
 
     async fn publish(
         &self,
         details: ContactDetails,
+        prepared: PreparedContactInfoSave,
     ) -> Result<ContactInfoPublishOutcome, TaskError> {
         // TODO(upstream): https://github.com/dashpay/platform/issues/5545 —
         // preserved fields come from `current()`'s read; upstream
         // set_contact_info has no expected-revision check, so a newer edit from
         // another device in between is overwritten.
         self.backend
-            .dashpay_set_contact_info(self.identity, &self.contact_id, details)
+            .dashpay_set_contact_info(self.identity, &self.contact_id, details, prepared)
             .await
     }
 
@@ -659,18 +711,21 @@ mod tests {
     }
 
     impl SaveOps for ScriptedSave {
-        async fn current(&self) -> Result<(ContactDetails, bool), TaskError> {
+        type Prepared = ();
+
+        async fn current(&self) -> Result<(ContactDetails, bool, ()), TaskError> {
             self.current
                 .lock()
                 .unwrap()
                 .take()
                 .expect("read once")
-                .map(|details| (details, self.unreadable))
+                .map(|details| (details, self.unreadable, ()))
         }
 
         async fn publish(
             &self,
             details: ContactDetails,
+            (): (),
         ) -> Result<ContactInfoPublishOutcome, TaskError> {
             if self.publish_fails {
                 return Err(TaskError::WalletStateInconsistent);
@@ -928,9 +983,8 @@ mod tests {
         let details = super::super::contacts::legacy_details_across(
             &documents,
             &[owner_key, older_choice_key],
-            |key, _| ready(Ok((Zeroizing::new(key), Zeroizing::new(key)))),
+            |key, _| Ok((Zeroizing::new(key), Zeroizing::new(key))),
         )
-        .await
         .expect("loaded");
 
         assert_eq!(
@@ -940,13 +994,12 @@ mod tests {
     }
 
     /// The legacy details read from `documents` with keys from `derive_keys`.
-    async fn legacy_load<D, DF>(
+    async fn legacy_load<D>(
         documents: Vec<Document>,
         derive_keys: D,
     ) -> Result<std::collections::HashMap<Identifier, super::super::contacts::ContactData>, TaskError>
     where
-        D: FnMut(u32) -> DF,
-        DF: Future<Output = Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>), TaskError>>,
+        D: FnMut(u32) -> Result<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>), TaskError>,
     {
         let contract =
             load_system_data_contract(SystemDataContract::Dashpay, PlatformVersion::latest())
@@ -966,7 +1019,7 @@ mod tests {
     #[tokio::test]
     async fn a_cancelled_legacy_key_prompt_fails_the_read() {
         let result = legacy_load(vec![saved_note_document(1, id(201), "n")], |_| {
-            ready(Err(TaskError::SecretPromptCancelled))
+            Err(TaskError::SecretPromptCancelled)
         })
         .await;
 
@@ -981,7 +1034,7 @@ mod tests {
         let mut bad = saved_note_document(2, unreadable, "x");
         bad.set("derivationEncryptionKeyIndex", Value::U32(u32::MAX));
         let details = legacy_load(vec![saved_note_document(1, readable, "n"), bad], |index| {
-            ready(if index == u32::MAX {
+            if index == u32::MAX {
                 Err(TaskError::ContactKeyDerivationFailed {
                     source: Box::new(
                         dash_sdk::dpp::key_wallet::bip32::ChildIndex::new(index)
@@ -990,7 +1043,7 @@ mod tests {
                 })
             } else {
                 Ok((Zeroizing::new(key()), Zeroizing::new(key())))
-            })
+            }
         })
         .await
         .expect("loaded");
@@ -1025,7 +1078,7 @@ mod tests {
                     .any(|clause| clause.field == "$updatedAt" && clause.ascending);
                 ready(Ok::<_, TaskError>(pages.pop_front().unwrap_or_default()))
             },
-            |_| ready(Ok((Zeroizing::new(key()), Zeroizing::new(key())))),
+            |_| Ok((Zeroizing::new(key()), Zeroizing::new(key()))),
         )
         .await
         .expect("contact details load");
@@ -1341,7 +1394,7 @@ mod tests {
 
         let details = legacy_load(
             vec![legacy_plaintext_document(1, owner, &plaintext)],
-            |_| ready(Ok((Zeroizing::new(key()), Zeroizing::new(key())))),
+            |_| Ok((Zeroizing::new(key()), Zeroizing::new(key()))),
         )
         .await
         .expect("loaded");
@@ -1547,7 +1600,7 @@ mod tests {
 
             let owner = id(202);
             let details = legacy_load(vec![legacy_plaintext_document(1, owner, &payload)], |_| {
-                ready(Ok((Zeroizing::new(key()), Zeroizing::new(key()))))
+                Ok((Zeroizing::new(key()), Zeroizing::new(key())))
             })
             .await
             .expect("loaded");
@@ -1594,5 +1647,246 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// [`PlatformSaveOps`] over documents already fetched, so a save runs
+    /// without a network.
+    struct SaveOverDocuments<'a> {
+        ops: PlatformSaveOps<'a>,
+        documents: Vec<Document>,
+    }
+
+    impl SaveOps for SaveOverDocuments<'_> {
+        type Prepared = PreparedContactInfoSave;
+
+        async fn current(
+            &self,
+        ) -> Result<(ContactDetails, bool, PreparedContactInfoSave), TaskError> {
+            self.ops.current_from(&self.documents).await
+        }
+
+        async fn publish(
+            &self,
+            details: ContactDetails,
+            prepared: PreparedContactInfoSave,
+        ) -> Result<ContactInfoPublishOutcome, TaskError> {
+            self.ops.publish(details, prepared).await
+        }
+
+        fn mark_synced(&self) -> Result<(), TaskError> {
+            self.ops.mark_synced()
+        }
+    }
+
+    const PROMPT_PASSWORD: &str = "contact-details-password";
+
+    /// A `contactInfo` document at `(root, derivation_index)` for `contact`,
+    /// sealed under `keys` (encToUserId key, privateData key).
+    fn sealed_document(
+        document_id: u8,
+        root: u32,
+        derivation_index: u32,
+        contact: Identifier,
+        details: &ContactInfoPrivateData,
+        keys: (&[u8; 32], &[u8; 32]),
+    ) -> Document {
+        use platform_wallet::wallet::identity::crypto::encode_private_data;
+        let mut document = lookup_contact_info_document(
+            document_id,
+            derivation_index,
+            encrypt_to_user_id(&contact.to_buffer(), keys.0),
+        );
+        document.set("rootEncryptionKeyIndex", Value::U32(root));
+        let private_data = platform_encryption::encrypt_private_data(
+            keys.1,
+            &[5; 16],
+            &encode_private_data(details),
+        );
+        document.set("privateData", Value::Bytes(private_data));
+        document
+    }
+
+    /// The password prompts one note save asks on password-protected wallets:
+    /// the managing wallet's, and with `older_wallet` also another wallet's
+    /// with a lower seed hash, which older versions sealed legacy documents
+    /// with. The owner has one published DIP-0015 document and two legacy
+    /// ones. Also checks the save kept the published nickname.
+    async fn prompts_of_one_save(older_wallet: bool) -> usize {
+        use crate::model::secret::Secret;
+        use crate::model::wallet::Wallet as DetWallet;
+        use crate::model::wallet::birth_height::WalletOrigin;
+        use crate::wallet_backend::SecretScope;
+        use crate::wallet_backend::secret_prompt::test_support::{ScriptedAnswer, TestPrompt};
+        use dash_sdk::dpp::dashcore::Network;
+        use dash_sdk::dpp::identity::Identity;
+        use dash_sdk::dpp::key_wallet::wallet::Wallet as KeyWallet;
+        use dash_sdk::dpp::key_wallet::wallet::initialization::WalletAccountCreationOptions;
+        use platform_wallet::wallet::identity::crypto::contact_info::derive_contact_info_keys;
+        const NETWORK: Network = Network::Testnet;
+        const IDENTITY_INDEX: u32 = 1;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let prompt = Arc::new(TestPrompt::new(
+            std::iter::repeat_with(|| ScriptedAnswer::once(PROMPT_PASSWORD)).take(64),
+        ));
+        context.install_secret_prompt(prompt.clone());
+        let (tx, _rx) = tokio::sync::mpsc::channel(32);
+        context
+            .ensure_wallet_backend(crate::utils::egui_mpsc::SenderAsync::new(
+                tx,
+                context.egui_ctx().clone(),
+            ))
+            .await
+            .expect("wire wallet backend");
+        let backend = context.wallet_backend().expect("backend wired");
+        let mut wallets = Vec::new();
+        for label in if older_wallet {
+            &["a", "b"][..]
+        } else {
+            &["a"]
+        } {
+            let seed = crate::test_support::keys::seed();
+            let password = Secret::new(PROMPT_PASSWORD);
+            let wallet =
+                DetWallet::new_from_seed(seed, NETWORK, Some(label.to_string()), Some(&password))
+                    .expect("wallet");
+            let (hash, handle) = context
+                .register_wallet(wallet, &seed, WalletOrigin::Imported)
+                .expect("register wallet");
+            backend
+                .register_wallet_from_seed(&hash, &seed, Some(0))
+                .await
+                .expect("register upstream wallet");
+            // Registration keeps the seed unlocked; the save starts locked.
+            backend
+                .secret_access()
+                .forget(&SecretScope::HdSeed { seed_hash: hash });
+            wallets.push((hash, handle, seed));
+        }
+        wallets.sort_by_key(|wallet| wallet.0);
+        let (owner_hash, _, owner_seed) = wallets.last().cloned().expect("a wallet");
+        let (owner, contact) = (id(0x11), id(0x22));
+        let platform_identity =
+            Identity::create_basic_identity(owner, PlatformVersion::latest()).expect("identity");
+        backend
+            .ensure_identity_managed(&owner_hash, &platform_identity, IDENTITY_INDEX)
+            .await
+            .expect("manage identity");
+        let request = |from, to| {
+            platform_wallet::ContactRequest::new(from, to, 0, 0, 0, vec![0u8; 96], 100_000, 1)
+        };
+        backend
+            .record_sent_contact_request(&owner_hash, &owner, request(owner, contact))
+            .await
+            .expect("record sent request");
+        backend
+            .record_incoming_contact_request(&owner_hash, &owner, request(contact, owner))
+            .await
+            .expect("record incoming request");
+        let mut identity = crate::context::test_support::bare_user_identity(owner, NETWORK);
+        for (hash, handle, _) in &wallets {
+            identity.associated_wallets.insert(*hash, handle.clone());
+        }
+
+        let published = derive_contact_info_keys(
+            &KeyWallet::from_seed_bytes(owner_seed, NETWORK, WalletAccountCreationOptions::None)
+                .expect("key wallet"),
+            NETWORK,
+            IDENTITY_INDEX,
+            2,
+            0,
+        )
+        .expect("published keys");
+        let mut documents = vec![sealed_document(
+            1,
+            2,
+            0,
+            contact,
+            &ContactInfoPrivateData {
+                alias_name: Some("Bao".into()),
+                note: Some("old".into()),
+                ..Default::default()
+            },
+            (&published.enc_to_user_id_key, &published.private_data_key),
+        )];
+        for (document_id, (_, _, seed)) in (2..).zip(&wallets) {
+            let derivation_index = u32::from(document_id);
+            let (enc_key, data_key) = crate::wallet_backend::derive_contact_info_encryption_keys(
+                seed,
+                NETWORK,
+                derivation_index,
+            )
+            .expect("legacy keys");
+            documents.push(sealed_document(
+                document_id,
+                0,
+                derivation_index,
+                id(0x30 + document_id),
+                &ContactInfoPrivateData {
+                    note: Some("legacy".into()),
+                    ..Default::default()
+                },
+                (&enc_key, &data_key),
+            ));
+        }
+        if !older_wallet {
+            let (enc_key, data_key) =
+                crate::wallet_backend::derive_contact_info_encryption_keys(&owner_seed, NETWORK, 3)
+                    .expect("legacy keys");
+            documents.push(sealed_document(
+                3,
+                0,
+                3,
+                id(0x33),
+                &ContactInfoPrivateData::default(),
+                (&enc_key, &data_key),
+            ));
+        }
+        let ops = SaveOverDocuments {
+            ops: PlatformSaveOps {
+                app_context: &context,
+                sdk: &context.sdk(),
+                backend: backend.clone(),
+                identity: &identity,
+                contact_id: contact,
+            },
+            documents,
+        };
+        let asked_before = prompt.ask_count();
+
+        let published = save_contact_details(&ops, &ContactInfoUpdate::note(Some("new".into())))
+            .await
+            .expect("saved");
+
+        let asked = prompt.ask_count() - asked_before;
+        assert!(!published, "one established contact defers the publish");
+        assert_eq!(
+            backend
+                .dashpay_contact_details(&owner)
+                .await
+                .remove(&contact),
+            Some(ContactDetails {
+                nickname: Some("Bao".into()),
+                note: Some("new".into()),
+                hidden: false,
+            }),
+            "the save keeps the published nickname"
+        );
+        asked
+    }
+
+    /// One save on a password-protected wallet asks its password once, not
+    /// once per stored document plus once for the publish.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_asks_the_wallet_password_once() {
+        assert_eq!(prompts_of_one_save(false).await, 1);
+    }
+
+    /// With an older, lower-hash wallet whose seed may have sealed legacy
+    /// documents, a save asks each of the two wallets' passwords once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_asks_each_wallet_password_once() {
+        assert_eq!(prompts_of_one_save(true).await, 2);
     }
 }

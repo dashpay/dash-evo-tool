@@ -72,6 +72,18 @@ pub enum ReportedContractIssue {
         "The network reported that a document reference points to records that cannot be deleted. Make it a permanent reference."
     )]
     DocumentReference,
+    #[error(
+        "The network reported that a permanent document reference points to records that can be removed. Make it a deletable or moderated reference that matches the referenced document type."
+    )]
+    PermanentReferenceToRemovable,
+    #[error(
+        "The network reported that a deletable document reference points to records only a moderator can remove. Make it a moderated reference."
+    )]
+    DeletableReferenceToModerated,
+    #[error(
+        "The network reported that a moderated document reference points to records without moderation. Make it a permanent or deletable reference that matches the referenced document type."
+    )]
+    ModeratedReferenceToUnmoderated,
 }
 
 /// The durable verdict for a signed creation attempt.
@@ -115,6 +127,21 @@ impl RegistrationStatus {
             Some(ConsensusError::StateError(
                 StateError::ReferencedDocumentTypeNotDeletableError(_),
             )) => Self::ReportedContractIssue(ReportedContractIssue::DocumentReference),
+            Some(ConsensusError::StateError(StateError::ReferencedDocumentTypeDeletableError(
+                _,
+            ))) => {
+                Self::ReportedContractIssue(ReportedContractIssue::PermanentReferenceToRemovable)
+            }
+            Some(ConsensusError::StateError(StateError::ReferencedDocumentTypeModeratedError(
+                _,
+            ))) => {
+                Self::ReportedContractIssue(ReportedContractIssue::DeletableReferenceToModerated)
+            }
+            Some(ConsensusError::StateError(
+                StateError::ReferencedDocumentTypeNotModeratedError(_),
+            )) => {
+                Self::ReportedContractIssue(ReportedContractIssue::ModeratedReferenceToUnmoderated)
+            }
             Some(ConsensusError::BasicError(error)) => Self::ReportedContractIssue(match error {
                 BasicError::InvalidTokenNameCharacterError(_) => {
                     ReportedContractIssue::NameCharacters
@@ -300,5 +327,60 @@ mod tests {
         assert!(record.matches_contract(&accepted).unwrap());
         assert_eq!(record.contract().unwrap().id(), accepted.id());
         assert_eq!(record.token_id, accepted.token_id(0).unwrap());
+    }
+
+    /// The hint a refused document reference gets, in lower case.
+    fn reference_hint(cause: dash_sdk::dpp::consensus::ConsensusError) -> String {
+        let RegistrationStatus::ReportedContractIssue(issue) =
+            RegistrationStatus::reported(Some(&cause))
+        else {
+            panic!("a reference refusal must name its fix: {cause:?}");
+        };
+        issue.to_string().to_lowercase()
+    }
+
+    #[test]
+    fn a_permanent_reference_to_removable_records_names_its_fix() {
+        use dash_sdk::dpp::consensus::state::document::referenced_document_type_deletable_error::ReferencedDocumentTypeDeletableError;
+        let hint = reference_hint(
+            ReferencedDocumentTypeDeletableError::new(
+                Identifier::from([5; 32]),
+                "t".into(),
+                "p".into(),
+            )
+            .into(),
+        );
+        assert!(hint.contains("permanent document reference"), "{hint}");
+        assert!(hint.contains("deletable or moderated reference"), "{hint}");
+    }
+
+    #[test]
+    fn a_deletable_reference_to_moderated_records_names_its_fix() {
+        use dash_sdk::dpp::consensus::state::document::referenced_document_type_moderated_error::ReferencedDocumentTypeModeratedError;
+        let hint = reference_hint(
+            ReferencedDocumentTypeModeratedError::new(
+                Identifier::from([5; 32]),
+                "t".into(),
+                "p".into(),
+            )
+            .into(),
+        );
+        assert!(hint.contains("deletable document reference"), "{hint}");
+        assert!(hint.contains("make it a moderated reference"), "{hint}");
+    }
+
+    #[test]
+    fn a_moderated_reference_to_unmoderated_records_names_its_fix() {
+        use dash_sdk::dpp::consensus::state::document::referenced_document_type_not_moderated_error::ReferencedDocumentTypeNotModeratedError;
+        let hint = reference_hint(
+            ReferencedDocumentTypeNotModeratedError::new(
+                Identifier::from([5; 32]),
+                "t".into(),
+                "p".into(),
+            )
+            .into(),
+        );
+        assert!(hint.contains("moderated document reference"), "{hint}");
+        assert!(hint.contains("permanent or deletable reference"), "{hint}");
     }
 }

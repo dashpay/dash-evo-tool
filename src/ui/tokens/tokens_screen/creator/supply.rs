@@ -60,7 +60,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
             true,
             &mut state.help,
         );
-        inline_notice(ui, MessageType::Info, |ui| {
+        InlineNotice::show_with(ui, MessageType::Info, |ui| {
             ui.label(format!(
                 "Initial allocation: {}",
                 recipient_label(&state.draft.mint_recipient)
@@ -183,7 +183,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
 }
 
 pub(super) fn cap_notice(ui: &mut Ui, draft: &crate::model::token_creator::TokenDraft) {
-    inline_notice(
+    InlineNotice::show_with(
         ui,
         if cap_is_permanent(draft) {
             MessageType::Info

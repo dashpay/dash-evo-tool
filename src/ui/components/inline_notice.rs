@@ -8,7 +8,7 @@
 
 use crate::ui::MessageType;
 use crate::ui::components::message_banner::icon_for_type;
-use crate::ui::theme::{DashColors, ResponseExt, Shape, Spacing};
+use crate::ui::theme::{DashColors, ResponseExt, Shape, Typography};
 use egui::{Frame, Margin, RichText, Ui};
 
 /// An inline notice with its action links.
@@ -60,36 +60,58 @@ impl<'a> InlineNotice<'a> {
         self
     }
 
+    /// Paint a notice of `kind` across the available width with `content`
+    /// inside: body text in the small size, information in the primary text
+    /// colour and other kinds in their message colour.
+    pub fn show_with<R>(ui: &mut Ui, kind: MessageType, content: impl FnOnce(&mut Ui) -> R) -> R {
+        let dark = ui.visuals().dark_mode;
+        Self::frame(kind, dark)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.style_mut()
+                    .text_styles
+                    .insert(egui::TextStyle::Body, Typography::body_small());
+                ui.visuals_mut().override_text_color = Some(if kind == MessageType::Info {
+                    DashColors::text_primary(dark)
+                } else {
+                    DashColors::message_color(kind, dark)
+                });
+                content(ui)
+            })
+            .inner
+    }
+
+    fn frame(kind: MessageType, dark: bool) -> Frame {
+        Frame::new()
+            .fill(DashColors::message_background_color(kind, dark))
+            .corner_radius(Shape::RADIUS_MD)
+            .inner_margin(Margin::symmetric(14, 12))
+            .outer_margin(Margin::symmetric(0, 7))
+    }
+
     /// Paint the notice across the available width.
     pub fn show(self, ui: &mut Ui) -> InlineNoticeResponse {
         let dark = ui.visuals().dark_mode;
         let mut response = InlineNoticeResponse::default();
-        Frame::new()
-            .fill(DashColors::message_background_color(self.kind, dark))
-            .corner_radius(Shape::RADIUS_SM)
-            .inner_margin(Margin::same(Spacing::SM_I8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(icon_for_type(self.kind))
-                            .color(DashColors::message_color(self.kind, dark)),
-                    );
-                    ui.label(self.text);
-                    for (index, link) in self.links.iter().enumerate() {
-                        let clicked = ui
-                            .add_enabled(
-                                link.disabled_reason.is_none(),
-                                egui::Link::new(link.label),
-                            )
-                            .disabled_tooltip(link.disabled_reason.unwrap_or_default())
-                            .clicked();
-                        if clicked {
-                            response.clicked = Some(index);
-                        }
+        Self::frame(self.kind, dark).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(icon_for_type(self.kind))
+                        .color(DashColors::message_color(self.kind, dark)),
+                );
+                ui.label(self.text);
+                for (index, link) in self.links.iter().enumerate() {
+                    let clicked = ui
+                        .add_enabled(link.disabled_reason.is_none(), egui::Link::new(link.label))
+                        .disabled_tooltip(link.disabled_reason.unwrap_or_default())
+                        .clicked();
+                    if clicked {
+                        response.clicked = Some(index);
                     }
-                });
+                }
             });
+        });
         response
     }
 }

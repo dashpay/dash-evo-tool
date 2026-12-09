@@ -15,10 +15,9 @@ use crate::model::token_creator::amount::{TokenAmountInput, format_amount};
 use crate::model::token_creator::rules::{ActorDraft, RuleKind};
 use crate::model::token_creator::{Policy, Recipient, Section};
 use crate::ui::MessageType;
+use crate::ui::components::inline_notice::InlineNotice;
 use crate::ui::components::styled::styled_text_edit_singleline;
-use crate::ui::components::styled::{
-    StyledCard, hint_label as hint, inline_notice, muted_label as muted,
-};
+use crate::ui::components::styled::{StyledCard, hint_label as hint, muted_label as muted};
 use crate::ui::state::token_creator::CreatorWorkspace;
 use crate::ui::theme::{ComponentStyles, DashColors, Shape, Spacing, Typography};
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;

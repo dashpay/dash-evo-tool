@@ -127,7 +127,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
             }
         });
         if state.draft.policy != Policy::Unselected {
-            inline_notice(ui, MessageType::Success, |ui| {
+            InlineNotice::show_with(ui, MessageType::Success, |ui| {
                 ui.label(RichText::new(policy_label(state.draft.policy)).font(Typography::body()));
             });
         } else {

@@ -35,7 +35,7 @@ pub(super) fn show(
             ui,
             "Allocate tokens at repeated time, epoch or block intervals. Recipients must claim eligible allocations.",
         );
-        inline_notice(
+        InlineNotice::show_with(
             ui,
             if state.draft.permissions.get(RuleKind::Recurring).performer == ActorDraft::NoOne {
                 MessageType::Info

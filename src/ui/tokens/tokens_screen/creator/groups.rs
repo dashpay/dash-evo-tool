@@ -52,7 +52,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace, version: &Platform
             state.draft.groups.push(GroupDraft::new(id));
         }
         if state.draft.groups.is_empty() {
-            inline_notice(ui, MessageType::Info, |ui| {
+            InlineNotice::show_with(ui, MessageType::Info, |ui| {
                 ui.label("No groups yet. Use owner or identity rules, or add a group to share authority.");
             });
         }

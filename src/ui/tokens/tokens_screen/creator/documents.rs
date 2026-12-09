@@ -47,7 +47,7 @@ pub(super) fn history(ui: &mut Ui, state: &mut CreatorWorkspace) {
                 &mut state.help,
             );
         }
-        inline_notice(ui, MessageType::Info, |ui| {
+        InlineNotice::show_with(ui, MessageType::Info, |ui| {
             ui.label(format!("{count} of 6 histories are selected. History settings are part of the reviewed contract."));
         });
     });

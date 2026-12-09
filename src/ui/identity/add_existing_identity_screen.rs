@@ -1,7 +1,7 @@
 use crate::app::AppAction;
 use crate::backend_task::error::TaskError;
 use crate::backend_task::identity::{IdentityInputToLoad, IdentityTask};
-use crate::backend_task::{BackendTask, BackendTaskSuccessResult};
+use crate::backend_task::{BackendTask, BackendTaskContext, BackendTaskSuccessResult};
 use crate::context::AppContext;
 use crate::context::feature_gate::FeatureGate;
 use crate::model::address::AddressKind;
@@ -20,6 +20,7 @@ use crate::ui::components::wallet_unlock_popup::{
     WalletUnlockPopup, WalletUnlockResult, try_open_wallet_no_password, wallet_needs_unlock,
 };
 use crate::ui::components::{BannerHandle, MessageBanner, OptionBannerExt};
+use crate::ui::state::PendingRequest;
 use crate::ui::theme::{ComponentStyles, DashColors};
 use crate::ui::{MessageType, ScreenLike};
 use crate::wallet_backend::poison::RwLockRecover;
@@ -76,6 +77,14 @@ enum WalletIdentitySearchMode {
 pub enum AddIdentityStatus {
     NotStarted,
     WaitingForResult,
+    NoWalletMatches {
+        wallet_seed_hash: WalletSeedHash,
+        max_index: u32,
+    },
+    NoIdentityAtIndex {
+        wallet_seed_hash: WalletSeedHash,
+        identity_index: u32,
+    },
     Error,
     Complete,
 }
@@ -88,6 +97,7 @@ pub struct AddExistingIdentityScreen {
     payout_address_private_key_input: PasswordInput,
     keys_input: Vec<PasswordInput>,
     add_identity_status: AddIdentityStatus,
+    search_request: PendingRequest,
     selected_wallet: Option<Arc<RwLock<Wallet>>>,
     /// Picker of the wallet to search for identities.
     wallet_selector: Option<WalletSelector>,
@@ -114,27 +124,48 @@ pub struct AddExistingIdentityScreen {
     refresh_banner: Option<BannerHandle>,
 }
 
+impl Drop for AddExistingIdentityScreen {
+    fn drop(&mut self) {
+        self.refresh_banner.take_and_clear();
+    }
+}
+
 impl AddExistingIdentityScreen {
-    /// Enter the waiting state a search or load enters when it is sent, with
-    /// the progress banner its reports update.
-    fn begin_search(&mut self) {
-        self.add_identity_status = AddIdentityStatus::WaitingForResult;
-        self.success_message = None;
-        let handle = MessageBanner::set_global(
-            self.app_context.egui_ctx(),
-            "Loading identity...",
-            MessageType::Info,
-        );
-        handle.with_elapsed();
-        self.refresh_banner = Some(handle);
+    fn selected_wallet_seed_hash(&self) -> Option<WalletSeedHash> {
+        self.selected_wallet
+            .as_ref()
+            .map(|wallet| wallet.read_recover().seed_hash())
     }
 
-    /// Test seam: enter the state the Search button enters, without sending
-    /// the search.
-    #[cfg(feature = "testing")]
+    fn reset_search(&mut self) {
+        self.search_request.clear();
+        self.refresh_banner.take_and_clear();
+        self.add_identity_status = AddIdentityStatus::NotStarted;
+        self.success_message = None;
+    }
+
+    /// Enter the waiting state a search or load enters when it is sent, with
+    /// the progress banner its reports update.
+    fn begin_search(&mut self, task: IdentityTask) -> AppAction {
+        self.add_identity_status = AddIdentityStatus::WaitingForResult;
+        self.success_message = None;
+        self.refresh_banner.take_and_clear();
+        self.refresh_banner = Some(MessageBanner::start_progress(
+            self.app_context.egui_ctx(),
+            "Loading identity...",
+        ));
+        self.search_request
+            .dispatch_on(BackendTask::IdentityTask(task), self.app_context.network())
+    }
+
+    /// Start a search as the form does, leaving the task unexecuted.
+    #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
-    pub fn begin_wallet_search_for_test(&mut self) {
-        self.begin_search();
+    pub fn begin_search_for_test(&mut self, task: IdentityTask) -> BackendTaskContext {
+        let AppAction::BackendTaskWithContext { context, .. } = self.begin_search(task) else {
+            unreachable!("starting a search dispatches its identity task")
+        };
+        context
     }
 
     /// Test seam: whether the form still waits for its search or load.
@@ -170,6 +201,7 @@ impl AddExistingIdentityScreen {
                 .with_monospace(),
             keys_input: vec![],
             add_identity_status: AddIdentityStatus::NotStarted,
+            search_request: PendingRequest::default(),
             selected_wallet,
             wallet_selector: None,
             key_wallet_selector: None,
@@ -496,7 +528,6 @@ impl AddExistingIdentityScreen {
             .corner_radius(3.0);
 
         if ui.add_enabled(is_valid_id, button).clicked() {
-            self.begin_search();
             action = self.load_identity_clicked();
         }
 
@@ -540,6 +571,7 @@ impl AddExistingIdentityScreen {
         if wallets_len > 1 {
             if self.show_wallet_selector(ui, false) {
                 self.wallet_open_attempted = false;
+                self.reset_search();
             }
             ui.add_space(10.0);
         }
@@ -608,8 +640,7 @@ impl AddExistingIdentityScreen {
                     .changed();
             });
             if wallet_mode_changed {
-                self.add_identity_status = AddIdentityStatus::NotStarted;
-                self.success_message = None;
+                self.reset_search();
             }
             ui.add_space(6.0);
 
@@ -658,8 +689,6 @@ impl AddExistingIdentityScreen {
             .corner_radius(3.0);
 
         if ui.add(button).clicked() {
-            self.begin_search();
-
             // Parse and bound-check the identity index (model validator is the
             // single source of truth for the sane range).
             match self
@@ -676,19 +705,17 @@ impl AddExistingIdentityScreen {
                         .expect("invariant: selected_wallet checked Some above")
                         .clone()
                         .into();
-                    action = AppAction::BackendTask(BackendTask::IdentityTask(
-                        match self.wallet_search_mode {
-                            WalletIdentitySearchMode::SpecificIndex => {
-                                IdentityTask::SearchIdentityFromWallet(wallet_ref, identity_index)
-                            }
-                            WalletIdentitySearchMode::UpToIndex => {
-                                IdentityTask::SearchIdentitiesUpToIndex(wallet_ref, identity_index)
-                            }
-                        },
-                    ));
+                    action = self.begin_search(match self.wallet_search_mode {
+                        WalletIdentitySearchMode::SpecificIndex => {
+                            IdentityTask::SearchIdentityFromWallet(wallet_ref, identity_index)
+                        }
+                        WalletIdentitySearchMode::UpToIndex => {
+                            IdentityTask::SearchIdentitiesUpToIndex(wallet_ref, identity_index)
+                        }
+                    });
                 }
                 Some(Err(error)) => {
-                    self.add_identity_status = AddIdentityStatus::NotStarted;
+                    self.reset_search();
                     MessageBanner::set_global(
                         self.app_context.egui_ctx(),
                         error.to_string(),
@@ -696,7 +723,7 @@ impl AddExistingIdentityScreen {
                     );
                 }
                 None => {
-                    self.add_identity_status = AddIdentityStatus::NotStarted;
+                    self.reset_search();
                     MessageBanner::set_global(
                         self.app_context.egui_ctx(),
                         "Enter a whole number for the identity index, then try again.",
@@ -784,8 +811,6 @@ impl AddExistingIdentityScreen {
             .corner_radius(3.0);
 
         if ui.add_enabled(is_valid, button).clicked() {
-            self.begin_search();
-
             // Get the selected wallet seed hash for key derivation
             let selected_wallet_seed_hash = if self.identity_associated_with_wallet {
                 self.selected_wallet
@@ -795,11 +820,9 @@ impl AddExistingIdentityScreen {
                 None
             };
 
-            action = AppAction::BackendTask(BackendTask::IdentityTask(
-                IdentityTask::SearchIdentityByDpnsName(
-                    name_trimmed.clone(),
-                    selected_wallet_seed_hash,
-                ),
+            action = self.begin_search(IdentityTask::SearchIdentityByDpnsName(
+                name_trimmed.clone(),
+                selected_wallet_seed_hash,
             ));
         }
 
@@ -845,9 +868,7 @@ impl AddExistingIdentityScreen {
             load_token: None,
         };
 
-        AppAction::BackendTask(BackendTask::IdentityTask(IdentityTask::LoadIdentity(
-            identity_input,
-        )))
+        self.begin_search(IdentityTask::LoadIdentity(identity_input))
     }
 
     pub fn show_success(&mut self, ui: &mut Ui) -> AppAction {
@@ -893,8 +914,7 @@ impl AddExistingIdentityScreen {
             self.identity_index_input.clear();
             self.dpns_name_input.clear();
             self.show_pop_up_info = None;
-            self.add_identity_status = AddIdentityStatus::NotStarted;
-            self.success_message = None;
+            self.reset_search();
             return AppAction::None;
         }
 
@@ -903,6 +923,17 @@ impl AddExistingIdentityScreen {
 }
 
 impl ScreenLike for AddExistingIdentityScreen {
+    fn should_suppress_backend_task_error(
+        &self,
+        context: &BackendTaskContext,
+        _error: &TaskError,
+    ) -> bool {
+        let request = context.interim_request().unwrap_or(context);
+        request.dispatch_id().is_some()
+            && matches!(request.operation(), BackendTaskContext::IdentityLoad)
+            && !self.search_request.owns(request)
+    }
+
     fn display_task_error(&mut self, error: &crate::backend_task::error::TaskError) -> bool {
         if let crate::backend_task::error::TaskError::WalletSearchSkippedNodes { source, .. } =
             error
@@ -924,78 +955,61 @@ impl ScreenLike for AddExistingIdentityScreen {
         false
     }
 
-    fn display_message(&mut self, message: &str, message_type: MessageType) {
-        // Error/success display is handled by the global MessageBanner.
-        // Side-effects only: update status and progress tracking.
-        match message_type {
-            MessageType::Error => {
-                self.refresh_banner.take_and_clear();
-                self.add_identity_status = AddIdentityStatus::Error;
-            }
-            MessageType::Success => {
-                // Check if this is a final success message or a progress update
-                if message.starts_with("Successfully loaded")
-                    || message.starts_with("Finished loading")
-                {
-                    self.refresh_banner.take_and_clear();
-                    self.success_message = Some(message.to_string());
-                    self.add_identity_status = AddIdentityStatus::Complete;
-                } else {
-                    // This is a progress update - update the banner text
-                    if let Some(ref handle) = self.refresh_banner {
-                        handle.set_message(message);
-                    }
-                }
-            }
-            _ => {}
+    fn display_backend_task_error(&mut self, context: &BackendTaskContext, error: &TaskError) {
+        if self.search_request.settle(context).is_none() {
+            return;
         }
+        self.refresh_banner.take_and_clear();
+        self.add_identity_status = match error {
+            TaskError::NoWalletIdentitiesFound {
+                wallet_seed_hash,
+                max_index,
+            } => AddIdentityStatus::NoWalletMatches {
+                wallet_seed_hash: *wallet_seed_hash,
+                max_index: *max_index,
+            },
+            TaskError::WalletIdentityNotFound {
+                wallet_seed_hash,
+                identity_index,
+                ..
+            } => AddIdentityStatus::NoIdentityAtIndex {
+                wallet_seed_hash: *wallet_seed_hash,
+                identity_index: *identity_index,
+            },
+            _ => AddIdentityStatus::Error,
+        };
     }
 
-    fn display_task_result(&mut self, backend_task_success_result: BackendTaskSuccessResult) {
-        match backend_task_success_result {
+    fn display_backend_task_result(
+        &mut self,
+        context: &BackendTaskContext,
+        result: BackendTaskSuccessResult,
+    ) {
+        if let Some(request) = context.interim_request() {
+            if self.search_request.owns(request)
+                && let BackendTaskSuccessResult::Progress { message, .. } = result
+                && let Some(handle) = &self.refresh_banner
+            {
+                handle.set_message(&message);
+            }
+            return;
+        }
+        if self.search_request.settle(context).is_none() {
+            return;
+        }
+        self.refresh_banner.take_and_clear();
+        match result {
             BackendTaskSuccessResult::LoadedIdentity { .. } => {
-                self.refresh_banner.take_and_clear();
                 self.success_message = Some("Successfully loaded identity.".to_string());
                 self.add_identity_status = AddIdentityStatus::Complete;
             }
             BackendTaskSuccessResult::IdentitiesLoaded { count } => {
-                self.refresh_banner.take_and_clear();
                 self.success_message = Some(if count == 1 {
                     "Successfully loaded 1 identity from your wallet.".to_string()
                 } else {
                     format!("Successfully loaded {count} identities from your wallet.")
                 });
                 self.add_identity_status = AddIdentityStatus::Complete;
-            }
-            BackendTaskSuccessResult::Message(msg) => {
-                // Check if this is a final success message or a progress update
-                if msg.starts_with("Successfully loaded") || msg.starts_with("Finished loading") {
-                    self.refresh_banner.take_and_clear();
-                    self.success_message = Some(msg);
-                    self.add_identity_status = AddIdentityStatus::Complete;
-                } else {
-                    // This is a progress update - update the banner text
-                    if let Some(ref handle) = self.refresh_banner {
-                        handle.set_message(&msg);
-                    }
-                }
-            }
-            BackendTaskSuccessResult::Progress { message: msg, .. } => {
-                // Progress updates update the existing banner in-place.
-                // Fallback: if no banner handle exists yet (e.g. task started
-                // before the UI created one), create one via set_global as a
-                // practical fallback. This creates a global banner once, but
-                // subsequent updates reuse the handle in-place (no stacking).
-                // A true screen-local-only banner API doesn't exist yet.
-                if let Some(ref handle) = self.refresh_banner {
-                    handle.set_message(&msg);
-                } else {
-                    self.refresh_banner.replace_with_elapsed(
-                        self.app_context.egui_ctx(),
-                        &msg,
-                        MessageType::Info,
-                    );
-                }
             }
             _ => {}
         }
@@ -1042,7 +1056,16 @@ impl ScreenLike for AddExistingIdentityScreen {
                     ui.horizontal(|ui| {
                         ui.heading("Load Existing Identity");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.checkbox(&mut self.show_advanced_options, "Show Advanced Options");
+                            if ui
+                                .checkbox(&mut self.show_advanced_options, "Show Advanced Options")
+                                .changed()
+                                && !self.show_advanced_options
+                                && self.mode == LoadIdentityMode::Wallet
+                                && self.wallet_search_mode
+                                    == WalletIdentitySearchMode::SpecificIndex
+                            {
+                                self.reset_search();
+                            }
                         });
                     });
                     ui.add_space(5.0);
@@ -1091,8 +1114,7 @@ impl ScreenLike for AddExistingIdentityScreen {
                     ui.add_space(15.0);
 
                     if mode_changed {
-                        self.add_identity_status = AddIdentityStatus::NotStarted;
-                        self.success_message = None;
+                        self.reset_search();
                     }
 
                     match self.mode {
@@ -1100,6 +1122,41 @@ impl ScreenLike for AddExistingIdentityScreen {
                             inner_action |= self.render_by_identity(ui);
                         }
                         LoadIdentityMode::Wallet => {
+                            if let AddIdentityStatus::NoWalletMatches {
+                                wallet_seed_hash,
+                                max_index,
+                            } = self.add_identity_status
+                                && self.selected_wallet_seed_hash() == Some(wallet_seed_hash)
+                            {
+                                // Simple mode has no range control to point at.
+                                ui.label(if self.show_advanced_options {
+                                    TaskError::NoWalletIdentitiesFound {
+                                        wallet_seed_hash,
+                                        max_index,
+                                    }
+                                    .to_string()
+                                } else {
+                                    format!("No identities were found up to wallet index {max_index}. To search higher indexes, turn on Show Advanced Options.")
+                                });
+                            }
+                            if let AddIdentityStatus::NoIdentityAtIndex {
+                                wallet_seed_hash,
+                                identity_index,
+                            } = self.add_identity_status
+                                && self.selected_wallet_seed_hash() == Some(wallet_seed_hash)
+                            {
+                                let wallet = crate::model::wallet::meta::wallet_label(
+                                    &self
+                                        .app_context
+                                        .wallet_context()
+                                        .hd_alias(&wallet_seed_hash)
+                                        .unwrap_or_default(),
+                                    &wallet_seed_hash,
+                                );
+                                ui.label(format!(
+                                    "No identity was found at index {identity_index} of wallet \"{wallet}\". Check the index, or choose \"All up to index\" to search a range."
+                                ));
+                            }
                             let wallets_len = self.app_context.wallet_context().hd_count();
                             inner_action |= self.render_by_wallet(ui, wallets_len);
                         }
@@ -1156,6 +1213,257 @@ mod wallet_search_readiness_tests {
     use crate::test_support::harness_builder_with_app_fonts;
     use crate::utils::egui_mpsc::SenderAsync;
     use egui_kittest::kittest::Queryable;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn registration_feedback_abandoned_wallet_search_retires_its_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app_context(dir.path());
+        let (tx, _rx) = tokio::sync::mpsc::channel::<TaskResult>(256);
+        app.ensure_wallet_backend(SenderAsync::new(tx, app.egui_ctx().clone()))
+            .await
+            .unwrap();
+        app.wallet_backend()
+            .unwrap()
+            .mark_quorum_keys_ready_for_test();
+        let wallet = Arc::new(RwLock::new(
+            crate::model::wallet::test_support::open_wallet(),
+        ));
+        let hash = wallet.read_recover().seed_hash();
+        app.wallet_context().insert_test_wallet(hash, wallet);
+        let mut screen = AddExistingIdentityScreen::new(&app);
+        screen.show_advanced_options = true;
+        screen.mode = LoadIdentityMode::Wallet;
+        screen.wallet_search_mode = WalletIdentitySearchMode::UpToIndex;
+        screen.identity_index_input = "5".into();
+        let mut harness = harness_builder_with_app_fonts()
+            .with_size(egui::vec2(1200.0, 900.0))
+            .build_ui_state(
+                |ui, screen: &mut AddExistingIdentityScreen| {
+                    screen.ui(ui);
+                },
+                screen,
+            );
+        harness.run_steps(2);
+        for (start, switch) in [
+            ("Search Wallet for Identities", "Specific index"),
+            ("Search For Identity", "My username"),
+        ] {
+            harness.get_by_label(start).click();
+            harness.run_steps(2);
+            let progress = harness.state().refresh_banner.clone().unwrap();
+            let request = harness.state().search_request.context().unwrap().clone();
+            harness.get_by_label(switch).click();
+            harness.run_steps(2);
+            assert!(
+                !progress.is_live(),
+                "old progress survived switching to {switch}"
+            );
+            harness.state_mut().display_backend_task_result(
+                &BackendTaskContext::Interim {
+                    network: app.network(),
+                    request: Box::new(request.clone()),
+                },
+                BackendTaskSuccessResult::Progress {
+                    message: "Old progress".into(),
+                    current: 1,
+                    total: 3,
+                },
+            );
+            harness.state_mut().display_backend_task_error(
+                &request,
+                &TaskError::NoWalletIdentitiesFound {
+                    wallet_seed_hash: hash,
+                    max_index: 5,
+                },
+            );
+            assert!(harness.state().refresh_banner.is_none());
+        }
+        harness.get_by_label("From my wallet").click();
+        harness.run_steps(2);
+        harness.state_mut().identity_index_input = "invalid".into();
+        harness.get_by_label("Search For Identity").click();
+        harness.run_steps(2);
+        assert!(harness.state().refresh_banner.is_none());
+        app.wallet_backend().unwrap().shutdown().await;
+    }
+
+    #[test]
+    fn creator_review_feedback_closing_a_search_retires_only_its_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app_context(dir.path());
+        let mut first = AddExistingIdentityScreen::new(&app);
+        let mut second = AddExistingIdentityScreen::new(&app);
+        first.begin_search(IdentityTask::SearchIdentityByDpnsName("first".into(), None));
+        second.begin_search(IdentityTask::SearchIdentityByDpnsName(
+            "second".into(),
+            None,
+        ));
+        let first_progress = first.refresh_banner.clone().unwrap();
+        let second_progress = second.refresh_banner.clone().unwrap();
+        drop(first);
+        assert!(!first_progress.is_live());
+        assert!(second_progress.is_live());
+        drop(second);
+        assert!(!second_progress.is_live());
+    }
+
+    #[test]
+    fn creator_review_feedback_empty_search_belongs_to_the_searched_wallet() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app_context(dir.path());
+        let mut screen = AddExistingIdentityScreen::new(&app);
+        let wallet = || {
+            Arc::new(RwLock::new(
+                crate::model::wallet::test_support::open_wallet_on(
+                    crate::test_support::keys::seed(),
+                ),
+            ))
+        };
+        screen.selected_wallet = Some(wallet());
+        screen.mode = LoadIdentityMode::Wallet;
+        let request = screen.begin_search_for_test(IdentityTask::SearchIdentitiesUpToIndex(
+            screen.selected_wallet.clone().unwrap().into(),
+            5,
+        ));
+        let error = TaskError::NoWalletIdentitiesFound {
+            wallet_seed_hash: screen.selected_wallet_seed_hash().unwrap(),
+            max_index: 5,
+        };
+        screen.selected_wallet = Some(wallet());
+        screen.display_backend_task_error(&request, &error);
+        let mut harness = harness_builder_with_app_fonts()
+            .with_size(egui::vec2(1000.0, 800.0))
+            .build_ui_state(
+                |ui, screen: &mut AddExistingIdentityScreen| {
+                    screen.ui(ui);
+                },
+                screen,
+            );
+        harness.run_steps(2);
+        assert!(harness.query_by_label(&error.to_string()).is_none());
+    }
+
+    #[test]
+    fn creator_feedback_wallet_search_with_no_matches_stays_on_its_form() {
+        use crate::ui::task_feedback::{self, Feedback, ResultDelivery};
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app_context(dir.path());
+        let mut screen = AddExistingIdentityScreen::new(&app);
+        screen.selected_wallet = Some(Arc::new(RwLock::new(
+            crate::model::wallet::test_support::open_wallet(),
+        )));
+        screen.mode = LoadIdentityMode::Wallet;
+        let request = screen.begin_search_for_test(IdentityTask::SearchIdentitiesUpToIndex(
+            screen.selected_wallet.clone().unwrap().into(),
+            5,
+        ));
+        let error = TaskError::NoWalletIdentitiesFound {
+            wallet_seed_hash: screen.selected_wallet_seed_hash().unwrap(),
+            max_index: 5,
+        };
+        let feedback = Feedback {
+            ctx: app.egui_ctx(),
+            active_network: app.network,
+            contexts: &Default::default(),
+            delivery: ResultDelivery {
+                sender_in_view: false,
+                sender_gone: false,
+            },
+        };
+        assert!(task_feedback::on_error(&feedback, &request, &error));
+        screen.display_backend_task_error(&request, &error);
+        assert!(screen.refresh_banner.is_none());
+        let mut harness = harness_builder_with_app_fonts()
+            .with_size(egui::vec2(1000.0, 800.0))
+            .build_ui_state(
+                |ui, screen: &mut AddExistingIdentityScreen| {
+                    screen.ui(ui);
+                },
+                screen,
+            );
+        harness.run_steps(2);
+        // Simple mode has no range control, so the hint names the way to one.
+        let simple = "No identities were found up to wallet index 5. To search higher indexes, turn on Show Advanced Options.";
+        assert!(harness.query_by_label(simple).is_some());
+        assert!(harness.query_by_label(&error.to_string()).is_none());
+        harness.get_by_label("My username").click();
+        harness.run_steps(2);
+        // Changing the search mode discards previous search results.
+        assert!(harness.query_by_label(simple).is_none());
+    }
+
+    /// Fails a specific-index search of the selected wallet as AppState does.
+    /// Returns whether the failure was quiet, and the form after it.
+    fn failed_index_search(
+        app: &Arc<AppContext>,
+        error: impl FnOnce(WalletSeedHash) -> TaskError,
+    ) -> (bool, AddExistingIdentityScreen) {
+        use crate::ui::task_feedback::{self, Feedback, ResultDelivery};
+        let mut screen = AddExistingIdentityScreen::new(app);
+        screen.selected_wallet = Some(Arc::new(RwLock::new(
+            crate::model::wallet::test_support::open_wallet(),
+        )));
+        screen.mode = LoadIdentityMode::Wallet;
+        let request = screen.begin_search_for_test(IdentityTask::SearchIdentityFromWallet(
+            screen.selected_wallet.clone().unwrap().into(),
+            7,
+        ));
+        let error = error(screen.selected_wallet_seed_hash().unwrap());
+        let feedback = Feedback {
+            ctx: app.egui_ctx(),
+            active_network: app.network,
+            contexts: &Default::default(),
+            delivery: ResultDelivery {
+                sender_in_view: false,
+                sender_gone: false,
+            },
+        };
+        let quiet = task_feedback::on_error(&feedback, &request, &error);
+        screen.display_backend_task_error(&request, &error);
+        (quiet, screen)
+    }
+
+    #[test]
+    fn an_empty_index_search_is_reported_on_its_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app_context(dir.path());
+        let (quiet, screen) =
+            failed_index_search(&app, |wallet_seed_hash| TaskError::WalletIdentityNotFound {
+                identity_index: 7,
+                auth_key_count: 12,
+                wallet_seed_hash,
+            });
+        assert!(quiet, "an empty search raised a global error");
+        assert!(screen.add_identity_status != AddIdentityStatus::Error);
+        let wallet = crate::model::wallet::meta::wallet_label(
+            "",
+            &screen.selected_wallet_seed_hash().unwrap(),
+        );
+        let mut harness = harness_builder_with_app_fonts()
+            .with_size(egui::vec2(1000.0, 800.0))
+            .build_ui_state(
+                |ui, screen: &mut AddExistingIdentityScreen| {
+                    screen.ui(ui);
+                },
+                screen,
+            );
+        harness.run_steps(2);
+        let shown = harness
+            .query_by_label_contains("index 7")
+            .expect("the form reports the empty index");
+        assert!(format!("{shown:?}").contains(&wallet), "{shown:?}");
+    }
+
+    #[test]
+    fn a_failed_index_search_stays_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app_context(dir.path());
+        let (quiet, screen) = failed_index_search(&app, |_| {
+            TaskError::from(dash_sdk::Error::Generic("connection lost".into()))
+        });
+        assert!(!quiet);
+        assert!(screen.add_identity_status == AddIdentityStatus::Error);
+    }
 
     async fn locked_wallet_waits_for_readiness(status: SpvStatus, guidance: &str) {
         let dir = tempfile::tempdir().expect("temp dir");

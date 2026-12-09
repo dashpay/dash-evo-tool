@@ -167,6 +167,24 @@ impl<T: Clone + PartialEq> Component for ChoiceChips<T> {
                     // Disabled chips carry their own readable colours, so
                     // egui's disabled fade must not dim them further.
                     ui.visuals_mut().disabled_alpha = 1.0;
+                    // A selected chip, with its check mark and thicker border,
+                    // would be taller than the others; every chip takes that
+                    // height, so selecting one does not move the form below.
+                    let label_height = self
+                        .chips
+                        .iter()
+                        .map(|chip| {
+                            egui::WidgetText::from(self.chip_text(chip, true, dark_mode))
+                                .into_galley(ui, None, f32::INFINITY, egui::TextStyle::Body)
+                                .size()
+                                .y
+                        })
+                        .fold(0.0, f32::max);
+                    let min_size = MIN_CHIP_SIZE.max(Vec2::new(
+                        0.0,
+                        label_height
+                            + 2.0 * (ui.spacing().button_padding.y + Shape::BORDER_WIDTH_THICK),
+                    ));
                     for chip in &self.chips {
                         let selected = self.selected.as_ref() == Some(&chip.value);
                         let (fill, stroke) = if selected {
@@ -193,7 +211,7 @@ impl<T: Clone + PartialEq> Component for ChoiceChips<T> {
                             .fill(fill)
                             .stroke(stroke)
                             .corner_radius(Shape::RADIUS_SM)
-                            .min_size(MIN_CHIP_SIZE);
+                            .min_size(min_size);
                         let mut response = ui.add_enabled(chip.is_enabled(), button);
                         let hover = match (&chip.tooltip, self.compact, &chip.detail) {
                             (Some(tooltip), true, Some(detail)) => {

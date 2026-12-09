@@ -80,9 +80,11 @@ fn status_line(ui: &mut Ui, text: impl Into<String>) {
 /// The room of one status line, kept while there is nothing to say so the
 /// form below does not jump when a line comes and goes.
 fn reserved_status_line(ui: &mut Ui) {
-    let height = ui
-        .ctx()
-        .fonts_mut(|fonts| fonts.row_height(&egui::FontId::proportional(13.0)));
+    // Measured like a status label, whose height is rounded to the pixel grid.
+    let height = egui::WidgetText::from(RichText::new(" ").size(13.0))
+        .into_galley(ui, None, f32::INFINITY, egui::TextStyle::Body)
+        .size()
+        .y;
     ui.allocate_exact_size(egui::vec2(0.0, height), egui::Sense::hover());
 }
 

@@ -490,6 +490,8 @@ pub enum BackendTaskContext {
     TokenBalanceRefreshAfterOperation,
     /// A specific issuer’s draft may outlive its form.
     TokenCreatorDraft { network: Network, owner: Identifier },
+    /// A status check or local save of the creator's registration attempt.
+    TokenCreatorRegistration { network: Network },
     /// A DashPay social-profile update for one identity.
     DashPayProfileUpdate(Identifier),
     /// A direct contact-details write, including failures before its handler runs.
@@ -656,6 +658,9 @@ impl BackendTaskContext {
                         network,
                         owner: prepared.contract.owner_id(),
                     }
+                }
+                TokenTask::CheckTokenCreation | TokenTask::SaveConfirmedTokenCreation { .. } => {
+                    Self::TokenCreatorRegistration { network }
                 }
                 _ => Self::from(task),
             },

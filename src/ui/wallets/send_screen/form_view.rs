@@ -127,6 +127,9 @@ pub(super) enum AmountProblem {
     ShieldedPaused,
     /// The explicit source can send at most `max`.
     OverMax { kind: PayFromKind, max: u64 },
+    /// The amount is above the private balance, before the wallet's quote
+    /// says how much it can send after the fee.
+    OverPrivateBalance,
     /// The ticked Advanced addresses hold at most `max`.
     OverTicked { max: u64 },
     /// No amount the source can fund covers the network fee.
@@ -1381,16 +1384,16 @@ impl WalletSendScreen {
         {
             return Some(AmountProblem::OverTicked { max: held });
         }
-        // Until the private quote arrives, the balance still bounds the amount.
-        let max_credits = limits.max_credits.or(match source {
-            SourceSelection::Shielded(_, balance) => Some(*balance),
-            _ => None,
-        });
-        match max_credits {
-            Some(max) if requested > max => Some(AmountProblem::OverMax {
+        match (limits.max_credits, source) {
+            (Some(max), _) if requested > max => Some(AmountProblem::OverMax {
                 kind: Self::source_kind(source),
                 max,
             }),
+            // Until the private quote arrives, the balance still bounds the
+            // amount, but no amount after the fee is known to offer.
+            (None, SourceSelection::Shielded(_, balance)) if requested > *balance => {
+                Some(AmountProblem::OverPrivateBalance)
+            }
             _ => None,
         }
     }
@@ -1444,6 +1447,13 @@ impl WalletSendScreen {
                     ),
                 );
                 Some((max, format!("Use {max}", max = format_credits_as_dash(max))))
+            }
+            Some(AmountProblem::OverPrivateBalance) => {
+                inline_warning(
+                    ui,
+                    "The amount is more than your private balance. Lower the amount.",
+                );
+                None
             }
             Some(AmountProblem::OverTicked { max }) => {
                 inline_warning(

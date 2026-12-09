@@ -6197,10 +6197,7 @@ mod tests {
         screen.amount = Some(Amount::dash_from_credits(BALANCE_CREDITS + 1));
         assert_eq!(
             screen.amount_problem(),
-            Some(AmountProblem::OverMax {
-                kind: PayFromKind::Shielded,
-                max: BALANCE_CREDITS
-            }),
+            Some(AmountProblem::OverPrivateBalance),
             "a pending quote still refuses more than the balance"
         );
 
@@ -6224,6 +6221,86 @@ mod tests {
         assert_eq!(limits.max_credits, None, "no Max is offered");
         assert_eq!(limits.hint, None, "no fee is promised to be reserved");
         assert_eq!(screen.amount_problem(), Some(AmountProblem::FeeNotCovered));
+    }
+
+    /// Answers the private quote among `requests` with `max_credits`.
+    fn reply_to_private_quote(
+        screen: &mut WalletSendScreen,
+        requests: impl IntoIterator<Item = BackendTask>,
+        max_credits: u64,
+    ) {
+        let reply = requests.into_iter().find_map(|task| match task {
+            BackendTask::WalletTask(WalletTask::GetSpendLimit {
+                seed_hash,
+                kind: kind @ SpendLimitKind::ShieldedSpend { .. },
+                request_id,
+            }) => Some(BackendTaskSuccessResult::SpendLimit {
+                seed_hash,
+                kind,
+                request_id,
+                max_credits,
+                core_fee: None,
+            }),
+            _ => None,
+        });
+        assert!(screen.refresh_form_inputs(&reply.expect("a private quote request")));
+    }
+
+    /// Before the wallet's quote arrives, an amount above the private
+    /// balance is refused at once, with no after-fee amount and no
+    /// correction; once the quote arrives, both show the quoted amount.
+    #[test]
+    fn private_after_fee_amount_waits_for_the_wallet_quote() {
+        use crate::model::send_route::PayFromKind;
+        const BALANCE_CREDITS: u64 = 300_000_000_000;
+        const QUOTE_CREDITS: u64 = 299_000_000_000;
+        let (mut screen, _temp_dir) = send_screen();
+        let seed_hash = screen
+            .selected_wallet_seed_hash
+            .expect("selected wallet seed hash");
+        screen
+            .form
+            .choose_pay_from(PayFrom::Shielded, PayFromKind::Shielded);
+        screen.selected_source = Some(SourceSelection::Shielded(seed_hash, BALANCE_CREDITS));
+        screen.validated_destination = Some(ValidatedAddress::Core(testnet_core_address(47)));
+        screen.amount = Some(Amount::dash_from_credits(BALANCE_CREDITS + 1));
+        let mut amount_input = WalletSendScreen::new_amount_input();
+        amount_input.set_value(Amount::dash_from_credits(BALANCE_CREDITS + 1));
+        screen.amount_input = Some(amount_input);
+        let mut harness = crate::test_support::harness_builder_with_app_fonts().build_ui_state(
+            |ui, screen: &mut WalletSendScreen| {
+                screen.render_amount_section(
+                    ui,
+                    form_view::FormLayout::for_width(ui.available_width()),
+                )
+            },
+            screen,
+        );
+        harness.run();
+        assert!(
+            harness
+                .query_by_label_contains("more than your private balance")
+                .is_some(),
+            "an amount above the balance is refused at once"
+        );
+        assert!(harness.query_by_label_contains("after the fee").is_none());
+        let balance = format_credits_as_dash(BALANCE_CREDITS);
+        assert!(
+            harness.query_by_label(&format!("Use {balance}")).is_none(),
+            "the balance is not offered as an amount after the fee"
+        );
+
+        let screen = harness.state_mut();
+        let request = screen.request_spend_limit();
+        reply_to_private_quote(screen, request, QUOTE_CREDITS);
+        harness.run();
+        let quoted = format_credits_as_dash(QUOTE_CREDITS);
+        assert!(
+            harness
+                .query_by_label_contains(&format!("at most {quoted} after the fee"))
+                .is_some()
+        );
+        assert!(harness.query_by_label(&format!("Use {quoted}")).is_some());
     }
 
     /// The shield planner decides which Platform addresses it may spend, so

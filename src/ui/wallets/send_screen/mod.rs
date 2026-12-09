@@ -6529,6 +6529,42 @@ mod tests {
         }
     }
 
+    /// Max pressed on the private balance before the recipient is known
+    /// stays chosen, and fills from the wallet's quote once it is.
+    #[test]
+    fn private_max_waits_for_the_recipient() {
+        use crate::model::send_route::PayFromKind;
+        const QUOTE_CREDITS: u64 = 299_000_000_000;
+        let (mut screen, _temp_dir) = send_screen();
+        let seed_hash = screen
+            .selected_wallet_seed_hash
+            .expect("selected wallet seed hash");
+        screen
+            .form
+            .choose_pay_from(PayFrom::Shielded, PayFromKind::Shielded);
+        screen.selected_source = Some(SourceSelection::Shielded(seed_hash, 300_000_000_000));
+        screen.form.press_max();
+        let mut harness = crate::test_support::harness_builder_with_app_fonts().build_ui_state(
+            |ui, screen: &mut WalletSendScreen| screen.render_amount_input(ui),
+            screen,
+        );
+        harness.run();
+        assert!(
+            harness.state().form.max_intent(),
+            "Max waits for the recipient"
+        );
+
+        let screen = harness.state_mut();
+        screen.validated_destination = Some(ValidatedAddress::Core(testnet_core_address(47)));
+        let request = screen.request_spend_limit();
+        reply_to_private_quote(screen, request, QUOTE_CREDITS);
+        harness.run();
+        assert_eq!(
+            harness.state().amount.as_ref().map(Amount::value),
+            Some(QUOTE_CREDITS)
+        );
+    }
+
     /// The shield planner decides which Platform addresses it may spend, so
     /// Max for a shield from Platform is the planner's quote — never the
     /// balance minus a fee — and nothing is offered before the quote arrives.

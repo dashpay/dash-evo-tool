@@ -406,8 +406,13 @@ impl WalletSendScreen {
                         (None, None)
                     }
                     max => {
+                        // The quote depends on where the payment goes, so Max
+                        // waits for the recipient.
                         if max.is_none() {
-                            quote = self.spend_limit_quote_state(source, dest_kind);
+                            quote = match dest_kind {
+                                None => QuoteState::Pending,
+                                Some(_) => self.spend_limit_quote_state(source, dest_kind),
+                            };
                         }
                         (
                             max,

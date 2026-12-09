@@ -42,6 +42,9 @@ class ReviewFixTests(unittest.TestCase):
     def evidence(self):
         (self.root / "context/chunks").mkdir(parents=True)
         (self.root / "context/chunks/index.json").write_text('["diff-0001.txt"]')
+        (self.root / "context/chunks/sources.json").write_text(
+            '{"diff-0001.txt": [{"source": "changes.diff", "first": 1, "last": 3}]}'
+        )
         (self.root / "reviewed-chunks").mkdir()
         (self.root / "reviewed-chunks/diff-0001.txt").touch()
         (self.root / "context/commits.txt").write_text("abcdef0123456 internal")
@@ -200,6 +203,25 @@ class ReviewFixTests(unittest.TestCase):
         self.assertFalse((self.out / "annotated/unlisted.png").exists())
         self.assertTrue((self.root / "export/new/00-smoke.png").exists())
         self.assertFalse(list((self.root / "export").rglob("unlisted.png")))
+
+    def test_pass_export_carries_the_validated_chunk_source_map(self):
+        self.evidence()
+        sources = self.root / "context/chunks/sources.json"
+        (self.out / "chunks").mkdir()
+        (self.out / "chunks/sources.json").write_text('{"forged.txt": []}')
+        self.assertTrue(run.finish())
+        export = self.root / "export"
+        self.assertEqual(run.read(export / "result.json")["verdict"], "PASS")
+        self.assertEqual(
+            (export / "chunks/sources.json").read_bytes(), sources.read_bytes()
+        )
+        files = run.read(export / "export-manifest.json")["files"]
+        self.assertIn("chunks/sources.json", files)
+
+        sources.unlink()
+        self.assertFalse(run.finish())
+        self.assertEqual(run.read(export / "result.json")["verdict"], "INCOMPLETE")
+        self.assertFalse((export / "chunks/sources.json").exists())
 
     def test_finish_requires_delegated_reads_and_reports_uncovered_changes(self):
         self.evidence()

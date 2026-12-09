@@ -72,7 +72,8 @@ reason to the change. Every exercised scenario cites its gallery capture
 names in `scenarios[].images`. Use captures of the scenario itself.
 Before the tour, submit `change-plan.json` with `qa-ui approve-plan`. Approval
 freezes the behavior inventory, scenario IDs, titles and their evidence names.
-The controller exports the approved snapshot as `approved-plan.json`. Every
+The controller exports the approved snapshot as `approved-plan.json` and the
+validated chunk map (chunk IDs to source line ranges) as `chunks/sources.json`. Every
 planned scenario needs a result or an explicit gap. Use separate, write-once
 capture names for different states. Sharing an image requires matching explicit
 state labels in each scenario's `capture_states` mapping. For an early reproduced

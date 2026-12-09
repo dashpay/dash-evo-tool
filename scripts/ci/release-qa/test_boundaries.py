@@ -431,9 +431,14 @@ class WorkflowTests(unittest.TestCase):
                         "approved-plan.json",
                     ):
                         (root / "report" / name).write_text("test evidence")
+                    (root / "report/chunks").mkdir()
+                    (root / "report/chunks/sources.json").write_text("{}")
                     files = {
-                        p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-                        for p in (root / "report").iterdir()
+                        p.relative_to(root / "report").as_posix(): hashlib.sha256(
+                            p.read_bytes()
+                        ).hexdigest()
+                        for p in (root / "report").rglob("*")
+                        if p.is_file()
                     }
                 (root / "report/export-manifest.json").write_text(
                     json.dumps({"complete": True, "files": files})
@@ -587,6 +592,7 @@ class ReportTests(unittest.TestCase):
                 (root / "context/commits.txt").write_text("abcdef0123456 test commit")
                 (root / "context/chunks").mkdir()
                 (root / "context/chunks/index.json").write_text('["diff-0001.txt"]')
+                (root / "context/chunks/sources.json").write_text("{}")
                 (root / "reviewed-chunks").mkdir()
                 (root / "reviewed-chunks/diff-0001.txt").touch()
                 report["change_scope"] = {

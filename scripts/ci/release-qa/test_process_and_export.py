@@ -367,6 +367,7 @@ class ProcessAndExportTests(unittest.TestCase):
             ("success", "corrupt"),
             ("success", "missing-id"),
             ("success", "empty-id"),
+            ("success", "missing-sources"),
             ("success", "report-only-rerun"),
         ):
             with (
@@ -388,6 +389,9 @@ class ProcessAndExportTests(unittest.TestCase):
                     "approved-plan.json",
                 ):
                     (root / "report" / name).write_text("Public evidence.")
+                if problem != "missing-sources":
+                    (root / "report/chunks").mkdir()
+                    (root / "report/chunks/sources.json").write_text("{}")
                 page = root / "report/index.html"
                 page.write_text('<img src="annotated/picture.png">')
                 picture = root / "report/annotated/picture.png"

@@ -38,6 +38,7 @@ ROOT = Path(
 )
 OUT = ROOT / "report"
 MAX_EXPORT_BYTES = 30_000_000
+SOURCE_MAP = "chunks/sources.json"
 
 
 def read(path, default=None):
@@ -673,7 +674,7 @@ def export_report(value):
             or not path.is_file()
             or path.suffix not in (".json", ".md", ".html", ".png", ".log")
             or (path.suffix == ".html" and path != OUT / "index.html")
-            or path == OUT / PLAN_DRAFT
+            or path in (OUT / PLAN_DRAFT, OUT / SOURCE_MAP)
             or (path.suffix == ".png" and str(path.relative_to(OUT)) not in pngs)
         ):
             continue
@@ -690,6 +691,13 @@ def export_report(value):
             if path.suffix == ".html":
                 data = sanitize_html(text, trusted_css=CSS).encode()
         candidates.append((path.relative_to(OUT), data))
+    # The chunk map validated at init, never a report-directory copy.
+    sources = ROOT / "context" / SOURCE_MAP
+    if sources.is_file() and not sources.is_symlink():
+        text = sources.read_text()
+        if has_secret(text):
+            raise ValueError("Suspected credential text")
+        candidates.append((Path(SOURCE_MAP), text.encode()))
     names = {str(name) for name, _ in candidates}
     required = {"result.json", "report.json", "report.md"}
     if value in ("PASS", "NOTE"):
@@ -701,6 +709,7 @@ def export_report(value):
             "spec.json",
             "index.html",
             APPROVED_PLAN,
+            SOURCE_MAP,
         }
         for item in read(OUT / "meta.json")["images"]:
             required |= {

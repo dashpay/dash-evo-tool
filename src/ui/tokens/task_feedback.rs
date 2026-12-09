@@ -55,6 +55,12 @@ fn clear_attempt_error(ctx: &egui::Context, network: Network) {
     }
 }
 
+/// Retires the hints of a submission whose draft or issuer has since changed.
+pub(crate) fn retire_submission_hints(ctx: &egui::Context, network: Network, owner: Identifier) {
+    clear_draft_banner(ctx, draft_banner_key(network, owner), None);
+    clear_attempt_error(ctx, network);
+}
+
 /// The token domain's reactions. A token send whose form is gone is
 /// confirmed by a banner, since no form is left to show its success.
 pub(crate) struct TokensFeedback;

@@ -28,6 +28,17 @@ const TUTORIAL_URL: &str =
     "https://drive.google.com/drive/folders/1ECWS2d_-OeHXTW-Ur-qFlf_mZzYUIqQ1?usp=sharing";
 
 impl TokensScreen {
+    fn is_current_creator_draft(
+        &self,
+        owner: dash_sdk::platform::Identifier,
+        draft: &crate::model::token_creator::TokenDraft,
+    ) -> bool {
+        self.selected_identity
+            .as_ref()
+            .is_some_and(|identity| identity.identity.id() == owner)
+            && draft == &self.creator_workspace.draft
+    }
+
     pub(super) fn render_token_workspace(&mut self, context: &Context, ui: &mut Ui) -> AppAction {
         let mut action = AppAction::None;
         self.creator_workspace.draft.reconcile_policy();
@@ -39,6 +50,28 @@ impl TokensScreen {
         {
             self.creator_workspace.prepared = None;
             self.creator_workspace.acknowledged = false;
+        }
+        let stale_owner = self
+            .creator_workspace
+            .pending_draft
+            .as_ref()
+            .filter(|(owner, checked)| {
+                self.creator_workspace.pending.is_none()
+                    && !self.is_current_creator_draft(*owner, checked)
+            })
+            .map(|(owner, _)| *owner);
+        if let Some(owner) = stale_owner {
+            crate::ui::tokens::task_feedback::retire_submission_hints(
+                context,
+                self.app_context.network,
+                owner,
+                self.creator_workspace.notice_scoped,
+            );
+            self.creator_workspace.pending_draft = None;
+            if std::mem::take(&mut self.creator_workspace.notice_scoped) {
+                self.creator_workspace.notice = None;
+                self.creator_workspace.error_section = None;
+            }
         }
         let dark_mode = ui.visuals().dark_mode;
         let scroll_header = context.content_rect().height() < 700.0;

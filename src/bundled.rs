@@ -218,23 +218,75 @@ fn strong_font() -> egui::epaint::text::FontInsert {
 }
 
 /// Installs the design-system faces in contexts that do not load the app assets.
+///
+/// As in [`fonts`], the semibold family falls back to the proportional faces.
+/// Faces the context already holds are left as they are.
 pub fn install_ui_fonts(ctx: &egui::Context) {
-    ctx.add_font(egui::epaint::text::FontInsert {
+    use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+    let strong = FontFamily::Name(STRONG_FONT_FAMILY.into());
+    ctx.add_font(FontInsert {
         name: "noto_sans".into(),
         data: FontData::from_static(include_bytes!(
             "../assets/Fonts/Noto_Sans/static/NotoSans-Regular.ttf"
         )),
-        families: vec![egui::epaint::text::InsertFontFamily {
-            family: FontFamily::Proportional,
-            priority: egui::epaint::text::FontPriority::Highest,
-        }],
+        families: vec![
+            InsertFontFamily {
+                family: FontFamily::Proportional,
+                priority: FontPriority::Highest,
+            },
+            InsertFontFamily {
+                family: strong.clone(),
+                priority: FontPriority::Lowest,
+            },
+        ],
     });
     ctx.add_font(strong_font());
+    let mut defaults = FontDefinitions::default();
+    for name in defaults
+        .families
+        .remove(&FontFamily::Proportional)
+        .unwrap_or_default()
+    {
+        if let Some(data) = defaults.font_data.remove(&name) {
+            ctx.add_font(FontInsert {
+                name,
+                data: std::sync::Arc::unwrap_or_clone(data),
+                families: vec![InsertFontFamily {
+                    family: strong.clone(),
+                    priority: FontPriority::Lowest,
+                }],
+            });
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::fonts;
+    use super::{STRONG_FONT_FAMILY, fonts};
+    use egui::FontFamily;
+
+    /// A context themed without the app's font set keeps the proportional
+    /// faces behind the semibold one, for glyphs the semibold face lacks.
+    #[test]
+    fn themed_context_keeps_proportional_fallbacks_for_the_strong_family() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply_theme(&ctx, crate::ui::theme::ThemeMode::Light);
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        let chain = ctx.fonts(|fonts| {
+            fonts
+                .definitions()
+                .families
+                .get(&FontFamily::Name(STRONG_FONT_FAMILY.into()))
+                .cloned()
+                .unwrap_or_default()
+        });
+        assert_eq!(chain.first().map(String::as_str), Some(STRONG_FONT_FAMILY));
+        for name in &egui::FontDefinitions::default().families[&FontFamily::Proportional] {
+            assert!(chain.contains(name), "{name} is missing from {chain:?}");
+        }
+    }
 
     #[test]
     fn every_font_in_a_family_has_its_data_bundled() {

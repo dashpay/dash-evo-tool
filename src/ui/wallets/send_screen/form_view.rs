@@ -1300,6 +1300,18 @@ impl WalletSendScreen {
                     AutoMax::Checking { .. } | AutoMax::Withheld { .. } | AutoMax::QuoteFailed { .. }
                 )
             );
+        // Another payment from the private balance changes what Max covers:
+        // Max and its amount are cleared, and the user chooses again.
+        if self.form.max_intent()
+            && matches!(self.selected_source, Some(SourceSelection::Shielded(..)))
+            && limits
+                .as_ref()
+                .is_some_and(|limits| limits.quote == QuoteState::Busy)
+        {
+            self.form.amount_edited();
+            self.amount = None;
+            self.amount_input = None;
+        }
         let amount_input = self.amount_input.get_or_insert_with(Self::new_amount_input);
         amount_input.set_max_amount(max_credits);
         amount_input.set_caption(limits.as_ref().and_then(|limits| limits.hint.clone()));

@@ -6364,6 +6364,75 @@ mod tests {
         }
     }
 
+    /// A payment from the private balance by another window after Max was
+    /// chosen clears both Max and the amount; no amount the user did not
+    /// choose is filled in, even once a new quote arrives.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn another_private_payment_clears_the_private_max_and_amount() {
+        use crate::model::send_route::PayFromKind;
+        const BALANCE_CREDITS: u64 = 300_000_000_000;
+        const QUOTE_CREDITS: u64 = 299_000_000_000;
+        let (mut screen, _temp_dir) = send_screen();
+        let seed_hash = screen
+            .selected_wallet_seed_hash
+            .expect("selected wallet seed hash");
+        screen
+            .form
+            .choose_pay_from(PayFrom::Shielded, PayFromKind::Shielded);
+        screen.selected_source = Some(SourceSelection::Shielded(seed_hash, BALANCE_CREDITS));
+        screen.validated_destination = Some(ValidatedAddress::Core(testnet_core_address(47)));
+        let (sender, _receiver) = tokio::sync::mpsc::channel::<crate::app::TaskResult>(16);
+        screen
+            .app_context
+            .ensure_wallet_backend(crate::utils::egui_mpsc::SenderAsync::new(
+                sender,
+                egui::Context::default(),
+            ))
+            .await
+            .expect("wallet backend");
+        let backend = screen.app_context.wallet_backend().expect("wallet backend");
+        let request = screen.request_spend_limit();
+        reply_to_private_quote(&mut screen, request, QUOTE_CREDITS);
+        screen.form.press_max();
+        let mut harness = crate::test_support::harness_builder_with_app_fonts().build_ui_state(
+            |ui, screen: &mut WalletSendScreen| screen.render_amount_input(ui),
+            screen,
+        );
+        harness.run();
+        assert_eq!(
+            harness.state().amount.as_ref().map(Amount::value),
+            Some(QUOTE_CREDITS),
+            "precondition: Max fills the quote"
+        );
+
+        let paying = backend.begin_private_spend(&seed_hash);
+        harness.run();
+        let screen = harness.state_mut();
+        let task = screen
+            .request_spend_limit()
+            .expect("the payment re-keys the private quote");
+        let context = BackendTaskContext::for_dispatch_on(&task, Network::Testnet);
+        screen.display_backend_task_error(&context, &TaskError::SpendInProgress);
+        harness.run();
+        drop(paying);
+        let screen = harness.state_mut();
+        if let Some(task) = screen.request_spend_limit() {
+            reply_to_private_quote(screen, Some(task), QUOTE_CREDITS - 1_000_000);
+        }
+        harness.run();
+
+        assert!(!harness.state().form.max_intent(), "Max is cleared");
+        assert_eq!(harness.state().amount, None, "the amount is cleared");
+        let field_text = harness
+            .get_by_role(egui::accesskit::Role::TextInput)
+            .value()
+            .unwrap_or_default();
+        assert!(
+            field_text.is_empty(),
+            "the field is empty, got {field_text:?}"
+        );
+    }
+
     /// The shield planner decides which Platform addresses it may spend, so
     /// Max for a shield from Platform is the planner's quote — never the
     /// balance minus a fee — and nothing is offered before the quote arrives.

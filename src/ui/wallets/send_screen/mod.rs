@@ -808,6 +808,9 @@ impl WalletSendScreen {
         };
         let context = BackendTaskContext::for_dispatch_on(&task, self.app_context.network());
         track_top_up_sent_elsewhere(&self.app_context, &context);
+        // This payment moves the private-spend revision too, but it is not
+        // another payment: a private Max records the revision again on refill.
+        self.private_max_revision = None;
         self.mark_sending(context.clone());
         AppAction::BackendTaskWithContext { task, context }
     }
@@ -6565,6 +6568,91 @@ mod tests {
             harness.state().amount.as_ref().map(Amount::value),
             Some(QUOTE_CREDITS)
         );
+    }
+
+    /// The form's own private payment is not another payment: when it fails
+    /// (here the password prompt is cancelled) the form comes back with Max
+    /// still chosen and fills it from the next quote. A Max that moved to
+    /// Core is not cleared by a private payment elsewhere.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_another_private_payment_clears_the_private_max() {
+        use crate::model::send_route::PayFromKind;
+        const QUOTE_CREDITS: u64 = 299_000_000_000;
+        for own_send in [true, false] {
+            let (mut screen, _temp_dir) = send_screen();
+            let seed_hash = screen
+                .selected_wallet_seed_hash
+                .expect("selected wallet seed hash");
+            screen
+                .form
+                .choose_pay_from(PayFrom::Shielded, PayFromKind::Shielded);
+            screen.selected_source = Some(SourceSelection::Shielded(seed_hash, 300_000_000_000));
+            let destination = ValidatedAddress::Core(testnet_core_address(47));
+            screen.validated_destination = Some(destination.clone());
+            let (sender, _receiver) = tokio::sync::mpsc::channel::<crate::app::TaskResult>(16);
+            screen
+                .app_context
+                .ensure_wallet_backend(crate::utils::egui_mpsc::SenderAsync::new(
+                    sender,
+                    egui::Context::default(),
+                ))
+                .await
+                .expect("wallet backend");
+            let backend = screen.app_context.wallet_backend().expect("wallet backend");
+            let request = screen.request_spend_limit();
+            reply_to_private_quote(&mut screen, request, QUOTE_CREDITS);
+            screen.form.press_max();
+            let mut harness = crate::test_support::harness_builder_with_app_fonts().build_ui_state(
+                |ui, screen: &mut WalletSendScreen| screen.render_amount_input(ui),
+                screen,
+            );
+            harness.run();
+            assert_eq!(
+                harness.state().amount.as_ref().map(Amount::value),
+                Some(QUOTE_CREDITS),
+                "own send {own_send}: precondition: Max fills the quote"
+            );
+
+            let screen = harness.state_mut();
+            if own_send {
+                let task = BackendTask::ShieldedTask(
+                    crate::backend_task::shielded::ShieldedTask::ShieldedWithdrawal {
+                        seed_hash,
+                        amount: QUOTE_CREDITS,
+                        to_core_address: testnet_core_address(47),
+                    },
+                );
+                let AppAction::BackendTaskWithContext { context, .. } =
+                    screen.dispatch_send(AppAction::BackendTask(task))
+                else {
+                    panic!("a send is dispatched with its own context");
+                };
+                drop(backend.begin_private_spend(&seed_hash));
+                screen.display_backend_task_error(&context, &TaskError::SecretPromptCancelled);
+                let request = screen.request_spend_limit();
+                reply_to_private_quote(screen, request, QUOTE_CREDITS - 1_000_000);
+            } else {
+                screen
+                    .form
+                    .choose_pay_from(PayFrom::Core, PayFromKind::Core);
+                screen.selected_source = Some(SourceSelection::CoreWallet);
+                harness.run();
+                drop(backend.begin_private_spend(&seed_hash));
+            }
+            harness.run();
+
+            assert!(
+                harness.state().form.max_intent(),
+                "own send {own_send}: Max stays chosen"
+            );
+            if own_send {
+                assert_eq!(
+                    harness.state().amount.as_ref().map(Amount::value),
+                    Some(QUOTE_CREDITS - 1_000_000),
+                    "the next quote fills the kept Max"
+                );
+            }
+        }
     }
 
     /// The shield planner decides which Platform addresses it may spend, so

@@ -1302,6 +1302,15 @@ impl WalletSendScreen {
             );
         // Another payment from the private balance changes what a private Max
         // covers: Max and its amount are cleared, and the user chooses again.
+        // A Max that no longer pays from that private balance forgets it;
+        // while Auto has no source yet, the record stays.
+        let other_source = self.selected_source.as_ref().is_some_and(|source| {
+            !matches!(source, SourceSelection::Shielded(seed_hash, _)
+                if self.private_max_revision.is_some_and(|(recorded, _)| recorded == *seed_hash))
+        });
+        if other_source {
+            self.private_max_revision = None;
+        }
         if let Some((seed_hash, revision)) = self.private_max_revision
             && (!self.form.max_intent()
                 || self.app_context.private_spend_quote_revision(&seed_hash) != revision)

@@ -182,7 +182,7 @@ impl RegistrationStatus {
                 "The network reported that group member {member} could not be found. Check status to see whether contract {contract_id} was created on {network}. While this registration is unresolved, the app does not start another paid creation on {network}."
             ),
             Self::ReportedExistingContract => format!(
-                "The network reports that contract {contract_id} already exists on {network}. Check its status to see whether it matches your token before paying again."
+                "The network reports that contract {contract_id} already exists on {network}. Check status to see whether contract {contract_id} is your token. While this registration is unresolved, the app does not start another paid creation on {network}."
             ),
             Self::ReportedContractIssue(issue) => format!(
                 "{issue} Check status to see whether contract {contract_id} was created on {network}. While this registration is unresolved, the app does not start another paid creation on {network}."
@@ -319,6 +319,7 @@ mod tests {
             RegistrationStatus::ReportedRejection,
             RegistrationStatus::ReportedMissingGroupMember(Identifier::from([4; 32])),
             RegistrationStatus::ReportedContractIssue(ReportedContractIssue::ModeratorFee),
+            RegistrationStatus::ReportedExistingContract,
         ] {
             let message = status.pending_message(Network::Testnet, contract);
             assert!(!message.contains("paying again"), "{message}");

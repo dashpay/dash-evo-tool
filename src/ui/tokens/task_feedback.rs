@@ -145,7 +145,8 @@ impl DomainFeedback for TokensFeedback {
             | BackendTaskContext::TokenCreatorRegistration { network } => Some(*network),
             _ => None,
         };
-        // Each creator result supersedes the error banner of the one before it.
+        // Each creator result clears the banner of the creator's own previous
+        // failure; failures whose text other screens can also show are left alone.
         if let Some(network) = attempt {
             clear_attempt_error(feedback.ctx, network);
         }

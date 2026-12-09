@@ -1534,7 +1534,8 @@ pub fn apply_theme(ctx: &egui::Context, theme_mode: ThemeMode) {
     visuals.widgets.hovered.bg_stroke.color = DashColors::info_color(dark_mode);
     visuals.widgets.active.bg_fill = DashColors::selected(dark_mode);
     visuals.widgets.active.weak_bg_fill = DashColors::selected(dark_mode);
-    visuals.widgets.active.bg_stroke = visuals.selection.stroke;
+    // egui styles a focused widget as active; text edits take `selection.stroke`.
+    visuals.widgets.active.bg_stroke = ComponentStyles::focus_stroke(dark_mode);
     visuals.widgets.active.fg_stroke.color = DashColors::text_strong(dark_mode);
     visuals.widgets.open.bg_stroke = visuals.selection.stroke;
 
@@ -2044,6 +2045,37 @@ mod focus_ring_tests {
                     "{mode:?}: {label} shows no keyboard focus ring"
                 );
             }
+        }
+    }
+
+    /// A button that sets only its own fill keeps the theme's focus outline,
+    /// and the outline stands out from the primary fill.
+    #[test]
+    fn filled_buttons_without_their_own_stroke_show_keyboard_focus() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let dark = mode == ThemeMode::Dark;
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(600.0, 300.0))
+                .with_context_setup(move |ctx| {
+                    ctx.set_fonts(crate::bundled::fonts().expect("bundled fonts load"));
+                    apply_theme(ctx, mode);
+                })
+                .build_ui(|ui| {
+                    ui.add(Button::new("Filled action").fill(DashColors::DASH_BLUE));
+                });
+            harness.run_steps(2);
+            harness.get_by_label("Filled action").focus();
+            harness.run_steps(2);
+            let rect = harness.get_by_label("Filled action").rect();
+            let color = ComponentStyles::focus_stroke(dark).color;
+            assert!(
+                harness
+                    .output()
+                    .shapes
+                    .iter()
+                    .any(|clipped| rings(&clipped.shape, rect, color)),
+                "{mode:?}: a filled button shows no keyboard focus ring"
+            );
         }
     }
 }

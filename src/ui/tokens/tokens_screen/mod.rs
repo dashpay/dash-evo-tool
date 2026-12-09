@@ -864,7 +864,7 @@ impl TokensScreen {
         };
         // The token's name keeps adds on different screens from sharing a banner.
         let progress = format!(
-            "Adding {token_name} to My Tokens...",
+            "Adding {token_name} and checking its balance...",
             token_name = token_info.token_name
         );
         let fetch = dispatch(BackendTask::ContractTask(Box::new(
@@ -1768,7 +1768,7 @@ mod tests {
     }
 
     fn adding_banner_shown(ctx: &AppContext, token_name: &str) -> bool {
-        let progress = format!("Adding {token_name} to My Tokens...");
+        let progress = format!("Adding {token_name} and checking its balance...");
         crate::ui::components::message_banner::global_banner_texts(ctx.egui_ctx())
             .contains(&progress)
     }

@@ -2694,25 +2694,156 @@ async fn clear_network_database_deletes_nothing_when_upstream_refuses_the_shield
     );
 }
 
+/// Register a password-protected wallet whose vault holds only the legacy
+/// AES-GCM seed envelope, the format a lazy re-wrap upgrades. Returns the seed
+/// hash, the seed and the closed wallet.
+fn register_legacy_protected_wallet(
+    ctx: &Arc<AppContext>,
+    password: &str,
+) -> (WalletSeedHash, [u8; 64], Arc<RwLock<Wallet>>) {
+    use crate::model::wallet::encryption::{EncryptedEnvelope, encrypt_message};
+
+    let seed = crate::test_support::keys::seed();
+    let wallet = Wallet::new_from_seed(
+        seed,
+        Network::Testnet,
+        None,
+        Some(&Secret::new(password.to_string())),
+    )
+    .expect("build protected wallet");
+    let (seed_hash, wallet) = ctx
+        .register_wallet(wallet, &seed, WalletOrigin::Imported)
+        .expect("register protected wallet");
+    wallet.write_recover().wallet_seed.close();
+
+    let EncryptedEnvelope {
+        ciphertext,
+        salt,
+        nonce,
+    } = encrypt_message(&seed, password).expect("encrypt legacy envelope");
+    let store = ctx.secret_store();
+    let view = WalletSeedView::new(&store);
+    view.set(
+        &seed_hash,
+        &StoredSeedEnvelope {
+            encrypted_seed: zeroize::Zeroizing::new(ciphertext),
+            salt,
+            nonce,
+            password_hint: None,
+            uses_password: true,
+            xpub_encoded: Vec::new(),
+        },
+    )
+    .expect("write legacy envelope");
+    view.delete_raw(&seed_hash).expect("drop current seed copy");
+    assert_eq!(
+        view.scheme(&seed_hash).expect("vault scheme"),
+        crate::wallet_backend::secret_seam::SecretScheme::Absent,
+        "precondition: only the legacy envelope holds the seed"
+    );
+    (seed_hash, seed, wallet)
+}
+
+/// Pass one wait of a test pause from the test body without blocking the
+/// runtime, failing if the paused party never arrives.
+async fn pass_test_pause(pause: &Arc<std::sync::Barrier>) {
+    let pause = Arc::clone(pause);
+    let (arrived, wait) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        pause.wait();
+        let _ = arrived.send(());
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+        .await
+        .expect("the paused party arrived")
+        .expect("pause thread");
+}
+
+/// A signing prompt that resolves a legacy protected seed re-wraps it to the
+/// current format. Clear Database must never report success while that
+/// re-wrap can still land: the copy would outlive the Clear.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn wallet_unlock_is_refused_while_clear_database_has_admission() {
+async fn clear_database_never_completes_under_a_legacy_seed_rewrite() {
+    use crate::wallet_backend::SecretScope;
+    use crate::wallet_backend::secret_prompt::test_support::{ScriptedAnswer, TestPrompt};
+    use crate::wallet_backend::secret_seam::SecretScheme;
+
     let (ctx, sender, _tmp) = offline_testnet_context();
+    let password = hex::encode(crate::test_support::keys::secret_bytes());
+    let (seed_hash, seed, _wallet) = register_legacy_protected_wallet(&ctx, &password);
+    ctx.install_secret_prompt(Arc::new(TestPrompt::new([ScriptedAnswer::once(&password)])));
     ctx.ensure_wallet_backend(sender)
         .await
         .expect("wire backend");
     let backend = ctx.wallet_backend().expect("backend wired");
-    // The form holds a closed wallet. Its vault is empty throughout the test.
-    let password = Secret::new(hex::encode(crate::test_support::keys::secret_bytes()));
-    let mut wallet = Wallet::new_from_seed(
-        crate::test_support::keys::seed(),
-        Network::Testnet,
-        None,
-        Some(&password),
-    )
-    .expect("construct wallet");
-    wallet.wallet_seed.close();
-    let seed_hash = wallet.seed_hash();
-    let wallet = Arc::new(RwLock::new(wallet));
+    drop(
+        backend
+            .try_exclude_shielded_operations()
+            .expect("precondition: no wallet operation holds admission"),
+    );
+    let store = ctx.secret_store();
+    let view = WalletSeedView::new(&store);
+
+    let pause = backend.secret_access().set_legacy_rewrite_test_pause();
+    let signing = {
+        let access = backend.secret_access();
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            runtime.block_on(
+                access.with_secret(&SecretScope::HdSeed { seed_hash }, |pt| {
+                    Ok(pt.expose_hd_seed().copied())
+                }),
+            )
+        })
+    };
+    // The legacy envelope is decrypted; its re-wrap has not been written yet.
+    pass_test_pause(&pause).await;
+    let cleared = ctx.clear_network_database().await;
+    pass_test_pause(&pause).await;
+    let resolved = signing
+        .await
+        .expect("signing task")
+        .expect("the legacy seed resolves");
+    let seed_left = view.contains(&seed_hash).expect("vault read");
+
+    assert_eq!(resolved, Some(seed));
+    assert!(
+        !(cleared.is_ok() && seed_left),
+        "a Clear reported complete must leave no copy of the seed"
+    );
+    assert!(
+        matches!(cleared, Err(TaskError::WalletDataClearShieldedBusy { .. })),
+        "Clear must be refused while the re-wrap holds shared access: {cleared:?}"
+    );
+    assert_eq!(
+        view.scheme(&seed_hash).expect("vault scheme"),
+        SecretScheme::Protected,
+        "the re-wrap keeps the seed protected"
+    );
+
+    ctx.clear_network_database()
+        .await
+        .expect("clear after the re-wrap");
+    assert!(
+        !view.contains(&seed_hash).expect("vault read"),
+        "Clear leaves no copy of the seed"
+    );
+    backend.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wallet_unlock_is_refused_while_clear_database_has_admission() {
+    use crate::wallet_backend::secret_seam::SecretScheme;
+
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    let password = hex::encode(crate::test_support::keys::secret_bytes());
+    let (seed_hash, _seed, wallet) = register_legacy_protected_wallet(&ctx, &password);
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let store = ctx.secret_store();
+    let view = WalletSeedView::new(&store);
     let pause = backend.set_clear_test_pause();
     let clear = {
         let ctx = Arc::clone(&ctx);
@@ -2722,28 +2853,86 @@ async fn wallet_unlock_is_refused_while_clear_database_has_admission() {
         .await
         .expect("clear acquired admission");
 
-    let unlock = ctx.handle_wallet_unlocked(
-        &wallet,
-        password.expose_secret(),
-        WalletUnlockRetention::OperationOnly,
-    );
+    let unlock =
+        ctx.handle_wallet_unlocked(&wallet, &password, WalletUnlockRetention::OperationOnly);
+    let scheme_during_clear = view.scheme(&seed_hash).expect("vault scheme");
+    let legacy_during_clear = view.get(&seed_hash).expect("vault read").is_some();
     pause.wait().await;
-    clear.await.expect("clear task").expect("clear empty data");
+    clear.await.expect("clear task").expect("clear wallet data");
+
     assert!(matches!(unlock, Err(TaskError::WalletUnlockDuringClear)));
+    assert_eq!(
+        scheme_during_clear,
+        SecretScheme::Absent,
+        "a refused unlock writes no current copy of the seed"
+    );
+    assert!(
+        legacy_during_clear,
+        "the legacy envelope is still there for Clear to delete"
+    );
     assert!(!wallet.read_recover().is_open());
     assert!(
-        !backend
-            .wallet_seeds()
-            .contains(&seed_hash)
-            .expect("vault metadata")
+        !view.contains(&seed_hash).expect("vault read"),
+        "Clear leaves no copy of the seed"
+    );
+    backend.shutdown().await;
+}
+
+/// Clear Database must be refused for as long as a password unlock holds its
+/// admission, up to the moment the unlock has saved the seed in the current
+/// format.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_database_is_refused_while_wallet_unlock_saves_the_seed() {
+    use crate::wallet_backend::secret_seam::SecretScheme;
+
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    let password = hex::encode(crate::test_support::keys::secret_bytes());
+    let (seed_hash, _seed, wallet) = register_legacy_protected_wallet(&ctx, &password);
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let store = ctx.secret_store();
+    let view = WalletSeedView::new(&store);
+
+    let pause = backend.set_unlock_test_pause();
+    let unlock = {
+        let ctx = Arc::clone(&ctx);
+        let wallet = Arc::clone(&wallet);
+        let password = password.clone();
+        tokio::task::spawn_blocking(move || {
+            ctx.handle_wallet_unlocked(&wallet, &password, WalletUnlockRetention::UntilAppClose)
+        })
+    };
+    // The unlock holds its admission; it has not saved the seed yet.
+    pass_test_pause(&pause).await;
+    let refused = ctx.clear_network_database().await;
+    let legacy_kept = view.get(&seed_hash).expect("vault read").is_some();
+    pass_test_pause(&pause).await;
+    let unlocked = unlock.await.expect("unlock task");
+
+    assert!(
+        matches!(refused, Err(TaskError::WalletDataClearShieldedBusy { .. })),
+        "Clear must be refused while the unlock holds its admission: {refused:?}"
+    );
+    assert!(legacy_kept, "a refused Clear deletes nothing");
+    unlocked.expect("the unlock completes after the refused Clear");
+    assert!(wallet.read_recover().is_open());
+    assert_eq!(
+        view.scheme(&seed_hash).expect("vault scheme"),
+        SecretScheme::Protected,
+        "the unlock saved the seed in the current format"
     );
 
-    let unlock = backend.try_admit_wallet_unlock().expect("clear finished");
-    assert!(matches!(
-        backend.try_exclude_shielded_operations(),
-        Err(TaskError::WalletDataClearShieldedBusy { .. })
-    ));
-    drop(unlock);
+    // The unlock's registration subtask holds admission while it runs.
+    let _ = ctx.subtasks.shutdown_async().await;
+    ctx.clear_network_database()
+        .await
+        .expect("clear after the unlock");
+    assert!(
+        !view.contains(&seed_hash).expect("vault read"),
+        "Clear leaves no copy of the seed"
+    );
     backend.shutdown().await;
 }
 

@@ -2981,6 +2981,53 @@ mod tests {
         );
     }
 
+    /// A legacy no-password seed is not re-stored raw while Clear Database
+    /// holds its exclusion, and is once Clear has finished.
+    #[tokio::test]
+    async fn legacy_unprotected_seed_is_restored_raw_only_after_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = fresh_store(dir.path());
+        let seed_hash: WalletSeedHash = [0x75; 32];
+        store_unprotected_hd(&store, &seed_hash, &SENTINEL_SEED);
+        let sa = access(Arc::clone(&store), Arc::new(TestPrompt::never()));
+        let scope = SecretScope::HdSeed { seed_hash };
+        let view = WalletSeedView::new(&store);
+        let clear = sa
+            .inner
+            .clear_exclusion
+            .try_write()
+            .expect("no shared access");
+
+        let during_clear = sa
+            .with_secret(&scope, |pt| Ok(pt.expose_hd_seed().copied()))
+            .await
+            .expect("a legacy no-password seed resolves while Clear runs");
+        let scheme_during_clear = view.scheme(&seed_hash).unwrap();
+        drop(clear);
+
+        assert_eq!(during_clear, Some(*SENTINEL_SEED));
+        assert_eq!(
+            scheme_during_clear,
+            SecretScheme::Absent,
+            "no raw copy may be written while Clear runs"
+        );
+        assert!(
+            view.get(&seed_hash).unwrap().is_some(),
+            "the legacy envelope stays for Clear to delete"
+        );
+
+        let after_clear = sa
+            .with_secret(&scope, |pt| Ok(pt.expose_hd_seed().copied()))
+            .await
+            .expect("the legacy seed resolves after Clear");
+        assert_eq!(after_clear, Some(*SENTINEL_SEED));
+        assert_eq!(
+            view.scheme(&seed_hash).unwrap(),
+            SecretScheme::Unprotected,
+            "the deferred re-store lands once Clear has finished"
+        );
+    }
+
     /// While Clear Database holds its exclusion, a legacy protected single key
     /// still resolves but is not re-wrapped to Tier-2.
     #[tokio::test]

@@ -1368,6 +1368,129 @@ mod tests {
         );
     }
 
+    /// A save's read prepares, in the managing wallet's one session, the keys
+    /// of the slot a new document takes and the identity signing key, so
+    /// sealing a new document and signing it ask for no password again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_read_prepares_the_new_slot_and_the_signing_key() {
+        use crate::model::secret::Secret;
+        use crate::model::wallet::Wallet as DetWallet;
+        use crate::model::wallet::birth_height::WalletOrigin;
+        use crate::wallet_backend::secret_prompt::test_support::{ScriptedAnswer, TestPrompt};
+        use dash_sdk::dpp::version::PlatformVersion;
+        const PASSWORD: &str = "contact-prepare-password";
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let prompt = Arc::new(TestPrompt::new(
+            std::iter::repeat_with(|| ScriptedAnswer::once(PASSWORD)).take(8),
+        ));
+        context.install_secret_prompt(prompt.clone());
+        let (tx, _rx) = tokio::sync::mpsc::channel(32);
+        context
+            .ensure_wallet_backend(crate::utils::egui_mpsc::SenderAsync::new(
+                tx,
+                context.egui_ctx().clone(),
+            ))
+            .await
+            .expect("wire wallet backend");
+        let backend = context.wallet_backend().expect("backend wired");
+        let seed = crate::test_support::keys::seed();
+        let wallet = DetWallet::new_from_seed(
+            seed,
+            NETWORK,
+            Some("a".into()),
+            Some(&Secret::new(PASSWORD)),
+        )
+        .expect("wallet");
+        let (seed_hash, handle) = context
+            .register_wallet(wallet, &seed, WalletOrigin::Imported)
+            .expect("register wallet");
+        backend
+            .register_wallet_from_seed(&seed_hash, &seed, Some(0))
+            .await
+            .expect("register upstream wallet");
+        backend
+            .secret_access()
+            .forget(&SecretScope::HdSeed { seed_hash });
+        let owner = Identifier::from([0x11; 32]);
+        let platform_identity =
+            Identity::create_basic_identity(owner, PlatformVersion::latest()).expect("identity");
+        backend
+            .ensure_identity_managed(&seed_hash, &platform_identity, IDENTITY_INDEX)
+            .await
+            .expect("manage identity");
+
+        let (public, private) = master_key(&seed);
+        let auth = crate::context::test_support::identity_public_key(
+            1,
+            Purpose::AUTHENTICATION,
+            SecurityLevel::HIGH,
+            KeyType::ECDSA_SECP256K1,
+            public,
+        );
+        let encryption = crate::context::test_support::identity_public_key(
+            2,
+            Purpose::ENCRYPTION,
+            SecurityLevel::MEDIUM,
+            KeyType::ECDSA_SECP256K1,
+            vec![2; 33],
+        );
+        let mut identity = crate::context::test_support::bare_user_identity(owner, NETWORK);
+        identity.identity.add_public_key(auth.clone());
+        identity.identity.add_public_key(encryption);
+        crate::context::test_support::hold_as_wallet_reference(&mut identity, 1, seed_hash);
+        identity.associated_wallets = BTreeMap::from([(seed_hash, handle)]);
+        let reference = ContactInfoCrypto::new(&seed, NETWORK, IDENTITY_INDEX);
+        let stored = stored_document(
+            1,
+            2,
+            3,
+            &sealed(&reference, 3, [7; 32], ContactDetails::default()).await,
+        );
+        let asked_before = prompt.ask_count();
+
+        let read = backend
+            .dashpay_read_contact_infos(&identity, &[stored], true)
+            .await;
+        assert!(read.published.is_ok(), "published read");
+        assert_eq!(prompt.ask_count() - asked_before, 1, "one session");
+
+        let PreparedContactInfoSave {
+            crypto,
+            signing_key,
+        } = read.save;
+        let crypto = crypto.expect("prepared crypto");
+        // A new document takes (encryption key 2, one past index 3).
+        let new_slot = crypto
+            .contact_info_seal(&root(IDENTITY_INDEX, 2), 4, &[8; 32], b"note", &[1; 16])
+            .await
+            .expect("seal the new slot");
+        let wallet = Wallet::from_seed_bytes(seed, NETWORK, WalletAccountCreationOptions::None)
+            .expect("key wallet");
+        let keys = derive_contact_info_keys(&wallet, NETWORK, IDENTITY_INDEX, 2, 4).expect("keys");
+        assert_eq!(
+            platform_encryption::decrypt_enc_to_user_id(
+                &keys.enc_to_user_id_key,
+                &new_slot.enc_to_user_id
+            ),
+            [8; 32]
+        );
+        let signer = PreparedSigner {
+            identity: &identity,
+            key: signing_key,
+        };
+        let signature = signer.sign(&auth, b"contactInfo").await.expect("signed");
+        let expected =
+            dashcore_signer::sign(b"contactInfo", private.as_slice()).expect("reference");
+        assert_eq!(signature, BinaryData::from(expected.to_vec()));
+        assert_eq!(
+            prompt.ask_count() - asked_before,
+            1,
+            "sealing the new slot and signing ask nothing more"
+        );
+    }
+
     /// Everything other than contactInfo is refused rather than served.
     #[tokio::test]
     async fn other_crypto_requests_are_refused() {

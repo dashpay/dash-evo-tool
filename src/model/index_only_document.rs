@@ -24,7 +24,7 @@ use dash_sdk::dpp::data_contract::document_type::{
 };
 use dash_sdk::dpp::document::property_names::CREATED_AT;
 use dash_sdk::dpp::document::{Document, DocumentV0Getters};
-use dash_sdk::dpp::platform_value::Value;
+use dash_sdk::dpp::platform_value::{Identifier, Value};
 use dash_sdk::dpp::prelude::TimestampMillis;
 use dash_sdk::dpp::version::PlatformVersion;
 use thiserror::Error;
@@ -168,6 +168,19 @@ impl IndexOnlyDeleteValues {
     }
 }
 
+/// Refuses deleting an entry owned by `entry_owner` as another identity:
+/// Platform deletes only the signer's own entries.
+pub fn validate_entry_owner(
+    entry_owner: Identifier,
+    identity: Identifier,
+) -> Result<(), IndexOnlyDeleteError> {
+    if entry_owner == identity {
+        Ok(())
+    } else {
+        Err(IndexOnlyDeleteError::OwnerMismatch)
+    }
+}
+
 /// Refuses, before anything is signed, a delete of an indexOnly entry that
 /// Platform would refuse after the fee is paid: the same checks, in the same
 /// order, as the SDK's `index_only_delete_document`. A value of the wrong
@@ -219,7 +232,8 @@ pub(crate) mod test_fixtures {
 
     /// A protocol 14 contract with an indexOnly `like` type (modelled on
     /// upstream's yappr-likes fixture), a `stamp` indexOnly type whose
-    /// entries commit to `$createdAt`, and a stored `note` type.
+    /// entries commit to `$createdAt`, a `tag` indexOnly type with no index
+    /// starting with the owner, and a stored `note` type.
     pub(crate) fn index_only_contract() -> DataContract {
         index_only_contract_with_like_deletion(true)
     }
@@ -301,6 +315,25 @@ pub(crate) mod test_fixtures {
                         }
                     },
                     "required": ["code"],
+                    "additionalProperties": false
+                },
+                "tag": {
+                    "type": "object",
+                    "indexOnly": true,
+                    "documentsMutable": false,
+                    "canBeDeleted": true,
+                    "indices": [
+                        {
+                            "name": "byTopic",
+                            "properties": [{"topic": "asc"}, {"$ownerId": "asc"}],
+                            "terminal": "label"
+                        }
+                    ],
+                    "properties": {
+                        "topic": {"type": "string", "maxLength": 20, "position": 0},
+                        "label": {"type": "string", "maxLength": 20, "position": 1}
+                    },
+                    "required": ["topic", "label"],
                     "additionalProperties": false
                 },
                 "note": {
@@ -447,6 +480,16 @@ mod tests {
             Some(Identifier::new([7; 32]))
         );
         validate_index_only_delete(like, &parsed, pv14()).expect("still a valid delete");
+    }
+
+    #[test]
+    fn only_the_entry_owner_may_delete_it() {
+        let owner = Identifier::new([1; 32]);
+        assert!(validate_entry_owner(owner, owner).is_ok());
+        assert!(matches!(
+            validate_entry_owner(owner, Identifier::new([2; 32])),
+            Err(IndexOnlyDeleteError::OwnerMismatch)
+        ));
     }
 
     /// Bytes whose base64 text ("abcdabcd") is also valid hex: the schema

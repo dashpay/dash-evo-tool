@@ -15,7 +15,8 @@ use crate::model::fee_estimation::{
 };
 use crate::model::identity_key_usability::{KeyRequirements, SigningScope};
 use crate::model::index_only_document::{
-    IndexOnlyDeleteError, IndexOnlyDeleteValues, is_index_only, validate_index_only_delete,
+    IndexOnlyDeleteError, IndexOnlyDeleteValues, is_index_only, validate_entry_owner,
+    validate_index_only_delete,
 };
 use crate::model::qualified_contract::QualifiedContract;
 use crate::model::qualified_identity::QualifiedIdentity;
@@ -250,7 +251,7 @@ fn token_payment(
 const INDEX_ONLY_READ_ONLY_NOTICE: &str = "Entries of this document type are rebuilt from the network's indexes and are read-only: they cannot be edited, replaced, transferred or sold. Use Delete Document if this type and network support deletion by values.";
 
 /// How an indexOnly entry is deleted, above its delete form.
-const INDEX_ONLY_DELETE_INTRO: &str = "Entries of this document type are rebuilt from the network's indexes. They are read-only, and an entry is deleted by the values it was created with, not by its ID. Fetch your entries and select the one to delete.";
+const INDEX_ONLY_DELETE_INTRO: &str = "Entries of this document type are rebuilt from the network's indexes. They are read-only, and an entry is deleted by the values it was created with, not by its ID.";
 
 /// Above the editable values of the selected indexOnly entry.
 const INDEX_ONLY_VALUES_HINT: &str = "These are the values the network returned for this entry. If some were not returned, add them exactly as the entry was created with.";
@@ -749,19 +750,28 @@ impl DocumentActionScreen {
         action
     }
 
+    /// Whether the selected type has an index starting with `$ownerId`, so
+    /// its documents can be fetched by owner.
+    fn selected_type_has_owner_index(&self) -> bool {
+        self.selected_document_type
+            .as_ref()
+            .is_some_and(|doc_type| {
+                doc_type.indexes().values().any(|index| {
+                    index
+                        .properties
+                        .first()
+                        .is_some_and(|property| property.name == "$ownerId")
+                })
+            })
+    }
+
     /// The query for the selected identity's documents of the selected type,
     /// when the type has an index starting with `$ownerId`.
     fn owned_documents_query(&self) -> Option<DocumentQuery> {
         let identity = self.selected_identity.as_ref()?;
         let doc_type = self.selected_document_type.as_ref()?;
         let contract = self.selected_contract.as_ref()?;
-        let owner_indexed = doc_type.indexes().values().any(|index| {
-            index
-                .properties
-                .first()
-                .is_some_and(|property| property.name == "$ownerId")
-        });
-        if !owner_indexed {
+        if !self.selected_type_has_owner_index() {
             return None;
         }
         let query = DocumentQuery::new(contract.contract.clone(), doc_type.name()).ok()?;
@@ -798,12 +808,12 @@ impl DocumentActionScreen {
     /// The values the selected indexOnly entry is deleted by, checked the
     /// way the backend checks them.
     fn index_only_delete_values(&self) -> Result<IndexOnlyDeleteValues, IndexOnlyDeleteError> {
-        if self.index_only_entry.as_ref().is_some_and(|entry| {
-            self.selected_identity
+        if let Some(entry) = &self.index_only_entry {
+            let identity = self
+                .selected_identity
                 .as_ref()
-                .is_none_or(|identity| entry.owner_id() != identity.identity.id())
-        }) {
-            return Err(IndexOnlyDeleteError::OwnerMismatch);
+                .ok_or(IndexOnlyDeleteError::OwnerMismatch)?;
+            validate_entry_owner(entry.owner_id(), identity.identity.id())?;
         }
         let values = IndexOnlyDeleteValues::from_json(&self.index_only_values_input)?;
         if let Some(doc_type) = &self.selected_document_type {
@@ -836,20 +846,17 @@ impl DocumentActionScreen {
 
         ui.label(INDEX_ONLY_DELETE_INTRO);
         ui.add_space(10.0);
-        match self.owned_documents_query() {
-            Some(query) => {
-                if self.fetch_button(ui, "Fetch My Entries").clicked() {
-                    self.clear_index_only_entry();
-                    self.set_fetching_banner(ui.ctx(), "Fetching your entries...");
-                    action = self.dispatch_fetch(query);
-                }
+        if !self.selected_type_has_owner_index() {
+            ui.label("Dash Evo Tool cannot list your entries of this document type, because it has no index that starts with the owner, so it cannot delete them. Choose a different document type.");
+        } else if let Some(query) = self.owned_documents_query() {
+            ui.label("Fetch your entries and select the one to delete.");
+            if self.fetch_button(ui, "Fetch My Entries").clicked() {
+                self.clear_index_only_entry();
+                self.set_fetching_banner(ui.ctx(), "Fetching your entries...");
+                action = self.dispatch_fetch(query);
             }
-            None if self.selected_identity.is_none() => {
-                ui.label("Select an identity to fetch your entries.");
-            }
-            None => {
-                ui.label("Your entries cannot be fetched: this document type has no index that starts with the owner.");
-            }
+        } else if self.selected_identity.is_none() {
+            ui.label("Select an identity to fetch your entries.");
         }
 
         let mut selected = None;
@@ -2572,11 +2579,6 @@ fn action_fee_summary(quote: &DocumentActionFeeQuote) -> String {
     }
 }
 
-/// The confirmation text for a contract fee, in complete sentences: who
-/// receives what, whether the fee follows network fees (and the most it can
-/// then reach), and that it comes on top of the network fee. The pricing is
-/// read from the agreement itself, so a fee too small to show the tolerance
-/// after rounding is still described as following network fees.
 /// The title and text of the confirmation shown before a document action
 /// that charges a contract fee (`quote`) or deletes an indexOnly entry.
 fn confirmation_title_and_text(
@@ -2596,6 +2598,11 @@ fn confirmation_title_and_text(
     }
 }
 
+/// The confirmation text for a contract fee, in complete sentences: who
+/// receives what, whether the fee follows network fees (and the most it can
+/// then reach), and that it comes on top of the network fee. The pricing is
+/// read from the agreement itself, so a fee too small to show the tolerance
+/// after rounding is still described as following network fees.
 fn action_fee_confirmation_text(quote: &DocumentActionFeeQuote) -> String {
     let fee = format_credits_as_dash(quote.total);
     let recipients = match (quote.owner, quote.moderators) {
@@ -4078,10 +4085,36 @@ mod tests {
         );
         assert!(
             harness
-                .query_by_label_contains("no index that starts with the owner")
+                .query_by_label_contains("Choose a different document type")
                 .is_none()
         );
         assert!(harness.query_by_label("Fetch My Entries").is_none());
+    }
+
+    /// The intro asks the user to fetch entries only when they can be
+    /// fetched; otherwise the form says the entries cannot be deleted.
+    #[test]
+    fn index_only_delete_offers_fetching_only_with_an_owner_index() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        for (type_name, fetchable) in [("like", true), ("tag", false)] {
+            let (_dir, mut screen) = index_only_screen(DocumentActionType::Delete, 14);
+            let contract = screen.selected_contract.clone().expect("contract");
+            screen.selected_document_type = Some(owned_document_type(&contract, type_name));
+            let mut harness = Harness::builder().build_ui_state(
+                |ui, screen: &mut DocumentActionScreen| {
+                    screen.render_index_only_delete_inputs(ui);
+                },
+                screen,
+            );
+            harness.run();
+            let has = |text: &str| harness.query_by_label_contains(text).is_some();
+            assert_eq!(has("Fetch your entries"), fetchable, "{type_name}");
+            assert_eq!(
+                has("Choose a different document type"),
+                !fetchable,
+                "{type_name}"
+            );
+        }
     }
 
     /// Fetching again drops the entries listed before, so a failed refetch

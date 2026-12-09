@@ -6,7 +6,8 @@ use crate::backend_task::{
 use crate::context::AppContext;
 use crate::model::fee_estimation::checked_action_fee_agreement;
 use crate::model::index_only_document::{
-    IndexOnlyDeleteValues, index_only_delete_supported, is_index_only, validate_index_only_delete,
+    IndexOnlyDeleteValues, index_only_delete_supported, is_index_only, validate_entry_owner,
+    validate_index_only_delete,
 };
 use crate::model::qualified_identity::QualifiedIdentity;
 use crate::model::request_type::RequestType;
@@ -397,12 +398,7 @@ impl AppContext {
                 token_payment_info,
                 action_fee_agreement,
             } => {
-                if entry_owner_id != qualified_identity.identity.id() {
-                    return Err(
-                        crate::model::index_only_document::IndexOnlyDeleteError::OwnerMismatch
-                            .into(),
-                    );
-                }
+                validate_entry_owner(entry_owner_id, qualified_identity.identity.id())?;
                 let builder = index_only_delete_builder(
                     data_contract,
                     &document_type,

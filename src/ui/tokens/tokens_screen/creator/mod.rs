@@ -63,7 +63,6 @@ impl TokensScreen {
                             selected,
                             dark_mode,
                         ));
-                        ComponentStyles::paint_focus_ring(ui, &response);
                         if response.clicked() {
                             self.creator_workspace.section = section;
                         }

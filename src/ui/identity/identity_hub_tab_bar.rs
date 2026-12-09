@@ -23,9 +23,10 @@
 //!   here (private fields, builder methods, `ComponentResponse` trait).
 
 use crate::ui::components::component_trait::ComponentResponse;
+use crate::ui::components::subscreen_chooser_panel::nav_button;
 use crate::ui::identity::IdentityHubTab;
-use crate::ui::theme::{ComponentStyles, DashColors, ResponseExt, Shape, Spacing, Typography};
-use eframe::egui::{self, CornerRadius, RichText, Stroke, Ui, Vec2};
+use crate::ui::theme::{DashColors, ResponseExt, Spacing};
+use eframe::egui::{self, Stroke, Ui, Vec2};
 
 /// Response returned by [`IdentityHubTabBar::show`].
 ///
@@ -113,32 +114,16 @@ impl IdentityHubTabBar {
                 let is_selected = tab == self.selected;
                 let label = tab.label();
 
-                let button = if is_selected {
-                    egui::Button::new(
-                        RichText::new(label)
-                            .color(DashColors::info_color(dark_mode))
-                            .size(Typography::SCALE_SM)
-                            .strong(),
-                    )
-                    .fill(DashColors::selected(dark_mode))
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(Shape::RADIUS_MD))
-                    .min_size(Vec2::new(self.min_button_width, Spacing::CONTROL_HEIGHT))
-                } else {
-                    egui::Button::new(
-                        RichText::new(label)
-                            .color(DashColors::text_primary(dark_mode))
-                            .size(Typography::SCALE_SM),
-                    )
-                    .fill(egui::Color32::TRANSPARENT)
-                    .stroke(Stroke::new(1.0, DashColors::border_light(dark_mode)))
-                    .corner_radius(CornerRadius::same(Shape::RADIUS_MD))
-                    .min_size(Vec2::new(self.min_button_width, Spacing::CONTROL_HEIGHT))
-                };
+                // The navigation style; unselected tabs add an outline so the
+                // strip reads as tabs.
+                let mut button = nav_button(label, is_selected, dark_mode)
+                    .min_size(Vec2::new(self.min_button_width, Spacing::CONTROL_HEIGHT));
+                if !is_selected {
+                    button = button.stroke(Stroke::new(1.0, DashColors::border_light(dark_mode)));
+                }
 
-                let tab_response = ui.add(button);
-                ComponentStyles::paint_focus_ring(ui, &tab_response);
-                let clicked = tab_response
+                let clicked = ui
+                    .add(button)
                     .clickable_tooltip(tab.accessible_description())
                     .clicked();
                 if clicked && !is_selected {

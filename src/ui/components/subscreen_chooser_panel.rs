@@ -1,6 +1,6 @@
 use crate::app::AppAction;
 use crate::ui::components::styled::island_frame;
-use crate::ui::theme::{ComponentStyles, DashColors, Shape, Spacing, Typography};
+use crate::ui::theme::{ActionButton, DashColors, Shape, Spacing, Typography};
 use egui::{Frame, Margin, Panel, RichText, ScrollArea, Ui};
 
 /// A single navigation entry in a left-hand subscreen chooser panel.
@@ -26,7 +26,7 @@ impl SubscreenNavItem {
 /// The label never wraps: the chooser panel takes its width from the previous
 /// frame, so a label wrapped once (e.g. in a briefly narrow window) would keep
 /// the panel narrow, with labels broken mid-word, from then on.
-pub fn nav_button(label: &str, is_active: bool, dark_mode: bool) -> egui::Button<'static> {
+pub fn nav_button(label: &str, is_active: bool, dark_mode: bool) -> ActionButton {
     let (text_color, fill, stroke) = if is_active {
         (
             DashColors::info_color(dark_mode),
@@ -40,16 +40,18 @@ pub fn nav_button(label: &str, is_active: bool, dark_mode: bool) -> egui::Button
             egui::Stroke::NONE,
         )
     };
-    egui::Button::new(
-        RichText::new(label)
-            .color(text_color)
-            .size(Typography::SCALE_SM),
+    ActionButton::new(
+        egui::Button::new(
+            RichText::new(label)
+                .color(text_color)
+                .size(Typography::SCALE_SM),
+        )
+        .wrap_mode(egui::TextWrapMode::Extend)
+        .selected(is_active)
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(egui::CornerRadius::same(Shape::RADIUS_MD)),
     )
-    .wrap_mode(egui::TextWrapMode::Extend)
-    .selected(is_active)
-    .fill(fill)
-    .stroke(stroke)
-    .corner_radius(egui::CornerRadius::same(Shape::RADIUS_MD))
 }
 
 /// Renders a left-hand subscreen chooser panel and returns the action of the clicked item.
@@ -81,9 +83,9 @@ pub fn add_subscreen_chooser_panel(
                 let render = |ui: &mut Ui| {
                     ui.add_space(Spacing::SM);
                     for item in items {
-                        let response = ui.add(nav_button(&item.label, item.is_active, dark_mode));
-                        ComponentStyles::paint_focus_ring(ui, &response);
-                        let clicked = response.clicked();
+                        let clicked = ui
+                            .add(nav_button(&item.label, item.is_active, dark_mode))
+                            .clicked();
                         ui.add_space(Spacing::SM);
                         if clicked {
                             action = item.action;

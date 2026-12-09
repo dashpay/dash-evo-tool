@@ -1048,6 +1048,16 @@ impl Shadow {
 pub struct ActionButton(Button<'static>);
 
 impl ActionButton {
+    /// Wrap a button whose own fill or stroke hides egui's focus visuals.
+    pub fn new(button: Button<'static>) -> Self {
+        Self(button)
+    }
+
+    /// Set the outline, as [`Button::stroke`].
+    pub fn stroke(self, stroke: impl Into<Stroke>) -> Self {
+        Self(self.0.stroke(stroke))
+    }
+
     /// Set the minimum size, as [`Button::min_size`].
     pub fn min_size(self, min_size: Vec2) -> Self {
         Self(self.0.min_size(min_size))

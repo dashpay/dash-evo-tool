@@ -309,7 +309,7 @@ mod shutdown_tests {
                             error_tx
                                 .send(crate::wallet_backend::map_shielded_op_error(
                                     platform_wallet::error::PlatformWalletError::FinalityCancelled(
-                                        out_point,
+                                        Some(out_point),
                                     ),
                                 ))
                                 .unwrap();

@@ -4114,7 +4114,7 @@ fn shielded_clear_error(e: PlatformWalletError, path: std::path::PathBuf) -> Tas
 pub(crate) fn map_shielded_op_error(e: platform_wallet::error::PlatformWalletError) -> TaskError {
     use platform_wallet::error::PlatformWalletError as P;
 
-    if let P::FinalityCancelled(out_point) = &e {
+    if let P::FinalityCancelled(Some(out_point)) = &e {
         return TaskError::ShieldFinalityCancelled {
             out_point: *out_point,
             source: Box::new(e),
@@ -4373,10 +4373,11 @@ pub(crate) fn map_shielded_op_error(e: platform_wallet::error::PlatformWalletErr
         | P::TokenShieldedPoolSpendPending { .. }
         | P::ShieldedOperationInProgress
         | P::FinalityCancelled(_)
-        | P::ShieldedPlanChanged { .. }
-        | P::ShieldedSpendTooManyNotes { .. }
-        | P::ShieldedWithdrawalAmountOutOfRange { .. }
-        | P::NetworkProtocolVersionUnsupported { .. }
+        | P::ManagerShuttingDown
+        | P::IdentityKeysNeedNewerSdkVersion { .. }
+        | P::IdentityFundingBelowMinimum { .. }
+        | P::WalletRemovedBeforeKeysStored(_)
+        | P::TokenMintToPoolNotPermitted { .. }
         ) => TaskError::WalletBackend {
             source: Arc::new(other),
         },
@@ -4791,10 +4792,11 @@ fn identity_op_error_kind(e: &platform_wallet::error::PlatformWalletError) -> Id
         | P::TokenShieldedPoolSpendPending { .. }
         | P::ShieldedOperationInProgress
         | P::FinalityCancelled(_)
-        | P::ShieldedPlanChanged { .. }
-        | P::ShieldedSpendTooManyNotes { .. }
-        | P::ShieldedWithdrawalAmountOutOfRange { .. }
-        | P::NetworkProtocolVersionUnsupported { .. }
+        | P::ManagerShuttingDown
+        | P::IdentityKeysNeedNewerSdkVersion { .. }
+        | P::IdentityFundingBelowMinimum { .. }
+        | P::WalletRemovedBeforeKeysStored(_)
+        | P::TokenMintToPoolNotPermitted { .. }
         => IdentityOpErrorKind::Other,
     }
 }
@@ -4852,6 +4854,7 @@ fn redact_worker_status(status: &WorkerStatus) -> WorkerStatus {
         | WorkerStatus::Stopped(None)
         | WorkerStatus::Timeout
         | WorkerStatus::Detached
+        | WorkerStatus::InFlight(_)
         | WorkerStatus::NotRunning => status.clone(),
     }
 }
@@ -6320,7 +6323,7 @@ mod tests {
     fn cancelled_shield_finality_preserves_funds_and_offers_restart() {
         let out_point = dash_sdk::dpp::dashcore::OutPoint::null();
         let error = map_shielded_op_error(
-            platform_wallet::error::PlatformWalletError::FinalityCancelled(out_point),
+            platform_wallet::error::PlatformWalletError::FinalityCancelled(Some(out_point)),
         );
         assert_eq!(
             error.to_string(),

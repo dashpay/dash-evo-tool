@@ -3,9 +3,9 @@ use crate::backend_task::BackendTask;
 use crate::backend_task::contract::ContractTask;
 use crate::context::AppContext;
 use crate::model::qualified_contract::QualifiedContract;
-use crate::ui::components::styled::styled_text_edit_singleline;
+use crate::ui::components::styled::{island_frame, styled_text_edit_singleline};
 use crate::ui::contracts_documents::contracts_documents_screen::DOCUMENT_PRIVATE_FIELDS;
-use crate::ui::theme::{DashColors, Shadow, Shape, Spacing};
+use crate::ui::theme::{DashColors, Spacing};
 use dash_sdk::dpp::data_contract::accessors::v1::DataContractV1Getters;
 use dash_sdk::dpp::data_contract::associated_token::token_configuration::accessors::v0::TokenConfigurationV0Getters;
 use dash_sdk::dpp::data_contract::document_type::Index;
@@ -136,13 +136,7 @@ pub fn add_contract_chooser_panel(
             let available_height = ui.available_height();
 
             // Create an island panel with rounded edges that fills the height
-            Frame::new()
-                .fill(DashColors::surface(dark_mode))
-                .stroke(egui::Stroke::new(1.0, DashColors::border_light(dark_mode)))
-                .inner_margin(Margin::same(Spacing::MD_I8))
-                .corner_radius(egui::CornerRadius::same(Shape::RADIUS_LG))
-                .shadow(Shadow::elevated())
-                .show(ui, |panel_ui| {
+            island_frame(dark_mode, Margin::same(Spacing::MD_I8)).show(ui, |panel_ui| {
                     // Account for both outer margin (10px * 2) and inner margin
                     panel_ui.set_min_height(available_height - 2.0 - (Spacing::MD_I8 as f32 * 2.0));
 

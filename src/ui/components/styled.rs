@@ -225,6 +225,14 @@ pub fn styled_text_edit_multiline(text: &mut dyn TextBuffer) -> TextEdit<'_> {
         .min_size(Vec2::new(0.0, Spacing::INPUT_HEIGHT))
 }
 
+/// The rounded island that holds a panel's content: flat, on the app background.
+pub(crate) fn island_frame(dark_mode: bool, inner_margin: Margin) -> Frame {
+    Frame::new()
+        .fill(DashColors::background(dark_mode))
+        .inner_margin(inner_margin)
+        .corner_radius(egui::CornerRadius::same(Shape::RADIUS_LG))
+}
+
 /// Helper function to create an island-style central panel.
 pub fn island_central_panel<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
     let dark_mode = ui.ctx().global_style().visuals.dark_mode;
@@ -244,11 +252,7 @@ pub fn island_central_panel<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) 
                 20.0 // Minimum 20px to prevent edge touching
             };
 
-            // Create an island panel with rounded edges
-            Frame::new()
-                .fill(DashColors::background(dark_mode))
-                .inner_margin(Margin::same(inner_margin as i8))
-                .corner_radius(egui::CornerRadius::same(Shape::RADIUS_LG))
+            island_frame(dark_mode, Margin::same(inner_margin as i8))
                 .show(ui, |ui| {
                     super::MessageBanner::show_global(ui);
                     content(ui)

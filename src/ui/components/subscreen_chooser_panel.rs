@@ -1,4 +1,5 @@
 use crate::app::AppAction;
+use crate::ui::components::styled::island_frame;
 use crate::ui::theme::{ComponentStyles, DashColors, Shape, Spacing, Typography};
 use egui::{Frame, Margin, Panel, RichText, ScrollArea, Ui};
 
@@ -74,31 +75,26 @@ pub fn add_subscreen_chooser_panel(
         )
         .show(ui, |ui| {
             let available_height = ui.available_height();
-            Frame::new()
-                .fill(DashColors::background(dark_mode))
-                .inner_margin(Margin::same(Spacing::MD as i8))
-                .corner_radius(egui::CornerRadius::same(Shape::RADIUS_LG))
-                .show(ui, |ui| {
-                    ui.set_min_height(available_height - 2.0 - (Spacing::MD * 2.0));
-                    let render = |ui: &mut Ui| {
+            island_frame(dark_mode, Margin::same(Spacing::MD_I8)).show(ui, |ui| {
+                ui.set_min_height(available_height - 2.0 - (Spacing::MD * 2.0));
+                let render = |ui: &mut Ui| {
+                    ui.add_space(Spacing::SM);
+                    for item in items {
+                        let response = ui.add(nav_button(&item.label, item.is_active, dark_mode));
+                        ComponentStyles::paint_focus_ring(ui, &response);
+                        let clicked = response.clicked();
                         ui.add_space(Spacing::SM);
-                        for item in items {
-                            let response =
-                                ui.add(nav_button(&item.label, item.is_active, dark_mode));
-                            ComponentStyles::paint_focus_ring(ui, &response);
-                            let clicked = response.clicked();
-                            ui.add_space(Spacing::SM);
-                            if clicked {
-                                action = item.action;
-                            }
+                        if clicked {
+                            action = item.action;
                         }
-                    };
-                    if scrollable {
-                        ScrollArea::vertical().show(ui, render);
-                    } else {
-                        ui.vertical(render);
                     }
-                });
+                };
+                if scrollable {
+                    ScrollArea::vertical().show(ui, render);
+                } else {
+                    ui.vertical(render);
+                }
+            });
         });
 
     action

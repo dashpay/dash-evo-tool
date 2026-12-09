@@ -12,11 +12,13 @@ use crate::ui::components::contract_chooser_panel::{
 };
 use crate::ui::components::left_panel::add_left_panel;
 use crate::ui::components::message_banner::{BannerHandle, MessageBanner, OptionBannerExt};
-use crate::ui::components::styled::{styled_text_edit_multiline, styled_text_edit_singleline};
+use crate::ui::components::styled::{
+    island_frame, styled_text_edit_multiline, styled_text_edit_singleline,
+};
 use crate::ui::components::top_panel::{add_top_panel_with_global_nav, subdued_everyday_spec};
 use crate::ui::helpers::{ModalOpeningGuard, clicked_outside_window_after_open};
 use crate::ui::state::PendingRequest;
-use crate::ui::theme::{ComponentStyles, DashColors, Shadow, Shape};
+use crate::ui::theme::{ComponentStyles, DashColors};
 use crate::ui::{BackendTaskSuccessResult, MessageType, RootScreenType, ScreenLike, ScreenType};
 use crate::utils::parsers::{DocumentQueryTextInputParser, TextInputParser};
 use dash_sdk::dpp::dashcore::Network;
@@ -26,7 +28,7 @@ use dash_sdk::dpp::data_contract::document_type::{DocumentType, Index};
 use dash_sdk::dpp::platform_value::string_encoding::Encoding;
 use dash_sdk::platform::proto::get_documents_request::get_documents_request_v0::Start;
 use dash_sdk::platform::{Document, DocumentQuery, Identifier};
-use egui::{CentralPanel, Frame, Margin, ScrollArea, Stroke, Ui};
+use egui::{CentralPanel, Frame, Margin, ScrollArea, Ui};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -826,12 +828,7 @@ impl ScreenLike for DocumentQueryScreen {
                 )
                 .show(ui, |ui| {
                     // Create an island panel with rounded edges
-                    Frame::new()
-                        .fill(DashColors::surface(dark_mode))
-                        .stroke(Stroke::new(1.0, DashColors::border_light(dark_mode)))
-                        .inner_margin(Margin::same(20))
-                        .corner_radius(egui::CornerRadius::same(Shape::RADIUS_LG))
-                        .shadow(Shadow::elevated())
+                    island_frame(dark_mode, Margin::same(20))
                         .show(ui, |ui| {
                             MessageBanner::show_global(ui);
                             let mut inner_action = AppAction::None;

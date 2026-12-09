@@ -4,7 +4,7 @@ use crate::context::feature_gate::FeatureGate;
 use crate::model::user_role::UserRole;
 use crate::ui::RootScreenType;
 use crate::ui::components::icons::{load_icon, load_svg_icon};
-use crate::ui::components::styled::GradientButton;
+use crate::ui::components::styled::{GradientButton, island_frame};
 use crate::ui::theme::{DashColors, ResponseExt, Shape, Spacing, Typography};
 use dash_sdk::dashcore_rpc::dashcore::Network;
 use eframe::epaint::Margin;
@@ -151,11 +151,7 @@ pub fn add_left_panel(
         )
         .show(ui, |ui| {
             // Create an island panel with rounded edges
-            Frame::new()
-                .fill(DashColors::background(dark_mode))
-                .inner_margin(Margin::same(Spacing::MD_I8))
-                .corner_radius(egui::CornerRadius::same(Shape::RADIUS_LG))
-                .show(ui, |ui| {
+            island_frame(dark_mode, Margin::same(Spacing::MD_I8)).show(ui, |ui| {
                     // Reserve a fixed area at the bottom for the logo and labels,
                     // and make the button list above it vertically scrollable.
                     let mut bottom_reserved = Spacing::SM + 20.0; // spacing + logo height

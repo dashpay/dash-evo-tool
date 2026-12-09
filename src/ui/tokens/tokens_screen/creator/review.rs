@@ -445,19 +445,19 @@ impl TokensScreen {
         } else {
             self.creator_workspace.notice = Some(error.to_string());
         }
-        // Only a refusal of the checked draft belongs to it, even when a status check
-        // delivers it; payment and status warnings stay.
-        if !matches!(error, TaskError::TokenCreatorRejected { .. })
-            && (!matches!(
-                context.operation(),
-                BackendTaskContext::TokenCreatorDraft { .. }
-            ) || matches!(
-                error,
-                TaskError::TokenCreatorUnconfirmed { .. } | TaskError::TokenCreatorConflict { .. }
-            ))
-        {
-            self.creator_workspace.pending_draft = None;
-        }
+        // The submitted draft stays on record through failed checks. Only a refusal of it
+        // corrects that draft, even when a status check delivers it; payment and status
+        // warnings stay.
+        self.creator_workspace.notice_scoped =
+            matches!(error, TaskError::TokenCreatorRejected { .. })
+                || (matches!(
+                    context.operation(),
+                    BackendTaskContext::TokenCreatorDraft { .. }
+                ) && !matches!(
+                    error,
+                    TaskError::TokenCreatorUnconfirmed { .. }
+                        | TaskError::TokenCreatorConflict { .. }
+                ));
         // A creation Platform already confirmed stays shown; the journal may still lag it.
         let confirmed = self
             .creator_workspace
@@ -1324,8 +1324,6 @@ mod tests {
         String,
         tempfile::TempDir,
     ) {
-        use crate::ui::ScreenLike;
-        use crate::ui::task_feedback::{self, Feedback, ResultDelivery};
         let dir = tempfile::tempdir().unwrap();
         let context = crate::context::test_support::test_app_context(dir.path());
         let mut screen = authorized_review(&context);
@@ -1357,25 +1355,75 @@ mod tests {
                 },
                 screen,
             );
+        MessageBanner::set_global(&harness.ctx, "Independent notice", MessageType::Warning);
+        deliver(&mut harness, &request, &error);
+        (harness, error.to_string(), dir)
+    }
+
+    /// Delivers a creator failure as AppState does: domain feedback, banner, screen.
+    fn deliver(
+        harness: &mut egui_kittest::Harness<'static, TokensScreen>,
+        request: &BackendTaskContext,
+        error: &TaskError,
+    ) {
+        use crate::ui::ScreenLike;
+        use crate::ui::task_feedback::{self, Feedback, ResultDelivery};
         let ctx = harness.ctx.clone();
-        MessageBanner::set_global(&ctx, "Independent notice", MessageType::Warning);
         let feedback = Feedback {
             ctx: &ctx,
-            active_network: context.network,
+            active_network: harness.state().app_context.network,
             contexts: &Default::default(),
             delivery: ResultDelivery {
                 sender_in_view: true,
                 sender_gone: false,
             },
         };
-        if !task_feedback::on_error(&feedback, &request, &error) {
-            MessageBanner::set_global_with_error(&ctx, &error);
+        if !task_feedback::on_error(&feedback, request, error) {
+            MessageBanner::set_global_with_error(&ctx, error);
         }
         harness
             .state_mut()
-            .display_backend_task_error(&request, &error);
+            .display_backend_task_error(request, error);
         harness.run();
-        (harness, error.to_string(), dir)
+    }
+
+    /// Fails one Check status press.
+    fn fail_status_check(
+        harness: &mut egui_kittest::Harness<'static, TokensScreen>,
+        error: &TaskError,
+    ) {
+        let task = BackendTask::TokenTask(Box::new(TokenTask::CheckTokenCreation));
+        let request =
+            BackendTaskContext::for_dispatch_on(&task, harness.state().app_context.network);
+        harness.state_mut().creator_workspace.pending = Some(request.clone());
+        deliver(harness, &request, error);
+    }
+
+    /// A status check that fails before the refusal arrives does not unbind the
+    /// submitted draft, so the later refusal still retires after a draft change.
+    #[test]
+    fn a_rejection_after_a_failed_status_check_is_retired_after_a_draft_change() {
+        use crate::ui::components::message_banner::global_banner_texts;
+        use egui_kittest::kittest::Queryable;
+        let (mut harness, _, _dir) = failed_submission(false, |_| TaskError::TokenCreatorBusy);
+        fail_status_check(&mut harness, &TaskError::TokenCreatorChanged);
+        let state = harness.state();
+        let rejection = TaskError::TokenCreatorRejected {
+            network: state.app_context.network,
+            owner: state.selected_identity.as_ref().unwrap().identity.id(),
+            contract_id: dash_sdk::platform::Identifier::from([6; 32]),
+            source: std::sync::Arc::new(TaskError::TokenCreatorChanged),
+        };
+        let hint = rejection.to_string();
+        fail_status_check(&mut harness, &rejection);
+        harness.get_by_label(&hint);
+        harness.state_mut().creator_workspace.draft.names[0].singular = "Edited".into();
+        harness.run_steps(2);
+        assert!(harness.query_by_label(&hint).is_none());
+        assert_eq!(
+            global_banner_texts(&harness.ctx),
+            vec!["Independent notice".to_string()]
+        );
     }
 
     fn rejected(

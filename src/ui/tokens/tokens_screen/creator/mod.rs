@@ -74,9 +74,12 @@ impl TokensScreen {
                 context,
                 self.app_context.network,
                 owner,
+                self.creator_workspace.notice_scoped,
             );
             self.creator_workspace.pending_draft = None;
-            self.creator_workspace.notice = None;
+            if std::mem::take(&mut self.creator_workspace.notice_scoped) {
+                self.creator_workspace.notice = None;
+            }
         }
         ui.horizontal(|ui| {
             ui.heading("Create a token");

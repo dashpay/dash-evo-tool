@@ -30,10 +30,9 @@ pub enum Check {
     /// When the feature stabilises this check is removed and it unlocks for
     /// EVERY role.
     Experimental(ExperimentalFeature),
-    // FUTURE — not built now (YAGNI). A context predicate ("wallet loaded",
-    // "identity exists", …) would be added here as one variant, e.g.
-    // `Context(ContextPredicate)`, evaluated in `is_met`. No such variant is
-    // introduced today because no current callsite gates availability on one.
+    // FUTURE — not built now (YAGNI). Further context predicates ("wallet
+    // loaded", "identity exists", …) would be added here as variants
+    // evaluated in `is_met`, like the network-version check above.
 }
 
 /// Why the verified network version cannot currently enable index-only deletion.
@@ -80,7 +79,8 @@ impl Check {
     }
 }
 
-/// Named feature gate. Role and experimental checks must all pass.
+/// Named feature gate. Its role, experimental and network-version checks
+/// must all pass.
 ///
 /// Adding a new gate:
 /// 1. Add a variant here
@@ -122,7 +122,8 @@ pub enum FeatureGate {
 }
 
 impl FeatureGate {
-    /// Role and experimental checks that must all pass for this feature.
+    /// Role, experimental and network-version checks that must all pass for
+    /// this feature.
     fn checks(self) -> &'static [Check] {
         match self {
             FeatureGate::IndexOnlyDocumentDelete => &[Check::IndexOnlyDocumentDeleteSupported],

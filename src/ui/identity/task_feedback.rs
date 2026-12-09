@@ -40,7 +40,12 @@ impl DomainFeedback for IdentityFeedback {
             );
         }
         clear_profile_saving_banner_after_success(feedback.ctx, context, result);
-        show(feedback.ctx, result);
+        // An open search form shows its own success, and ignores a superseded search's.
+        if feedback.delivery.sender_gone
+            || !matches!(result, BackendTaskSuccessResult::IdentitiesLoaded { .. })
+        {
+            show(feedback.ctx, result);
+        }
         Vec::new()
     }
 
@@ -53,7 +58,13 @@ impl DomainFeedback for IdentityFeedback {
         finish_top_up(feedback.ctx, context, false, true);
         finish_key_limits_raise(feedback.ctx, context);
         clear_profile_saving_banner_after_error(feedback.ctx, context);
-        matches!(error, TaskError::NoWalletIdentitiesFound { .. })
+        // An open form shows an empty search; a closed one leaves it to the app's banner.
+        (!feedback.delivery.sender_gone
+            && matches!(
+                error,
+                TaskError::NoWalletIdentitiesFound { .. }
+                    | TaskError::WalletIdentityNotFound { .. }
+            ))
             || context.key_remaining_budgets_identity().is_some()
     }
 }
@@ -209,6 +220,82 @@ mod tests {
             crate::ui::components::message_banner::global_banner_texts(&ctx),
             vec![warning.to_string()]
         );
+    }
+
+    /// A search whose form is still open reports success there, and only if it
+    /// is still that form's search; save warnings are shown either way.
+    #[test]
+    fn a_search_success_is_left_to_its_open_form() {
+        use crate::ui::components::message_banner::global_banner_texts;
+        use crate::ui::task_feedback::{DomainFeedback, Feedback, ResultDelivery};
+        let react = |ctx: &egui::Context, sender_gone: bool, result: &BackendTaskSuccessResult| {
+            let feedback = Feedback {
+                ctx,
+                active_network: Network::Testnet,
+                contexts: &Default::default(),
+                delivery: ResultDelivery {
+                    sender_in_view: !sender_gone,
+                    sender_gone,
+                },
+            };
+            IdentityFeedback.on_success(&feedback, &BackendTaskContext::Unknown, result);
+        };
+        let found = BackendTaskSuccessResult::IdentitiesLoaded { count: 1 };
+        let warning = IdentitySaveWarning::WalletFreeUnconfirmed {
+            source: std::sync::Arc::new(TaskError::TaskManagerShuttingDown),
+        };
+        let warned = BackendTaskSuccessResult::LoadedIdentity {
+            identity: crate::context::test_support::bare_user_identity(
+                Identifier::from([3; 32]),
+                Network::Testnet,
+            ),
+            warning: Some(warning.clone()),
+        };
+        let ctx = egui::Context::default();
+        react(&ctx, false, &found);
+        react(&ctx, false, &warned);
+        assert_eq!(global_banner_texts(&ctx), vec![warning.to_string()]);
+
+        let ctx = egui::Context::default();
+        react(&ctx, true, &found);
+        assert_eq!(
+            global_banner_texts(&ctx),
+            vec!["Successfully loaded 1 identity from your wallet.".to_string()]
+        );
+    }
+
+    /// An empty wallet search is the form's to report while the form is open;
+    /// once it is closed, the app's banner is the only place left to say so.
+    #[test]
+    fn an_empty_wallet_search_is_reported_by_banner_once_its_form_closed() {
+        use crate::ui::task_feedback::{DomainFeedback, Feedback, ResultDelivery};
+        let ctx = egui::Context::default();
+        let quiet = |sender_gone: bool, error: &TaskError| {
+            let feedback = Feedback {
+                ctx: &ctx,
+                active_network: Network::Testnet,
+                contexts: &Default::default(),
+                delivery: ResultDelivery {
+                    sender_in_view: !sender_gone,
+                    sender_gone,
+                },
+            };
+            IdentityFeedback.on_error(&feedback, &BackendTaskContext::Unknown, error)
+        };
+        for error in [
+            TaskError::WalletIdentityNotFound {
+                identity_index: 7,
+                auth_key_count: 12,
+                wallet_seed_hash: [1; 32],
+            },
+            TaskError::NoWalletIdentitiesFound {
+                max_index: 5,
+                wallet_seed_hash: [1; 32],
+            },
+        ] {
+            assert!(quiet(false, &error), "{error:?}");
+            assert!(!quiet(true, &error), "{error:?}");
+        }
     }
 
     #[test]

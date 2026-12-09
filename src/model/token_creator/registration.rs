@@ -33,11 +33,11 @@ pub enum ReportedContractIssue {
     #[error("The network reports that your identity had {balance} available and registration required {cost}. Top up your identity if needed.", balance = format_credits_as_dash(*available), cost = format_credits_as_dash(*required))]
     InsufficientBalance { available: u64, required: u64 },
     #[error(
-        "The network reported an invalid character in the token name. Remove spaces and control characters from the name."
+        "The network found an invalid character in a token name, its singular or plural form, or a language code. Remove spaces and control characters from the affected entry."
     )]
     NameCharacters,
     #[error(
-        "The network reported that the token name has an invalid length. Use a name between {min} and {max} characters long."
+        "The network rejected the length of a token name, its singular or plural form, or a language code. Edit the affected entry to use {min} to {max} UTF-8 bytes."
     )]
     NameLength { min: usize, max: usize },
     #[error(
@@ -72,6 +72,18 @@ pub enum ReportedContractIssue {
         "The network reported that a document reference points to records that cannot be deleted. Make it a permanent reference."
     )]
     DocumentReference,
+    #[error(
+        "The network reported that a permanent document reference points to records that can be removed. Make it a deletable or moderated reference that matches the referenced document type."
+    )]
+    PermanentReferenceToRemovable,
+    #[error(
+        "The network reported that a deletable document reference points to records only a moderator can remove. Make it a moderated reference."
+    )]
+    DeletableReferenceToModerated,
+    #[error(
+        "The network reported that a moderated document reference points to records without moderation. Make it a permanent or deletable reference that matches the referenced document type."
+    )]
+    ModeratedReferenceToUnmoderated,
 }
 
 /// The durable verdict for a signed creation attempt.
@@ -115,6 +127,21 @@ impl RegistrationStatus {
             Some(ConsensusError::StateError(
                 StateError::ReferencedDocumentTypeNotDeletableError(_),
             )) => Self::ReportedContractIssue(ReportedContractIssue::DocumentReference),
+            Some(ConsensusError::StateError(StateError::ReferencedDocumentTypeDeletableError(
+                _,
+            ))) => {
+                Self::ReportedContractIssue(ReportedContractIssue::PermanentReferenceToRemovable)
+            }
+            Some(ConsensusError::StateError(StateError::ReferencedDocumentTypeModeratedError(
+                _,
+            ))) => {
+                Self::ReportedContractIssue(ReportedContractIssue::DeletableReferenceToModerated)
+            }
+            Some(ConsensusError::StateError(
+                StateError::ReferencedDocumentTypeNotModeratedError(_),
+            )) => {
+                Self::ReportedContractIssue(ReportedContractIssue::ModeratedReferenceToUnmoderated)
+            }
             Some(ConsensusError::BasicError(error)) => Self::ReportedContractIssue(match error {
                 BasicError::InvalidTokenNameCharacterError(_) => {
                     ReportedContractIssue::NameCharacters
@@ -152,16 +179,16 @@ impl RegistrationStatus {
     pub(crate) fn pending_message(self, network: Network, contract_id: Identifier) -> String {
         match self {
             Self::ReportedMissingGroupMember(member) => format!(
-                "The network reported that group member {member} could not be found. Check the status of contract {contract_id} on {network} before paying again."
+                "The network reported that group member {member} could not be found. Check status to see whether contract {contract_id} was created on {network}. While this registration is unresolved, the app does not start another paid creation on {network}."
             ),
             Self::ReportedExistingContract => format!(
-                "The network reports that contract {contract_id} already exists on {network}. Check its status to see whether it matches your token before paying again."
+                "The network reports that contract {contract_id} already exists on {network}. Check status to see whether contract {contract_id} is your token. While this registration is unresolved, the app does not start another paid creation on {network}."
             ),
             Self::ReportedContractIssue(issue) => format!(
-                "{issue} Check the status of contract {contract_id} on {network} before paying again."
+                "{issue} Check status to see whether contract {contract_id} was created on {network}. While this registration is unresolved, the app does not start another paid creation on {network}."
             ),
             Self::ReportedRejection => format!(
-                "The network reported that it rejected the registration. Check the status of contract {contract_id} on {network} before paying again."
+                "The network reported that it rejected the registration. Check status to see whether contract {contract_id} was created on {network}. While this registration is unresolved, the app does not start another paid creation on {network}."
             ),
             _ => format!(
                 "Token creation is not yet confirmed for contract {contract_id} on {network}. Check its status before making another creation attempt."
@@ -284,6 +311,43 @@ mod tests {
         };
         (record, contract)
     }
+    /// A check can only find the contract; it never reopens paid creation.
+    #[test]
+    fn reported_refusals_do_not_promise_another_payment() {
+        let contract = Identifier::from([2; 32]);
+        for status in [
+            RegistrationStatus::ReportedRejection,
+            RegistrationStatus::ReportedMissingGroupMember(Identifier::from([4; 32])),
+            RegistrationStatus::ReportedContractIssue(ReportedContractIssue::ModeratorFee),
+            RegistrationStatus::ReportedExistingContract,
+        ] {
+            let message = status.pending_message(Network::Testnet, contract);
+            assert!(!message.contains("paying again"), "{message}");
+            assert!(
+                message.contains("Check status to see whether contract"),
+                "{message}"
+            );
+            assert!(
+                message.contains("does not start another paid creation"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn reported_localization_errors_cover_names_and_language_codes() {
+        let length = ReportedContractIssue::NameLength { min: 2, max: 12 }.to_string();
+        for message in [&length, &ReportedContractIssue::NameCharacters.to_string()] {
+            assert!(
+                message.contains("token name")
+                    && message.contains("singular or plural form")
+                    && message.contains("language code"),
+                "{message}"
+            );
+        }
+        assert!(length.contains("2 to 12 UTF-8 bytes"), "{length}");
+    }
+
     #[test]
     fn token_registration_same_id_different_payload_is_a_conflict() {
         let (record, mut other) = fixture();
@@ -300,5 +364,60 @@ mod tests {
         assert!(record.matches_contract(&accepted).unwrap());
         assert_eq!(record.contract().unwrap().id(), accepted.id());
         assert_eq!(record.token_id, accepted.token_id(0).unwrap());
+    }
+
+    /// The hint a refused document reference gets, in lower case.
+    fn reference_hint(cause: dash_sdk::dpp::consensus::ConsensusError) -> String {
+        let RegistrationStatus::ReportedContractIssue(issue) =
+            RegistrationStatus::reported(Some(&cause))
+        else {
+            panic!("a reference refusal must name its fix: {cause:?}");
+        };
+        issue.to_string().to_lowercase()
+    }
+
+    #[test]
+    fn a_permanent_reference_to_removable_records_names_its_fix() {
+        use dash_sdk::dpp::consensus::state::document::referenced_document_type_deletable_error::ReferencedDocumentTypeDeletableError;
+        let hint = reference_hint(
+            ReferencedDocumentTypeDeletableError::new(
+                Identifier::from([5; 32]),
+                "t".into(),
+                "p".into(),
+            )
+            .into(),
+        );
+        assert!(hint.contains("permanent document reference"), "{hint}");
+        assert!(hint.contains("deletable or moderated reference"), "{hint}");
+    }
+
+    #[test]
+    fn a_deletable_reference_to_moderated_records_names_its_fix() {
+        use dash_sdk::dpp::consensus::state::document::referenced_document_type_moderated_error::ReferencedDocumentTypeModeratedError;
+        let hint = reference_hint(
+            ReferencedDocumentTypeModeratedError::new(
+                Identifier::from([5; 32]),
+                "t".into(),
+                "p".into(),
+            )
+            .into(),
+        );
+        assert!(hint.contains("deletable document reference"), "{hint}");
+        assert!(hint.contains("make it a moderated reference"), "{hint}");
+    }
+
+    #[test]
+    fn a_moderated_reference_to_unmoderated_records_names_its_fix() {
+        use dash_sdk::dpp::consensus::state::document::referenced_document_type_not_moderated_error::ReferencedDocumentTypeNotModeratedError;
+        let hint = reference_hint(
+            ReferencedDocumentTypeNotModeratedError::new(
+                Identifier::from([5; 32]),
+                "t".into(),
+                "p".into(),
+            )
+            .into(),
+        );
+        assert!(hint.contains("moderated document reference"), "{hint}");
+        assert!(hint.contains("permanent or deletable reference"), "{hint}");
     }
 }

@@ -250,6 +250,19 @@ impl TokensScreen {
         } else {
             self.creator_workspace.notice = Some(error.to_string());
         }
+        // The submitted draft stays on record through failed checks. Only a refusal of it
+        // corrects that draft, even when a status check delivers it; payment and status
+        // warnings stay.
+        self.creator_workspace.notice_scoped =
+            matches!(error, TaskError::TokenCreatorRejected { .. })
+                || (matches!(
+                    context.operation(),
+                    BackendTaskContext::TokenCreatorDraft { .. }
+                ) && !matches!(
+                    error,
+                    TaskError::TokenCreatorUnconfirmed { .. }
+                        | TaskError::TokenCreatorConflict { .. }
+                ));
         // A creation Platform already confirmed stays shown; the journal may still lag it.
         let confirmed = self
             .creator_workspace
@@ -1114,5 +1127,193 @@ mod tests {
                     if **sent == record)),
             "{tasks:?}"
         );
+    }
+
+    /// Fails a submission as AppState does and renders the workspace with its notice.
+    fn failed_submission(
+        via_status_check: bool,
+        error: impl FnOnce(
+            &crate::model::token_creator::registration::PreparedRegistration,
+        ) -> TaskError,
+    ) -> (
+        egui_kittest::Harness<'static, TokensScreen>,
+        String,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let mut screen = authorized_review(&context);
+        let prepared = screen.creator_workspace.prepared.take().unwrap();
+        let issuer = screen.selected_identity.clone().unwrap();
+        screen
+            .identities
+            .insert(prepared.contract.owner_id(), issuer);
+        screen.creator_workspace.draft = TokenDraft::example(false);
+        screen.creator_workspace.pending_draft = Some((
+            prepared.contract.owner_id(),
+            screen.creator_workspace.draft.clone(),
+        ));
+        let error = error(&prepared);
+        let task = BackendTask::TokenTask(Box::new(if via_status_check {
+            TokenTask::CheckTokenCreation
+        } else {
+            TokenTask::SubmitTokenCreation {
+                prepared: Box::new(prepared),
+            }
+        }));
+        let request = BackendTaskContext::for_dispatch_on(&task, context.network);
+        screen.creator_workspace.pending = Some(request.clone());
+        let mut harness = crate::test_support::harness_builder_with_app_fonts()
+            .with_size(egui::vec2(1250.0, 1700.0))
+            .build_ui_state(
+                |ui, screen: &mut TokensScreen| {
+                    screen.render_token_workspace(&ui.ctx().clone(), ui);
+                },
+                screen,
+            );
+        MessageBanner::set_global(&harness.ctx, "Independent notice", MessageType::Warning);
+        deliver(&mut harness, &request, &error);
+        (harness, error.to_string(), dir)
+    }
+
+    /// Delivers a creator failure as AppState does: domain feedback, banner, screen.
+    fn deliver(
+        harness: &mut egui_kittest::Harness<'static, TokensScreen>,
+        request: &BackendTaskContext,
+        error: &TaskError,
+    ) {
+        use crate::ui::ScreenLike;
+        use crate::ui::task_feedback::{self, Feedback, ResultDelivery};
+        let ctx = harness.ctx.clone();
+        let feedback = Feedback {
+            ctx: &ctx,
+            active_network: harness.state().app_context.network,
+            contexts: &Default::default(),
+            delivery: ResultDelivery {
+                sender_in_view: true,
+                sender_gone: false,
+            },
+        };
+        if !task_feedback::on_error(&feedback, request, error) {
+            MessageBanner::set_global_with_error(&ctx, error);
+        }
+        harness
+            .state_mut()
+            .display_backend_task_error(request, error);
+        harness.run();
+    }
+
+    /// Fails one Check status press.
+    fn fail_status_check(
+        harness: &mut egui_kittest::Harness<'static, TokensScreen>,
+        error: &TaskError,
+    ) {
+        let task = BackendTask::TokenTask(Box::new(TokenTask::CheckTokenCreation));
+        let request =
+            BackendTaskContext::for_dispatch_on(&task, harness.state().app_context.network);
+        harness.state_mut().creator_workspace.pending = Some(request.clone());
+        deliver(harness, &request, error);
+    }
+
+    /// A status check that fails before the refusal arrives does not unbind the
+    /// submitted draft, so the later refusal still retires after a draft change.
+    #[test]
+    fn a_rejection_after_a_failed_status_check_is_retired_after_a_draft_change() {
+        use crate::ui::components::message_banner::global_banner_texts;
+        use egui_kittest::kittest::Queryable;
+        let (mut harness, _, _dir) = failed_submission(false, |_| TaskError::TokenCreatorBusy);
+        fail_status_check(&mut harness, &TaskError::TokenCreatorChanged);
+        let state = harness.state();
+        let rejection = TaskError::TokenCreatorRejected {
+            network: state.app_context.network,
+            owner: state.selected_identity.as_ref().unwrap().identity.id(),
+            contract_id: dash_sdk::platform::Identifier::from([6; 32]),
+            source: std::sync::Arc::new(TaskError::TokenCreatorChanged),
+        };
+        let hint = rejection.to_string();
+        fail_status_check(&mut harness, &rejection);
+        harness.get_by_label(&hint);
+        harness.state_mut().creator_workspace.draft.names[0].singular = "Edited".into();
+        harness.run_steps(2);
+        assert!(harness.query_by_label(&hint).is_none());
+        assert_eq!(
+            global_banner_texts(&harness.ctx),
+            vec!["Independent notice".to_string()]
+        );
+    }
+
+    fn rejected(
+        prepared: &crate::model::token_creator::registration::PreparedRegistration,
+    ) -> TaskError {
+        TaskError::TokenCreatorRejected {
+            network: prepared.network,
+            owner: prepared.contract.owner_id(),
+            contract_id: prepared.contract.id(),
+            source: std::sync::Arc::new(TaskError::RegistrationGroupMemberNotFound {
+                member_id: dash_sdk::platform::Identifier::from([4; 32]),
+                source: Box::new(dash_sdk::Error::Generic("test refusal".into())),
+            }),
+        }
+    }
+
+    fn assert_hint_retired_after(change: impl FnOnce(&mut TokensScreen)) {
+        assert_hint_retired(false, change);
+    }
+
+    fn assert_hint_retired(via_status_check: bool, change: impl FnOnce(&mut TokensScreen)) {
+        use crate::ui::components::message_banner::global_banner_texts;
+        use egui_kittest::kittest::Queryable;
+        let (mut harness, hint, _dir) = failed_submission(via_status_check, rejected);
+        harness.get_by_label(&hint);
+        assert!(global_banner_texts(&harness.ctx).contains(&hint));
+        change(harness.state_mut());
+        harness.run_steps(2);
+        assert!(harness.query_by_label(&hint).is_none());
+        let texts = global_banner_texts(&harness.ctx);
+        assert_eq!(texts, vec!["Independent notice".to_string()]);
+    }
+
+    /// A refusal that a status check delivers, after the submission's save failed,
+    /// still belongs to the submitted draft.
+    #[test]
+    fn a_rejection_from_a_status_check_is_retired_after_a_draft_change() {
+        assert_hint_retired(true, |screen| {
+            screen.creator_workspace.draft.names[0].singular = "Edited".into();
+        });
+    }
+
+    #[test]
+    fn a_changed_draft_retires_the_previous_submissions_hints() {
+        assert_hint_retired_after(|screen| {
+            screen.creator_workspace.draft.names[0].singular = "Edited".into();
+        });
+    }
+
+    #[test]
+    fn a_changed_issuer_retires_the_previous_submissions_hints() {
+        assert_hint_retired_after(|screen| {
+            let network = screen.app_context.network;
+            screen.selected_identity = Some(crate::context::test_support::bare_user_identity(
+                dash_sdk::platform::Identifier::from([94; 32]),
+                network,
+            ));
+        });
+    }
+
+    /// An unresolved payment stays reported whatever the draft becomes.
+    #[test]
+    fn a_changed_draft_keeps_an_unresolved_payment_warning() {
+        use crate::ui::components::message_banner::global_banner_texts;
+        use egui_kittest::kittest::Queryable;
+        let (mut harness, warning, _dir) =
+            failed_submission(false, |prepared| TaskError::TokenCreatorUnconfirmed {
+                network: prepared.network,
+                contract_id: prepared.contract.id(),
+                source: Box::new(dash_sdk::Error::Generic("response lost".into())),
+            });
+        harness.state_mut().creator_workspace.draft.names[0].singular = "Edited".into();
+        harness.run_steps(2);
+        harness.get_by_label(&warning);
+        assert!(global_banner_texts(&harness.ctx).contains(&warning));
     }
 }

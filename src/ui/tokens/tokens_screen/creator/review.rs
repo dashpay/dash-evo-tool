@@ -431,7 +431,7 @@ impl TokensScreen {
                 .selected_identity
                 .as_ref()
                 .map(|identity| identity.identity.id());
-            let checked = self.creator_workspace.pending_draft.take().map_or_else(
+            let checked = self.creator_workspace.pending_draft.clone().map_or_else(
                 || (owner, self.creator_workspace.draft.clone()),
                 |(owner, draft)| (Some(owner), draft),
             );

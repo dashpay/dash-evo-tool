@@ -3,7 +3,7 @@
 use super::super::{TokensScreen, TokensSubscreen};
 use crate::backend_task::error::TaskError;
 use crate::backend_task::{BackendTask, BackendTaskContext};
-use crate::model::token_creator::{Section, TokenDraft};
+use crate::model::token_creator::{DraftError, DraftField, Section, TokenDraft};
 use crate::ui::ScreenLike;
 use crate::ui::components::MessageBanner;
 use crate::ui::components::message_banner::global_banner_texts;
@@ -57,19 +57,42 @@ fn set_token_name(harness: &mut Harness<'static, TokensScreen>, text: &str) {
 fn fail_the_check(harness: &mut Harness<'static, TokensScreen>) {
     let screen = harness.state_mut();
     screen.creator_workspace.draft.names[0].singular = "Bad Name".into();
-    let network = screen.app_context.network;
-    let request = BackendTaskContext::for_dispatch_on(&BackendTask::None, network);
-    screen.creator_workspace.pending = Some(request.clone());
     let source = screen
         .creator_workspace
         .draft
         .parse(
             Identifier::from([7; 32]),
-            network,
+            screen.app_context.network,
             PlatformVersion::latest(),
             0,
         )
         .expect_err("a token name with a space is invalid");
+    report_failed_check(harness, source);
+}
+
+/// The problem `field` of the current draft has.
+fn problem_of(harness: &Harness<'static, TokensScreen>, field: DraftField) -> DraftError {
+    let screen = harness.state();
+    screen
+        .creator_workspace
+        .draft
+        .check_field(
+            field,
+            None,
+            screen.app_context.network,
+            PlatformVersion::latest(),
+            0,
+        )
+        .expect("the field is checked on its own")
+        .expect_err("the field has a problem")
+}
+
+/// The check of the current draft fails with `source`.
+fn report_failed_check(harness: &mut Harness<'static, TokensScreen>, source: DraftError) {
+    let screen = harness.state_mut();
+    let network = screen.app_context.network;
+    let request = BackendTaskContext::for_dispatch_on(&BackendTask::None, network);
+    screen.creator_workspace.pending = Some(request.clone());
     screen.display_backend_task_error(
         &request,
         &TaskError::InvalidTokenDraft {
@@ -367,5 +390,64 @@ fn revealing_a_marked_step_keeps_the_selected_step_in_view() {
     assert!(
         tab_in_view(&harness, "6  Search & documents", NARROW),
         "the selected step stays visible when both fit"
+    );
+}
+
+#[test]
+fn fixing_a_draft_checked_out_of_view_retires_its_banner() {
+    use crate::backend_task::tokens::TokenTask;
+    use crate::ui::task_feedback::{self, Feedback, ResultDelivery};
+    const FALLBACK: &str = "needs a correction. Open Token Creator";
+    let (mut harness, _dir) = creator(Section::Basics, 1260.0);
+    let ctx = harness.ctx.clone();
+    let screen = harness.state_mut();
+    let network = screen.app_context.network;
+    let owner = Identifier::from([7; 32]);
+    screen.selected_identity = Some(crate::context::test_support::bare_user_identity(
+        owner, network,
+    ));
+    screen.creator_workspace.draft.names[0].singular = "Bad Name".into();
+    let checked = screen.creator_workspace.draft.clone();
+    let source = checked
+        .parse(owner, network, PlatformVersion::latest(), 0)
+        .expect_err("a token name with a space is invalid");
+    let task = BackendTask::TokenTask(Box::new(TokenTask::PrepareTokenCreation {
+        draft: Box::new(checked.clone()),
+        owner,
+        signing_key: Box::new(
+            dash_sdk::platform::IdentityPublicKey::default_versioned(PlatformVersion::latest())
+                .expect("a test key"),
+        ),
+    }));
+    let request = BackendTaskContext::for_dispatch_on(&task, network);
+    screen.creator_workspace.pending = Some(request.clone());
+    screen.creator_workspace.pending_draft = Some((owner, checked));
+    let error = TaskError::InvalidTokenDraft {
+        source: Box::new(source),
+    };
+    // The check settles while another screen is in view.
+    let feedback = Feedback {
+        ctx: &ctx,
+        active_network: network,
+        contexts: &Default::default(),
+        delivery: ResultDelivery {
+            sender_in_view: false,
+            sender_gone: false,
+        },
+    };
+    assert!(task_feedback::on_error(&feedback, &request, &error));
+    screen.display_backend_task_error(&request, &error);
+    harness.run();
+    let fallback = |harness: &Harness<'static, TokensScreen>| {
+        global_banner_texts(&harness.ctx)
+            .iter()
+            .any(|text| text.contains(FALLBACK))
+    };
+    assert!(fallback(&harness));
+
+    set_token_name(&mut harness, "GoodName");
+    assert!(
+        !fallback(&harness),
+        "the banner raised out of view goes once the draft changes"
     );
 }

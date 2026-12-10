@@ -37,7 +37,9 @@ pub struct CreatorWorkspace {
     pub next_schedule_id: u64,
     pub preview_reference: String,
     pub pending: Option<crate::backend_task::BackendTaskContext>,
-    pub pending_draft: Option<TokenDraft>,
+    pub pending_draft: Option<(dash_sdk::platform::Identifier, TokenDraft)>,
+    /// Whether `notice` corrects the submitted draft rather than reporting payment or status.
+    pub notice_scoped: bool,
     pub prepared: Option<crate::model::token_creator::registration::PreparedRegistration>,
     pub reviewed_draft: Option<TokenDraft>,
     pub recovery: Option<crate::model::token_creator::registration::RegistrationRecord>,

@@ -449,9 +449,24 @@ impl MessageBanner {
         text: impl fmt::Display,
         message_type: MessageType,
     ) -> BannerHandle {
-        let text = text.to_string();
+        Self::insert_global(ctx, text.to_string(), message_type, true)
+    }
+
+    /// Starts independently owned progress, even if another form shows the same text.
+    pub(crate) fn start_progress(ctx: &egui::Context, text: impl fmt::Display) -> BannerHandle {
+        let handle = Self::insert_global(ctx, text.to_string(), MessageType::Info, false);
+        handle.with_elapsed();
+        handle
+    }
+
+    fn insert_global(
+        ctx: &egui::Context,
+        text: String,
+        message_type: MessageType,
+        deduplicate: bool,
+    ) -> BannerHandle {
         let (key, evicted) = update_banners(ctx, |banners| {
-            if let Some(existing) = banners.iter_mut().find(|b| b.text == text) {
+            if deduplicate && let Some(existing) = banners.iter_mut().find(|b| b.text == text) {
                 // Same text already displayed: update message_type if it changed,
                 // but preserve timestamps and auto-dismiss timer (idempotent for text).
                 existing.message_type = message_type;

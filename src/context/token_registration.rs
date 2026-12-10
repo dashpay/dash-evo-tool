@@ -68,7 +68,8 @@ impl TokenRegistrationJournal<'_> {
             return Err(TaskError::TokenCreatorChanged);
         }
         if self.read()?.is_some_and(|current| {
-            current.blocks_registration() || (current.attempt_id == record.attempt_id && current.status != crate::model::token_creator::registration::RegistrationStatus::NotSubmitted)
+            current.blocks_registration()
+                || (current.attempt_id == record.attempt_id && !current.status.can_retry())
         }) {
             return Err(TaskError::TokenCreatorBusy);
         }
@@ -165,6 +166,19 @@ mod tests {
         assert!(context.token_registration_journal().is_ok());
     }
 
+    fn reported_balance_record() -> RegistrationRecord {
+        use crate::model::token_creator::registration::ReportedContractIssue;
+        RegistrationRecord {
+            status: RegistrationStatus::ReportedContractIssue(
+                ReportedContractIssue::InsufficientBalance {
+                    available: 100,
+                    required: 500,
+                },
+            ),
+            ..record(1)
+        }
+    }
+
     #[test]
     fn token_registration_restart_fixture_writer() {
         let Some(path) = std::env::var_os("TOKEN_CREATOR_RESTART_FIXTURE") else {
@@ -174,7 +188,7 @@ mod tests {
         context
             .token_registration_journal()
             .unwrap()
-            .claim(&record(1))
+            .claim(&reported_balance_record())
             .unwrap();
     }
 
@@ -200,7 +214,7 @@ mod tests {
         let reopened = crate::context::test_support::test_app_context(dir.path());
         assert_eq!(
             reopened.token_registration_record().unwrap(),
-            Some(record(1))
+            Some(reported_balance_record())
         );
         assert!(
             reopened

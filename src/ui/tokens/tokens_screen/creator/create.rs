@@ -83,7 +83,10 @@ impl TokensScreen {
             self.app_context.platform_version(),
             now_ms,
         ) {
-            Ok(()) => self.creator_workspace.creating = true,
+            Ok(()) => {
+                self.creator_workspace.problems.passed();
+                self.creator_workspace.creating = true;
+            }
             Err(source) => {
                 let checked = (owner, self.creator_workspace.draft.clone());
                 // The same wording the check before payment reports.

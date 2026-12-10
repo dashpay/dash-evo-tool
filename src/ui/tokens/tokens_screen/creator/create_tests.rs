@@ -236,6 +236,49 @@ fn create_opens_the_dialog_when_only_the_selected_owner_conflicts() {
 }
 
 #[test]
+fn a_passing_create_clears_the_shown_problems() {
+    use crate::backend_task::error::TaskError;
+    use crate::model::token_creator::{DraftError, DraftField, DraftIssue};
+    let size = || {
+        DraftError::new(
+            Section::Review,
+            DraftField::ContractSize,
+            DraftIssue::CreationSize,
+        )
+    };
+    let (dir, context) = context();
+    let mut screen = screen(&context);
+    // A problem only the check before payment judges, already fixed in another step.
+    let message = TaskError::InvalidTokenDraft {
+        source: Box::new(size()),
+    }
+    .to_string();
+    let checked = (None, screen.creator_workspace.draft.clone());
+    screen
+        .creator_workspace
+        .problems
+        .report(&size(), checked, message, false);
+    let mut creator = creator(dir, screen, egui::vec2(1260.0, 780.0));
+    assert!(!global_banner_texts(&creator.harness.ctx).is_empty());
+    click(&mut creator.harness, "Create");
+
+    let harness = &creator.harness;
+    harness.get_by_label(TITLE);
+    assert!(
+        global_banner_texts(&harness.ctx).is_empty(),
+        "{:?}",
+        global_banner_texts(&harness.ctx)
+    );
+    assert!(
+        !harness
+            .state()
+            .creator_workspace
+            .problems
+            .marks(Section::Review)
+    );
+}
+
+#[test]
 fn the_dialog_explains_why_it_cannot_continue_without_an_owner() {
     let (dir, context) = context();
     let mut creator = creator(dir, screen(&context), egui::vec2(1260.0, 780.0));

@@ -72,7 +72,7 @@ pub struct DraftProblems {
     focus_seen: Option<(DraftField, egui::Id)>,
     /// A failed check's problem waiting for its banner: step, field, message.
     pub raise: Option<(Section, DraftField, String)>,
-    /// A failed check's banner, kept while its field shows the problem.
+    /// A failed check's banner, kept while its field shows the same problem.
     pub banner: Option<(DraftField, BannerHandle)>,
 }
 
@@ -168,10 +168,11 @@ impl DraftProblems {
                 }
             }
             self.checked = Some((owner, draft.clone()));
-            if self
-                .banner
-                .as_ref()
-                .is_some_and(|(field, _)| !self.shown.contains_key(field))
+            if let Some(previous) = &previous
+                && self.banner.as_ref().is_some_and(|(field, _)| {
+                    let now = self.shown.get(field);
+                    now.is_none() || now != previous.get(field)
+                })
                 && let Some((_, banner)) = self.banner.take()
             {
                 banner.clear();

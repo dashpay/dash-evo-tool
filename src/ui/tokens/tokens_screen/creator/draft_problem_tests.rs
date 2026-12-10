@@ -425,6 +425,46 @@ fn a_stepwise_phase_problem_leads_to_the_phases() {
 }
 
 #[test]
+fn the_banner_goes_when_its_field_fails_for_another_reason() {
+    let (mut harness, _dir) = creator(Section::Review, 1260.0);
+    let draft = &mut harness.state_mut().creator_workspace.draft;
+    draft.initial.text = "1000".into();
+    draft.no_maximum = false;
+    draft.maximum.text = "1".into();
+    let source = problem_of(&harness, DraftField::MaximumSupply);
+    report_failed_check(&mut harness, source);
+    let below_initial = |harness: &Harness<'static, TokensScreen>| {
+        global_banner_texts(&harness.ctx)
+            .iter()
+            .any(|text| text.contains(BELOW_INITIAL))
+    };
+    assert!(below_initial(&harness));
+
+    const MAXIMUM: &str = "Maximum outstanding supply";
+    harness
+        .get_by_role_and_label(Role::TextInput, MAXIMUM)
+        .focus();
+    harness.run();
+    harness
+        .get_by_role_and_label(Role::TextInput, MAXIMUM)
+        .set_text_value_accesskit("abc");
+    harness.run();
+    harness.key_press(egui::Key::Tab);
+    harness.run();
+    assert!(
+        harness
+            .state()
+            .creator_workspace
+            .problems
+            .marks(Section::Supply)
+    );
+    assert!(
+        !below_initial(&harness),
+        "the banner does not describe a problem the field no longer has"
+    );
+}
+
+#[test]
 fn fixing_a_draft_checked_out_of_view_retires_its_banner() {
     use crate::backend_task::tokens::TokenTask;
     use crate::ui::task_feedback::{self, Feedback, ResultDelivery};

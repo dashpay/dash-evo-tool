@@ -481,3 +481,20 @@ fn a_checked_review_can_change_its_owner() {
     assert!(enabled(&creator.harness, "Continue"));
     assert!(creator.harness.query_by_label(PAY).is_none());
 }
+
+#[test]
+fn back_to_owner_explains_why_it_waits_for_a_request() {
+    let (dir, context) = context();
+    let mut screen = checked(&context);
+    screen.creator_workspace.pending = Some(BackendTaskContext::for_dispatch_on(
+        &BackendTask::None,
+        context.network,
+    ));
+    let mut creator = creator(dir, screen, egui::vec2(1260.0, 900.0));
+    assert!(!enabled(&creator.harness, "Back to owner"));
+    let shown = creator.harness.query_all_by_label(WAIT).count();
+    button(&creator.harness, "Back to owner").hover();
+    // Tooltips appear after a short delay.
+    creator.harness.run_steps(30);
+    assert_eq!(creator.harness.query_all_by_label(WAIT).count(), shown + 1);
+}

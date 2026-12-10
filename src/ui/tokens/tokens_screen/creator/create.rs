@@ -326,6 +326,7 @@ impl TokensScreen {
         copy_id(ui, "Owner", prepared.contract.owner_id());
         if ui
             .add_enabled(!pending, egui::Button::new("Back to owner"))
+            .disabled_tooltip(WAIT)
             .clicked()
         {
             self.creator_workspace.prepared = None;

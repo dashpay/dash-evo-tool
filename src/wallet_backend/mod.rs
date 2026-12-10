@@ -524,7 +524,8 @@ struct Inner {
     token_sync_admission: TokenSyncAdmission,
     /// `WalletSeedHash` → upstream `WalletId`. See [`WalletId`].
     id_map: std::sync::RwLock<std::collections::BTreeMap<WalletSeedHash, WalletId>>,
-    /// Wallet unlocks, bootstraps, shielded binds and payments hold shared access.
+    /// Wallet unlocks, bootstraps, shielded binds and payments, and
+    /// Platform-address spends hold shared access.
     /// Clear Database holds exclusive access from before the shielded reset
     /// until it finishes deleting keys and wallets.
     shielded_lifecycle: tokio::sync::RwLock<()>,
@@ -1560,9 +1561,9 @@ impl WalletBackend {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Admission for a shielded bind or payment, held for its whole run. Waits
-    /// while Clear Database runs, so an operation that started behind it finds
-    /// the wallet already gone.
+    /// Admission for a shielded bind or payment, or a Platform-address spend,
+    /// held for its whole run. Waits while Clear Database runs, so an operation
+    /// that started behind it finds the wallet already gone.
     pub(crate) async fn shielded_operation_admission(
         &self,
     ) -> tokio::sync::RwLockReadGuard<'_, ()> {
@@ -1619,7 +1620,8 @@ impl WalletBackend {
     }
 
     /// Admit Clear Database only when no wallet unlock, bootstrap, shielded
-    /// bind or payment holds shared access. The clear never queues.
+    /// bind or payment, or Platform-address spend holds shared access. The
+    /// clear never queues.
     pub(crate) fn try_exclude_shielded_operations(
         &self,
     ) -> Result<tokio::sync::RwLockWriteGuard<'_, ()>, TaskError> {

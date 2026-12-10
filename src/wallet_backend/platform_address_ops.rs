@@ -135,6 +135,8 @@ impl WalletBackend {
     /// the indexed consensus strategy. Upstream records the proof-attested
     /// balances of the wallet's own addresses before returning; the result
     /// is what it committed (see the module docs for when it is empty).
+    /// Holds the wallet lifecycle admission throughout, so Clear Database is
+    /// refused while the spend runs.
     pub(crate) async fn transfer_platform_address_credits(
         &self,
         seed_hash: &WalletSeedHash,
@@ -143,6 +145,7 @@ impl WalletBackend {
         outputs: BTreeMap<PlatformAddress, Credits>,
         fee_strategy: AddressFundsFeeStrategy,
     ) -> Result<Vec<PlatformAddressEntry>, TaskError> {
+        let _admission = self.shielded_operation_admission().await;
         let resolved = self.resolve_paying_wallet(seed_hash).await?;
         let scope = Self::hd_scope(seed_hash);
         let changeset = self
@@ -189,7 +192,8 @@ impl WalletBackend {
     /// `prepare_path_index` runs inside the secret session with the borrowed
     /// HD seed and returns the signer's address→path index. The caller uses it
     /// to repair missing signing paths first, so a protected wallet asks for
-    /// its passphrase once. Returns what platform-wallet committed.
+    /// its passphrase once. Returns what platform-wallet committed. Holds the
+    /// wallet lifecycle admission throughout, like the transfer.
     pub(crate) async fn withdraw_platform_address_credits(
         &self,
         seed_hash: &WalletSeedHash,
@@ -199,6 +203,7 @@ impl WalletBackend {
         core_fee_per_byte: u32,
         fee_strategy: AddressFundsFeeStrategy,
     ) -> Result<Vec<PlatformAddressEntry>, TaskError> {
+        let _admission = self.shielded_operation_admission().await;
         let resolved = self.resolve_paying_wallet(seed_hash).await?;
         let scope = Self::hd_scope(seed_hash);
         let changeset = self
@@ -740,6 +745,80 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(prompt.ask_count(), 0, "no passphrase prompt");
+    }
+
+    /// Run `spend` until it registers its wallet upstream, start Clear
+    /// Database there, and check the clear is refused: otherwise the spend's
+    /// registration lands after the clear and leaves a watch-only wallet behind.
+    async fn assert_clear_refused_during_spend<F>(
+        spend: impl FnOnce(Arc<AppContext>, WalletSeedHash, PlatformAddress) -> F,
+    ) where
+        F: std::future::Future<
+                Output = Result<crate::backend_task::BackendTaskSuccessResult, TaskError>,
+            > + Send
+            + 'static,
+    {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ctx = crate::context::test_support::wired_mock_sdk_test_app_context(dir.path()).await;
+        let backend = ctx.wallet_backend().expect("wired backend");
+        let (seed_hash, _path_index, owned) = wallet_not_registered_upstream(&ctx, None).await;
+        backend.set_platform_spend_test_proof(AddressInfos::new(), 1);
+        let pause = backend.set_registration_test_pause();
+
+        let task = tokio::spawn(spend(Arc::clone(&ctx), seed_hash, owned));
+        tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+            .await
+            .expect("the spend reaches its upstream registration");
+        let clear = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            ctx.clear_network_database(),
+        )
+        .await
+        .expect("Clear Database returns");
+        pause.wait().await;
+        let spent = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+            .await
+            .expect("the spend finishes")
+            .expect("spend task");
+
+        assert!(
+            matches!(clear, Err(TaskError::WalletDataClearShieldedBusy { .. })),
+            "Clear Database must be refused while a spend runs: {clear:?}"
+        );
+        spent.expect("the spend completes after the refused clear");
+        assert!(
+            backend.try_exclude_shielded_operations().is_ok(),
+            "a finished spend releases its admission"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clear_database_is_refused_while_a_transfer_runs() {
+        assert_clear_refused_during_spend(|ctx, seed_hash, owned| async move {
+            ctx.transfer_platform_credits(
+                seed_hash,
+                BTreeMap::from([(owned, 1_000_000)]),
+                BTreeMap::from([(PlatformAddress::P2pkh([0x99; 20]), 1_000_000)]),
+                0,
+            )
+            .await
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clear_database_is_refused_while_a_withdrawal_runs() {
+        assert_clear_refused_during_spend(|ctx, seed_hash, owned| async move {
+            ctx.withdraw_from_platform_address(
+                seed_hash,
+                BTreeMap::from([(owned, 10_000_000)]),
+                CoreScript::new_p2pkh([0x42; 20]),
+                1,
+                0,
+            )
+            .await
+        })
+        .await;
     }
 
     fn infos(entries: &[(PlatformAddress, Credits, u32)]) -> AddressInfos {

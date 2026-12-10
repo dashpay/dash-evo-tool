@@ -261,7 +261,8 @@ pub(super) fn actor(
     }
 }
 
-/// The recipient chooser; returns its identity input when one is shown.
+/// The recipient chooser; returns its identity input when one is shown,
+/// otherwise the chooser.
 pub(super) fn recipient(
     ui: &mut Ui,
     value: &mut Recipient,
@@ -269,7 +270,7 @@ pub(super) fn recipient(
     none: bool,
     topic: &mut Option<String>,
 ) -> Option<egui::Response> {
-    egui::ComboBox::from_label("Recipient")
+    let chooser = egui::ComboBox::from_label("Recipient")
         .selected_text(recipient_label(value))
         .show_ui(ui, |ui| {
             ui.selectable_value(value, Recipient::Owner, "Contract owner");
@@ -286,9 +287,10 @@ pub(super) fn recipient(
             if none {
                 ui.selectable_value(value, Recipient::None, "No fixed destination");
             }
-        });
+        })
+        .response;
     let Recipient::Identity(identity) = value else {
-        return None;
+        return Some(chooser);
     };
     let input = text(ui, "Recipient identity ID", "mintIdentity", identity, topic);
     if !identity.is_empty() {

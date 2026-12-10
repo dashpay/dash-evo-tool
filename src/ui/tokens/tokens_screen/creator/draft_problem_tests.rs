@@ -564,3 +564,23 @@ fn a_rule_with_a_problem_is_shown_whatever_the_filter() {
         "the rule is where the problem leads"
     );
 }
+
+#[test]
+fn a_default_recipient_problem_focuses_the_recipient_chooser() {
+    use crate::model::token_creator::Recipient;
+    use crate::model::token_creator::rules::{ActorDraft, RuleKind};
+    let (mut harness, _dir) = creator(Section::Review, 1260.0);
+    let draft = &mut harness.state_mut().creator_workspace.draft;
+    draft.mint_recipient = Recipient::None;
+    draft.permissions.allow_mint_recipient_choice = false;
+    draft.permissions.get_mut(RuleKind::Override).performer = ActorDraft::Owner;
+    let source = problem_of(&harness, DraftField::DefaultMintRecipient);
+    report_failed_check(&mut harness, source);
+
+    assert_eq!(harness.state().creator_workspace.section, Section::Supply);
+    assert!(
+        harness
+            .get_by_role_and_label(Role::ComboBox, "Recipient")
+            .is_focused()
+    );
+}

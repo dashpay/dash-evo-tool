@@ -76,8 +76,9 @@ impl TokensScreen {
         }
         let owner = self.creator_owner();
         let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        // Without the owner: the dialog chooses it, and Continue checks the draft against it.
         match self.creator_workspace.draft.validate(
-            owner,
+            None,
             self.app_context.network,
             self.app_context.platform_version(),
             now_ms,

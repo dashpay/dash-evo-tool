@@ -198,6 +198,44 @@ fn create_with_a_problem_leads_to_the_field_instead_of_the_dialog() {
 }
 
 #[test]
+fn create_opens_the_dialog_when_only_the_selected_owner_conflicts() {
+    use crate::model::token_creator::{Recipient, ScheduleDraft, amount::TokenAmountInput};
+    use dash_sdk::dpp::platform_value::string_encoding::Encoding;
+    let (dir, context) = context();
+    let mut screen = with_owner(&context);
+    let owner = Identifier::from([17; 32]);
+    let draft = &mut screen.creator_workspace.draft;
+    draft.scheduled_enabled = true;
+    for (id, recipient) in [
+        Recipient::Owner,
+        Recipient::Identity(owner.to_string(Encoding::Base58)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        draft.scheduled.push(ScheduleDraft {
+            id: id as u64,
+            timestamp: Some(4_000_000_000_000),
+            recipient,
+            amount: TokenAmountInput::tokens("1"),
+        });
+    }
+    draft.reconcile_policy();
+    let mut creator = creator(dir, screen, egui::vec2(1260.0, 780.0));
+    click(&mut creator.harness, "Create");
+
+    // The dialog lets the user choose another owner; Continue checks the chosen one.
+    let harness = &creator.harness;
+    harness.get_by_label(TITLE);
+    assert_eq!(harness.state().creator_workspace.section, Section::Review);
+    assert!(
+        global_banner_texts(&harness.ctx).is_empty(),
+        "{:?}",
+        global_banner_texts(&harness.ctx)
+    );
+}
+
+#[test]
 fn the_dialog_explains_why_it_cannot_continue_without_an_owner() {
     let (dir, context) = context();
     let mut creator = creator(dir, screen(&context), egui::vec2(1260.0, 780.0));

@@ -18,7 +18,7 @@ use super::TokensScreen;
 use crate::app::AppAction;
 use crate::model::token_creator::amount::{TokenAmountInput, format_amount};
 use crate::model::token_creator::rules::{ActorDraft, RuleKind};
-use crate::model::token_creator::{DraftField, Policy, Recipient, Section};
+use crate::model::token_creator::{DraftField, DraftInput, Policy, Recipient, Section};
 use crate::ui::MessageType;
 use crate::ui::components::MessageBanner;
 use crate::ui::components::inline_notice::InlineNotice;
@@ -417,9 +417,43 @@ fn live_error(ui: &mut Ui, error: impl ToString) {
     });
 }
 
+/// What a problem leads to: a whole field, or one input of a field with several.
+#[derive(Clone, Copy, PartialEq)]
+enum Target {
+    Field(DraftField),
+    Input(DraftInput),
+}
+
+/// Where [`target`] records the inputs a problem can lead to; a later record
+/// replaces an earlier one, and `None` means the input shows from a later frame.
+const TARGETS: &str = "creator_targets";
+type Targets = Vec<(Target, Option<(egui::Id, egui::Rect)>)>;
+
+impl From<DraftField> for Target {
+    fn from(field: DraftField) -> Self {
+        Self::Field(field)
+    }
+}
+
+impl From<DraftInput> for Target {
+    fn from(input: DraftInput) -> Self {
+        Self::Input(input)
+    }
+}
+
+/// Records `input` as where a problem at `target` leads.
+fn target(ui: &Ui, target: impl Into<Target>, input: Option<&egui::Response>) {
+    let target = target.into();
+    ui.data_mut(|data| {
+        data.get_temp_mut_or_default::<Targets>(egui::Id::unique(TARGETS))
+            .push((target, input.map(|input| (input.id, input.rect))))
+    });
+}
+
 /// The inputs of `fields`, framed and followed by their problem unless an
 /// input already shows it. Leaving one of the inputs checks it; a failed
-/// check scrolls here and focuses the input `content` returns.
+/// check scrolls to and focuses the failing input recorded by [`target`],
+/// or else the input `content` returns.
 fn field(
     ui: &mut Ui,
     state: &mut CreatorWorkspace,
@@ -437,6 +471,8 @@ fn field(
     let scope = ui.scope_id().with(("creator_field", fields[0].label()));
     let live = egui::Id::unique(LIVE_ERRORS);
     ui.data_mut(|data| data.remove::<Vec<String>>(live));
+    let targets = egui::Id::unique(TARGETS);
+    ui.data_mut(|data| data.remove::<Targets>(targets));
     let shown = ui
         .scope_builder(egui::UiBuilder::new().scope_id(scope), |ui| {
             egui::Frame::new()
@@ -463,20 +499,39 @@ fn field(
     {
         state.problems.focused(fields[0], id);
     }
-    if state
+    if let Some(arrive) = state
         .problems
         .arrive
-        .is_some_and(|arrive| fields.contains(&arrive))
+        .filter(|arrive| fields.contains(arrive))
     {
+        let targets = ui
+            .data_mut(|data| data.remove_temp::<Targets>(targets))
+            .unwrap_or_default();
+        let found = |wanted| targets.iter().rev().find(|(target, _)| *target == wanted);
+        let found = state
+            .problems
+            .input(arrive)
+            .and_then(|input| found(Target::Input(input)))
+            .or_else(|| found(Target::Field(arrive)));
         // The click that led here would take the focus away again.
-        if ui.input(|input| input.pointer.any_down() || input.pointer.any_released()) {
+        if ui.input(|input| input.pointer.any_down() || input.pointer.any_released())
+            || found.is_some_and(|(_, at)| at.is_none())
+        {
             ui.ctx().request_repaint();
             return;
         }
         state.problems.arrive = None;
-        ui.scroll_to_rect(rect, Some(egui::Align::Center));
-        if let Some(input) = shown.inner {
-            input.request_focus();
+        match found.and_then(|(_, at)| *at) {
+            Some((id, input)) => {
+                ui.scroll_to_rect(input, Some(egui::Align::Center));
+                ui.memory_mut(|memory| memory.request_focus(id));
+            }
+            None => {
+                ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                if let Some(input) = shown.inner {
+                    input.request_focus();
+                }
+            }
         }
     }
 }

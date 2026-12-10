@@ -1,6 +1,6 @@
 use super::*;
 use crate::model::token_creator::distributions::{FunctionDraft, FunctionKind, evaluate_preview};
-use crate::model::token_creator::{DraftField, IntervalKind, ScheduleDraft, TimeUnit};
+use crate::model::token_creator::{DraftField, DraftInput, IntervalKind, ScheduleDraft, TimeUnit};
 use crate::ui::components::local_schedule_input::LocalScheduleInput;
 use crate::ui::components::{Component, ComponentResponse};
 use dash_sdk::dpp::{dashcore::Network, version::PlatformVersion};
@@ -48,26 +48,30 @@ pub(super) fn show(
                     for (kind,caption) in [(IntervalKind::Time,"Elapsed time"),(IntervalKind::Blocks,"Blocks"),(IntervalKind::Epochs,"Platform epochs")] { ui.selectable_value(&mut recurring.interval_kind,kind,caption); }
                 });
                 let interval = text(ui,"Repeat every","interval",&mut recurring.interval,&mut state.help);
+                target(ui, DraftField::RecurringInterval, Some(&interval));
                 if recurring.interval_kind == IntervalKind::Time {
                     label(ui,"Time unit","timeUnit",&mut state.help);
                     egui::ComboBox::from_label("Time unit").selected_text(recurring.time_unit.label()).show_ui(ui, |ui| { for unit in TimeUnit::ALL { ui.selectable_value(&mut recurring.time_unit,unit,unit.label()); } });
                     ui.small("Time intervals must align to full minutes. The minimum depends on the selected network.");
                 }
                 label(ui,"Recurring recipient","recipient",&mut state.help);
-                supply::recipient(ui,&mut recurring.recipient,true,false,&mut state.help);
+                let recipient = supply::recipient(ui,&mut recurring.recipient,true,false,&mut state.help);
+                target(ui, DraftInput::RecurringRecipient, recipient.as_ref());
                 if recurring.recipient == Recipient::EvoNodes && recurring.interval_kind != IntervalKind::Epochs { live_error(ui, "Choose Epochs for EvoNode participation allocations."); }
                 label(ui,"Emission function","recurring",&mut state.help);
-                egui::ComboBox::from_label("Emission function").selected_text(recurring.function.label()).show_ui(ui, |ui| { for kind in FunctionKind::ALL { ui.selectable_value(&mut recurring.function,kind,kind.label()); } });
+                let chooser = egui::ComboBox::from_label("Emission function").selected_text(recurring.function.label()).show_ui(ui, |ui| { for kind in FunctionKind::ALL { ui.selectable_value(&mut recurring.function,kind,kind.label()); } }).response;
+                target(ui, DraftField::RecurringFunction, Some(&chooser));
                 help(ui,&mut state.help,recurring.function.help_key());
                 let function = &mut recurring.functions[recurring.function as usize];
                 if ui.button("Restore worked example parameters").clicked() { *function = FunctionDraft::example(recurring.function); }
                 ui.small("Worked examples use 2 decimal places. At other precision, the displayed amounts stay the same and the raw coefficients have different effects.");
                 for parameter in recurring.function.parameters() {
-                    if parameter.is_amount() {
-                        amount(ui, parameter.label(), parameter.help_key(), function.amounts.entry(*parameter).or_default(), state.draft.decimals, &mut state.help);
+                    let input = if parameter.is_amount() {
+                        amount(ui, parameter.label(), parameter.help_key(), function.amounts.entry(*parameter).or_default(), state.draft.decimals, &mut state.help)
                     } else {
-                        text(ui,parameter.label(),parameter.help_key(),function.values.entry(*parameter).or_default(),&mut state.help);
-                    }
+                        text(ui,parameter.label(),parameter.help_key(),function.values.entry(*parameter).or_default(),&mut state.help)
+                    };
+                    target(ui, DraftField::FunctionParameter(*parameter), Some(&input));
                     if parameter.optional() { ui.small("Blank means absent; zero is an explicit value."); }
                 }
                 if recurring.function == FunctionKind::Stepwise {
@@ -75,8 +79,10 @@ pub(super) fn show(
                     let mut remove = None;
                     for (index,(start,value)) in function.steps.iter_mut().enumerate() {
                         ui.push_id(index, |ui| {
-                            text(ui,"Starting period index","period-index",start,&mut state.help);
-                            amount(ui,"Amount until the next phase","param.amount",value,state.draft.decimals,&mut state.help);
+                            let start = text(ui,"Starting period index","period-index",start,&mut state.help);
+                            target(ui, DraftInput::PhaseStart(index), Some(&start));
+                            let value = amount(ui,"Amount until the next phase","param.amount",value,state.draft.decimals,&mut state.help);
+                            target(ui, DraftInput::PhaseAmount(index), Some(&value));
                             if ui.button("Remove phase").clicked() { remove = Some(index); }
                         });
                     }
@@ -205,7 +211,13 @@ fn scheduled(ui: &mut Ui, state: &mut CreatorWorkspace) -> Option<egui::Response
                     .and_then(chrono::DateTime::from_timestamp_millis)
                     .map_or_else(|| input.clone(), |time| input.clone().with_time(time))
             });
-            input.show(ui).inner.update(&mut row.timestamp);
+            let shown = input.show(ui).inner;
+            target(
+                ui,
+                DraftInput::ScheduleTime(row.id),
+                Some(shown.date_input()),
+            );
+            shown.update(&mut row.timestamp);
             if let Some(timestamp) = row.timestamp {
                 ui.small(format!(
                     "Allocation instant: {} ({timestamp} UTC milliseconds)",
@@ -213,7 +225,13 @@ fn scheduled(ui: &mut Ui, state: &mut CreatorWorkspace) -> Option<egui::Response
                 ));
             }
             label(ui, "Recipient", "recipient", &mut state.help);
-            supply::recipient(ui, &mut row.recipient, false, false, &mut state.help);
+            let recipient =
+                supply::recipient(ui, &mut row.recipient, false, false, &mut state.help);
+            target(
+                ui,
+                DraftInput::ScheduleRecipient(row.id),
+                recipient.as_ref(),
+            );
             let input = amount(
                 ui,
                 "Scheduled amount",
@@ -222,6 +240,7 @@ fn scheduled(ui: &mut Ui, state: &mut CreatorWorkspace) -> Option<egui::Response
                 state.draft.decimals,
                 &mut state.help,
             );
+            target(ui, DraftInput::ScheduleAmount(row.id), Some(&input));
             if first.is_none() {
                 first = Some(input);
             }

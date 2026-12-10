@@ -96,14 +96,17 @@ impl RecurringDraft {
         }
         let distribution_recipient = match &self.recipient {
             Recipient::Owner => TokenDistributionRecipient::ContractOwner,
-            Recipient::Identity(text) => {
-                TokenDistributionRecipient::Identity(parse_identity(text).map_err(error)?)
-            }
+            Recipient::Identity(text) => TokenDistributionRecipient::Identity(
+                parse_identity(text)
+                    .map_err(|issue| error(issue).at(DraftInput::RecurringRecipient))?,
+            ),
             Recipient::EvoNodes if self.interval_kind == IntervalKind::Epochs => {
                 TokenDistributionRecipient::EvonodesByParticipation
             }
             Recipient::EvoNodes => return Err(error(DraftIssue::EvoNodeInterval)),
-            Recipient::None => return Err(error(DraftIssue::Identity)),
+            Recipient::None => {
+                return Err(error(DraftIssue::Identity).at(DraftInput::RecurringRecipient));
+            }
         };
         Ok(Some(TokenPerpetualDistribution::V0(
             TokenPerpetualDistributionV0 {
@@ -311,26 +314,32 @@ impl TokenDraft {
         })
     }
 
+    /// The first group member input holding `identity`, for a problem only
+    /// the complete check finds with that member.
+    pub fn member_input(&self, identity: Identifier) -> Option<DraftInput> {
+        self.groups.iter().find_map(|group| {
+            group
+                .members
+                .iter()
+                .position(|member| parse_identity(&member.identity).ok() == Some(identity))
+                .map(|member| DraftInput::MemberIdentity(group.position, member))
+        })
+    }
+
     /// The draft's groups by contract position, and each draft position's
     /// contract position.
     fn parse_groups(&self, version: &PlatformVersion) -> Result<ParsedGroups, DraftError> {
         let mut groups = BTreeMap::new();
         let mut remap = BTreeMap::new();
         for (index, group) in self.groups.iter().enumerate() {
-            let position = u16::try_from(index).map_err(|_| {
-                DraftError::new(
-                    Section::Groups,
-                    DraftField::GroupPosition,
-                    DraftIssue::Unsigned,
-                )
-            })?;
+            let error = |issue| {
+                DraftError::new(Section::Groups, DraftField::GroupPosition, issue)
+                    .at(DraftInput::Group(group.position))
+            };
+            let position = u16::try_from(index).map_err(|_| error(DraftIssue::Unsigned))?;
             groups.insert(position, group.parse(version)?);
             if remap.insert(group.position, position).is_some() {
-                return Err(DraftError::new(
-                    Section::Groups,
-                    DraftField::GroupPosition,
-                    DraftIssue::DuplicateGroup,
-                ));
+                return Err(error(DraftIssue::DuplicateGroup));
             }
         }
         Ok((groups, remap))
@@ -478,19 +487,23 @@ impl TokenDraft {
         let error = |issue| DraftError::new(Section::Basics, DraftField::TokenNames, issue);
         let mut languages = BTreeSet::new();
         let mut localizations = BTreeMap::new();
-        for name in &self.names {
-            if name.singular.is_empty() || name.plural.is_empty() {
-                return Err(error(DraftIssue::Name));
+        for (row, name) in self.names.iter().enumerate() {
+            let inputs = [
+                (&name.singular, DraftInput::NameSingular(row)),
+                (&name.plural, DraftInput::NamePlural(row)),
+            ];
+            if let Some((_, input)) = inputs.iter().find(|(text, _)| text.is_empty()) {
+                return Err(error(DraftIssue::Name).at(*input));
             }
-            for text in [&name.singular, &name.plural] {
+            for (text, input) in inputs {
                 if !(3..=25).contains(&text.len())
                     || text.chars().any(|c| c.is_whitespace() || c.is_control())
                 {
-                    return Err(error(DraftIssue::NameFormat));
+                    return Err(error(DraftIssue::NameFormat).at(input));
                 }
             }
             if !languages.insert(name.language.to_lowercase()) {
-                return Err(error(DraftIssue::Language));
+                return Err(error(DraftIssue::Language).at(DraftInput::NameLanguage(row)));
             }
             localizations.insert(
                 name.language.clone(),
@@ -502,7 +515,7 @@ impl TokenDraft {
             );
         }
         if !languages.contains("en") {
-            return Err(error(DraftIssue::Language));
+            return Err(error(DraftIssue::Language).at(DraftInput::NameLanguage(0)));
         }
         let conventions = TokenConfigurationConvention::V0(TokenConfigurationConventionV0 {
             decimals: self.decimals,
@@ -627,24 +640,25 @@ impl TokenDraft {
         }
         let mut distributions = Schedule::new();
         for allocation in &self.scheduled {
+            let at = |input: fn(u64) -> DraftInput, issue| error(issue).at(input(allocation.id));
             let timestamp = allocation
                 .timestamp
                 .filter(|timestamp| *timestamp > now_ms)
-                .ok_or_else(|| error(DraftIssue::ScheduleTime))?;
+                .ok_or_else(|| at(DraftInput::ScheduleTime, DraftIssue::ScheduleTime))?;
             let recipient = match (&allocation.recipient, owner) {
                 (Recipient::Owner | Recipient::None, None) => None,
                 (recipient, owner) => Some(
                     recipient
                         .identity(owner.unwrap_or_default())
-                        .map_err(error)?,
+                        .map_err(|issue| at(DraftInput::ScheduleRecipient, issue))?,
                 ),
             };
             let amount = allocation
                 .amount
                 .parse(self.decimals)
-                .map_err(|source| error(source.into()))?;
+                .map_err(|source| at(DraftInput::ScheduleAmount, source.into()))?;
             if amount == 0 || amount > i64::MAX as u64 {
-                return Err(error(DraftIssue::Allocation));
+                return Err(at(DraftInput::ScheduleAmount, DraftIssue::Allocation));
             }
             if distributions
                 .entry(timestamp)
@@ -652,7 +666,7 @@ impl TokenDraft {
                 .insert(recipient, amount)
                 .is_some()
             {
-                return Err(error(DraftIssue::DuplicateSchedule));
+                return Err(at(DraftInput::ScheduleTime, DraftIssue::DuplicateSchedule));
             }
         }
         for allocations in distributions.values() {
@@ -1105,6 +1119,94 @@ mod tests {
         assert_eq!(offline.field, full.field);
         assert_eq!(offline.to_string(), full.to_string());
         assert!(validate(&broken, Some(Identifier::from([7; 32]))).is_err());
+    }
+
+    /// A problem in a field of several inputs names the failing input, also
+    /// in a later row.
+    #[test]
+    fn a_problem_names_the_failing_input_of_a_later_row() {
+        use super::super::distributions::FunctionKind;
+        use super::super::groups::GroupDraft;
+        use dash_sdk::dpp::platform_value::string_encoding::Encoding;
+        let input = |draft: &TokenDraft, field| {
+            field_check(draft, field, None)
+                .expect_err("the field has a problem")
+                .input
+        };
+        let valid = TokenDraft::example(false);
+
+        let mut draft = valid.clone();
+        draft.names.push(NameDraft {
+            language: "es".into(),
+            singular: "Credito".into(),
+            plural: String::new(),
+            searchable: false,
+        });
+        assert_eq!(
+            input(&draft, DraftField::TokenNames),
+            Some(DraftInput::NamePlural(1))
+        );
+        draft.names[1].plural = "Creditos".into();
+        draft.names[1].language = draft.names[0].language.clone();
+        assert_eq!(
+            input(&draft, DraftField::TokenNames),
+            Some(DraftInput::NameLanguage(1))
+        );
+
+        let mut draft = valid.clone();
+        draft.recurring.enabled = true;
+        draft.recurring.function = FunctionKind::Stepwise;
+        draft.recurring.functions[FunctionKind::Stepwise as usize].steps = vec![
+            ("1".into(), TokenAmountInput::tokens("1")),
+            ("2".into(), TokenAmountInput::tokens("x")),
+        ];
+        assert_eq!(
+            input(&draft, DraftField::PhaseAmount),
+            Some(DraftInput::PhaseAmount(1))
+        );
+
+        let mut draft = valid.clone();
+        draft.scheduled_enabled = true;
+        for (id, amount) in [(4, "1"), (9, "0")] {
+            draft.scheduled.push(ScheduleDraft {
+                id,
+                timestamp: Some(5_000 + id),
+                recipient: Recipient::Owner,
+                amount: TokenAmountInput::tokens(amount),
+            });
+        }
+        assert_eq!(
+            input(&draft, DraftField::ScheduledAllocation),
+            Some(DraftInput::ScheduleAmount(9))
+        );
+        draft.scheduled[1].timestamp = Some(10);
+        assert_eq!(
+            input(&draft, DraftField::ScheduledAllocation),
+            Some(DraftInput::ScheduleTime(9))
+        );
+
+        let mut draft = valid;
+        let member = |byte| Identifier::from([byte; 32]).to_string(Encoding::Base58);
+        draft.groups = vec![GroupDraft::new(0), GroupDraft::new(3)];
+        for (group, byte) in draft.groups.iter_mut().zip([1, 3]) {
+            group.members[0].identity = member(byte);
+            group.members[1].identity = member(byte + 1);
+        }
+        draft.groups[1].members[1].identity = "not an identity".into();
+        assert_eq!(
+            input(&draft, DraftField::Groups),
+            Some(DraftInput::MemberIdentity(3, 1))
+        );
+        draft.groups[1].members[1].identity = member(4);
+        assert_eq!(
+            draft.member_input(Identifier::from([4; 32])),
+            Some(DraftInput::MemberIdentity(3, 1))
+        );
+        draft.groups[1].threshold = "9".into();
+        assert_eq!(
+            input(&draft, DraftField::Groups),
+            Some(DraftInput::GroupThreshold(3))
+        );
     }
 
     /// Fields only the complete check can judge are not checked on leaving.

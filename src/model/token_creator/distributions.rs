@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use dash_sdk::dpp::data_contract::associated_token::token_perpetual_distribution::distribution_function::DistributionFunction;
 use dash_sdk::dpp::version::PlatformVersion;
-use super::{DraftError, DraftField, DraftIssue, Section};
+use super::{DraftError, DraftField, DraftInput, DraftIssue, Section};
 use super::amount::{TokenAmountInput};
 
 /// The eight supported recurring functions. Random is not accepted by Platform.
@@ -350,17 +350,19 @@ impl FunctionDraft {
             },
             FunctionKind::Stepwise => {
                 let mut steps = BTreeMap::new();
-                let phase =
-                    |issue| DraftError::new(Section::Distribution, DraftField::PhaseAmount, issue);
-                for (index, amount) in &self.steps {
+                let phase = |input, issue| {
+                    DraftError::new(Section::Distribution, DraftField::PhaseAmount, issue).at(input)
+                };
+                for (row, (index, amount)) in self.steps.iter().enumerate() {
+                    let start = DraftInput::PhaseStart(row);
                     let index = index
                         .parse::<u64>()
-                        .map_err(|_| phase(DraftIssue::Unsigned))?;
-                    let amount = amount
-                        .parse(decimals)
-                        .map_err(|source| phase(DraftIssue::Amount(source)))?;
+                        .map_err(|_| phase(start, DraftIssue::Unsigned))?;
+                    let amount = amount.parse(decimals).map_err(|source| {
+                        phase(DraftInput::PhaseAmount(row), DraftIssue::Amount(source))
+                    })?;
                     if steps.insert(index, amount).is_some() {
-                        return Err(phase(DraftIssue::DuplicateStep));
+                        return Err(phase(start, DraftIssue::DuplicateStep));
                     }
                 }
                 DistributionFunction::Stepwise(steps)

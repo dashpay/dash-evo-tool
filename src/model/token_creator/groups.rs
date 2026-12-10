@@ -1,7 +1,7 @@
 //! Stable local group references and checked weighted membership.
 
 use super::rules::parse_identity;
-use super::{DraftError, DraftField, DraftIssue, Section};
+use super::{DraftError, DraftField, DraftInput, DraftIssue, Section};
 use dash_sdk::dpp::data_contract::group::{Group, v0::GroupV0};
 use dash_sdk::dpp::version::PlatformVersion;
 use std::collections::BTreeMap;
@@ -47,38 +47,53 @@ impl GroupDraft {
 
     /// Checks duplicates before map insertion and delegates protocol limits to DPP.
     pub fn parse(&self, version: &PlatformVersion) -> Result<Group, DraftError> {
-        let error = |issue| DraftError::new(Section::Groups, DraftField::GroupMembers, issue);
+        let position = self.position;
+        let error = |input, issue: DraftIssue| {
+            DraftError::new(Section::Groups, DraftField::GroupMembers, issue).at(input)
+        };
+        let threshold = DraftInput::GroupThreshold(position);
         let required_power = self
             .threshold
             .parse::<u32>()
-            .map_err(|_| error(DraftIssue::GroupPower))?;
+            .map_err(|_| error(threshold, DraftIssue::GroupPower))?;
         let mut members = BTreeMap::new();
         let mut total = 0u64;
-        for member in &self.members {
-            let identity = parse_identity(&member.identity).map_err(error)?;
+        for (index, member) in self.members.iter().enumerate() {
+            let (identity_input, power_input) = (
+                DraftInput::MemberIdentity(position, index),
+                DraftInput::MemberPower(position, index),
+            );
+            let identity =
+                parse_identity(&member.identity).map_err(|issue| error(identity_input, issue))?;
             let power = member
                 .weight
                 .parse::<u32>()
-                .map_err(|_| error(DraftIssue::GroupPower))?;
+                .map_err(|_| error(power_input, DraftIssue::GroupPower))?;
             if !VALID_POWER.contains(&power) {
-                return Err(error(DraftIssue::GroupPower));
+                return Err(error(power_input, DraftIssue::GroupPower));
             }
             if members.insert(identity, power).is_some() {
-                return Err(error(DraftIssue::DuplicateMember));
+                return Err(error(identity_input, DraftIssue::DuplicateMember));
             }
             total += u64::from(power);
         }
         if !VALID_POWER.contains(&required_power) {
-            return Err(error(DraftIssue::GroupPower));
+            return Err(error(threshold, DraftIssue::GroupPower));
         }
         if total < u64::from(required_power) {
-            return Err(error(DraftIssue::UnreachableGroup {
-                required: required_power,
-                available: total,
-            }));
+            return Err(error(
+                threshold,
+                DraftIssue::UnreachableGroup {
+                    required: required_power,
+                    available: total,
+                },
+            ));
         }
         if members.len() < 2 {
-            return Err(error(DraftIssue::GroupTooSmall));
+            return Err(error(
+                DraftInput::Group(position),
+                DraftIssue::GroupTooSmall,
+            ));
         }
         let group = Group::V0(GroupV0 {
             members,
@@ -88,13 +103,17 @@ impl GroupDraft {
             &BTreeMap::from([(0, group.clone())]),
             version,
         )
-        .map_err(|source| DraftError::protocol(Section::Groups, DraftField::Group, source))?;
+        .map_err(|source| {
+            DraftError::protocol(Section::Groups, DraftField::Group, source)
+                .at(DraftInput::Group(position))
+        })?;
         if !validation.is_valid() {
             return Err(DraftError::consensus(
                 Section::Groups,
                 DraftField::Group,
                 validation.errors,
-            ));
+            )
+            .at(DraftInput::Group(position)));
         }
         Ok(group)
     }

@@ -1,6 +1,6 @@
 use super::*;
-use crate::model::token_creator::DraftField;
 use crate::model::token_creator::groups::{GroupDraft, MemberDraft};
+use crate::model::token_creator::{DraftField, DraftInput};
 use dash_sdk::dpp::version::PlatformVersion;
 
 pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace, version: &PlatformVersion) {
@@ -62,15 +62,19 @@ fn groups(
                 ui.separator();
                 ui.strong(format!("Draft group {id} · contract position {index}"));
                 let name = text(ui,"Group name (local only)","groupName",&mut group.label,&mut state.help);
+                target(ui, DraftInput::Group(id), Some(&name));
                 if first.is_none() { first = Some(name); }
-                text(ui,"Required power","threshold",&mut group.threshold,&mut state.help);
+                let threshold = text(ui,"Required power","threshold",&mut group.threshold,&mut state.help);
+                target(ui, DraftInput::GroupThreshold(id), Some(&threshold));
                 ui.small("Required power must be positive and no greater than total member power.");
                 ui.small("At least two members are required. Each power and the requirement must be from 1 to 65,535.");
                 let mut member_remove = None;
                 for (member_index,member) in group.members.iter_mut().enumerate() {
                     ui.push_id(member_index, |ui| {
-                        text(ui,"Member identity ID","identity",&mut member.identity,&mut state.help);
-                        text(ui,"Power","weight",&mut member.weight,&mut state.help);
+                        let identity = text(ui,"Member identity ID","identity",&mut member.identity,&mut state.help);
+                        target(ui, DraftInput::MemberIdentity(id, member_index), Some(&identity));
+                        let power = text(ui,"Power","weight",&mut member.weight,&mut state.help);
+                        target(ui, DraftInput::MemberPower(id, member_index), Some(&power));
                         if ui.button("Remove member").clicked() { member_remove = Some(member_index); }
                     });
                 }
@@ -109,7 +113,7 @@ fn main_group(ui: &mut Ui, state: &mut CreatorWorkspace) -> Option<egui::Respons
             }
         })
         .response;
-    supply::actor(
+    let replacement = supply::actor(
         ui,
         "Who can change the main group",
         "mainChange",
@@ -118,5 +122,6 @@ fn main_group(ui: &mut Ui, state: &mut CreatorWorkspace) -> Option<egui::Respons
         state.draft.main_group,
         &mut state.help,
     );
+    target(ui, DraftField::MainGroupReplacement, Some(&replacement));
     Some(chooser)
 }

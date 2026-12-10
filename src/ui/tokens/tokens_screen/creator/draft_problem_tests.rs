@@ -584,3 +584,198 @@ fn a_default_recipient_problem_focuses_the_recipient_chooser() {
             .is_focused()
     );
 }
+
+/// Whether the `index`-th text input labelled `label` holds focus and is
+/// inside the window.
+fn nth_input_focused_in_view(
+    harness: &Harness<'static, TokensScreen>,
+    role: Role,
+    label: &str,
+    index: usize,
+) -> bool {
+    let node = harness
+        .query_all_by_role_and_label(role, label)
+        .nth(index)
+        .unwrap_or_else(|| panic!("input {index} labelled {label} is shown"));
+    let rect = node.rect();
+    node.is_focused() && rect.top() >= 0.0 && rect.bottom() <= 780.0
+}
+
+#[test]
+fn a_name_problem_in_a_later_language_leads_to_that_input() {
+    use crate::model::token_creator::NameDraft;
+    let (mut harness, _dir) = creator(Section::Review, 1260.0);
+    harness
+        .state_mut()
+        .creator_workspace
+        .draft
+        .names
+        .push(NameDraft {
+            language: "es".into(),
+            singular: "Credito".into(),
+            plural: String::new(),
+            searchable: false,
+        });
+    let source = problem_of(&harness, DraftField::TokenNames);
+    report_failed_check(&mut harness, source);
+
+    assert_eq!(harness.state().creator_workspace.section, Section::Basics);
+    assert!(nth_input_focused_in_view(
+        &harness,
+        Role::TextInput,
+        "Plural name",
+        1
+    ));
+
+    // The banner leads back to the same input.
+    harness.get_by_label_contains("Continue:").click();
+    harness.run();
+    harness
+        .get_by_role_and_label(Role::Button, "Go to Basics")
+        .click();
+    harness.run();
+    assert!(nth_input_focused_in_view(
+        &harness,
+        Role::TextInput,
+        "Plural name",
+        1
+    ));
+}
+
+#[test]
+fn a_blank_plural_name_leads_to_the_plural_name() {
+    let (mut harness, _dir) = creator(Section::Review, 1260.0);
+    harness.state_mut().creator_workspace.draft.names[0]
+        .plural
+        .clear();
+    let source = problem_of(&harness, DraftField::TokenNames);
+    report_failed_check(&mut harness, source);
+    assert!(plural_name(&harness).is_focused());
+}
+
+#[test]
+fn a_recurring_problem_leads_to_its_parameter_or_phase() {
+    use crate::model::token_creator::amount::TokenAmountInput;
+    use crate::model::token_creator::distributions::{FunctionKind, Parameter};
+    let (mut harness, _dir) = creator(Section::Review, 1260.0);
+    let recurring = &mut harness.state_mut().creator_workspace.draft.recurring;
+    recurring.enabled = true;
+    recurring.function = FunctionKind::Linear;
+    recurring.functions[FunctionKind::Linear as usize] =
+        crate::model::token_creator::distributions::FunctionDraft::example(FunctionKind::Linear);
+    recurring.functions[FunctionKind::Linear as usize]
+        .values
+        .insert(Parameter::A, "not a number".into());
+    let source = problem_of(&harness, DraftField::RecurringFunction);
+    assert_eq!(source.field, DraftField::FunctionParameter(Parameter::A));
+    report_failed_check(&mut harness, source);
+    assert_eq!(
+        harness.state().creator_workspace.section,
+        Section::Distribution
+    );
+    assert!(nth_input_focused_in_view(
+        &harness,
+        Role::TextInput,
+        Parameter::A.label(),
+        0
+    ));
+
+    let recurring = &mut harness.state_mut().creator_workspace.draft.recurring;
+    recurring.function = FunctionKind::Stepwise;
+    recurring.functions[FunctionKind::Stepwise as usize].steps = vec![
+        ("1".into(), TokenAmountInput::tokens("1")),
+        ("2".into(), TokenAmountInput::tokens("x")),
+    ];
+    harness.state_mut().creator_workspace.section = Section::Review;
+    harness.run();
+    let source = problem_of(&harness, DraftField::RecurringFunction);
+    report_failed_check(&mut harness, source);
+    assert!(nth_input_focused_in_view(
+        &harness,
+        Role::TextInput,
+        "Amount until the next phase",
+        1
+    ));
+}
+
+#[test]
+fn a_scheduled_problem_leads_to_the_input_of_its_row() {
+    use crate::model::token_creator::amount::TokenAmountInput;
+    use crate::model::token_creator::{Recipient, ScheduleDraft};
+    let (mut harness, _dir) = creator(Section::Review, 1260.0);
+    let draft = &mut harness.state_mut().creator_workspace.draft;
+    draft.scheduled_enabled = true;
+    for (id, amount) in [(0, "1"), (1, "0")] {
+        draft.scheduled.push(ScheduleDraft {
+            id,
+            timestamp: Some(4_000_000_000_000 + id * 60_000),
+            recipient: Recipient::Owner,
+            amount: TokenAmountInput::tokens(amount),
+        });
+    }
+    harness.state_mut().creator_workspace.next_schedule_id = 2;
+    let source = problem_of(&harness, DraftField::ScheduledAllocation);
+    report_failed_check(&mut harness, source);
+    assert!(nth_input_focused_in_view(
+        &harness,
+        Role::TextInput,
+        "Scheduled amount",
+        1
+    ));
+
+    harness.state_mut().creator_workspace.draft.scheduled[1].amount = TokenAmountInput::tokens("1");
+    harness.state_mut().creator_workspace.draft.scheduled[1].timestamp = Some(0);
+    harness.state_mut().creator_workspace.section = Section::Review;
+    harness.run();
+    let source = problem_of(&harness, DraftField::ScheduledAllocation);
+    report_failed_check(&mut harness, source);
+    let dates: Vec<_> = harness
+        .query_all_by(|node| {
+            node.role() == Role::TextInput
+                && node
+                    .label()
+                    .is_some_and(|label| label.starts_with("Allocation date and time ("))
+        })
+        .collect();
+    assert_eq!(dates.len(), 2);
+    assert!(dates[1].is_focused());
+}
+
+#[test]
+fn a_group_problem_leads_to_the_input_of_its_group_and_member() {
+    use crate::model::token_creator::groups::GroupDraft;
+    use crate::model::token_creator::rules::ActorDraft;
+    use dash_sdk::dpp::platform_value::string_encoding::Encoding;
+    let (mut harness, _dir) = creator(Section::Review, 1260.0);
+    let draft = &mut harness.state_mut().creator_workspace.draft;
+    let member = |byte| Identifier::from([byte; 32]).to_string(Encoding::Base58);
+    draft.groups = vec![GroupDraft::new(0), GroupDraft::new(3)];
+    for (group, byte) in draft.groups.iter_mut().zip([1, 3]) {
+        group.members[0].identity = member(byte);
+        group.members[1].identity = member(byte + 1);
+    }
+    draft.groups[1].members[1].identity = "not an identity".into();
+    let source = problem_of(&harness, DraftField::Groups);
+    report_failed_check(&mut harness, source);
+    assert_eq!(harness.state().creator_workspace.section, Section::Groups);
+    assert!(nth_input_focused_in_view(
+        &harness,
+        Role::TextInput,
+        "Member identity ID",
+        3
+    ));
+
+    let draft = &mut harness.state_mut().creator_workspace.draft;
+    draft.groups[1].members[1].identity = member(4);
+    draft.permissions.main_group_change = ActorDraft::Group(9);
+    harness.state_mut().creator_workspace.section = Section::Review;
+    harness.run();
+    let source = problem_of(&harness, DraftField::MainGroupReplacement);
+    report_failed_check(&mut harness, source);
+    assert!(nth_input_focused_in_view(
+        &harness,
+        Role::ComboBox,
+        "Who can change the main group",
+        0
+    ));
+}

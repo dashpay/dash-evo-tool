@@ -926,9 +926,7 @@ mod private_document_guidance_tests {
     use dash_sdk::dpp::{dashcore::Network, version::PlatformVersion};
     use dash_sdk::platform::Identifier;
 
-    fn refusal(max_items: Option<u32>) -> DraftError {
-        let version = PlatformVersion::latest();
-        let owner = Identifier::from([18; 32]);
+    fn private_draft(max_items: Option<u32>) -> TokenDraft {
         let mut draft = TokenDraft::example(false);
         let mut property = serde_json::json!({
             "type": "array", "byteArray": true, "position": 0,
@@ -945,6 +943,13 @@ mod private_document_guidance_tests {
             }
         })
         .to_string();
+        draft
+    }
+
+    fn refusal(max_items: Option<u32>) -> DraftError {
+        let version = PlatformVersion::latest();
+        let owner = Identifier::from([18; 32]);
+        let draft = private_draft(max_items);
         let contract = contract::canonical_contract(
             owner,
             1,
@@ -973,6 +978,21 @@ mod private_document_guidance_tests {
             "{message}"
         );
         assert!(!message.contains("Set its entrySize"), "{message}");
+    }
+
+    #[test]
+    fn validate_refuses_an_oversized_private_document_offline() {
+        let error = private_draft(Some(5000))
+            .validate(None, Network::Testnet, PlatformVersion::latest(), 0)
+            .unwrap_err();
+        assert_eq!(
+            (error.section, error.field),
+            (Section::Documents, DraftField::DocumentTypes)
+        );
+        assert!(
+            matches!(error.issue, DraftIssue::PrivatePayloadTooLarge { .. }),
+            "{error:?}"
+        );
     }
 
     #[test]

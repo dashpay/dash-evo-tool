@@ -1,6 +1,7 @@
 use super::rules::{RuleKind, parse_identity};
 use super::*;
 use dash_sdk::dpp::dashcore::Network;
+use dash_sdk::dpp::data_contract::accessors::v0::DataContractV0Getters;
 use dash_sdk::dpp::data_contract::associated_token::{
     token_configuration_convention::{
         TokenConfigurationConvention, v0::TokenConfigurationConventionV0,
@@ -18,6 +19,7 @@ use dash_sdk::dpp::data_contract::associated_token::{
         TokenPreProgrammedDistribution, v0::TokenPreProgrammedDistributionV0,
     },
 };
+use dash_sdk::dpp::data_contract::document_type::validate_private_document_entry_size;
 use dash_sdk::dpp::data_contract::group::Group;
 use dash_sdk::dpp::version::PlatformVersion;
 use dash_sdk::platform::Identifier;
@@ -135,7 +137,14 @@ impl TokenDraft {
         now_ms: u64,
     ) -> Result<(), DraftError> {
         let params = self.parse_for(owner, network, version, now_ms)?;
-        super::contract::canonical_contract(owner.unwrap_or_default(), 1, params, version).map(drop)
+        let contract =
+            super::contract::canonical_contract(owner.unwrap_or_default(), 1, params, version)?;
+        // The SDK's private document preflight, which the check before payment runs.
+        for document_type in contract.document_types().values() {
+            validate_private_document_entry_size(document_type.as_ref())
+                .map_err(|source| DraftError::private_documents(source, version))?;
+        }
+        Ok(())
     }
 
     /// [`Self::parse`]; a missing `owner` is replaced by the all-zero

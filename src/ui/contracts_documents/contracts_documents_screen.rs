@@ -4,6 +4,7 @@ use crate::backend_task::document::DocumentTask::{self, FetchDocumentsPage}; // 
 use crate::backend_task::error::TaskError;
 use crate::backend_task::{BackendTask, BackendTaskContext};
 use crate::context::AppContext;
+use crate::model::index_only_document::is_index_only;
 use crate::model::qualified_contract::QualifiedContract;
 use crate::ui::components::Component;
 use crate::ui::components::confirmation_dialog::{ConfirmationDialog, ConfirmationStatus};
@@ -59,6 +60,8 @@ pub struct DocumentQueryScreen {
     selected_document_type: DocumentType,
     selected_index: Option<Index>,
     pub matching_documents: Vec<Document>,
+    /// The document type of the query whose results are shown.
+    results_document_type: Option<DocumentType>,
     document_query_status: DocumentQueryStatus,
     confirmation_dialog: Option<ConfirmationDialog>,
     contract_to_remove: Option<Identifier>,
@@ -154,6 +157,7 @@ impl DocumentQueryScreen {
             selected_document_type,
             selected_index: None,
             matching_documents: vec![],
+            results_document_type: None,
             document_query_status: DocumentQueryStatus::NotStarted,
             confirmation_dialog: None,
             contract_to_remove: None,
@@ -297,6 +301,19 @@ impl DocumentQueryScreen {
         let mut action = AppAction::None;
         ui.separator();
         ui.add_space(10.0);
+
+        if let Some(notice) = self
+            .results_document_type
+            .as_ref()
+            .filter(|_| self.document_query_status == DocumentQueryStatus::Complete)
+            .and_then(index_only_results_notice)
+        {
+            ui.label(
+                egui::RichText::new(notice)
+                    .color(DashColors::text_secondary(ui.visuals().dark_mode)),
+            );
+            ui.add_space(10.0);
+        }
 
         // Controls section
         if !self.matching_documents.is_empty() {
@@ -609,6 +626,7 @@ impl ScreenLike for DocumentQueryScreen {
         self.document_query.clear();
         self.document_query_status = DocumentQueryStatus::NotStarted;
         self.matching_documents.clear();
+        self.results_document_type = None;
         self.current_page = 1;
         self.next_cursors.clear();
         self.has_next_page = false;
@@ -666,6 +684,7 @@ impl ScreenLike for DocumentQueryScreen {
                     .iter()
                     .filter_map(|(_, doc)| doc.clone())
                     .collect();
+                self.results_document_type = fetched_document_type(context);
             }
             BackendTaskSuccessResult::PageDocuments(page_docs, next_cursor)
                 if context.is_fetch_documents_page()
@@ -680,6 +699,7 @@ impl ScreenLike for DocumentQueryScreen {
                     .iter()
                     .filter_map(|(_, doc)| doc.clone())
                     .collect();
+                self.results_document_type = fetched_document_type(context);
                 self.has_next_page = next_cursor.is_some();
                 if let Some(cursor) = next_cursor {
                     self.next_cursors.push(cursor.clone());
@@ -863,6 +883,27 @@ impl ScreenLike for DocumentQueryScreen {
     }
 }
 
+/// The document type a document fetch queried.
+fn fetched_document_type(context: &BackendTaskContext) -> Option<DocumentType> {
+    let (BackendTaskContext::FetchDocuments(query) | BackendTaskContext::FetchDocumentsPage(query)) =
+        context.operation()
+    else {
+        return None;
+    };
+    query
+        .data_contract
+        .document_type_cloned_for_name(&query.document_type_name)
+        .ok()
+}
+
+/// The notice shown above the results of an indexOnly document type, whose
+/// rows are rebuilt from the network's indexes.
+fn index_only_results_notice(document_type: &DocumentType) -> Option<&'static str> {
+    is_index_only(document_type.as_ref()).then_some(
+        "Entries of this document type are rebuilt from the network's indexes and are read-only. You can delete an entry on networks that support deletion by values if the document type allows it. Its computed ID does not identify a stored document.",
+    )
+}
+
 /// Convert a `Document` to a `serde_json::Value`, then filter out unselected fields,
 /// then serialize the result to JSON/YAML.
 fn doc_to_filtered_string(
@@ -938,6 +979,67 @@ mod tests {
         let mut query = DocumentQuery::new(Arc::new(contract), "domain").expect("domain query");
         query.limit = limit;
         query
+    }
+
+    /// The read-only notice follows the type whose results are shown, not
+    /// the type selected in the chooser since.
+    #[test]
+    fn index_only_notice_follows_the_displayed_results() {
+        use egui_kittest::kittest::Queryable;
+        const NOTICE: &str = "rebuilt from the network's indexes";
+        let like_contract = crate::model::index_only_document::test_fixtures::index_only_contract();
+        let like_type = like_contract
+            .document_type_cloned_for_name("like")
+            .expect("like type");
+        let like_query = DocumentQuery::new(Arc::new(like_contract), "like").expect("like query");
+        let cases = [
+            (like_query, None, true),
+            (query(10), Some(like_type), false),
+        ];
+        for (fetched, selected_since, notice_expected) in cases {
+            let tmp = tempfile::tempdir().expect("temp data dir");
+            let ctx = crate::context::test_support::test_app_context(tmp.path());
+            let mut screen = DocumentQueryScreen::new(&ctx);
+            let context = BackendTaskContext::FetchDocumentsPage(Box::new(fetched));
+            screen.document_query_status = DocumentQueryStatus::WaitingForResult;
+            screen.pending_fetch_context.track(context.clone());
+            screen.display_backend_task_result(
+                &context,
+                BackendTaskSuccessResult::PageDocuments(Default::default(), None),
+            );
+            if let Some(selected) = selected_since {
+                screen.selected_document_type = selected;
+            }
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(1280.0, 900.0))
+                .build_ui_state(
+                    |ui, screen: &mut DocumentQueryScreen| {
+                        screen.show_output(ui);
+                    },
+                    screen,
+                );
+            harness.run();
+            assert_eq!(
+                harness.query_by_label_contains(NOTICE).is_some(),
+                notice_expected
+            );
+        }
+    }
+
+    #[test]
+    fn index_only_results_are_labelled_read_only() {
+        use dash_sdk::dpp::data_contract::accessors::v0::DataContractV0Getters;
+        let contract = crate::model::index_only_document::test_fixtures::index_only_contract();
+        let owned = |name: &str| {
+            contract
+                .document_type_for_name(name)
+                .expect("document type")
+                .to_owned_document_type()
+        };
+        let notice = index_only_results_notice(&owned("like")).expect("a notice");
+        assert!(notice.contains("read-only"));
+        assert!(notice.contains("networks that support deletion by values"));
+        assert!(index_only_results_notice(&owned("note")).is_none());
     }
 
     #[test]

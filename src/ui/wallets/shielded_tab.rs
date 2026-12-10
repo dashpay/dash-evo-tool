@@ -724,7 +724,11 @@ impl ShieldedTabView {
                     });
                 }
             }
-            Some(Check::MinRole(_) | Check::Experimental(_)) => {
+            Some(
+                Check::MinRole(_)
+                | Check::Experimental(_)
+                | Check::IndexOnlyDocumentDeleteSupported,
+            ) => {
                 ui.label(
                     RichText::new(SHIELDED_OPERATIONS_ROLE_UNAVAILABLE_LABEL)
                         .size(12.0)

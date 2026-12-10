@@ -22,28 +22,65 @@ pub enum ExperimentalFeature {
 /// available iff ALL of its checks are met (AND semantics).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Check {
+    /// The proven network version supports deleting index-only entries.
+    IndexOnlyDocumentDeleteSupported,
     /// The user is operating in at least this role (role axis).
     MinRole(UserRole),
     /// An experimental feature that has not stabilised yet (stability axis).
     /// When the feature stabilises this check is removed and it unlocks for
     /// EVERY role.
     Experimental(ExperimentalFeature),
-    // FUTURE — not built now (YAGNI). A context predicate ("wallet loaded",
-    // "identity exists", …) would be added here as one variant, e.g.
-    // `Context(ContextPredicate)`, evaluated in `is_met`. No such variant is
-    // introduced today because no current callsite gates availability on one.
+    // FUTURE — not built now (YAGNI). Further context predicates ("wallet
+    // loaded", "identity exists", …) would be added here as variants
+    // evaluated in `is_met`, like the network-version check above.
+}
+
+/// Why the verified network version cannot currently enable index-only deletion.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum IndexOnlyDeleteUnavailable {
+    #[error("Wait for the connection to confirm the network version, then try again.")]
+    Unverified,
+    #[error(
+        "This network uses a newer version than this app supports. Update Dash Evo Tool and try again."
+    )]
+    UpdateRequired,
+    #[error(
+        "This network does not support deleting entries of this document type yet. Try again after the network upgrades."
+    )]
+    Unsupported,
+}
+
+impl IndexOnlyDeleteUnavailable {
+    pub(crate) fn check(ctx: &AppContext) -> Result<(), Self> {
+        let info = ctx.protocol_version_info();
+        if info.newer_protocol_available {
+            return Err(Self::UpdateRequired);
+        }
+        let verified = info.verified_version.ok_or(Self::Unverified)?;
+        let version = dash_sdk::dpp::version::PlatformVersion::get_optional(verified)
+            .ok_or(Self::UpdateRequired)?;
+        if crate::model::index_only_document::index_only_delete_supported(version) {
+            Ok(())
+        } else {
+            Err(Self::Unsupported)
+        }
+    }
 }
 
 impl Check {
     fn is_met(&self, ctx: &AppContext) -> bool {
         match self {
+            Check::IndexOnlyDocumentDeleteSupported => {
+                IndexOnlyDeleteUnavailable::check(ctx).is_ok()
+            }
             Check::MinRole(min) => ctx.user_role().at_least(*min),
             Check::Experimental(f) => ctx.experimental_enabled(*f),
         }
     }
 }
 
-/// Named feature gate. Role and experimental checks must all pass.
+/// Named feature gate. Its role, experimental and network-version checks
+/// must all pass.
 ///
 /// Adding a new gate:
 /// 1. Add a variant here
@@ -80,12 +117,16 @@ pub enum FeatureGate {
     /// Gated at [`UserRole::Developer`]; the successor to the old overloaded
     /// developer-mode flag, which conflated this tier with Power-role disclosure.
     DeveloperTools,
+    /// Deleting index-only entries on the required protocol 14 or newer network.
+    IndexOnlyDocumentDelete,
 }
 
 impl FeatureGate {
-    /// Role and experimental checks that must all pass for this feature.
+    /// Role, experimental and network-version checks that must all pass for
+    /// this feature.
     fn checks(self) -> &'static [Check] {
         match self {
+            FeatureGate::IndexOnlyDocumentDelete => &[Check::IndexOnlyDocumentDeleteSupported],
             FeatureGate::Shielded => &[],
             FeatureGate::ShieldedOperations => {
                 &[Check::Experimental(ExperimentalFeature::Shielded)]

@@ -407,6 +407,9 @@ impl BackendTask {
                 DocumentTask::BroadcastDocument {
                     qualified_identity, ..
                 }
+                | DocumentTask::DeleteIndexOnlyDocument {
+                    qualified_identity, ..
+                }
                 | DocumentTask::DeleteDocument {
                     qualified_identity, ..
                 }
@@ -3329,6 +3332,17 @@ mod tests {
             }),
             document_task(DocumentTask::DeleteDocument {
                 document_id: other,
+                action_fee_agreement: None,
+                document_type: document_type.clone(),
+                data_contract: contract.clone(),
+                qualified_identity: payer.clone(),
+                identity_key: key.clone(),
+                token_payment_info: None,
+            }),
+            document_task(DocumentTask::DeleteIndexOnlyDocument {
+                entry_owner_id: payer_id,
+                document_id: other,
+                values: Default::default(),
                 action_fee_agreement: None,
                 document_type: document_type.clone(),
                 data_contract: contract.clone(),

@@ -6,6 +6,7 @@ use crate::backend_task::FeeResult;
 use crate::backend_task::error::TaskError;
 use crate::backend_task::{BackendTask, document::DocumentTask};
 use crate::context::AppContext;
+use crate::context::feature_gate::{FeatureGate, IndexOnlyDeleteUnavailable};
 use crate::model::document::new_document_for_creation;
 use crate::model::fee_estimation::format_credits_as_dash;
 use crate::model::fee_estimation::{
@@ -13,6 +14,10 @@ use crate::model::fee_estimation::{
     document_action_fee_quote_for_payer,
 };
 use crate::model::identity_key_usability::{KeyRequirements, SigningScope};
+use crate::model::index_only_document::{
+    IndexOnlyDeleteError, IndexOnlyDeleteValues, is_index_only, validate_entry_owner,
+    validate_index_only_delete,
+};
 use crate::model::qualified_contract::QualifiedContract;
 use crate::model::qualified_identity::QualifiedIdentity;
 use crate::model::wallet::Wallet;
@@ -182,6 +187,11 @@ pub struct DocumentActionScreen {
 
     // Delete-specific
     pub fetched_documents: IndexMap<Identifier, Option<Document>>,
+    /// The fetched entry of an indexOnly type selected for deletion.
+    index_only_entry: Option<Document>,
+    /// The values the selected indexOnly entry is deleted by, as editable
+    /// JSON (prefilled from the fetched entry).
+    index_only_values_input: String,
 
     // Fee tracking
     pub completed_fee_result: Option<FeeResult>,
@@ -237,6 +247,19 @@ fn token_payment(
         })
 }
 
+/// Shown for an action other than a delete on an indexOnly document type.
+const INDEX_ONLY_READ_ONLY_NOTICE: &str = "Entries of this document type are rebuilt from the network's indexes and are read-only: they cannot be edited, replaced, transferred or sold. Use Delete Document if this type and network support deletion by values.";
+
+/// How an indexOnly entry is deleted, above its delete form.
+const INDEX_ONLY_DELETE_INTRO: &str = "Entries of this document type are rebuilt from the network's indexes. They are read-only, and an entry is deleted by the values it was created with, not by its ID.";
+
+/// Above the editable values of the selected indexOnly entry.
+const INDEX_ONLY_VALUES_HINT: &str = "These are the values the network returned for this entry. If some were not returned, add them exactly as the entry was created with.";
+
+/// The confirmation of an indexOnly delete: Platform matches the entry by
+/// its values and refuses a mismatch only after the fee is paid.
+const INDEX_ONLY_DELETE_WARNING: &str = "The network deletes your entry matching the values you enter. If no entry matches, the delete fails and the fee is still charged. Check that the values identify the entry you want to delete.";
+
 impl DocumentActionScreen {
     pub fn new(
         app_context: Arc<AppContext>,
@@ -289,6 +312,8 @@ impl DocumentActionScreen {
             identities_map,
             recipient_id_input: String::new(),
             fetched_documents: IndexMap::new(),
+            index_only_entry: None,
+            index_only_values_input: String::new(),
             completed_fee_result: None,
             refresh_banner: None,
             action_fee_confirmation: None,
@@ -322,6 +347,8 @@ impl DocumentActionScreen {
     /// fetched before it can be sent while it runs or after it fails.
     fn dispatch_fetch(&mut self, query: DocumentQuery) -> AppAction {
         self.clear_fetched_document_state();
+        self.no_documents_found = false;
+        self.fetched_documents.clear();
         self.broadcast_status = BroadcastStatus::Fetching;
         let task = BackendTask::DocumentTask(Box::new(DocumentTask::FetchDocuments(query)));
         self.pending_fetch.dispatch_with(task, ())
@@ -390,6 +417,7 @@ impl DocumentActionScreen {
         self.clear_fetched_document_state();
         self.no_documents_found = false;
         self.fetched_documents.clear();
+        self.clear_index_only_entry();
     }
 
     /// Start the form over on `app_context`'s network. Nothing selected,
@@ -424,6 +452,7 @@ impl DocumentActionScreen {
         self.price_input.clear();
         self.recipient_id_input.clear();
         self.fetched_documents.clear();
+        self.clear_index_only_entry();
         self.pending_fetch.clear();
         self.pending_broadcast.clear();
     }
@@ -523,6 +552,7 @@ impl DocumentActionScreen {
             self.abandon_pending_fetch();
             self.no_documents_found = false;
             self.fetched_documents.clear();
+            self.clear_index_only_entry();
             if let Some(identity) = &self.selected_identity {
                 self.selected_key = auto_selected_document_key(
                     identity,
@@ -564,6 +594,19 @@ impl DocumentActionScreen {
     }
 
     fn render_action_specific_inputs(&mut self, ui: &mut Ui) -> AppAction {
+        if self.selected_type_is_index_only() {
+            return match self.action_type {
+                DocumentActionType::Delete => self.render_index_only_delete_inputs(ui),
+                _ => {
+                    let dark_mode = ui.style().visuals.dark_mode;
+                    ui.label(
+                        RichText::new(INDEX_ONLY_READ_ONLY_NOTICE)
+                            .color(DashColors::warning_color(dark_mode)),
+                    );
+                    AppAction::None
+                }
+            };
+        }
         match self.action_type {
             DocumentActionType::Create => AppAction::None, // Handled separately
             DocumentActionType::Delete => self.render_delete_inputs(ui),
@@ -616,34 +659,8 @@ impl DocumentActionScreen {
 
         // Check if we can fetch owned documents
         if self.fetched_documents.is_empty() {
-            if let Some(qid) = &self.selected_identity {
-                let doc_type = self
-                    .selected_document_type
-                    .as_ref()
-                    .expect("Document type should be selected");
-                let doc_type_name = doc_type.name();
-                if doc_type.indexes().iter().any(|i| {
-                    i.1.properties
-                        .first()
-                        .expect("Expected at least one property")
-                        .name
-                        == "$ownerId"
-                }) {
-                    let contract = self
-                        .selected_contract
-                        .as_ref()
-                        .expect("Contract should be selected")
-                        .contract
-                        .clone();
-                    let mut query = DocumentQuery::new(contract, doc_type_name)
-                        .expect("Failed to create document query");
-                    query = query.with_where(WhereClause {
-                        field: "$ownerId".to_string(),
-                        operator: dash_sdk::drive::query::WhereOperator::Equal,
-                        value: dash_sdk::dpp::platform_value::Value::Identifier(
-                            qid.identity.id().into(),
-                        ),
-                    });
+            if self.selected_identity.is_some() {
+                if let Some(query) = self.owned_documents_query() {
                     ui.label("This document type has an index on $ownerId, so you can fetch owned documents to view and select.");
                     ui.add_space(10.0);
                     if self.fetch_button(ui, "Fetch Owned Documents").clicked() {
@@ -730,6 +747,175 @@ impl DocumentActionScreen {
             self.render_token_cost_info(ui, &doc_type.clone());
         }
         action |= self.render_broadcast_button(ui);
+        action
+    }
+
+    /// Whether the selected type has an index starting with `$ownerId`, so
+    /// its documents can be fetched by owner.
+    fn selected_type_has_owner_index(&self) -> bool {
+        self.selected_document_type
+            .as_ref()
+            .is_some_and(|doc_type| {
+                doc_type.indexes().values().any(|index| {
+                    index
+                        .properties
+                        .first()
+                        .is_some_and(|property| property.name == "$ownerId")
+                })
+            })
+    }
+
+    /// The query for the selected identity's documents of the selected type,
+    /// when the type has an index starting with `$ownerId`.
+    fn owned_documents_query(&self) -> Option<DocumentQuery> {
+        let identity = self.selected_identity.as_ref()?;
+        let doc_type = self.selected_document_type.as_ref()?;
+        let contract = self.selected_contract.as_ref()?;
+        if !self.selected_type_has_owner_index() {
+            return None;
+        }
+        let query = DocumentQuery::new(contract.contract.clone(), doc_type.name()).ok()?;
+        Some(query.with_where(WhereClause {
+            field: "$ownerId".to_string(),
+            operator: dash_sdk::drive::query::WhereOperator::Equal,
+            value: Value::Identifier(identity.identity.id().into()),
+        }))
+    }
+
+    fn selected_type_is_index_only(&self) -> bool {
+        self.selected_document_type
+            .as_ref()
+            .is_some_and(|doc_type| is_index_only(doc_type.as_ref()))
+    }
+
+    /// Whether this screen deletes an entry of an indexOnly type.
+    fn is_index_only_delete(&self) -> bool {
+        self.action_type == DocumentActionType::Delete && self.selected_type_is_index_only()
+    }
+
+    fn clear_index_only_entry(&mut self) {
+        self.index_only_entry = None;
+        self.index_only_values_input.clear();
+    }
+
+    /// Selects a fetched indexOnly entry for deletion, prefilling the values
+    /// it is deleted by.
+    fn select_index_only_entry(&mut self, document: Document) {
+        self.index_only_values_input = IndexOnlyDeleteValues::from_document(&document).to_json();
+        self.index_only_entry = Some(document);
+    }
+
+    /// The values the selected indexOnly entry is deleted by, checked the
+    /// way the backend checks them.
+    fn index_only_delete_values(&self) -> Result<IndexOnlyDeleteValues, IndexOnlyDeleteError> {
+        if let Some(entry) = &self.index_only_entry {
+            let identity = self
+                .selected_identity
+                .as_ref()
+                .ok_or(IndexOnlyDeleteError::OwnerMismatch)?;
+            validate_entry_owner(entry.owner_id(), identity.identity.id())?;
+        }
+        let values = IndexOnlyDeleteValues::from_json(&self.index_only_values_input)?;
+        if let Some(doc_type) = &self.selected_document_type {
+            validate_index_only_delete(
+                doc_type.as_ref(),
+                &values,
+                self.app_context.platform_version(),
+            )?;
+        }
+        Ok(values)
+    }
+
+    fn render_index_only_delete_inputs(&mut self, ui: &mut Ui) -> AppAction {
+        let mut action = AppAction::None;
+        let dark_mode = ui.style().visuals.dark_mode;
+        ui.heading("3. Select the entry to delete:");
+        ui.add_space(10.0);
+        if self
+            .selected_document_type
+            .as_ref()
+            .is_some_and(|ty| !ty.documents_can_be_deleted())
+        {
+            ui.label(IndexOnlyDeleteError::NotDeletable.to_string());
+            return action;
+        }
+        if let Err(reason) = IndexOnlyDeleteUnavailable::check(&self.app_context) {
+            ui.label(RichText::new(reason.to_string()).color(DashColors::warning_color(dark_mode)));
+            return action;
+        }
+
+        ui.label(INDEX_ONLY_DELETE_INTRO);
+        ui.add_space(10.0);
+        if !self.selected_type_has_owner_index() {
+            ui.label("Dash Evo Tool cannot list your entries of this document type, because it has no index that starts with the owner, so it cannot delete them. Choose a different document type.");
+        } else if let Some(query) = self.owned_documents_query() {
+            ui.label("Fetch your entries and select the one to delete.");
+            if self.fetch_button(ui, "Fetch My Entries").clicked() {
+                self.clear_index_only_entry();
+                self.set_fetching_banner(ui.ctx(), "Fetching your entries...");
+                action = self.dispatch_fetch(query);
+            }
+        } else if self.selected_identity.is_none() {
+            ui.label("Select an identity to fetch your entries.");
+        }
+
+        let mut selected = None;
+        if !self.fetched_documents.is_empty() {
+            ui.add_space(10.0);
+            for document in self.fetched_documents.values().flatten() {
+                let doc_id_str = document.id().to_string(Encoding::Base58);
+                ui.horizontal(|ui| {
+                    ui.label(&doc_id_str);
+                    ui.label(
+                        RichText::new("Read-only entry")
+                            .color(DashColors::text_secondary(dark_mode)),
+                    );
+                    if ui.button("Select").clicked() {
+                        selected = Some(document.clone());
+                    }
+                });
+            }
+        }
+        if let Some(document) = selected {
+            self.select_index_only_entry(document);
+        }
+
+        if self.no_documents_found {
+            ui.add_space(10.0);
+            ui.label("No entries found.");
+        }
+        if self.broadcast_status == BroadcastStatus::Fetching {
+            ui.add_space(10.0);
+            ui.spinner();
+        }
+
+        if self.index_only_entry.is_some() {
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(10.0);
+            let values_label = ui.heading("4. Check the values of the entry:");
+            ui.add_space(10.0);
+            ui.label(INDEX_ONLY_VALUES_HINT);
+            ui.add_space(10.0);
+            ui.add(
+                egui::TextEdit::multiline(&mut self.index_only_values_input)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_rows(8)
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(values_label.id);
+            if let Err(error) = self.index_only_delete_values() {
+                ui.add_space(5.0);
+                ui.label(
+                    RichText::new(error.to_string()).color(DashColors::error_color(dark_mode)),
+                );
+            }
+            ui.add_space(10.0);
+            if let Some(doc_type) = &self.selected_document_type {
+                self.render_token_cost_info(ui, &doc_type.clone());
+            }
+            action |= self.render_broadcast_button(ui);
+        }
         action
     }
 
@@ -1238,14 +1424,14 @@ impl DocumentActionScreen {
                     crate::backend_task::platform_info::PlatformInfoTaskRequestType::RefreshDocumentActionFee,
                 ));
             }
-            match action_fee {
-                // A contract fee is paid only with the user's explicit
-                // agreement to the amount shown.
-                Some(quote) => self.open_action_fee_confirmation(quote),
-                None => {
-                    self.agreed_action_fee = None;
-                    action = self.dispatch_document_action(ui.ctx());
-                }
+            // A contract fee is paid only with the user's explicit agreement
+            // to the amount shown, and an indexOnly delete only once the user
+            // was told a mismatched value is refused after the fee is paid.
+            if action_fee.is_some() || self.is_index_only_delete() {
+                self.open_action_fee_confirmation(action_fee);
+            } else {
+                self.agreed_action_fee = None;
+                action = self.dispatch_document_action(ui.ctx());
             }
         }
 
@@ -1276,23 +1462,21 @@ impl DocumentActionScreen {
         action
     }
 
-    /// Ask the user to agree to the contract fee `quote` before the action is
-    /// sent.
+    /// Ask the user to agree to the contract fee `quote`, and to an indexOnly
+    /// delete, before the action is sent.
     /// The action is built now, carrying the quoted agreement, and the dialog
     /// blocks the form behind it, so what the user confirms is what is sent.
-    fn open_action_fee_confirmation(&mut self, quote: DocumentActionFeeQuote) {
-        self.agreed_action_fee = Some(quote.agreement);
+    fn open_action_fee_confirmation(&mut self, quote: Option<DocumentActionFeeQuote>) {
+        self.agreed_action_fee = quote.as_ref().map(|quote| quote.agreement);
         let task = self.create_document_action();
         self.agreed_action_fee = None;
         if task == BackendTask::None {
             return;
         }
+        let (title, text) =
+            confirmation_title_and_text(quote.as_ref(), self.is_index_only_delete());
         self.action_fee_confirmation = Some(PendingActionFeeConfirmation {
-            dialog: ConfirmationDialog::new(
-                "Confirm contract fee".to_string(),
-                action_fee_confirmation_text(&quote),
-            )
-            .blocks_input(true),
+            dialog: ConfirmationDialog::new(title.to_string(), text).blocks_input(true),
             task,
         });
     }
@@ -1409,6 +1593,9 @@ impl DocumentActionScreen {
     }
 
     fn create_delete_task(&self) -> BackendTask {
+        if self.is_index_only_delete() {
+            return self.create_index_only_delete_task();
+        }
         let document_id =
             Identifier::from_string(&self.document_id_input, Encoding::Base58).unwrap_or_default();
 
@@ -1421,6 +1608,40 @@ impl DocumentActionScreen {
         BackendTask::DocumentTask(Box::new(DocumentTask::DeleteDocument {
             action_fee_agreement: self.agreed_action_fee,
             document_id,
+            document_type: doc_type.clone(),
+            data_contract: Arc::new(contract.contract.clone()),
+            qualified_identity: identity.clone(),
+            identity_key: key.clone(),
+            token_payment_info,
+        }))
+    }
+
+    fn create_index_only_delete_task(&self) -> BackendTask {
+        let Some(entry) = &self.index_only_entry else {
+            return BackendTask::None;
+        };
+        let values = match self.index_only_delete_values() {
+            Ok(values) => values,
+            Err(error) => {
+                MessageBanner::set_global(
+                    self.app_context.egui_ctx(),
+                    error.to_string(),
+                    crate::ui::MessageType::Error,
+                );
+                return BackendTask::None;
+            }
+        };
+        let Some((doc_type, contract, identity, key)) = self.require_selections() else {
+            return BackendTask::None;
+        };
+        // Charged as the delete by id is, optional cost choice included.
+        let token_payment_info = self.token_payment_for(doc_type.document_deletion_token_cost());
+
+        BackendTask::DocumentTask(Box::new(DocumentTask::DeleteIndexOnlyDocument {
+            entry_owner_id: entry.owner_id(),
+            action_fee_agreement: self.agreed_action_fee,
+            document_id: entry.id(),
+            values,
             document_type: doc_type.clone(),
             data_contract: Arc::new(contract.contract.clone()),
             qualified_identity: identity.clone(),
@@ -1922,6 +2143,12 @@ impl DocumentActionScreen {
         {
             return false;
         }
+        if self.action_type != DocumentActionType::Create && self.selected_type_is_index_only() {
+            return self.is_index_only_delete()
+                && self.index_only_entry.is_some()
+                && FeatureGate::IndexOnlyDocumentDelete.is_available(&self.app_context)
+                && self.index_only_delete_values().is_ok();
+        }
         if matches!(
             self.action_type,
             DocumentActionType::Create | DocumentActionType::Replace
@@ -2349,6 +2576,25 @@ fn action_fee_summary(quote: &DocumentActionFeeQuote) -> String {
             owner = format_credits_as_dash(owner),
             moderators = format_credits_as_dash(moderators)
         ),
+    }
+}
+
+/// The title and text of the confirmation shown before a document action
+/// that charges a contract fee (`quote`) or deletes an indexOnly entry.
+fn confirmation_title_and_text(
+    quote: Option<&DocumentActionFeeQuote>,
+    index_only_delete: bool,
+) -> (&'static str, String) {
+    match (quote, index_only_delete) {
+        (Some(quote), true) => (
+            "Confirm contract fee",
+            format!(
+                "{}\n\n{INDEX_ONLY_DELETE_WARNING}",
+                action_fee_confirmation_text(quote)
+            ),
+        ),
+        (Some(quote), false) => ("Confirm contract fee", action_fee_confirmation_text(quote)),
+        (None, _) => ("Delete this entry?", INDEX_ONLY_DELETE_WARNING.to_string()),
     }
 }
 
@@ -3460,6 +3706,7 @@ mod tests {
         let _ = harness.state_mut().dispatch_fetch(fetch_query());
         assert!(harness.state().pending_fetch.is_pending());
 
+        harness.state_mut().select_index_only_entry(like_entry());
         harness.get_by_value(current).click();
         harness.run();
         harness.get_by_label_contains(other).click();
@@ -3470,6 +3717,8 @@ mod tests {
             screen.selected_identity.as_ref().map(|qi| qi.identity.id()),
             Some(other_id)
         );
+        assert!(screen.index_only_entry.is_none());
+        assert!(screen.index_only_values_input.is_empty());
         assert!(!screen.pending_fetch.is_pending());
         assert!(screen.broadcast_status == BroadcastStatus::NotBroadcasted);
     }
@@ -3623,7 +3872,7 @@ mod tests {
         screen.document_id_input = shown.to_string(Encoding::Base58);
 
         let quote = quote(ActionFeePricing::Fixed, 1_000, 0);
-        screen.open_action_fee_confirmation(quote);
+        screen.open_action_fee_confirmation(Some(quote));
         // The form behind the dialog changes before the user confirms.
         screen.document_id_input = Identifier::new([0x22; 32]).to_string(Encoding::Base58);
 
@@ -3714,6 +3963,380 @@ mod tests {
             "{} to its moderators",
             format_credits_as_dash(quote.moderators)
         )));
+    }
+
+    /// A screen for `action` on the indexOnly `like` type, with an identity
+    /// and a key that can sign it, on a network at `protocol_version`.
+    fn index_only_screen(
+        action: DocumentActionType,
+        protocol_version: impl Into<Option<u32>>,
+    ) -> (tempfile::TempDir, DocumentActionScreen) {
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        if let Some(version) = protocol_version.into() {
+            crate::context::test_support::prove_protocol_version(&context, version);
+        }
+        let contract = QualifiedContract {
+            contract: crate::model::index_only_document::test_fixtures::index_only_contract(),
+            alias: None,
+        };
+        let like = owned_document_type(&contract, "like");
+        let key = auth_key(1, like.security_level_requirement(), None);
+        let mut screen = DocumentActionScreen::new(context, None, action);
+        screen.selected_contract = Some(contract);
+        screen.selected_document_type = Some(like);
+        screen.selected_identity = Some(identity_holding(std::slice::from_ref(&key)));
+        screen.selected_key = Some(key);
+        (dir, screen)
+    }
+
+    /// A fetched `like` entry, rebuilt with the id the network computes.
+    fn like_entry() -> Document {
+        DocumentV0 {
+            id: Identifier::new([0x33; 32]),
+            owner_id: Identifier::new([0xD0; 32]),
+            properties: BTreeMap::from([("postId".to_string(), Value::Identifier([7; 32]))]),
+            ..Default::default()
+        }
+        .into()
+    }
+
+    #[test]
+    fn index_only_delete_explains_each_network_version_gate() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let latest = dash_sdk::dpp::version::PlatformVersion::latest().protocol_version;
+        let states = [
+            (
+                None,
+                "Wait for the connection to confirm the network version",
+            ),
+            (Some(latest + 1), "Update Dash Evo Tool"),
+            (Some(13), "after the network upgrades"),
+            (Some(14), "Fetch My Entries"),
+        ];
+        for (version, expected) in states {
+            let (_dir, screen) = index_only_screen(DocumentActionType::Delete, version);
+            let mut harness = Harness::builder().build_ui_state(
+                |ui, screen: &mut DocumentActionScreen| {
+                    screen.render_index_only_delete_inputs(ui);
+                },
+                screen,
+            );
+            harness.run();
+            assert!(
+                harness.query_by_label_contains(expected).is_some(),
+                "{version:?} should show {expected}"
+            );
+            assert_eq!(
+                harness.query_by_label("Fetch My Entries").is_some(),
+                version == Some(14)
+            );
+        }
+    }
+
+    #[test]
+    fn index_only_read_only_notice_and_delete_form_respect_type_permissions() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let (_dir, mut screen) = index_only_screen(DocumentActionType::Delete, 14);
+        let contract = QualifiedContract {
+            contract: crate::model::index_only_document::test_fixtures::index_only_contract_with_like_deletion(false),
+            alias: None,
+        };
+        screen.selected_document_type = Some(owned_document_type(&contract, "like"));
+        screen.selected_contract = Some(contract);
+        let mut harness = Harness::builder().build_ui_state(
+            |ui, screen: &mut DocumentActionScreen| {
+                screen.render_index_only_delete_inputs(ui);
+            },
+            screen,
+        );
+        harness.run();
+        assert!(harness.query_by_label("Fetch My Entries").is_none());
+        harness.get_by_label(&IndexOnlyDeleteError::NotDeletable.to_string());
+        assert!(
+            INDEX_ONLY_READ_ONLY_NOTICE
+                .contains("if this type and network support deletion by values")
+        );
+        assert!(
+            TaskError::IndexOnlyDocumentReadOnly
+                .to_string()
+                .contains("if this type and network support deletion by values")
+        );
+    }
+
+    /// Without an identity the form asks for one; the missing-index message
+    /// is kept for types that have no owner index.
+    #[test]
+    fn index_only_delete_asks_for_an_identity_before_fetching() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let (_dir, mut screen) = index_only_screen(DocumentActionType::Delete, 14);
+        screen.selected_identity = None;
+        let mut harness = Harness::builder().build_ui_state(
+            |ui, screen: &mut DocumentActionScreen| {
+                screen.render_index_only_delete_inputs(ui);
+            },
+            screen,
+        );
+        harness.run();
+        assert!(
+            harness
+                .query_by_label_contains("Select an identity to fetch your entries")
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label_contains("Choose a different document type")
+                .is_none()
+        );
+        assert!(harness.query_by_label("Fetch My Entries").is_none());
+    }
+
+    /// The intro asks the user to fetch entries only when they can be
+    /// fetched; otherwise the form says the entries cannot be deleted.
+    #[test]
+    fn index_only_delete_offers_fetching_only_with_an_owner_index() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        for (type_name, fetchable) in [("like", true), ("tag", false)] {
+            let (_dir, mut screen) = index_only_screen(DocumentActionType::Delete, 14);
+            let contract = screen.selected_contract.clone().expect("contract");
+            screen.selected_document_type = Some(owned_document_type(&contract, type_name));
+            let mut harness = Harness::builder().build_ui_state(
+                |ui, screen: &mut DocumentActionScreen| {
+                    screen.render_index_only_delete_inputs(ui);
+                },
+                screen,
+            );
+            harness.run();
+            let has = |text: &str| harness.query_by_label_contains(text).is_some();
+            assert_eq!(has("Fetch your entries"), fetchable, "{type_name}");
+            assert_eq!(
+                has("Choose a different document type"),
+                !fetchable,
+                "{type_name}"
+            );
+        }
+    }
+
+    /// Fetching again drops the entries listed before, so a failed refetch
+    /// leaves no old entry to select and delete.
+    #[test]
+    fn index_only_refetch_drops_the_previous_entries() {
+        let (_dir, mut screen) = index_only_screen(DocumentActionType::Delete, 14);
+        let entry = like_entry();
+        screen.fetched_documents.insert(entry.id(), Some(entry));
+        screen.no_documents_found = true;
+        let query = screen.owned_documents_query().expect("owner query");
+
+        let context = dispatched_context(screen.dispatch_fetch(query));
+
+        assert!(screen.fetched_documents.is_empty());
+        assert!(!screen.no_documents_found);
+        screen.display_backend_task_error(&context, &TaskError::IndexOnlyDocumentReadOnly);
+        assert!(screen.fetched_documents.is_empty());
+        assert!(screen.broadcast_status == BroadcastStatus::NotBroadcasted);
+    }
+
+    #[test]
+    fn index_only_values_editor_has_a_label() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let (_dir, mut screen) = index_only_screen(DocumentActionType::Delete, 14);
+        screen.select_index_only_entry(like_entry());
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1200.0, 1000.0))
+            .build_ui_state(
+                |ui, screen: &mut DocumentActionScreen| {
+                    screen.render_index_only_delete_inputs(ui);
+                },
+                screen,
+            );
+        harness.run();
+        harness.get_by_label("4. Check the values of the entry:");
+    }
+
+    #[test]
+    fn index_only_delete_refuses_another_owner() {
+        let (_dir, mut screen) = index_only_screen(DocumentActionType::Delete, 14);
+        let mut entry = like_entry();
+        entry.set_owner_id(Identifier::new([9; 32]));
+        screen.select_index_only_entry(entry);
+        assert!(!screen.can_broadcast());
+        assert!(matches!(
+            screen.create_index_only_delete_task(),
+            BackendTask::None
+        ));
+    }
+
+    #[test]
+    fn index_only_create_keeps_the_existing_create_action() {
+        let (_dir, mut screen) = index_only_screen(DocumentActionType::Create, 14);
+        assert!(!screen.can_broadcast());
+        screen.field_inputs.insert(
+            "postId".into(),
+            Identifier::new([7; 32]).to_string(Encoding::Base58),
+        );
+        assert!(screen.can_broadcast());
+    }
+
+    /// Replace, transfer, purchase and set price are never offered for an
+    /// indexOnly type, even with a document at hand.
+    #[test]
+    fn index_only_entries_are_read_only() {
+        for action in [
+            DocumentActionType::Replace,
+            DocumentActionType::Transfer,
+            DocumentActionType::Purchase,
+            DocumentActionType::SetPrice,
+        ] {
+            let (_dir, mut screen) = index_only_screen(action.clone(), 14);
+            screen.original_doc = Some(like_entry());
+            screen.document_id_input = like_entry().id().to_string(Encoding::Base58);
+            screen.recipient_id_input = Identifier::new([9; 32]).to_string(Encoding::Base58);
+            screen.price_input = "10".to_string();
+            screen.fetched_price = Some(10);
+            assert!(!screen.can_broadcast(), "{action:?} must not be offered");
+        }
+    }
+
+    /// Selecting a fetched entry prefills its values, and the delete sent
+    /// names the entry by them.
+    #[test]
+    fn an_index_only_entry_is_deleted_by_its_values() {
+        let (_dir, mut screen) = index_only_screen(DocumentActionType::Delete, 14);
+        assert!(!screen.can_broadcast(), "nothing selected yet");
+        screen.select_index_only_entry(like_entry());
+        assert!(screen.can_broadcast());
+
+        let task = screen.create_document_action();
+        let BackendTask::DocumentTask(task) = task else {
+            panic!("a document task, got {task:?}");
+        };
+        let DocumentTask::DeleteIndexOnlyDocument {
+            document_id,
+            values,
+            ..
+        } = *task
+        else {
+            panic!("a delete by values");
+        };
+        assert_eq!(document_id, Identifier::new([0x33; 32]));
+        use dash_sdk::dpp::data_contract::document_type::methods::DocumentTypeV0Methods;
+        let mut carried = values.values;
+        owned_document_type(screen.selected_contract.as_ref().unwrap(), "like")
+            .as_ref()
+            .sanitize_document_properties(&mut carried);
+        assert_eq!(
+            carried.get("postId").and_then(|v| v.to_identifier().ok()),
+            Some(Identifier::new([7; 32]))
+        );
+    }
+
+    /// An indexOnly delete honours "Pay the token cost" like every other
+    /// action: an optional deletion cost the user chose not to pay is not
+    /// carried, and a kept one is.
+    #[test]
+    fn an_index_only_delete_skips_an_optional_token_cost_the_user_declined() {
+        use dash_sdk::dpp::data_contract::document_type::accessors::DocumentTypeV1Setters;
+        let (_dir, mut screen) = index_only_screen(DocumentActionType::Delete, 14);
+        let cost = DocumentActionTokenCost {
+            token_contract_position: 0,
+            token_amount: 5,
+            optional: true,
+            ..Default::default()
+        };
+        screen
+            .selected_document_type
+            .as_mut()
+            .expect("a selected type")
+            .set_document_deletion_token_cost(Some(cost));
+        screen.select_index_only_entry(like_entry());
+
+        let token_payment = |screen: &mut DocumentActionScreen| {
+            let BackendTask::DocumentTask(task) = screen.create_document_action() else {
+                panic!("a document task");
+            };
+            let DocumentTask::DeleteIndexOnlyDocument {
+                token_payment_info, ..
+            } = *task
+            else {
+                panic!("a delete by values");
+            };
+            token_payment_info
+        };
+
+        screen.pay_optional_token_cost = false;
+        assert_eq!(
+            token_payment(&mut screen),
+            None,
+            "the declined cost is not paid"
+        );
+        screen.pay_optional_token_cost = true;
+        assert_eq!(
+            token_payment(&mut screen),
+            Some(TokenPaymentInfo::V0(TokenPaymentInfoV0 {
+                payment_token_contract_id: None,
+                token_contract_position: 0,
+                gas_fees_paid_by: cost.gas_fees_paid_by,
+                minimum_token_cost: None,
+                maximum_token_cost: Some(5),
+            })),
+            "the kept cost is paid, capped at its amount"
+        );
+    }
+
+    /// Values edited into a delete Platform would refuse are not sent.
+    #[test]
+    fn edited_values_are_checked_before_the_delete_is_offered() {
+        let (_dir, mut screen) = index_only_screen(DocumentActionType::Delete, 14);
+        screen.select_index_only_entry(like_entry());
+        screen.index_only_values_input = "{}".to_string();
+        assert!(!screen.can_broadcast(), "postId is required");
+        screen.index_only_values_input = "not json".to_string();
+        assert!(!screen.can_broadcast());
+    }
+
+    #[test]
+    fn an_index_only_delete_is_not_offered_below_protocol_14() {
+        let (_dir, mut screen) = index_only_screen(DocumentActionType::Delete, 13);
+        screen.select_index_only_entry(like_entry());
+        assert!(!screen.can_broadcast());
+    }
+
+    /// The delete confirmation identifies the target by its values and includes the fee.
+    #[test]
+    fn the_index_only_delete_confirmation_warns_about_mismatched_values() {
+        let (_, text) = confirmation_title_and_text(None, true);
+        assert!(text.contains("entry matching the values you enter"));
+        assert!(text.contains("the fee is still charged"));
+
+        let quote = quote(ActionFeePricing::Fixed, 1_000, 0);
+        let (_, text) = confirmation_title_and_text(Some(&quote), true);
+        assert!(text.contains(&action_fee_confirmation_text(&quote)));
+        assert!(text.contains(INDEX_ONLY_DELETE_WARNING));
+
+        let (_, text) = confirmation_title_and_text(Some(&quote), false);
+        assert!(!text.contains(INDEX_ONLY_DELETE_WARNING));
+    }
+
+    /// A stored document type keeps its delete by id.
+    #[test]
+    fn a_stored_document_type_is_still_deleted_by_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        crate::context::test_support::prove_protocol_version(&context, 14);
+        let contract = dpns();
+        let domain = owned_document_type(&contract, "domain");
+        let key = auth_key(1, domain.security_level_requirement(), None);
+        let mut screen = DocumentActionScreen::new(context, None, DocumentActionType::Delete);
+        screen.selected_contract = Some(contract);
+        screen.selected_document_type = Some(domain);
+        screen.selected_identity = Some(identity_holding(std::slice::from_ref(&key)));
+        screen.selected_key = Some(key);
+        screen.document_id_input = Identifier::new([0x11; 32]).to_string(Encoding::Base58);
+        assert!(screen.can_broadcast());
+        let BackendTask::DocumentTask(task) = screen.create_document_action() else {
+            panic!("a document task");
+        };
+        assert!(matches!(*task, DocumentTask::DeleteDocument { .. }));
     }
 
     /// Action fees are declared per transition, so every

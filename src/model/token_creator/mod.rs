@@ -165,7 +165,7 @@ impl DraftField {
             Self::RecurringInterval => "Recurring interval",
             Self::RecurringFunction => "Recurring function",
             Self::FunctionParameter(parameter) => parameter.label(),
-            Self::PhaseAmount => "Phase amount",
+            Self::PhaseAmount => "Phases",
             Self::Preview => "Preview",
             Self::PreviewIndex => "Preview index",
             Self::PreviewTotal => "Preview total",

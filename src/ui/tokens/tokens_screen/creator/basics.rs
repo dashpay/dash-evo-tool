@@ -133,9 +133,10 @@ fn names(ui: &mut Ui, state: &mut CreatorWorkspace) -> Option<egui::Response> {
     first
 }
 
-/// The supply policy choices and the current choice.
+/// The supply policy choices and the current choice; returns the first choice.
 fn policy(ui: &mut Ui, state: &mut CreatorWorkspace) -> Option<egui::Response> {
-    ui.horizontal_wrapped(|ui| {
+    let first = ui.horizontal_wrapped(|ui| {
+        let mut first = None;
         for (limited, caption, title) in [
             (false, "Compare fixed example", "Fixed supply"),
             (
@@ -144,21 +145,24 @@ fn policy(ui: &mut Ui, state: &mut CreatorWorkspace) -> Option<egui::Response> {
                 "Owner-managed, with a hard cap",
             ),
         ] {
-            if ui.button(caption).clicked() {
+            let choice = ui.button(caption);
+            if choice.clicked() {
                 state.proposal = Some(Proposal {
                     title,
                     draft: state.draft.example_proposal(limited),
                 });
             }
+            first.get_or_insert(choice);
         }
         if ui.button("Choose custom rules →").clicked() {
             state.draft.policy = Policy::Custom;
             state.section = Section::Supply;
         }
+        first
     });
     ui.label(policy_label(state.draft.policy));
     if state.undo.is_some() && ui.button("Undo last example or template").clicked() {
         state.undo_proposal();
     }
-    None
+    first.inner
 }

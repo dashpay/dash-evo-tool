@@ -350,15 +350,17 @@ impl FunctionDraft {
             },
             FunctionKind::Stepwise => {
                 let mut steps = BTreeMap::new();
+                let phase =
+                    |issue| DraftError::new(Section::Distribution, DraftField::PhaseAmount, issue);
                 for (index, amount) in &self.steps {
                     let index = index
                         .parse::<u64>()
-                        .map_err(|_| self.error(S, DraftIssue::Unsigned))?;
+                        .map_err(|_| phase(DraftIssue::Unsigned))?;
                     let amount = amount
                         .parse(decimals)
-                        .map_err(|source| self.error(Amount, DraftIssue::Amount(source)))?;
+                        .map_err(|source| phase(DraftIssue::Amount(source)))?;
                     if steps.insert(index, amount).is_some() {
-                        return Err(self.error(S, DraftIssue::DuplicateStep));
+                        return Err(phase(DraftIssue::DuplicateStep));
                     }
                 }
                 DistributionFunction::Stepwise(steps)

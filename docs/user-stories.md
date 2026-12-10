@@ -203,7 +203,7 @@ As a user, I want to transfer credits between my Platform payment addresses so t
 
 - Fee deduction strategy selection.
 - Used in internal wallet operations.
-- Once the transfer completes, the sent credits are no longer offered for later payments, such as Shield Max.
+- Once the transfer completes, the sent credits are no longer offered for later payments, such as Shield Max. Rarely, the send form's address list still shows the old balance until the next sync or a manual Refresh (#1221).
 
 ### WAL-020: Withdraw from Platform address to Core [Implemented]
 **Persona:** Priya, Jordan
@@ -212,7 +212,7 @@ As a user, I want to withdraw credits from a Platform address back to a Core add
 
 - Destination Core address input.
 - Fee strategy configuration.
-- Once the withdrawal completes, the withdrawn credits are no longer offered for later payments, such as Shield Max.
+- Once the withdrawal completes, the withdrawn credits are no longer offered for later payments, such as Shield Max. Rarely, the send form's address list still shows the old balance until the next sync or a manual Refresh (#1221).
 
 ### WAL-021: Navigate wallet accounts via tabs [Implemented]
 **Persona:** Alex, Priya

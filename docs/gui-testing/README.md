@@ -116,7 +116,7 @@ the local offline checks do not exercise hosted sudoers policy.
 The keyless wallet remains burnable and must never be used beyond this run.
 The GUI can reveal a derived WIF or spend funds if the agent ignores its
 instructions. Text/tree scanning blocks WIF exports, but screenshots have no
-independent OCR scan. This residual is accepted for the low-value, at-most-1-tDASH
+independent OCR scan. This residual is accepted for the low-value, at-most-1.25-tDASH
 burner; never use mainnet or an operator wallet here.
 
 Smoke launches an empty Testnet profile first and requires a graceful window close
@@ -133,41 +133,72 @@ redemption within the 10-minute lifetime; expired solutions are never redeemed.
 The testnet P2PKH refund
 address comes from `depositAddress`, with optional repository variable
 `QA_FAUCET_REFUND_ADDRESS` taking precedence when valid; an invalid override
-falls back to a valid `depositAddress`. If neither is valid, POST is skipped
-with a warning in the report and step summary. Funds are then abandoned with
-the disposable testnet wallet. Funding is capped at 1 tDASH. Known funding refusal
-is recorded while other reachable screens are still tested. An ambiguous payout is
-never retried; it requires a refund attempt and can leave the result incomplete.
+falls back to a valid `depositAddress`. Funding requires a valid refund address and a live soft
+limit of at least **1.25 tDASH**. The controller requests that exact amount with
+one payout POST. A refusal, stale coin view, lost response or repeated step never
+causes a second request. GUI fixture spending starts only after Insight shows the
+requested payment to the burner. An unfunded run continues its reachable tour.
 
-POST runs with `if: always()` after stopping the GUI. It validates testnet addresses,
-then reads Insight's UTXO list. Sending requires exactly one output with
-the recorded faucet transaction ID, burner address, exact payout amount, a valid
-output index and at least one confirmation. An empty list or matching unconfirmed
-output is polled every 30 seconds for up to 12 minutes. If a funding timeout left
-no transaction ID, the single output to the fresh burner address is accepted within
-`refund_amount`'s bounds (at most the payout); its observed transaction ID is saved
-before sending. Transient HTTP or parse errors are retried within that same window.
-Each read is capped at five seconds
-and the remaining observation budget. Extra or unrelated outputs, mismatched
-amounts or transaction IDs for a known payout, and malformed fields stop POST
-immediately.
-After confirmation,
-`det-cli` is used solely for one Testnet send of the observed output minus 226 duffs back
-to the faucet. It receives the remaining 25-minute step budget minus 15 seconds
-for the final state write: about 12 minutes 45 seconds after a full observation
-window, allowing up to ten minutes for SPV sync. The existing 25-minute step and
-220-minute job limits are unchanged. The refund state is saved as `unknown`
-before the single send. If the CLI exits unsuccessfully, POST checks the burner's
-history on Insight for up to two minutes within the remaining budget. It records
-a refund only when the payout and its spend are the only two transactions, the
-spend consumes exactly the observed output, and its sole output pays the saved
-faucet address the requested amount. The spend must have an InstantSend lock or
-a block confirmation. An inconclusive lookup leaves the refund unknown. The fee allowance
-covers the current one-input P2PKH builder at 1 duff/byte; the sub-dust remainder
-is miner fee. Unexpected inputs, fee/API drift, funds still unconfirmed after the
-window or an uncertain broadcast produce INCOMPLETE without speculative sends. Refunds depend on testnet/SPV and
-the Insight explorer; a lost runner or forced cancellation can prevent POST.
-The ephemeral wallet is not uploaded and cannot be recovered after runner disposal.
+| Full-run allowance | tDASH |
+|---|---:|
+| Typical two-party flow, two burner-derived identities at 0.01 each | 0.02 |
+| Two single-token contracts, 0.20 each | 0.40 |
+| Three optional distribution features and one keyword, 0.10 each | 0.40 |
+| One document contract, one type and one ordinary index | 0.13 |
+| Names, DashPay, documents, test sends and fees including cleanup | 0.30 |
+| **Single request** | **1.25** |
+
+Actual charges depend on enabled features and network conditions. Reuse fixtures,
+choose non-contested names, and stay within the single payout. Only the changed
+flow needs its prerequisites. Core payments and identity transfers stay within
+this run. Registrations and network fees are consumed. Tokens and public
+documents have no tDASH redemption value.
+
+After the workflow stops the GUI, POST opens a Testnet `det-cli serve`
+session. It reads the burner wallet's Core balance and makes at most one send to the saved faucet
+address. The balance must fit within the planned payout. POST reserves 75,000
+duffs (0.00075 tDASH) for fees, enough for the builder's 500 P2PKH inputs at
+the default 1 duff per byte, including the faucet output and change. POST skips
+a Core send if the remainder is below 546 duffs. When GUI spending was enabled,
+POST also lists the wallet bindings in DET. For each burner-owned identity it reads the current
+balance from Testnet Platform Explorer. A balance within the payout cap can
+fund one withdrawal to the faucet, rounded down to whole duffs after reserving
+400 million credits for fees. Amounts below the withdrawal minimum are skipped.
+POST never reads or refunds an identity without a link to the burner wallet,
+such as a public identity loaded read-only or one with an imported key: its
+owner is unconfirmed. The report lists these as not reconciled. A malformed
+identity record leaves the run incomplete.
+If the connection drops, POST closes the old server. It can start one replacement
+and verify the active Testnet wallet list includes the burner before continuing.
+It can repeat an interrupted balance or identity-list read and make first attempts
+for independent refunds.
+
+Immediately before each write the controller saves its arguments and marks
+the refund `unknown` in the run's wallet journal. Repeating POST cannot repeat
+the write. One final read-only pass checks the Core transaction ID in Testnet
+Insight and each planned withdrawal in the owner's public Platform Explorer
+history. A confirmed or InstantSend-locked payment to the faucet, or a completed
+withdrawal matching the owner, address, amount and start time, is marked `sent`.
+If the Core reply is lost, the final pass checks the burner's history on Insight.
+It records a refund only when the recorded payout and its spend are the only two
+transactions, the spend consumes exactly the confirmed payout output, and exactly
+one output pays the saved faucet address the requested amount. A second output
+must match a change script in the same wallet as the provisioned burner address
+in the release's local Testnet database. The spend must have an
+InstantSend lock or a block confirmation. Missing or delayed evidence leaves that
+refund `unknown` and the run incomplete.
+These observations depend on the public indexes. If the faucet payment was
+unconfirmed during funding and POST sees less than the planned payout, the
+payout could still arrive later. The run stays incomplete even when the faucet
+has received a partial return. Transaction fees are spent. Unused fee
+reserves, small balances and funds in other pools may remain in the disposable
+profile. No wallet database or key material is uploaded.
+A PASS covers only the refunds the controller planned and observed. POST reads
+each balance once: a fresh CLI process can report zero before its first wallet
+balance snapshot, and a GUI withdrawal to the burner can arrive after the final
+read. Funds in either case stay in the disposable wallet even when the run
+passes. A PASS also does not prove recovery of funds held by identities without
+a wallet link.
 
 Claude uses pinned CLI `2.1.331`, `--permission-mode default`, 600 turns and a
 130-minute process timeout inside a 132-minute agent step and a 220-minute review
@@ -200,9 +231,7 @@ address or transaction ID is accepted, so the agent could encode up to 32 bytes 
 request URL; the maintainer accepts this, since the only reachable secret is the
 disposable testnet burner, already treated as exposed. Keyboard commands
 activate the recorded DET window
-then use XTEST (`key`/`type` without `--window`). GUI scenarios stop before any
-broadcast or secret
-export. These controls reduce exposure; they do not make public on-chain text
+then use XTEST (`key`/`type` without `--window`). GUI scenarios follow the CI burner budget and never enter or export secrets. These controls reduce exposure; they do not make public on-chain text
 or an LLM verdict trustworthy by themselves.
 
 ### Reruns and verification

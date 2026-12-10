@@ -2,7 +2,6 @@
 
 import json
 import os
-import re
 import subprocess
 import sys
 import time
@@ -12,19 +11,20 @@ from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import insight
+import fixture_refunds
+from det_session import refund_calls, session as refund_session
 from atomic import atomic_write
 from logic import (
-    b58check_decode,
     isolated_env,
     cap_endpoint,
     cap_solve,
     payout_action,
-    refund_amount,
 )
 
 FAUCET = "https://faucet.thepasta.org"
 ROOT = Path(os.environ["QA_ROOT"])
 STATE = ROOT / "wallet.json"
+FIXTURE_BUDGET_DUFFS = 125_000_000  # Itemized in docs/gui-testing/README.md.
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -131,108 +131,74 @@ def provision():
     save(state)
 
 
+def payout_seen(state, timeout):
+    tx = insight.confirmed_transaction(state["txid"], timeout)
+    return insight.payout_output(tx, state["address"], state["payout_duffs"])
+
+
 def fund():
     state = json.loads(STATE.read_text())
-    if state.get("funding") != "not_reached" or not state.get("address"):
+    if (
+        state.get("funding") != "not_reached"
+        or state.get("payout_attempted")
+        or not state.get("address")
+    ):
         return
     status, config = request(FAUCET + "/api/status")
-    if status != 200 or config.get("network") != "testnet":
+    if (
+        status != 200
+        or config.get("status") != "ok"
+        or config.get("network") != "testnet"
+    ):
         return
-    state["refund_address"] = refund_address(config)
-    if state["refund_address"] is None:
-        state["warning"] = REFUND_WARNING
-    state["payout_duffs"] = int(Decimal(str(config["coreFaucetAmount"])) * 100_000_000)
-    if not 0 < state["payout_duffs"] <= 100_000_000:
-        raise ValueError("Faucet payout exceeds the 1 tDASH burner cap")
-    for _ in range(5):
-        cap = token(config["capEndpoint"])
-        # Persist uncertainty BEFORE sending: a lost response must never be retried.
-        state.update(funding="unknown", refund="pending")
-        save(state)
-        status, response = request(
-            FAUCET + "/api/core-faucet",
-            {"address": state["address"], "capToken": cap},
-        )
-        action = payout_action(status, response)
-        if action in ("sent", "replay"):
-            state.update(funding=action, txid=response["txid"])
-            save(state)
-            return
-        if 400 <= status < 500 or action in ("stale", "refused"):
-            state.update(funding="not_reached", refund="not_needed")
-            save(state)
-        if action != "stale":
-            return
-    state["funding"] = "not_reached"
+    destination = refund_address(config)
+    if destination is None:
+        return
+    limit = config.get("amountLimits", {}).get("turnstileAbove")
+    if type(limit) not in (int, float) or not Decimal(str(limit)).is_finite():
+        return
+    amount = Decimal(FIXTURE_BUDGET_DUFFS).scaleb(-8)
+    if Decimal(str(limit)) < amount:
+        return
+    source = address(state["address"])
+    if source == destination:
+        raise ValueError("The burner and faucet must have different addresses")
+    cap = token(config["capEndpoint"])
+    # Persist uncertainty before the only payout POST, including on step re-entry.
+    state.update(
+        funding="unknown",
+        refund="pending",
+        payout_attempted=True,
+        refund_address=destination,
+        payout_duffs=FIXTURE_BUDGET_DUFFS,
+    )
     save(state)
-
-
-def observed_refund(coin, destination, amount, deadline):
-    # Allow for explorer indexing and InstantSend, within the original POST budget.
-    deadline = min(deadline, time.monotonic() + 120)
-    expected_script = f"76a914{b58check_decode(destination)[1:].hex()}88ac"
-
-    def read(kind, value):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("Refund evidence window expired")
-        return insight.query(kind, value, timeout=min(5, remaining))
-
-    while time.monotonic() < deadline:
-        try:
-            history = read("addr", coin["address"])
-            txids = history["transactions"]
-            # The disposable address must have exactly the payout and its spend.
-            if (
-                history["addrStr"] == coin["address"]
-                and isinstance(txids, list)
-                and len(txids) == 2
-                and coin["txid"] in txids
-            ):
-                (txid,) = (
-                    candidate for candidate in txids if candidate != coin["txid"]
-                )
-                tx = read("tx", txid)
-                (vin,) = tx["vin"]
-                (vout,) = tx["vout"]
-                script = vout["scriptPubKey"]
-                confirmed = tx.get("confirmations")
-                if (
-                    re.fullmatch(r"[0-9a-f]{64}", txid)
-                    and tx["txid"] == txid
-                    and vin["txid"] == coin["txid"]
-                    and type(vin["vout"]) is int
-                    and vin["vout"] == coin["vout"]
-                    and vin["addr"] == coin["address"]
-                    and type(vin["valueSat"]) is int
-                    and vin["valueSat"] == coin["satoshis"]
-                    and script["type"] == "pubkeyhash"
-                    and script["addresses"] == [destination]
-                    and script["hex"] == expected_script
-                    and vout["value"] == f"{Decimal(amount).scaleb(-8):.8f}"
-                    and type(confirmed) is int
-                    and confirmed >= 0
-                    and (confirmed > 0 or tx.get("txlock") is True)
-                    and time.monotonic() < deadline
-                ):
-                    return txid
-        except (
-            KeyError,
-            TypeError,
-            ValueError,
-            OSError,
-            RuntimeError,
-            subprocess.SubprocessError,
-        ):
-            pass
-        time.sleep(max(0, min(5, deadline - time.monotonic())))
-    raise RuntimeError("Could not verify the refund on testnet; do not resend")
+    status, response = request(
+        FAUCET + "/api/core-faucet",
+        {"address": source, "amount": float(amount), "capToken": cap},
+    )
+    action = payout_action(status, response)
+    if action in ("sent", "replay"):
+        state.update(funding=action, txid=response["txid"])
+        save(state)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                payout = payout_seen(state, min(5, deadline - time.monotonic()))
+                if payout["spentTxId"] is not None:
+                    return
+            except fixture_refunds.ERRORS:
+                time.sleep(min(2, max(0, deadline - time.monotonic())))
+            else:
+                state["fixture_ready"] = True
+                break
+    elif 400 <= status < 500 or action in ("stale", "refused"):
+        state.update(funding="not_reached", refund="not_needed")
+    save(state)
 
 
 def refund():
     deadline = time.monotonic() + 25 * 60 - 15  # Reserve final state-write time.
-    # Twelve minutes for confirmation leaves 12m45s for SPV sync and the send.
-    observation_deadline = deadline - (12 * 60 + 45)
     state = json.loads(STATE.read_text())
     if state.get("refund") != "pending":
         return
@@ -241,90 +207,29 @@ def refund():
         save(state)
         print(REFUND_WARNING)
         return
-    destination = address(state["refund_address"])
-    source = address(state["address"])
-
-    # The burner address is fresh per run; require a single confirmed output.
-    def observe():
-        remaining = observation_deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("Refund observation deadline expired")
-        return insight.query("addr", source, utxo=True, timeout=min(5, remaining))
-
-    try:
-        while time.monotonic() < observation_deadline:
-            try:
-                utxos = observe()
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-                # Retry unavailable Insight reads within the same observation window.
-                remaining = observation_deadline - time.monotonic()
-                if remaining > 0:
-                    time.sleep(min(30, remaining))
-                continue
-            if not isinstance(utxos, list) or len(utxos) > 1:
-                raise ValueError("Refund needs exactly one unspent faucet output")
-            if utxos:
-                coin = utxos[0]
-                if (
-                    not isinstance(coin, dict)
-                    or type(coin.get("satoshis")) is not int
-                    or type(coin.get("confirmations")) is not int
-                    or coin["confirmations"] < 0
-                    or type(coin.get("vout")) is not int
-                    or not 0 <= coin["vout"] <= 0xFFFFFFFF
-                    or coin.get("address") != source
-                    or not isinstance(coin.get("txid"), str)
-                    or not re.fullmatch(r"[0-9a-f]{64}", coin["txid"])
-                ):
-                    raise ValueError("Refund UTXO is invalid")
-                if (
-                    state.get("txid") is not None or state.get("funding") != "unknown"
-                ) and (
-                    coin["txid"] != state.get("txid")
-                    or coin["satoshis"] != state["payout_duffs"]
-                ):
-                    raise ValueError("Refund input is not the faucet payout")
-                amount = refund_amount(coin["satoshis"], state["payout_duffs"])
-                if coin["confirmations"] >= 1:
-                    break
-            remaining = observation_deadline - time.monotonic()
-            if remaining > 0:
-                time.sleep(min(30, remaining))
-        else:
-            raise TimeoutError("Refund confirmation window expired; no send attempted")
-    except (
-        OSError,
-        ValueError,
-        KeyError,
-        TypeError,
-        RuntimeError,
-        subprocess.SubprocessError,
-    ):
-        state["refund"] = "unknown"
-        save(state)
-        raise
-    state.update(refund="unknown", txid=coin["txid"])
+    state.update(refund="unknown", refunds={})
     save(state)
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError("Refund deadline expired before send; do not resend")
+    address(state["refund_address"])
+    payout = state["payout_duffs"]
+    if type(payout) is not int or not 0 < payout <= FIXTURE_BUDGET_DUFFS:
+        raise ValueError("Invalid planned Testnet payout")
+
+    complete = False
+    # Reserve two minutes for the final public reads, even if a write times out.
+    write_deadline = deadline - 120
     try:
-        result = det(
-            "core-funds-send",
-            "network=testnet",
-            "wallet_id=" + state["wallet_id"],
-            "address=" + destination,
-            f"amount_duffs={amount}",
-            timeout=remaining,
-        )
-    except RuntimeError:
-        txid = observed_refund(coin, destination, amount, deadline)
-    else:
-        txid = result.get("txid", "")
-        if not re.fullmatch(r"[0-9a-f]{64}", txid):
-            raise ValueError("No refund transaction ID; do not resend")
-    state.update(refund="sent", refund_txid=txid, refund_duffs=amount)
-    save(state)
+        with refund_calls(ROOT, state["wallet_id"], write_deadline, refund_session) as (
+            call,
+            ready,
+        ):
+            complete = fixture_refunds.submit_refunds(
+                state, call, ready, save, write_deadline
+            )
+    except fixture_refunds.ERRORS:
+        pass
+    fixture_refunds.check_refunds(
+        state, complete, save, deadline, ROOT / "data/det-testnet.sqlite"
+    )
 
 
 if __name__ == "__main__":

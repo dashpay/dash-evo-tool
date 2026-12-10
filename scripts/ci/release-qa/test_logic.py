@@ -9,7 +9,6 @@ from logic import (
     cap_solve,
     cap_endpoint,
     payout_action,
-    refund_amount,
     verdict,
 )
 
@@ -111,12 +110,6 @@ class LogicTests(unittest.TestCase):
         )
         self.assertEqual(payout_action(429, {"requiresHardCaptcha": True}), "hard")
         self.assertEqual(payout_action(429, {}), "stop")
-
-    def test_refund_integer_contract(self):
-        self.assertEqual(refund_amount(100_000_000, 100_000_000), 99_999_774)
-        for balance in (0, -1, 226, 500, 100_000_001, True, 1.25):
-            with self.assertRaises(ValueError):
-                refund_amount(balance, 100_000_000)
 
 
 if __name__ == "__main__":

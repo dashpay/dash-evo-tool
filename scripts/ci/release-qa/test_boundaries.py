@@ -157,6 +157,8 @@ class DriverTests(unittest.TestCase):
                 "network": "testnet",
                 "depositAddress": "yPrynRN6ViX2rCcRL5SoSi8ntcWgdHSEaS",
                 "coreFaucetAmount": 1,
+                "status": "ok",
+                "amountLimits": {"turnstileAbove": 10},
                 "capEndpoint": "https://faucet.thepasta.org/cap/v1/",
             }
             with (
@@ -169,7 +171,7 @@ class DriverTests(unittest.TestCase):
                     side_effect=[
                         {},
                         {"seed_hash": "id"},
-                        {"address": status["depositAddress"]},
+                        {"address": "yXH5g3P9cV3mLyZChHJv1F9qUtbu3MrzEu"},
                     ],
                 ) as det,
                 patch.object(
@@ -191,36 +193,8 @@ class DriverTests(unittest.TestCase):
                 self.assertNotIn(phrase, (Path(temp) / "wallet.json").read_text())
                 self.assertNotIn("txid", state)
 
-                def send(*args, **kwargs):
-                    saved = json.loads(wallet.STATE.read_text())
-                    self.assertEqual(saved["refund"], "unknown")
-                    self.assertEqual(saved["txid"], "a" * 64)
-                    self.assertEqual(args[0], "core-funds-send")
-                    self.assertIn("amount_duffs=99999774", args)
-                    return {"txid": "b" * 64}
-
-                with patch.object(
-                    wallet.insight,
-                    "query",
-                    return_value=[
-                        {
-                            "address": state["address"],
-                            "satoshis": state["payout_duffs"],
-                            "confirmations": 1,
-                            "vout": 0,
-                            "txid": "a" * 64,
-                        }
-                    ],
-                ):
-                    det.reset_mock(side_effect=True)
-                    det.side_effect = send
-                    wallet.refund()
-                    self.assertEqual(
-                        json.loads(wallet.STATE.read_text())["refund"], "sent"
-                    )
-                    wallet.refund()
-                    det.assert_called_once()
-                    self.assertEqual(request.call_count, 2)
+                wallet.fund()
+                self.assertEqual(request.call_count, 2)
 
 
 class WorkflowTests(unittest.TestCase):
@@ -433,6 +407,26 @@ class WorkflowTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    def test_report_counts_identities_without_a_wallet_link(self):
+        public = "1" * 31 + "3"
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.dict(os.environ, QA_ROOT=temp),
+        ):
+            import run
+
+            root, out = Path(temp), Path(temp) / "report"
+            out.mkdir()
+            (root / "wallet.json").write_text(
+                json.dumps({"unlinked_identities": [public, "<b>x</b>"]})
+            )
+            with patch.object(run, "ROOT", root), patch.object(run, "OUT", out):
+                run.finish()
+            self.assertIn(
+                f"Identities without a wallet link were not reconciled: 1 ({public}).",
+                (out / "report.md").read_text(),
+            )
+
     def test_missing_evidence_and_unreturned_funds_hold_draft(self):
         with (
             tempfile.TemporaryDirectory() as temp,

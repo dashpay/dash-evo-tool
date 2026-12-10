@@ -3,6 +3,7 @@
 import json
 import re
 import subprocess
+from decimal import Decimal
 
 from logic import b58check_decode
 
@@ -30,7 +31,36 @@ def query_path(kind, value, *, utxo=False):
 
 
 def query(kind, value, *, utxo=False, timeout=5):
-    path = query_path(kind, value, utxo=utxo)
+    return read_json(BASE + query_path(kind, value, utxo=utxo), timeout)
+
+
+def confirmed_transaction(txid, timeout):
+    tx = query("tx", txid, timeout=timeout)
+    confirmations = tx["confirmations"]
+    if (
+        tx["txid"] != txid
+        or type(confirmations) is not int
+        or confirmations < 0
+        or (confirmations == 0 and tx.get("txlock") is not True)
+    ):
+        raise ValueError("The Testnet transaction is not confirmed or locked")
+    return tx
+
+
+def payout_output(tx, address, duffs):
+    payments = [
+        row for row in tx["vout"] if row["scriptPubKey"].get("addresses") == [address]
+    ]
+    if (
+        len(payments) != 1
+        or payments[0]["scriptPubKey"]["type"] != "pubkeyhash"
+        or payments[0]["value"] != f"{Decimal(duffs).scaleb(-8):.8f}"
+    ):
+        raise ValueError("The faucet payment does not match the requested payout")
+    return payments[0]
+
+
+def read_json(url, timeout):
     if not 0 < timeout <= 5:
         raise ValueError("Insight request budget expired or exceeds five seconds")
     # curl >= 8.4 (Ubuntu 26.04) enforces size even without Content-Length.
@@ -53,7 +83,7 @@ def query(kind, value, *, utxo=False, timeout=5):
             str(MAX_BYTES),
             "--write-out",
             "\n%{http_code}",
-            BASE + path,
+            url,
         ],
         env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
         capture_output=True,

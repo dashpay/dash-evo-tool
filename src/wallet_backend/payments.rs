@@ -393,8 +393,8 @@ fn dry_run_asset_lock_amount(
 // `core_payment_builder`). The aggregate quotes still have a deadline because
 // they perform many individually bounded selections under a write lock.
 // Confirmed present: this crate's `Cargo.toml` pins `platform` to rev
-// 9b3bb433708daa33e0118be2c80ad056796b074c, whose workspace pins rust-dashcore
-// (`key-wallet`) to rev 1f28b686623c72b517e6620050d06da1945f973f, and that
+// e6456e490b109d41c3fa56e342c8367a33ed4f0b, whose workspace pins rust-dashcore
+// (`key-wallet`) to rev 773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e, and that
 // rev's `key-wallet/src/wallet/managed_wallet_info/coin_selection.rs` carries
 // the prune and the budget. Re-verify whenever either pin moves — the
 // key-wallet reference is a rev, so it cannot drift on its own.

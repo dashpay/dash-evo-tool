@@ -857,6 +857,17 @@ pub enum TaskError {
         source: Box<platform_wallet::error::PlatformWalletError>,
     },
 
+    /// The wallet already holds another identity at this identity's index, and
+    /// a wallet holds one identity per index (dashpay/platform#6689), so it
+    /// cannot act for this one. Nothing was changed or sent.
+    #[error(
+        "This wallet already holds another identity in the place of identity {identity_id}, so it cannot act for it. Add funds to this identity from a different source, such as another wallet."
+    )]
+    IdentityWalletIndexHeld {
+        identity_id: dash_sdk::platform::Identifier,
+        identity_index: u32,
+    },
+
     /// A top-up specified an HD index that does not match the identity's
     /// recorded wallet position. Using a wrong index would derive the wrong
     /// funding account, so the op is stopped before any funds move.

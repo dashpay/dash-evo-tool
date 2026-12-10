@@ -340,7 +340,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 [[package]]
 name = "app-connect-contract"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "platform-value",
  "platform-version",
@@ -2017,7 +2017,7 @@ dependencies = [
 [[package]]
 name = "dapi-grpc"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "bytes",
  "dash-platform-macros",
@@ -2124,7 +2124,7 @@ dependencies = [
 [[package]]
 name = "dash-async"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "futures",
  "thiserror 2.0.21",
@@ -2136,7 +2136,7 @@ dependencies = [
 [[package]]
 name = "dash-context-provider"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "arc-swap",
  "dash-async",
@@ -2151,7 +2151,7 @@ dependencies = [
 [[package]]
 name = "dash-core-proof"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "blst",
  "hex",
@@ -2184,6 +2184,7 @@ dependencies = [
  "dash-sdk",
  "directories",
  "dotenvy",
+ "dpp",
  "ed25519-dalek 3.0.0",
  "eframe",
  "egui",
@@ -2241,7 +2242,7 @@ dependencies = [
 [[package]]
 name = "dash-network"
 version = "0.47.0"
-source = "git+https://github.com/dashpay/rust-dashcore?rev=1f28b686623c72b517e6620050d06da1945f973f#1f28b686623c72b517e6620050d06da1945f973f"
+source = "git+https://github.com/dashpay/rust-dashcore?rev=773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e#773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e"
 dependencies = [
  "dash-params",
  "grovedb-bincode",
@@ -2252,7 +2253,7 @@ dependencies = [
 [[package]]
 name = "dash-network-seeds"
 version = "0.47.0"
-source = "git+https://github.com/dashpay/rust-dashcore?rev=1f28b686623c72b517e6620050d06da1945f973f#1f28b686623c72b517e6620050d06da1945f973f"
+source = "git+https://github.com/dashpay/rust-dashcore?rev=773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e#773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e"
 dependencies = [
  "dash-network",
 ]
@@ -2313,7 +2314,7 @@ dependencies = [
 [[package]]
 name = "dash-platform-macros"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "heck",
  "quote",
@@ -2323,7 +2324,7 @@ dependencies = [
 [[package]]
 name = "dash-platform-queries"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "dapi-grpc",
  "dash-context-provider",
@@ -2351,7 +2352,7 @@ dependencies = [
 [[package]]
 name = "dash-sdk"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2392,7 +2393,7 @@ dependencies = [
 [[package]]
 name = "dash-spv"
 version = "0.47.0"
-source = "git+https://github.com/dashpay/rust-dashcore?rev=1f28b686623c72b517e6620050d06da1945f973f#1f28b686623c72b517e6620050d06da1945f973f"
+source = "git+https://github.com/dashpay/rust-dashcore?rev=773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e#773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e"
 dependencies = [
  "async-trait",
  "bip324",
@@ -2435,7 +2436,7 @@ dependencies = [
 [[package]]
 name = "dashcore"
 version = "0.47.0"
-source = "git+https://github.com/dashpay/rust-dashcore?rev=1f28b686623c72b517e6620050d06da1945f973f#1f28b686623c72b517e6620050d06da1945f973f"
+source = "git+https://github.com/dashpay/rust-dashcore?rev=773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e#773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2461,7 +2462,7 @@ dependencies = [
 [[package]]
 name = "dashcore-crypto"
 version = "0.47.0"
-source = "git+https://github.com/dashpay/rust-dashcore?rev=1f28b686623c72b517e6620050d06da1945f973f#1f28b686623c72b517e6620050d06da1945f973f"
+source = "git+https://github.com/dashpay/rust-dashcore?rev=773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e#773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e"
 dependencies = [
  "base58ck",
  "bitcoin-crypto",
@@ -2478,6 +2479,7 @@ dependencies = [
  "ml-kem",
  "p384",
  "serde",
+ "sha3 0.12.0",
  "slh-dsa",
  "thiserror 2.0.21",
  "tracing",
@@ -2487,12 +2489,12 @@ dependencies = [
 [[package]]
 name = "dashcore-private"
 version = "0.47.0"
-source = "git+https://github.com/dashpay/rust-dashcore?rev=1f28b686623c72b517e6620050d06da1945f973f#1f28b686623c72b517e6620050d06da1945f973f"
+source = "git+https://github.com/dashpay/rust-dashcore?rev=773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e#773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e"
 
 [[package]]
 name = "dashcore-rpc"
 version = "0.47.0"
-source = "git+https://github.com/dashpay/rust-dashcore?rev=1f28b686623c72b517e6620050d06da1945f973f#1f28b686623c72b517e6620050d06da1945f973f"
+source = "git+https://github.com/dashpay/rust-dashcore?rev=773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e#773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e"
 dependencies = [
  "dashcore-rpc-json",
  "hex-conservative 1.3.0",
@@ -2505,7 +2507,7 @@ dependencies = [
 [[package]]
 name = "dashcore-rpc-json"
 version = "0.47.0"
-source = "git+https://github.com/dashpay/rust-dashcore?rev=1f28b686623c72b517e6620050d06da1945f973f#1f28b686623c72b517e6620050d06da1945f973f"
+source = "git+https://github.com/dashpay/rust-dashcore?rev=773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e#773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e"
 dependencies = [
  "dashcore",
  "grovedb-bincode",
@@ -2520,7 +2522,7 @@ dependencies = [
 [[package]]
 name = "dashcore_hashes"
 version = "0.47.0"
-source = "git+https://github.com/dashpay/rust-dashcore?rev=1f28b686623c72b517e6620050d06da1945f973f#1f28b686623c72b517e6620050d06da1945f973f"
+source = "git+https://github.com/dashpay/rust-dashcore?rev=773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e#773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e"
 dependencies = [
  "bitcoin_hashes 1.2.0",
  "dash-pow",
@@ -2532,7 +2534,7 @@ dependencies = [
 [[package]]
 name = "dashpay-contract"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "platform-value",
  "platform-version",
@@ -2543,7 +2545,7 @@ dependencies = [
 [[package]]
 name = "data-contracts"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "app-connect-contract",
  "dashpay-contract",
@@ -2591,7 +2593,7 @@ dependencies = [
  "cbc 0.1.2",
  "dbus",
  "fastrand",
- "hkdf",
+ "hkdf 0.12.4",
  "num",
  "once_cell",
  "openssl",
@@ -2612,7 +2614,7 @@ dependencies = [
 [[package]]
 name = "decision-proposals-contract"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "platform-value",
  "platform-version",
@@ -2851,7 +2853,7 @@ dependencies = [
 [[package]]
 name = "document-history-contract"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "platform-value",
  "platform-version",
@@ -2880,7 +2882,7 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 [[package]]
 name = "dpns-contract"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "platform-value",
  "platform-version",
@@ -2891,7 +2893,7 @@ dependencies = [
 [[package]]
 name = "dpp"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2959,7 +2961,7 @@ dependencies = [
 [[package]]
 name = "dpp-json-convertible-derive"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2969,7 +2971,7 @@ dependencies = [
 [[package]]
 name = "drive"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "byteorder",
  "derive_more 1.0.0",
@@ -2996,7 +2998,7 @@ dependencies = [
 [[package]]
 name = "drive-proof-verifier"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "dapi-grpc",
  "dash-context-provider",
@@ -3333,6 +3335,7 @@ dependencies = [
  "digest 0.11.3",
  "ff 0.14.0",
  "group 0.14.0",
+ "hkdf 0.13.0",
  "hybrid-array",
  "rand_core 0.10.1",
  "sec1",
@@ -4105,7 +4108,7 @@ dependencies = [
 [[package]]
 name = "git-state"
 version = "0.47.0"
-source = "git+https://github.com/dashpay/rust-dashcore?rev=1f28b686623c72b517e6620050d06da1945f973f#1f28b686623c72b517e6620050d06da1945f973f"
+source = "git+https://github.com/dashpay/rust-dashcore?rev=773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e#773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e"
 
 [[package]]
 name = "gl_generator"
@@ -4858,6 +4861,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hkdf"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018"
+dependencies = [
+ "hmac 0.13.0",
+]
+
+[[package]]
 name = "hmac"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5535,7 +5547,7 @@ dependencies = [
 [[package]]
 name = "json-schema-compatibility-validator"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "json-patch",
  "once_cell",
@@ -5600,7 +5612,7 @@ dependencies = [
 [[package]]
 name = "key-wallet"
 version = "0.47.0"
-source = "git+https://github.com/dashpay/rust-dashcore?rev=1f28b686623c72b517e6620050d06da1945f973f#1f28b686623c72b517e6620050d06da1945f973f"
+source = "git+https://github.com/dashpay/rust-dashcore?rev=773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e#773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e"
 dependencies = [
  "async-trait",
  "bip39 3.0.0",
@@ -5620,7 +5632,7 @@ dependencies = [
 [[package]]
 name = "key-wallet-manager"
 version = "0.47.0"
-source = "git+https://github.com/dashpay/rust-dashcore?rev=1f28b686623c72b517e6620050d06da1945f973f#1f28b686623c72b517e6620050d06da1945f973f"
+source = "git+https://github.com/dashpay/rust-dashcore?rev=773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e#773109ef55ed93a694b1fb1a5f8cc3f00d4ccc4e"
 dependencies = [
  "async-trait",
  "dashcore",
@@ -5644,7 +5656,7 @@ dependencies = [
 [[package]]
 name = "keyword-search-contract"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "platform-value",
  "platform-version",
@@ -5839,7 +5851,7 @@ dependencies = [
 [[package]]
 name = "masternode-reward-shares-contract"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "platform-value",
  "platform-version",
@@ -6023,7 +6035,7 @@ dependencies = [
 [[package]]
 name = "moderation-charters-contract"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "platform-value",
  "platform-version",
@@ -7194,7 +7206,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 [[package]]
 name = "platform-encryption"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "aes 0.8.4",
  "cbc 0.1.2",
@@ -7208,7 +7220,7 @@ dependencies = [
 [[package]]
 name = "platform-serialization"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "grovedb-bincode",
  "platform-version",
@@ -7217,7 +7229,7 @@ dependencies = [
 [[package]]
 name = "platform-serialization-derive"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7228,7 +7240,7 @@ dependencies = [
 [[package]]
 name = "platform-value"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "base64 0.22.1",
  "bs58",
@@ -7248,7 +7260,7 @@ dependencies = [
 [[package]]
 name = "platform-version"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "grovedb-bincode",
  "grovedb-version 7.0.0",
@@ -7259,7 +7271,7 @@ dependencies = [
 [[package]]
 name = "platform-versioning"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7269,7 +7281,7 @@ dependencies = [
 [[package]]
 name = "platform-wallet"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -7305,7 +7317,7 @@ dependencies = [
 [[package]]
 name = "platform-wallet-storage"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "apple-native-keyring-store",
  "argon2 0.5.3",
@@ -8332,7 +8344,7 @@ dependencies = [
 [[package]]
 name = "rs-dapi-client"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "backon",
  "chrono",
@@ -8361,7 +8373,7 @@ dependencies = [
 [[package]]
 name = "rs-sdk-trusted-context-provider"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "arc-swap",
  "dash-async",
@@ -9751,7 +9763,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 [[package]]
 name = "token-history-contract"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "platform-value",
  "platform-version",
@@ -9762,7 +9774,7 @@ dependencies = [
 [[package]]
 name = "token-market-contract"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "platform-value",
  "platform-version",
@@ -10537,7 +10549,7 @@ dependencies = [
 [[package]]
 name = "wallet-utils-contract"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "platform-value",
  "platform-version",
@@ -11601,7 +11613,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 [[package]]
 name = "withdrawals-contract"
 version = "5.1.1"
-source = "git+https://github.com/dashpay/platform?rev=9b3bb433708daa33e0118be2c80ad056796b074c#9b3bb433708daa33e0118be2c80ad056796b074c"
+source = "git+https://github.com/dashpay/platform?rev=e6456e490b109d41c3fa56e342c8367a33ed4f0b#e6456e490b109d41c3fa56e342c8367a33ed4f0b"
 dependencies = [
  "num_enum",
  "platform-value",

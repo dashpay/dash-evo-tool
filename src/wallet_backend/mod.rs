@@ -2538,8 +2538,7 @@ impl WalletBackend {
     ///
     /// The spawned SPV background task holds `Arc<SpvRuntime>`, which
     /// transitively keeps `Arc<SqlitePersister>` alive via the chain
-    /// `SpvRuntime → event_manager → BalanceUpdateHandler → wallets →
-    /// Arc<PlatformWallet> → WalletPersister::inner`.  The upstream
+    /// `SpvRuntime → event_manager → DashPayPaymentHandler → persister`.  The upstream
     /// `platform-wallet-storage` crate uses a process-global `REGISTRY`
     /// (`OnceLock<Mutex<HashSet<PathBuf>>>`) to enforce a single open per
     /// path; a path is removed from the registry only in
@@ -4343,6 +4342,12 @@ fn map_shielded_op_error(e: platform_wallet::error::PlatformWalletError) -> Task
         | P::TokenShieldedInsufficientBalance { .. }
         | P::TokenShieldedPoolSpendPending { .. }
         | P::ShieldedOperationInProgress
+        // Variants introduced by Platform `v5.2-dev` e6456e49: identity
+        // registration and shielded token minting, neither served by this map.
+        | P::IdentityKeysNeedNewerSdkVersion { .. }
+        | P::IdentityFundingBelowMinimum { .. }
+        | P::WalletRemovedBeforeKeysStored(_)
+        | P::TokenMintToPoolNotPermitted { .. }
         ) => TaskError::WalletBackend {
             source: Arc::new(other),
         },
@@ -4405,6 +4410,17 @@ fn map_identity_register_error(e: platform_wallet::error::PlatformWalletError) -
             return classify_sdk_error_or(sdk_error, |e| TaskError::IdentityCreateRejected {
                 source: Box::new(e),
             });
+        }
+        // A new lock below the wallet's estimate for these keys, refused before
+        // it was built; the same refusal as DET's own pre-check.
+        platform_wallet::error::PlatformWalletError::IdentityFundingBelowMinimum {
+            funding_duffs,
+            minimum_duffs,
+        } => {
+            return TaskError::AssetLockAmountBelowNetworkFee {
+                amount_duffs: funding_duffs,
+                minimum_duffs,
+            };
         }
         other => other,
     };
@@ -4756,6 +4772,15 @@ fn identity_op_error_kind(e: &platform_wallet::error::PlatformWalletError) -> Id
         | P::TokenShieldedInsufficientBalance { .. }
         | P::TokenShieldedPoolSpendPending { .. }
         | P::ShieldedOperationInProgress
+        // Variants introduced by Platform `v5.2-dev` e6456e49. All are refusals
+        // before anything was sent; registration maps the funding minimum
+        // itself (`map_identity_register_error`). DET registers only secp256k1
+        // keys, so the SDK-version refusal and the key-storing removal do not
+        // arise, and it does not mint into a shielded pool.
+        | P::IdentityKeysNeedNewerSdkVersion { .. }
+        | P::IdentityFundingBelowMinimum { .. }
+        | P::WalletRemovedBeforeKeysStored(_)
+        | P::TokenMintToPoolNotPermitted { .. }
         => IdentityOpErrorKind::Other,
     }
 }
@@ -5609,6 +5634,29 @@ mod tests {
         assert!(
             matches!(mapped, TaskError::IdentityCreateRejected { .. }),
             "Expected IdentityCreateRejected, got: {mapped:?}"
+        );
+    }
+
+    /// The wallet refuses a new lock below its estimate of what the identity's
+    /// keys need before anything is built. The user is told the minimum to
+    /// enter, as for DET's own pre-check, not the generic retry envelope.
+    #[test]
+    fn map_identity_register_error_reports_funding_below_the_keys_minimum() {
+        let mapped = map_identity_register_error(
+            platform_wallet::error::PlatformWalletError::IdentityFundingBelowMinimum {
+                funding_duffs: 40_000,
+                minimum_duffs: 52_000,
+            },
+        );
+        assert!(
+            matches!(
+                mapped,
+                TaskError::AssetLockAmountBelowNetworkFee {
+                    amount_duffs: 40_000,
+                    minimum_duffs: 52_000,
+                }
+            ),
+            "Expected AssetLockAmountBelowNetworkFee, got: {mapped:?}"
         );
     }
 

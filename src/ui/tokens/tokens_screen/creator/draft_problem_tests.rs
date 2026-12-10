@@ -394,6 +394,37 @@ fn revealing_a_marked_step_keeps_the_selected_step_in_view() {
 }
 
 #[test]
+fn a_stepwise_phase_problem_leads_to_the_phases() {
+    use crate::model::token_creator::DraftIssue;
+    use crate::model::token_creator::amount::TokenAmountInput;
+    use crate::model::token_creator::distributions::FunctionKind;
+    let (mut harness, _dir) = creator(Section::Review, 1260.0);
+    let recurring = &mut harness.state_mut().creator_workspace.draft.recurring;
+    recurring.enabled = true;
+    recurring.function = FunctionKind::Stepwise;
+    recurring.functions[FunctionKind::Stepwise as usize].steps = vec![
+        ("1".into(), TokenAmountInput::tokens("1")),
+        ("1".into(), TokenAmountInput::tokens("2")),
+    ];
+    let source = problem_of(&harness, DraftField::RecurringFunction);
+    assert!(matches!(source.issue, DraftIssue::DuplicateStep));
+    report_failed_check(&mut harness, source);
+
+    assert_eq!(
+        harness.state().creator_workspace.section,
+        Section::Distribution
+    );
+    assert!(
+        harness.state().creator_workspace.problems.arrive.is_none(),
+        "the recurring block is where the problem leads"
+    );
+    assert!(
+        harness.ctx.memory(|memory| memory.focused()).is_some(),
+        "an input of the recurring block holds focus"
+    );
+}
+
+#[test]
 fn fixing_a_draft_checked_out_of_view_retires_its_banner() {
     use crate::backend_task::tokens::TokenTask;
     use crate::ui::task_feedback::{self, Feedback, ResultDelivery};

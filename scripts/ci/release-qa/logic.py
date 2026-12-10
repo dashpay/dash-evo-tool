@@ -100,8 +100,7 @@ def verdict(report, *, smoke, agent_ok):
             return "INCOMPLETE"
         gaps[item["id"]] = item["category"]
     if any(
-        s["status"] == "NOT_REACHED" and s["id"] not in gaps
-        for s in report["scenarios"]
+        (s["status"] == "NOT_REACHED") != (s["id"] in gaps) for s in report["scenarios"]
     ):
         return "INCOMPLETE"
     if (

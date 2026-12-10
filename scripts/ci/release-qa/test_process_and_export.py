@@ -362,10 +362,12 @@ class ProcessAndExportTests(unittest.TestCase):
         for finish, problem in (
             ("failure", ""),
             ("success", "absent"),
-            ("success", "missing"),
+            ("success", "missing-file"),
+            ("success", "missing-image-reference"),
             ("success", "corrupt"),
             ("success", "missing-id"),
             ("success", "empty-id"),
+            ("success", "missing-sources"),
             ("success", "report-only-rerun"),
         ):
             with (
@@ -384,19 +386,31 @@ class ProcessAndExportTests(unittest.TestCase):
                     "meta.json",
                     "spec.json",
                     "index.html",
-                    "visual-changelog.html",
+                    "approved-plan.json",
                 ):
                     (root / "report" / name).write_text("Public evidence.")
+                if problem != "missing-sources":
+                    (root / "report/chunks").mkdir()
+                    (root / "report/chunks/sources.json").write_text("{}")
+                page = root / "report/index.html"
+                page.write_text('<img src="annotated/picture.png">')
+                picture = root / "report/annotated/picture.png"
+                picture.parent.mkdir()
+                if problem != "missing-image-reference":
+                    picture.write_bytes(b"Screenshot")
                 files = {
-                    p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-                    for p in (root / "report").iterdir()
+                    p.relative_to(root / "report").as_posix(): hashlib.sha256(
+                        p.read_bytes()
+                    ).hexdigest()
+                    for p in (root / "report").rglob("*")
+                    if p.is_file()
                 }
                 if problem != "absent":
                     (root / "report/export-manifest.json").write_text(
                         json.dumps({"complete": True, "files": files})
                     )
-                if problem == "missing":
-                    (root / "report/visual-changelog.html").unlink()
+                if problem == "missing-file":
+                    picture.unlink()
                 if problem == "corrupt":
                     (root / "report/report.md").write_text("Changed after export.")
                 env = dict(os.environ)

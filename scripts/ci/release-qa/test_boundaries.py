@@ -4,8 +4,8 @@ import json
 import hashlib
 import os
 import re
-import random
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -77,7 +77,7 @@ class DriverTests(unittest.TestCase):
             "app-launch.log",
             "new/00-smoke.png",
             "index.html",
-            "visual-changelog.html",
+            "approved-plan.json",
         ):
             self.assertFalse(
                 allowed(
@@ -102,6 +102,101 @@ class DriverTests(unittest.TestCase):
                 source,
             )
         )
+
+    def test_only_read_only_release_change_reviewers_can_be_spawned(self):
+        root, source = Path("/qa"), Path("/checkout")
+        review = {"subagent_type": "release-change-reviewer"}
+        self.assertTrue(
+            allowed({"tool_name": "Agent", "tool_input": review}, root, source)
+        )
+        for args in (
+            {"subagent_type": "general-purpose"},
+            review | {"isolation": "worktree"},
+        ):
+            self.assertFalse(
+                allowed({"tool_name": "Agent", "tool_input": args}, root, source)
+            )
+        child = {"agent_id": "worker", "agent_type": "release-change-reviewer"}
+        for tool, args, expected in (
+            ("Read", {"file_path": "/qa/context/chunks/diff-0001.txt"}, True),
+            ("Read", {"file_path": "/checkout/src/app.rs"}, False),
+            ("Read", {"file_path": "/qa/data/wallet.db"}, False),
+            ("Write", {"file_path": "/qa/report/report.json"}, False),
+            ("Bash", {"command": "/usr/local/bin/qa-ui tree"}, False),
+            ("Agent", review, False),
+        ):
+            with self.subTest(tool=tool, args=args):
+                self.assertEqual(
+                    allowed(
+                        child | {"tool_name": tool, "tool_input": args}, root, source
+                    ),
+                    expected,
+                )
+
+    def test_only_successful_reviewer_reads_record_source_coverage(self):
+        guard = Path(__file__).with_name("guard.py")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            chunks = root / "context/chunks"
+            chunks.mkdir(parents=True)
+            chunk = chunks / "diff-0001.txt"
+            chunk.write_text("Changed label")
+            reviewed = root / "reviewed-chunks"
+            reviewed.mkdir()
+            payload = {
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Read",
+                "tool_input": {"file_path": str(chunk)},
+            }
+            reviewer = {"agent_id": "worker", "agent_type": "release-change-reviewer"}
+            complete = {
+                "type": "text",
+                "file": {
+                    "filePath": str(chunk),
+                    "content": "Changed label",
+                    "numLines": 1,
+                    "startLine": 1,
+                    "totalLines": 1,
+                },
+            }
+            for event, expected in (
+                (payload | {"tool_response": complete}, False),
+                (
+                    payload
+                    | reviewer
+                    | {"tool_input": {"file_path": str(chunk), "limit": 1}},
+                    False,
+                ),
+                (payload | reviewer, False),
+                (
+                    payload
+                    | reviewer
+                    | {
+                        "tool_response": complete
+                        | {"file": complete["file"] | {"truncatedByTokenCap": True}}
+                    },
+                    False,
+                ),
+                (
+                    payload
+                    | reviewer
+                    | {
+                        "tool_response": complete
+                        | {"file": complete["file"] | {"content": "Changed"}}
+                    },
+                    False,
+                ),
+                (payload | reviewer | {"tool_response": complete}, True),
+            ):
+                subprocess.run(
+                    [sys.executable, str(guard)],
+                    input=json.dumps(event),
+                    text=True,
+                    check=True,
+                    env=os.environ | {"QA_ROOT": temp, "QA_SOURCE": temp},
+                    capture_output=True,
+                )
+                self.assertEqual((reviewed / chunk.name).exists(), expected)
 
     def test_agent_uses_oauth_and_fail_closed_hook_without_bare_mode(self):
         with (
@@ -333,12 +428,17 @@ class WorkflowTests(unittest.TestCase):
                         "meta.json",
                         "spec.json",
                         "index.html",
-                        "visual-changelog.html",
+                        "approved-plan.json",
                     ):
                         (root / "report" / name).write_text("test evidence")
+                    (root / "report/chunks").mkdir()
+                    (root / "report/chunks/sources.json").write_text("{}")
                     files = {
-                        p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-                        for p in (root / "report").iterdir()
+                        p.relative_to(root / "report").as_posix(): hashlib.sha256(
+                            p.read_bytes()
+                        ).hexdigest()
+                        for p in (root / "report").rglob("*")
+                        if p.is_file()
                     }
                 (root / "report/export-manifest.json").write_text(
                     json.dumps({"complete": True, "files": files})
@@ -490,6 +590,33 @@ class ReportTests(unittest.TestCase):
                 (out / "spec.json").write_text('{"screen": []}')
                 (root / "context").mkdir()
                 (root / "context/commits.txt").write_text("abcdef0123456 test commit")
+                (root / "context/chunks").mkdir()
+                (root / "context/chunks/index.json").write_text('["diff-0001.txt"]')
+                (root / "context/chunks/sources.json").write_text("{}")
+                (root / "reviewed-chunks").mkdir()
+                (root / "reviewed-chunks/diff-0001.txt").touch()
+                report["change_scope"] = {
+                    "reviewed_chunks": ["diff-0001.txt"],
+                    "internal_chunks": {},
+                    "changes": [
+                        {
+                            "id": "C1",
+                            "title": "Changed screen",
+                            "chunks": ["diff-0001.txt"],
+                            "scenarios": ["GUI-1"],
+                        }
+                    ],
+                }
+                scenario = {"title": "Open the changed screen", "images": ["screen"]}
+                report["scenarios"][0].update(scenario)
+                (root / "approved-plan.json").write_text(
+                    json.dumps(
+                        {
+                            "change_scope": report["change_scope"],
+                            "scenarios": {"GUI-1": scenario},
+                        }
+                    )
+                )
                 for directory in ("new", "annotated", "annotated/clean"):
                     (out / directory).mkdir(parents=True, exist_ok=True)
                     Image.new("RGB", (2, 2)).save(out / directory / "screen.png")
@@ -520,10 +647,6 @@ class ReportTests(unittest.TestCase):
                         }
                     )
                 )
-                # A real multi-MB PNG exercises the embedded-gallery export path.
-                Image.frombytes(
-                    "RGB", (1600, 1200), random.Random(1).randbytes(1600 * 1200 * 3)
-                ).save(out / "new/screen.png")
                 (out / "report.json").write_text(json.dumps(report))
                 run.finish()
                 self.assertEqual(
@@ -533,15 +656,13 @@ class ReportTests(unittest.TestCase):
                     json.loads((root / "export/result.json").read_text())["verdict"],
                     "PASS",
                 )
-                self.assertGreater(
-                    (root / "export/visual-changelog.html").stat().st_size, 7_000_000
-                )
-
-                html = (root / "export/visual-changelog.html").read_text()
+                html = (root / "export/index.html").read_text()
                 self.assertIn("<style>", html)
                 self.assertIn('charset="utf-8"', html)
                 self.assertIn("max-width:100%", html)
-                self.assertIn("data:image/png;base64,", html)
+                for picture in ("annotated/screen.png", "annotated/clean/screen.png"):
+                    self.assertIn(f'src="{picture}"', html)
+                    self.assertTrue((root / "export" / picture).is_file())
                 self.assertIs(
                     json.loads((root / "export/export-manifest.json").read_text())[
                         "complete"
@@ -563,16 +684,6 @@ class ReportTests(unittest.TestCase):
                     "INCOMPLETE",
                 )
                 self.assertFalse((root / "export.tmp").exists())
-                with patch.object(run, "embed_images", return_value="x" * 30_000_001):
-                    (out / "report.json").write_text(json.dumps(report))
-                    self.assertTrue(run.finish())
-                self.assertEqual(
-                    json.loads((root / "export/result.json").read_text())["verdict"],
-                    "INCOMPLETE",
-                )
-                self.assertFalse((root / "export/visual-changelog.html").exists())
-                self.assertTrue((root / "export/annotated/screen.png").exists())
-                self.assertTrue((root / "export/report.md").exists())
                 (root / "context/commits.txt").write_text(
                     "abcdef0123456 visible\n123456789abc internal"
                 )

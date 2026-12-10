@@ -522,3 +522,23 @@ fn fixing_a_draft_checked_out_of_view_retires_its_banner() {
         "the banner raised out of view goes once the draft changes"
     );
 }
+
+#[test]
+fn a_policy_problem_focuses_the_first_policy_choice() {
+    use crate::model::token_creator::Policy;
+    let (mut harness, _dir) = creator(Section::Review, 1260.0);
+    harness.state_mut().creator_workspace.draft.policy = Policy::Unselected;
+    let source = problem_of(&harness, DraftField::StartingPolicy);
+    report_failed_check(&mut harness, source);
+
+    assert_eq!(harness.state().creator_workspace.section, Section::Basics);
+    assert!(
+        harness
+            .get_by_role_and_label(Role::Button, "Compare fixed example")
+            .is_focused()
+    );
+    assert!(
+        harness.state().creator_workspace.draft.policy == Policy::Unselected,
+        "focusing a choice selects nothing"
+    );
+}

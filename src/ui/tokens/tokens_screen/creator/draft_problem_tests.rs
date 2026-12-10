@@ -542,3 +542,25 @@ fn a_policy_problem_focuses_the_first_policy_choice() {
         "focusing a choice selects nothing"
     );
 }
+
+#[test]
+fn a_rule_with_a_problem_is_shown_whatever_the_filter() {
+    use crate::model::token_creator::rules::{ActorDraft, RuleKind};
+    use crate::ui::state::token_creator::RuleFilter;
+    let (mut harness, _dir) = creator(Section::Review, 1260.0);
+    let workspace = &mut harness.state_mut().creator_workspace;
+    workspace.rule_filter = RuleFilter::Changeable;
+    let rule = workspace.draft.permissions.get_mut(RuleKind::Mint);
+    rule.performer = ActorDraft::Identity("not an identity".into());
+    rule.administrator = ActorDraft::NoOne;
+    let source = problem_of(&harness, DraftField::Rule(RuleKind::Mint));
+    let issue = source.to_string();
+    report_failed_check(&mut harness, source);
+
+    assert_eq!(harness.state().creator_workspace.section, Section::Supply);
+    harness.get_by_label(&issue);
+    assert!(
+        harness.state().creator_workspace.problems.arrive.is_none(),
+        "the rule is where the problem leads"
+    );
+}

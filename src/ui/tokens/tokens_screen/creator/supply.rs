@@ -145,7 +145,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
                 RuleFilter::Enabled => rule.performer != ActorDraft::NoOne,
                 RuleFilter::Changeable => rule.administrator != ActorDraft::NoOne,
             };
-            if !visible {
+            if !visible && state.problems.problem(&[DraftField::Rule(kind)]).is_none() {
                 continue;
             }
             ui.separator();

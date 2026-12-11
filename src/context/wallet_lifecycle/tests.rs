@@ -3425,6 +3425,91 @@ async fn wallet_registration_is_refused_while_clear_database_runs() {
     backend.shutdown().await;
 }
 
+/// If Clear Database completes after `register_wallet` returns and before the
+/// `wallet_upstream_registration` subtask acquires admission, the subtask's
+/// `contains_hd` re-check must skip `register_wallet_from_seed` so no cleared
+/// wallet is re-registered upstream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_registration_subtask_skips_wallet_cleared_before_admission() {
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let seed = crate::test_support::keys::seed();
+    let wallet = Wallet::new_from_seed(seed, Network::Testnet, None, None).expect("build wallet");
+
+    let pause = backend.set_upstream_register_subtask_test_pause();
+    ctx.register_wallet(wallet, &seed, WalletOrigin::Fresh)
+        .expect("register wallet");
+    // Wait until the subtask is spawned and paused before taking admission.
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("upstream registration subtask reached pre-admission pause");
+
+    let clear_result = ctx.clear_network_database().await;
+
+    // Release the subtask before any assertion so a failure cannot hang CI.
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("release upstream registration subtask");
+    let _ = ctx.subtasks.shutdown_async().await;
+
+    let upstream = backend.upstream_wallet_ids().await;
+    backend.shutdown().await;
+
+    clear_result.expect("clear succeeds while subtask has not acquired admission");
+    assert!(
+        upstream.is_empty(),
+        "subtask must not re-register a cleared wallet upstream: {upstream:?}"
+    );
+}
+
+/// While the spawned `wallet_upstream_registration` subtask holds shared
+/// admission across `register_wallet_from_seed`, Clear Database must be
+/// refused with `WalletDataClearShieldedBusy`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_database_is_refused_while_upstream_registration_subtask_registers() {
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let seed = crate::test_support::keys::seed();
+    let wallet = Wallet::new_from_seed(seed, Network::Testnet, None, None).expect("build wallet");
+
+    let pause = backend.set_upstream_register_subtask_admitted_test_pause();
+    ctx.register_wallet(wallet, &seed, WalletOrigin::Fresh)
+        .expect("register wallet");
+    // Wait until the subtask holds admission and is paused before register_wallet_from_seed.
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("upstream registration subtask paused after acquiring admission");
+
+    let refused = ctx.clear_network_database().await;
+
+    // Release the subtask before any assertion so a failure cannot hang CI.
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("release upstream registration subtask");
+    let _ = ctx.subtasks.shutdown_async().await;
+
+    assert!(
+        matches!(refused, Err(TaskError::WalletDataClearShieldedBusy { .. })),
+        "Clear must be refused while wallet_upstream_registration runs: {refused:?}"
+    );
+
+    ctx.clear_network_database()
+        .await
+        .expect("second Clear succeeds once upstream registration finishes");
+    let remaining = backend.upstream_wallet_ids().await;
+    backend.shutdown().await;
+    assert!(
+        remaining.is_empty(),
+        "second Clear removes the upstream wallet: {remaining:?}"
+    );
+}
+
 /// Imported-key registration persists metadata before writing the private key
 /// to the vault. Clear Database must be refused while the import is in flight
 /// so it cannot delete the metadata and leave an orphaned private key behind.

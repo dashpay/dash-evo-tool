@@ -201,6 +201,8 @@ impl AppContext {
         let _ = self
             .subtasks
             .spawn_sync("wallet_upstream_registration", async move {
+                #[cfg(test)]
+                backend.upstream_register_subtask_test_pause_point().await;
                 let _admission = backend.shielded_operation_admission().await;
                 if !ctx.wallet_context().contains_hd(&seed_hash) {
                     tracing::debug!(
@@ -209,6 +211,10 @@ impl AppContext {
                     );
                     return;
                 }
+                #[cfg(test)]
+                backend
+                    .upstream_register_subtask_admitted_test_pause_point()
+                    .await;
                 if let Err(error) = backend
                     .register_wallet_from_seed(&seed_hash, &seed, birth_height)
                     .await

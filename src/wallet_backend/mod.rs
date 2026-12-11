@@ -547,6 +547,11 @@ struct Inner {
     #[cfg(test)]
     wallet_register_test_pause: std::sync::Mutex<Option<Arc<std::sync::Barrier>>>,
     #[cfg(test)]
+    upstream_register_subtask_test_pause: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    #[cfg(test)]
+    upstream_register_subtask_admitted_test_pause:
+        std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    #[cfg(test)]
     shielded_admission_requests: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     registration_test_failure: std::sync::atomic::AtomicBool,
@@ -921,6 +926,10 @@ impl WalletBackend {
                 hydration_eager_rewrite_test_pause: std::sync::Mutex::new(None),
                 #[cfg(test)]
                 wallet_register_test_pause: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                upstream_register_subtask_test_pause: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                upstream_register_subtask_admitted_test_pause: std::sync::Mutex::new(None),
                 #[cfg(test)]
                 shielded_admission_requests: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
@@ -1730,6 +1739,63 @@ impl WalletBackend {
         if let Some(pause) = pause {
             pause.wait();
             pause.wait();
+        }
+    }
+
+    /// Pause the next `wallet_upstream_registration` subtask twice on a
+    /// two-party barrier, before it requests `shielded_operation_admission`.
+    #[cfg(test)]
+    pub(crate) fn set_upstream_register_subtask_test_pause(&self) -> Arc<tokio::sync::Barrier> {
+        let pause = Arc::new(tokio::sync::Barrier::new(2));
+        *self
+            .inner
+            .upstream_register_subtask_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&pause));
+        pause
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn upstream_register_subtask_test_pause_point(&self) {
+        let pause = self
+            .inner
+            .upstream_register_subtask_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(pause) = pause {
+            pause.wait().await;
+            pause.wait().await;
+        }
+    }
+
+    /// Pause the next `wallet_upstream_registration` subtask twice on a
+    /// two-party barrier, after it acquires `shielded_operation_admission`
+    /// and passes the `contains_hd` check, before `register_wallet_from_seed`.
+    #[cfg(test)]
+    pub(crate) fn set_upstream_register_subtask_admitted_test_pause(
+        &self,
+    ) -> Arc<tokio::sync::Barrier> {
+        let pause = Arc::new(tokio::sync::Barrier::new(2));
+        *self
+            .inner
+            .upstream_register_subtask_admitted_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&pause));
+        pause
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn upstream_register_subtask_admitted_test_pause_point(&self) {
+        let pause = self
+            .inner
+            .upstream_register_subtask_admitted_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(pause) = pause {
+            pause.wait().await;
+            pause.wait().await;
         }
     }
 

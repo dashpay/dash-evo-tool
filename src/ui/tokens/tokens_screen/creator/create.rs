@@ -76,16 +76,21 @@ impl TokensScreen {
         }
         let owner = self.creator_owner();
         let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-        // Without the owner: the dialog chooses it, and Continue checks the draft against it.
-        match self.creator_workspace.draft.validate(
-            None,
+        let (network, version) = (
             self.app_context.network,
             self.app_context.platform_version(),
-            now_ms,
-        ) {
+        );
+        let workspace = &mut self.creator_workspace;
+        // Without the owner: the dialog chooses it, and Continue checks the draft against it.
+        match workspace.draft.validate(None, network, version, now_ms) {
             Ok(()) => {
-                self.creator_workspace.problems.passed();
-                self.creator_workspace.creating = true;
+                let draft = &workspace.draft;
+                workspace.problems.passed_offline(draft, |field| {
+                    draft
+                        .check_field(field, None, network, version, now_ms)
+                        .is_some()
+                });
+                workspace.creating = true;
             }
             Err(source) => {
                 let checked = (owner, self.creator_workspace.draft.clone());
@@ -301,6 +306,7 @@ impl TokensScreen {
         {
             let draft = self.creator_workspace.draft.clone();
             self.creator_workspace.pending_draft = Some((owner, draft.clone()));
+            self.creator_workspace.problems.owner_chosen = true;
             return self.begin_workspace_task(TokenTask::PrepareTokenCreation {
                 draft: Box::new(draft),
                 owner,

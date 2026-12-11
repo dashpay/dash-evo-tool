@@ -236,29 +236,129 @@ fn create_opens_the_dialog_when_only_the_selected_owner_conflicts() {
 }
 
 #[test]
-fn a_passing_create_clears_the_shown_problems() {
+fn owner_rows_are_checked_against_the_owner_continue_checked() {
     use crate::backend_task::error::TaskError;
-    use crate::model::token_creator::{DraftError, DraftField, DraftIssue};
-    let size = || {
-        DraftError::new(
-            Section::Review,
-            DraftField::ContractSize,
-            DraftIssue::CreationSize,
-        )
+    use crate::model::token_creator::{
+        DraftError, DraftField, DraftIssue, Recipient, ScheduleDraft, amount::TokenAmountInput,
     };
+    use dash_sdk::dpp::platform_value::string_encoding::Encoding;
     let (dir, context) = context();
-    let mut screen = screen(&context);
-    // A problem only the check before payment judges, already fixed in another step.
-    let message = TaskError::InvalidTokenDraft {
-        source: Box::new(size()),
+    let mut screen = with_owner(&context);
+    let owner = Identifier::from([17; 32]);
+    let before = screen.creator_workspace.draft.clone();
+    let draft = &mut screen.creator_workspace.draft;
+    draft.scheduled_enabled = true;
+    for (id, recipient) in [
+        Recipient::Owner,
+        Recipient::Identity(owner.to_string(Encoding::Base58)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        draft.scheduled.push(ScheduleDraft {
+            id: id as u64,
+            timestamp: Some(4_000_000_000_000),
+            recipient,
+            amount: TokenAmountInput::tokens("1"),
+        });
     }
-    .to_string();
-    let checked = (None, screen.creator_workspace.draft.clone());
+    draft.reconcile_policy();
+    // A shown schedule problem is checked again once the draft has changed.
+    let empty = DraftError::new(
+        Section::Distribution,
+        DraftField::ScheduledAllocation,
+        DraftIssue::EmptySchedule,
+    );
+    let message = empty.to_string();
     screen
         .creator_workspace
         .problems
-        .report(&size(), checked, message, false);
+        .report(&empty, (Some(owner), before), message, false);
     let mut creator = creator(dir, screen, egui::vec2(1260.0, 780.0));
+    let shown = |harness: &Harness<'static, TokensScreen>| {
+        harness
+            .state()
+            .creator_workspace
+            .problems
+            .problem(&[DraftField::ScheduledAllocation])
+            .map(str::to_owned)
+    };
+    // The preselected identity is not the owner yet: the dialog chooses it.
+    assert_eq!(shown(&creator.harness), None);
+
+    click(&mut creator.harness, "Create");
+    click(&mut creator.harness, "Continue");
+    let request = creator
+        .harness
+        .state()
+        .creator_workspace
+        .pending
+        .clone()
+        .expect("Continue checks the owner");
+    let duplicate = DraftError::new(
+        Section::Distribution,
+        DraftField::ScheduledAllocation,
+        DraftIssue::DuplicateSchedule,
+    );
+    let expected = duplicate.to_string();
+    creator.harness.state_mut().workspace_error(
+        &request,
+        &TaskError::InvalidTokenDraft {
+            source: Box::new(duplicate),
+        },
+    );
+    creator
+        .harness
+        .state_mut()
+        .creator_workspace
+        .draft
+        .description = "Edited".into();
+    creator.harness.run_steps(SETTLE);
+    assert_eq!(
+        shown(&creator.harness),
+        Some(expected),
+        "the owner Continue checked keeps its problem"
+    );
+}
+
+/// The creator after Continue reported an unavailable group member for
+/// `checked`, a problem only the check before payment judges.
+fn missing_member(context: &Arc<crate::context::AppContext>, edited: bool) -> TokensScreen {
+    use crate::backend_task::error::TaskError;
+    use crate::model::token_creator::{DraftError, DraftField, DraftIssue};
+    let source = || {
+        DraftError::new(
+            Section::Groups,
+            DraftField::GroupMemberIdentity,
+            DraftIssue::GroupMemberNotFound {
+                identity: Identifier::from([5; 32]),
+            },
+        )
+    };
+    let mut screen = screen(context);
+    let mut checked = screen.creator_workspace.draft.clone();
+    if edited {
+        checked.description = "Before the correction".into();
+    }
+    let message = TaskError::InvalidTokenDraft {
+        source: Box::new(source()),
+    }
+    .to_string();
+    screen
+        .creator_workspace
+        .problems
+        .report(&source(), (None, checked), message, false);
+    screen
+}
+
+#[test]
+fn a_passing_create_clears_the_problems_of_an_edited_draft() {
+    let (dir, context) = context();
+    let mut creator = creator(
+        dir,
+        missing_member(&context, true),
+        egui::vec2(1260.0, 780.0),
+    );
     assert!(!global_banner_texts(&creator.harness.ctx).is_empty());
     click(&mut creator.harness, "Create");
 
@@ -274,7 +374,32 @@ fn a_passing_create_clears_the_shown_problems() {
             .state()
             .creator_workspace
             .problems
-            .marks(Section::Review)
+            .marks(Section::Groups)
+    );
+}
+
+#[test]
+fn a_passing_create_keeps_a_problem_it_cannot_check() {
+    let (dir, context) = context();
+    let mut creator = creator(
+        dir,
+        missing_member(&context, false),
+        egui::vec2(1260.0, 780.0),
+    );
+    let banners = global_banner_texts(&creator.harness.ctx);
+    assert!(!banners.is_empty());
+    click(&mut creator.harness, "Create");
+
+    // The dialog opens so Continue can check the member again.
+    let harness = &creator.harness;
+    harness.get_by_label(TITLE);
+    assert_eq!(global_banner_texts(&harness.ctx), banners);
+    assert!(
+        harness
+            .state()
+            .creator_workspace
+            .problems
+            .marks(Section::Groups)
     );
 }
 

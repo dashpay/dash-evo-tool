@@ -64,6 +64,11 @@ pub struct DraftProblems {
     inputs: BTreeMap<DraftField, DraftInput>,
     /// The owner and draft the shown problems were checked against.
     checked: Option<(Option<Identifier>, TokenDraft)>,
+    /// Whether Continue checked an owner. Until then the creation dialog has
+    /// not chosen one, and field checks compare owner rows only with each other.
+    pub owner_chosen: bool,
+    /// The draft the last failed check judged.
+    reported: Option<TokenDraft>,
     /// The steps marked at the end of the last frame.
     marked: Vec<Section>,
     /// A newly marked step whose tab should be scrolled into view.
@@ -92,6 +97,7 @@ impl DraftProblems {
         lead: bool,
     ) {
         self.show(error);
+        self.reported = Some(checked.1.clone());
         self.checked = Some(checked);
         if lead {
             self.arrive = Some(error.field);
@@ -106,6 +112,24 @@ impl DraftProblems {
         self.arrive = None;
         self.raise = None;
         if let Some((_, banner)) = self.banner.take() {
+            banner.clear();
+        }
+    }
+
+    /// Clears the problems after the offline check of `draft` passed. A
+    /// problem at a field that check does not judge (see `judges`) stays
+    /// while its draft is unchanged: only the check before payment clears it.
+    pub fn passed_offline(&mut self, draft: &TokenDraft, judges: impl Fn(DraftField) -> bool) {
+        let unchanged = self.reported.as_ref() == Some(draft);
+        self.shown.retain(|field, _| unchanged && !judges(*field));
+        self.inputs
+            .retain(|field, _| self.shown.contains_key(field));
+        self.arrive = None;
+        self.raise = None;
+        if let Some((_, banner)) = self
+            .banner
+            .take_if(|(field, _)| !self.shown.contains_key(field))
+        {
             banner.clear();
         }
     }

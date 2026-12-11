@@ -357,7 +357,7 @@ impl FunctionDraft {
                     let start = DraftInput::PhaseStart(row);
                     let index = index
                         .parse::<u64>()
-                        .map_err(|_| phase(start, DraftIssue::Unsigned))?;
+                        .map_err(|_| phase(start, DraftIssue::PhaseStart))?;
                     let amount = amount.parse(decimals).map_err(|source| {
                         phase(DraftInput::PhaseAmount(row), DraftIssue::Amount(source))
                     })?;
@@ -524,6 +524,23 @@ mod tests {
             .steps
             .push(("3".into(), TokenAmountInput::tokens("1")));
         assert!(steps.parse(2, 0, version).is_err());
+    }
+
+    #[test]
+    fn an_unreadable_phase_start_names_the_starting_period_index() {
+        for start in ["", "1.5"] {
+            let mut steps = FunctionDraft::example(FunctionKind::Stepwise);
+            steps
+                .steps
+                .push((start.into(), TokenAmountInput::tokens("1")));
+            let error = steps.parse(2, 0, PlatformVersion::latest()).unwrap_err();
+            assert_eq!(error.field, DraftField::PhaseAmount, "{start:?}");
+            assert!(matches!(error.issue, DraftIssue::PhaseStart), "{start:?}");
+            assert!(
+                error.to_string().contains("starting period index"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

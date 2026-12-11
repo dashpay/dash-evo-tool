@@ -282,9 +282,7 @@ impl TokensScreen {
             self.app_context.platform_version(),
         );
         let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-        let owner = self
-            .creator_owner()
-            .filter(|_| self.creator_workspace.problems.owner_chosen);
+        let owner = self.checked_owner();
         let workspace = &mut self.creator_workspace;
         let changed =
             workspace

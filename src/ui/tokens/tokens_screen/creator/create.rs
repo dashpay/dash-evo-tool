@@ -74,7 +74,7 @@ impl TokensScreen {
         if !create.clicked() {
             return;
         }
-        let owner = self.creator_owner();
+        let owner = self.checked_owner();
         let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
         let (network, version) = (
             self.app_context.network,
@@ -112,6 +112,13 @@ impl TokensScreen {
             .map(|identity| identity.identity.id())
     }
 
+    /// The owner draft checks judge owner rows against: none until Continue
+    /// checks one, as the creation dialog chooses it.
+    pub(super) fn checked_owner(&self) -> Option<Identifier> {
+        self.creator_owner()
+            .filter(|_| self.creator_workspace.problems.owner_chosen)
+    }
+
     /// Shows a failed check's problem in its banner and at its field. Only a
     /// check of the draft and owner still in place leads there.
     pub(super) fn show_draft_problem(
@@ -121,7 +128,7 @@ impl TokensScreen {
         checked: (Option<Identifier>, TokenDraft),
     ) {
         let current =
-            checked.0 == self.creator_owner() && checked.1 == self.creator_workspace.draft;
+            checked.0 == self.checked_owner() && checked.1 == self.creator_workspace.draft;
         if current {
             self.creator_workspace.section = source.section;
         }

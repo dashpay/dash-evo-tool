@@ -243,7 +243,7 @@ impl TokensScreen {
         self.creator_workspace.prepared = None;
         if let TaskError::InvalidTokenDraft { source } = error {
             let checked = self.creator_workspace.pending_draft.clone().map_or_else(
-                || (self.creator_owner(), self.creator_workspace.draft.clone()),
+                || (self.checked_owner(), self.creator_workspace.draft.clone()),
                 |(owner, draft)| (Some(owner), draft),
             );
             self.show_draft_problem(source, error.to_string(), checked);

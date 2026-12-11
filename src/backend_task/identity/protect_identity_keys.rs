@@ -856,17 +856,21 @@ mod tests {
     }
 
     /// Regression test: `protect_identity_keys` and `clear_network_database`
-    /// serialize on `identity_record_lock`. Whichever order runs, no vaulted
-    /// identity key is orphaned after Clear Database completes.
+    /// both serialize on `identity_record_lock`, and whichever order runs, no
+    /// vaulted identity key is orphaned after Clear Database completes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn protect_identity_keys_and_clear_database_leave_no_orphaned_key() {
+        use crate::context::lock_probe::{LockProbe, LockSite};
         use crate::context::test_staging::stage_identity_with_vaulted_keys;
         use crate::wallet_backend::secret_seam::SecretScheme;
 
         const PW: &str = "one-identity-password";
+        const REACH_LOCK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
         let target = PrivateKeyTarget::PrivateKeyOnMainIdentity;
 
         // Ordering 1: Clear Database runs before `protect_identity_keys`.
+        // Hold `identity_record_lock` while spawning `protect_identity_keys` to
+        // prove it blocks on the same lock before checking `get_identity_by_id`.
         {
             let secret_aa = crate::test_support::keys::secret_bytes();
             let secret_bb = crate::test_support::keys::secret_bytes();
@@ -876,8 +880,25 @@ mod tests {
             ctx.clear_network_database()
                 .await
                 .expect("clear database before protect");
-            let err = ctx
-                .protect_identity_keys(staged.id, Secret::new(PW), None)
+            let lock = ctx.identity_record_lock(staged.id);
+            let guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let probe = LockProbe::new();
+            let worker = {
+                let ctx = Arc::clone(ctx);
+                let probe = probe.clone();
+                let id = staged.id;
+                std::thread::spawn(move || {
+                    let _attached = probe.attach();
+                    ctx.protect_identity_keys(id, Secret::new(PW), None)
+                })
+            };
+            let worker = probe.wait_for(LockSite::RecordRequest, worker, REACH_LOCK_DEADLINE);
+            drop(guard);
+            let err = worker
+                .join()
+                .expect("protect worker thread")
                 .expect_err("protect must refuse once Clear removed the identity");
             assert!(
                 matches!(err, TaskError::IdentityNotFoundLocally),
@@ -899,13 +920,33 @@ mod tests {
         }
 
         // Ordering 2: `protect_identity_keys` seals first, then Clear runs.
+        // Prove both sides acquire `identity_record_lock` on the same identity.
         {
             let secret_aa = crate::test_support::keys::secret_bytes();
             let secret_bb = crate::test_support::keys::secret_bytes();
             let staged = stage_identity_with_vaulted_keys(secret_aa, secret_bb).await;
             let ctx = &staged.ctx;
 
-            ctx.protect_identity_keys(staged.id, Secret::new(PW), None)
+            let lock = ctx.identity_record_lock(staged.id);
+            let guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let writer_probe = LockProbe::new();
+            let writer = {
+                let ctx = Arc::clone(ctx);
+                let probe = writer_probe.clone();
+                let id = staged.id;
+                std::thread::spawn(move || {
+                    let _attached = probe.attach();
+                    ctx.protect_identity_keys(id, Secret::new(PW), None)
+                })
+            };
+            let writer =
+                writer_probe.wait_for(LockSite::RecordRequest, writer, REACH_LOCK_DEADLINE);
+            drop(guard);
+            writer
+                .join()
+                .expect("protect worker thread")
                 .expect("protect succeeds before Clear");
             let view = IdentityKeyView::new(&staged.store, staged.id.to_buffer());
             assert_eq!(
@@ -914,8 +955,24 @@ mod tests {
                 "key 1 is sealed Tier-2 before Clear",
             );
 
-            ctx.clear_network_database()
-                .await
+            let guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let clear_probe = LockProbe::new();
+            let handle = tokio::runtime::Handle::current();
+            let clear = {
+                let ctx = Arc::clone(ctx);
+                let probe = clear_probe.clone();
+                std::thread::spawn(move || {
+                    let _attached = probe.attach();
+                    handle.block_on(ctx.clear_network_database())
+                })
+            };
+            let clear = clear_probe.wait_for(LockSite::RecordRequest, clear, REACH_LOCK_DEADLINE);
+            drop(guard);
+            clear
+                .join()
+                .expect("clear worker thread")
                 .expect("clear database after protect");
             for key_id in [1, 2, 3] {
                 assert_eq!(

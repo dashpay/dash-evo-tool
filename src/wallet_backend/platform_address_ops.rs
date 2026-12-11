@@ -16,9 +16,9 @@
 //! [`PlatformAddressWallet`]: platform_wallet::wallet::platform_addresses::PlatformAddressWallet
 
 use crate::backend_task::error::TaskError;
-use crate::model::wallet::{PlatformAddressEntry, WalletSeedHash};
+use crate::model::wallet::{PlatformAddressEntry, Wallet, WalletSeedHash};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use super::{
     DetPlatformSigner, IdentityOpErrorKind, PlatformPathIndex, WalletBackend,
@@ -27,6 +27,7 @@ use super::{
 
 use dash_sdk::dpp::address_funds::{AddressFundsFeeStrategy, PlatformAddress};
 use dash_sdk::dpp::balances::credits::Credits;
+use dash_sdk::dpp::dashcore::{Address, Network};
 use dash_sdk::dpp::identity::core_script::CoreScript;
 use platform_wallet::changeset::PlatformAddressChangeSet;
 use platform_wallet::wallet::platform_addresses::InputSelection;
@@ -183,22 +184,30 @@ impl WalletBackend {
     /// platform-wallet's `PlatformAddressWallet::withdraw` (no change output,
     /// no pooling).
     ///
-    /// `prepare_path_index` runs inside the secret session with the borrowed
-    /// HD seed and returns the signer's address→path index. The caller uses it
-    /// to repair missing signing paths first, so a protected wallet asks for
-    /// its passphrase once. Returns what platform-wallet committed. Holds the
-    /// wallet lifecycle admission throughout, like the transfer.
+    /// Missing signing paths of the inputs are repaired inside the spend's
+    /// seed session first, so a protected wallet asks for its passphrase
+    /// once. Returns what platform-wallet committed. Holds the wallet
+    /// lifecycle admission throughout, like the transfer.
     pub(crate) async fn withdraw_platform_address_credits(
         &self,
         seed_hash: &WalletSeedHash,
-        prepare_path_index: impl FnOnce(&[u8; 64]) -> Result<PlatformPathIndex, TaskError>,
         inputs: BTreeMap<PlatformAddress, Credits>,
         output_script: CoreScript,
         core_fee_per_byte: u32,
         fee_strategy: AddressFundsFeeStrategy,
     ) -> Result<Vec<PlatformAddressEntry>, TaskError> {
+        let network = self.inner.network;
+        let input_addresses: Vec<Address> = inputs
+            .keys()
+            .map(|address| {
+                address
+                    .to_address_with_network(network)
+                    .ok_or(TaskError::PlatformAddressInputUnsupported)
+            })
+            .collect::<Result<_, _>>()?;
         let _admission = self.shielded_operation_admission().await;
         let resolved = self.resolve_paying_wallet(seed_hash).await?;
+        let det_wallet = self.inner.wallet_context.wallet(seed_hash)?;
         let scope = Self::hd_scope(seed_hash);
         let changeset = self
             .inner
@@ -209,7 +218,8 @@ impl WalletBackend {
                 let wallet = self
                     .resolve_or_register_wallet(seed_hash, resolved, seed)
                     .await?;
-                let path_index = prepare_path_index(seed)?;
+                let path_index =
+                    repair_platform_signing_paths(&det_wallet, seed, network, &input_addresses)?;
                 self.ensure_platform_address_slots(&wallet, &path_index, inputs.keys().copied())
                     .await?;
                 let signer = DetPlatformSigner::from_held(seed, self.inner.network, &path_index);
@@ -315,6 +325,23 @@ impl WalletBackend {
     }
 }
 
+/// Cache the Platform payment account xpub and register the derivation path
+/// of each input the coordinator reported a balance for without one, so a
+/// visible balance is always signable. Returns the signer's address→path index.
+fn repair_platform_signing_paths(
+    wallet: &RwLock<Wallet>,
+    seed: &[u8; 64],
+    network: Network,
+    inputs: &[Address],
+) -> Result<PlatformPathIndex, TaskError> {
+    let mut wallet = wallet.write()?;
+    wallet.ensure_platform_payment_account_xpub(seed, network);
+    for address in inputs {
+        wallet.reconcile_platform_address(address, network);
+    }
+    Ok(PlatformPathIndex::from_wallet(&wallet, network))
+}
+
 /// Convert the changeset platform-wallet committed into DET's entries.
 /// Every committed entry knows its exact DIP-17 slot, so `index` is always
 /// set. DET spends and shows P2PKH addresses only, so `p2pqkh_addresses` is
@@ -374,15 +401,12 @@ mod tests {
     use super::*;
     use crate::context::AppContext;
     use crate::context::test_support::wired_test_app_context;
-    use crate::model::wallet::Wallet;
     use crate::model::wallet::birth_height::WalletOrigin;
-    use dash_sdk::dpp::dashcore::Network;
     use dash_sdk::dpp::key_wallet::PlatformP2PKHAddress;
     use dash_sdk::platform::address_sync::AddressFunds;
     use dash_sdk::query_types::{AddressInfo, AddressInfos};
     use platform_wallet::changeset::PlatformAddressBalanceEntry;
     use platform_wallet::error::PlatformWalletError;
-    use std::sync::RwLock;
 
     fn broadcast_error(consensus: dash_sdk::dpp::consensus::ConsensusError) -> PlatformWalletError {
         PlatformWalletError::Sdk(dash_sdk::Error::StateTransitionBroadcastError(
@@ -882,11 +906,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn withdrawal_queued_behind_clear_database_finds_the_wallet_gone() {
-        spend_queued_behind_clear(|backend, seed_hash, path_index, owned| async move {
+        spend_queued_behind_clear(|backend, seed_hash, _path_index, owned| async move {
             backend
                 .withdraw_platform_address_credits(
                     &seed_hash,
-                    |_| Ok(path_index),
                     BTreeMap::from([(owned, 10_000_000)]),
                     CoreScript::new_p2pkh([0x42; 20]),
                     1,
@@ -1134,6 +1157,74 @@ mod tests {
 
         let upstream = upstream_balances(&backend, &seed_hash).await;
         assert_eq!(upstream.get(&input), Some(&250_000));
+        assert_eq!(det_funds(&wallet_arc, input), Some((250_000, 1)));
+    }
+
+    /// A withdrawal input DET shows a balance for without its signing path
+    /// (an older wallet whose account key is not cached yet) gets the path
+    /// inside the spend's seed session, before the slot is prepared upstream,
+    /// so the debit reaches both views.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn withdrawal_repairs_a_missing_input_signing_path() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ctx = wired_test_app_context(dir.path()).await;
+        let backend = ctx.wallet_backend().expect("wired backend");
+        let seed = crate::test_support::keys::seed();
+        let (seed_hash, wallet_arc, _) = wallet_with_platform_address(&ctx, seed).await;
+        backend
+            .wallet_seeds()
+            .set_raw(&seed_hash, &seed)
+            .expect("seed in the vault");
+        let signing_path = |address: &PlatformAddress| {
+            PlatformPathIndex::from_wallet(&wallet_arc.read().expect("wallet"), Network::Testnet)
+                .path_for(address)
+                .is_some()
+        };
+        // An own address at slot 39: beyond DET's known slots and
+        // platform-wallet's gap pool, so only a repaired path prepares it.
+        let mut twin = Wallet::new_from_seed(seed, Network::Testnet, None, None).expect("twin");
+        let input = std::iter::repeat_with(|| {
+            twin.generate_platform_receive_address_with_seed(&seed, Network::Testnet)
+                .expect("own address")
+        })
+        .take(40)
+        .last()
+        .map(|address| PlatformAddress::try_from(address).expect("platform address"))
+        .expect("slot 39");
+        wallet_arc
+            .write()
+            .expect("wallet")
+            .platform_payment_account_xpub = None;
+        let PlatformAddress::P2pkh(input_hash) = input else {
+            panic!("p2pkh address expected");
+        };
+        ctx.apply_platform_address_push(vec![(
+            seed_hash,
+            vec![PlatformAddressEntry {
+                hash: input_hash,
+                balance: 1_000_000,
+                nonce: 0,
+                account: 0,
+                index: None,
+            }],
+        )]);
+        assert!(!signing_path(&input), "precondition: no signing path");
+        backend.set_platform_spend_test_proof(infos(&[(input, 250_000, 1)]), 700);
+
+        let result = ctx
+            .withdraw_from_platform_address(
+                seed_hash,
+                BTreeMap::from([(input, 750_000)]),
+                CoreScript::new_p2pkh([0x42; 20]),
+                1,
+                0,
+            )
+            .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            signing_path(&input),
+            "the input's signing path is registered"
+        );
         assert_eq!(det_funds(&wallet_arc, input), Some((250_000, 1)));
     }
 

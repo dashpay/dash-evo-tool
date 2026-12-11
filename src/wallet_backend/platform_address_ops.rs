@@ -863,8 +863,15 @@ mod tests {
         let clear = backend
             .try_exclude_shielded_operations()
             .expect("clear admitted");
+        let requests_before = backend.shielded_admission_requests();
         let task = tokio::spawn(spend(Arc::clone(&backend), seed_hash, path_index, owned));
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while backend.shielded_admission_requests() == requests_before {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the spend reaches lifecycle admission before wallet removal");
         ctx.wallet_context()
             .remove_wallet(&seed_hash)
             .expect("the clear removes the wallet");

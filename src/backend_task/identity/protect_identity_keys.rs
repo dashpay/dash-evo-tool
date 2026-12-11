@@ -854,4 +854,80 @@ mod tests {
             backend.shutdown().await;
         }
     }
+
+    /// Regression test: `protect_identity_keys` and `clear_network_database`
+    /// serialize on `identity_record_lock`. Whichever order runs, no vaulted
+    /// identity key is orphaned after Clear Database completes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn protect_identity_keys_and_clear_database_leave_no_orphaned_key() {
+        use crate::context::test_staging::stage_identity_with_vaulted_keys;
+        use crate::wallet_backend::secret_seam::SecretScheme;
+
+        const PW: &str = "one-identity-password";
+        let target = PrivateKeyTarget::PrivateKeyOnMainIdentity;
+
+        // Ordering 1: Clear Database runs before `protect_identity_keys`.
+        {
+            let secret_aa = crate::test_support::keys::secret_bytes();
+            let secret_bb = crate::test_support::keys::secret_bytes();
+            let staged = stage_identity_with_vaulted_keys(secret_aa, secret_bb).await;
+            let ctx = &staged.ctx;
+
+            ctx.clear_network_database()
+                .await
+                .expect("clear database before protect");
+            let err = ctx
+                .protect_identity_keys(staged.id, Secret::new(PW), None)
+                .expect_err("protect must refuse once Clear removed the identity");
+            assert!(
+                matches!(err, TaskError::IdentityNotFoundLocally),
+                "expected IdentityNotFoundLocally, got {err:?}",
+            );
+
+            let view = IdentityKeyView::new(&staged.store, staged.id.to_buffer());
+            for key_id in [1, 2, 3] {
+                assert_eq!(
+                    view.scheme(&target, key_id).expect("vault scheme"),
+                    SecretScheme::Absent,
+                    "key {key_id} must remain absent after Clear + refused protect",
+                );
+            }
+            ctx.wallet_backend()
+                .expect("backend wired")
+                .shutdown()
+                .await;
+        }
+
+        // Ordering 2: `protect_identity_keys` seals first, then Clear runs.
+        {
+            let secret_aa = crate::test_support::keys::secret_bytes();
+            let secret_bb = crate::test_support::keys::secret_bytes();
+            let staged = stage_identity_with_vaulted_keys(secret_aa, secret_bb).await;
+            let ctx = &staged.ctx;
+
+            ctx.protect_identity_keys(staged.id, Secret::new(PW), None)
+                .expect("protect succeeds before Clear");
+            let view = IdentityKeyView::new(&staged.store, staged.id.to_buffer());
+            assert_eq!(
+                view.scheme(&target, 1).expect("vault scheme"),
+                SecretScheme::Protected,
+                "key 1 is sealed Tier-2 before Clear",
+            );
+
+            ctx.clear_network_database()
+                .await
+                .expect("clear database after protect");
+            for key_id in [1, 2, 3] {
+                assert_eq!(
+                    view.scheme(&target, key_id).expect("vault scheme"),
+                    SecretScheme::Absent,
+                    "Clear must remove every protected key ({key_id})",
+                );
+            }
+            ctx.wallet_backend()
+                .expect("backend wired")
+                .shutdown()
+                .await;
+        }
+    }
 }

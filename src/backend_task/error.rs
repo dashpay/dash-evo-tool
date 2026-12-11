@@ -401,6 +401,17 @@ pub(crate) const USERNAME_AVAILABILITY_CHECK_FAILED: &str =
 /// App-level error envelope for backend tasks.
 #[derive(Debug, Error)]
 pub enum TaskError {
+    #[error("This transfer can no longer be finished. Check your balances to see where its funds are.")]
+    InterruptedShieldUnavailable { out_point: dash_sdk::dpp::dashcore::OutPoint },
+    #[error("This transfer is already being finished. Wait for it to complete.")]
+    InterruptedShieldInProgress { out_point: dash_sdk::dpp::dashcore::OutPoint },
+    #[error("Your funds are safe. Restart and unlock your wallet to finish shielding from the pending transfer banner.")]
+    ShieldFinalityCancelled {
+        out_point: dash_sdk::dpp::dashcore::OutPoint,
+        #[source]
+        source: Box<platform_wallet::error::PlatformWalletError>,
+    },
+
     #[error("Loaded {stored} identities from your wallet. Skipped {skipped} node identities. Open Masternodes to load the first skipped node.")]
     WalletSearchSkippedNodes {
         stored: u32,

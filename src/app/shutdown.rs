@@ -64,7 +64,18 @@ impl ShutdownSession {
         for context in contexts {
             push_unique_context(&mut unique_contexts, context);
         }
-        let task_shutdown = subtasks.shutdown_async();
+        #[cfg(feature = "mcp")]
+        if let Some(context) = &mcp_app_context {
+            push_unique_context(&mut unique_contexts, context.load_full());
+        }
+        // TODO(#933): verify window-close during finality wait in live GUI release QA.
+        let task_shutdown = subtasks.shutdown_async_with_cancel(|| {
+            for context in &unique_contexts {
+                if let Ok(backend) = context.wallet_backend() {
+                    backend.cancel_pending_asset_lock_waits();
+                }
+            }
+        });
         let (_empty_sender, empty_receiver) = tokiompsc::channel(1);
         Self {
             contexts: unique_contexts,
@@ -263,6 +274,91 @@ mod shutdown_tests {
     use dash_sdk::dpp::dashcore::Network;
     use eframe::egui;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn pending_shield_blocking_request_joins_before_wallet_teardown() {
+        use dash_sdk::dpp::dashcore::OutPoint;
+        use std::sync::Mutex;
+        struct OrderedBackend(Arc<Mutex<Vec<&'static str>>>);
+        impl ShutdownWalletBackend for OrderedBackend {
+            fn forget_all_secrets(&self) {}
+            fn shutdown(&self) -> futures::future::BoxFuture<'_, ()> {
+                assert_eq!(*self.0.lock().unwrap(), ["cancel", "request", "join"]);
+                self.0.lock().unwrap().push("wallet/SPV");
+                Box::pin(async {})
+            }
+        }
+        let manager = TaskManager::new();
+        let finality = tokio_util::sync::CancellationToken::new();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let waiter = finality.clone();
+        let work_events = events.clone();
+        let join_events = events.clone();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (error_tx, mut error_rx) = oneshot::channel();
+        let out_point = OutPoint::null();
+        assert!(
+            manager
+                .spawn_blocking_sync(
+                    "pending shield",
+                    move || {
+                        tokio::runtime::Handle::current().block_on(async {
+                            entered_tx.send(()).unwrap();
+                            waiter.cancelled().await;
+                            work_events.lock().unwrap().push("request");
+                            error_tx
+                                .send(crate::wallet_backend::map_shielded_op_error(
+                                    platform_wallet::error::PlatformWalletError::FinalityCancelled(
+                                        Some(out_point),
+                                    ),
+                                ))
+                                .unwrap();
+                        });
+                    },
+                    move |result| async move {
+                        result.unwrap();
+                        join_events.lock().unwrap().push("join");
+                    }
+                )
+                .is_ok()
+        );
+        entered_rx.await.unwrap();
+        assert!(
+            matches!(
+                error_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ),
+            "normal use keeps waiting"
+        );
+        let shutdown = manager.shutdown_async_with_cancel(|| {
+            events.lock().unwrap().push("cancel");
+            finality.cancel();
+        });
+        let cancelled = finality.is_cancelled();
+        if !cancelled {
+            finality.cancel();
+        }
+        assert!(cancelled, "shutdown must cancel finality before joining");
+        let outcome = shutdown.await.unwrap();
+        assert_eq!(outcome, TaskShutdownOutcome::Complete);
+        assert!(
+            matches!(error_rx.await.unwrap(), TaskError::ShieldFinalityCancelled { out_point: actual, .. } if actual == out_point)
+        );
+        let backends = [Arc::new(OrderedBackend(events.clone()))];
+        assert_eq!(
+            finish_shutdown_after_tasks(
+                Some(outcome),
+                &backends,
+                shutdown_wallet_backend_instances(&backends, Duration::from_secs(1))
+            )
+            .await,
+            ShutdownOutcome::Complete
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["cancel", "request", "join", "wallet/SPV"]
+        );
+    }
 
     struct MockShutdownBackend {
         forget_calls: AtomicUsize,

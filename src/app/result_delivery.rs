@@ -142,6 +142,12 @@ impl AppState {
     /// Where the result behind `task_result` goes. The sender of a dispatch is
     /// taken off the record: each dispatch reports once.
     pub(super) fn take_result_route(&mut self, task_result: &TaskResult) -> ResultRoute {
+        if let Some(route) = self
+            .pending_shields
+            .settle(task_result, self.current_app_context().network)
+        {
+            return route;
+        }
         let (context, result) = match task_result {
             TaskResult::Success { context, result } => (context, Some(result.as_ref())),
             TaskResult::Error { context, .. } => (context, None),

@@ -9651,3 +9651,53 @@ async fn clearing_the_network_database_removes_search_notices() {
 }
 
 mod deletion_sentinel;
+
+/// A restart reloads the tracked locks from the wallet's store: an interrupted
+/// shield whose lock the wallet spent itself before the restart is not offered
+/// again, while one still pending is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_shield_spent_before_a_restart_is_not_offered_after_it() {
+    use platform_wallet::wallet::asset_lock::tracked::AssetLockStatus;
+    let _guard = backend_reopen_lock().await;
+    let source_dir = tempfile::tempdir().expect("source tempdir");
+    let mut spent = crate::wallet_backend::interrupted_shield_lock(0);
+    let pending = crate::wallet_backend::interrupted_shield_lock(1);
+    let (seed_hash, seed) = {
+        let (ctx, sender) = offline_testnet_context_at(source_dir.path());
+        ctx.ensure_wallet_backend(sender)
+            .await
+            .expect("wire backend offline");
+        let (seed_hash, seed) = crate::wallet_backend::wallet_with_interrupted_shields(
+            &ctx,
+            &[spent.clone(), pending.clone()],
+        )
+        .await;
+        let backend = ctx.wallet_backend().expect("backend");
+        assert_eq!(backend.pending_shields().len(), 2, "precondition");
+        spent.status = AssetLockStatus::Consumed;
+        backend
+            .put_tracked_asset_lock_for_test(&seed_hash, spent.clone())
+            .await;
+        backend.shutdown().await;
+        (seed_hash, seed)
+    };
+
+    let cold_dir = tempfile::tempdir().expect("cold tempdir");
+    copy_dir_recursive(source_dir.path(), cold_dir.path());
+    let (ctx2, sender2) = offline_testnet_context_at(cold_dir.path());
+    ctx2.ensure_wallet_backend(sender2)
+        .await
+        .expect("cold boot must load the persisted wallet");
+    let backend2 = ctx2.wallet_backend().expect("backend");
+    backend2
+        .ensure_shielded_bound(&seed_hash, &seed)
+        .await
+        .expect("bind after restart");
+    let offered: Vec<_> = backend2
+        .pending_shields()
+        .into_iter()
+        .map(|(_, shield)| shield.out_point)
+        .collect();
+    assert_eq!(offered, vec![pending.out_point]);
+    backend2.shutdown().await;
+}

@@ -1,6 +1,7 @@
 use super::rules::{RuleKind, parse_identity};
 use super::*;
 use dash_sdk::dpp::dashcore::Network;
+use dash_sdk::dpp::data_contract::accessors::v0::DataContractV0Getters;
 use dash_sdk::dpp::data_contract::associated_token::{
     token_configuration_convention::{
         TokenConfigurationConvention, v0::TokenConfigurationConventionV0,
@@ -18,6 +19,7 @@ use dash_sdk::dpp::data_contract::associated_token::{
         TokenPreProgrammedDistribution, v0::TokenPreProgrammedDistributionV0,
     },
 };
+use dash_sdk::dpp::data_contract::document_type::validate_private_document_entry_size;
 use dash_sdk::dpp::data_contract::group::Group;
 use dash_sdk::dpp::version::PlatformVersion;
 use dash_sdk::platform::Identifier;
@@ -121,6 +123,40 @@ impl TokenDraft {
         version: &PlatformVersion,
         now_ms: u64,
     ) -> Result<TokenContractParams, DraftError> {
+        self.parse_for(Some(owner), network, version, now_ms)
+    }
+
+    /// Checks the whole draft offline with the steps the check before payment
+    /// runs, network checks aside. Without the `owner`, scheduled rows for the
+    /// owner are compared only with each other.
+    pub fn validate(
+        &self,
+        owner: Option<Identifier>,
+        network: Network,
+        version: &PlatformVersion,
+        now_ms: u64,
+    ) -> Result<(), DraftError> {
+        let params = self.parse_for(owner, network, version, now_ms)?;
+        let contract =
+            super::contract::canonical_contract(owner.unwrap_or_default(), 1, params, version)?;
+        // The SDK's private document preflight, which the check before payment runs.
+        for document_type in contract.document_types().values() {
+            validate_private_document_entry_size(document_type.as_ref())
+                .map_err(|source| DraftError::private_documents(source, version))?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::parse`]; a missing `owner` is replaced by the all-zero
+    /// identity, which no rule judged here depends on.
+    fn parse_for(
+        &self,
+        owner: Option<Identifier>,
+        network: Network,
+        version: &PlatformVersion,
+        now_ms: u64,
+    ) -> Result<TokenContractParams, DraftError> {
+        let placeholder = owner.unwrap_or_default();
         self.check_policy()?;
         self.check_decimals()?;
         let token_names = self.parse_names(version)?;
@@ -145,24 +181,25 @@ impl TokenDraft {
         }
         let mut main_control_group_change_authorized = self.parse_main_group_change(&positions)?;
         remap_actor(&mut main_control_group_change_authorized);
-        let destination = self.parse_mint_destination(owner)?;
+        let destination = self.parse_mint_destination(placeholder)?;
         let perpetual_distribution = self.recurring.parse(self.decimals, network, version)?;
         let pre_programmed_distribution =
-            self.parse_schedule(Some(owner), now_ms)?
-                .map(|distributions| {
-                    TokenPreProgrammedDistribution::V0(TokenPreProgrammedDistributionV0 {
-                        distributions: distributions
-                            .into_iter()
-                            .map(|(time, allocations)| {
-                                let allocations = allocations
-                                    .into_iter()
-                                    .map(|(recipient, amount)| (recipient.unwrap_or(owner), amount))
-                                    .collect();
-                                (time, allocations)
-                            })
-                            .collect(),
-                    })
-                });
+            self.parse_schedule(owner, now_ms)?.map(|distributions| {
+                TokenPreProgrammedDistribution::V0(TokenPreProgrammedDistributionV0 {
+                    distributions: distributions
+                        .into_iter()
+                        .map(|(time, allocations)| {
+                            let allocations = allocations
+                                .into_iter()
+                                .map(|(recipient, amount)| {
+                                    (recipient.unwrap_or(placeholder), amount)
+                                })
+                                .collect();
+                            (time, allocations)
+                        })
+                        .collect(),
+                })
+            });
         let once_amount = self.parse_once_amount()?;
         let distribution_rules = crate::model::token::distribution_rules_with_once_per_identity(
             TokenDistributionRulesV0 {
@@ -1050,6 +1087,24 @@ mod tests {
         )
         .expect_err("a known owner duplicates its explicit row");
         assert!(matches!(duplicate.issue, DraftIssue::DuplicateSchedule));
+    }
+
+    /// The offline check before the creation dialog reports what the full
+    /// check reports, and needs no owner.
+    #[test]
+    fn validating_without_an_owner_reports_the_full_check_problems() {
+        let valid = TokenDraft::example(false);
+        let validate = |draft: &TokenDraft, owner| {
+            draft.validate(owner, Network::Testnet, PlatformVersion::latest(), 1000)
+        };
+        assert!(validate(&valid, None).is_ok());
+        let mut broken = valid.clone();
+        broken.names[0].singular = "Bad Name".into();
+        let full = parse(&broken).unwrap_err();
+        let offline = validate(&broken, None).unwrap_err();
+        assert_eq!(offline.field, full.field);
+        assert_eq!(offline.to_string(), full.to_string());
+        assert!(validate(&broken, Some(Identifier::from([7; 32]))).is_err());
     }
 
     /// Fields only the complete check can judge are not checked on leaving.

@@ -860,3 +860,22 @@ fn a_group_with_too_few_members_leads_to_add_member() {
         1
     ));
 }
+
+#[test]
+fn an_evonode_interval_problem_leads_to_the_epochs_choice() {
+    use crate::model::token_creator::{IntervalKind, Recipient};
+    let (mut harness, _dir) = creator(Section::Review, 1260.0);
+    let recurring = &mut harness.state_mut().creator_workspace.draft.recurring;
+    recurring.enabled = true;
+    recurring.recipient = Recipient::EvoNodes;
+    recurring.interval_kind = IntervalKind::Blocks;
+    recurring.interval = "1000".into();
+    let source = problem_of(&harness, DraftField::RecurringInterval);
+    report_failed_check(&mut harness, source);
+    assert!(nth_input_focused_in_view(
+        &mut harness,
+        Role::Button,
+        "Platform epochs",
+        0
+    ));
+}

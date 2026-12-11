@@ -194,6 +194,8 @@ pub enum DraftInput {
     NameSingular(usize),
     NamePlural(usize),
     NameLanguage(usize),
+    /// The choice of what recurring intervals are based on.
+    IntervalKind,
     RecurringRecipient,
     PhaseStart(usize),
     PhaseAmount(usize),

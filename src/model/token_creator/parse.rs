@@ -103,7 +103,9 @@ impl RecurringDraft {
             Recipient::EvoNodes if self.interval_kind == IntervalKind::Epochs => {
                 TokenDistributionRecipient::EvonodesByParticipation
             }
-            Recipient::EvoNodes => return Err(error(DraftIssue::EvoNodeInterval)),
+            Recipient::EvoNodes => {
+                return Err(error(DraftIssue::EvoNodeInterval).at(DraftInput::IntervalKind));
+            }
             Recipient::None => {
                 return Err(error(DraftIssue::Identity).at(DraftInput::RecurringRecipient));
             }
@@ -1163,6 +1165,16 @@ mod tests {
         assert_eq!(
             input(&draft, DraftField::PhaseAmount),
             Some(DraftInput::PhaseAmount(1))
+        );
+
+        let mut draft = valid.clone();
+        draft.recurring.enabled = true;
+        draft.recurring.recipient = Recipient::EvoNodes;
+        draft.recurring.interval_kind = super::super::IntervalKind::Blocks;
+        draft.recurring.interval = "1000".into();
+        assert_eq!(
+            input(&draft, DraftField::RecurringInterval),
+            Some(DraftInput::IntervalKind)
         );
 
         let mut draft = valid.clone();

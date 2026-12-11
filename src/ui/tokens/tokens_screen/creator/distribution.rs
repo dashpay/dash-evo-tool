@@ -44,9 +44,11 @@ pub(super) fn show(
                 ui.push_id("recurring", |ui| {
                 let recurring = &mut state.draft.recurring;
                 label(ui,"Interval based on","intervalKind",&mut state.help);
-                ui.horizontal(|ui| {
-                    for (kind,caption) in [(IntervalKind::Time,"Elapsed time"),(IntervalKind::Blocks,"Blocks"),(IntervalKind::Epochs,"Platform epochs")] { ui.selectable_value(&mut recurring.interval_kind,kind,caption); }
-                });
+                let epochs = ui.horizontal(|ui| {
+                    for (kind,caption) in [(IntervalKind::Time,"Elapsed time"),(IntervalKind::Blocks,"Blocks")] { ui.selectable_value(&mut recurring.interval_kind,kind,caption); }
+                    ui.selectable_value(&mut recurring.interval_kind,IntervalKind::Epochs,"Platform epochs")
+                }).inner;
+                target(ui, DraftInput::IntervalKind, Some(&epochs));
                 let interval = text(ui,"Repeat every","interval",&mut recurring.interval,&mut state.help);
                 target(ui, DraftField::RecurringInterval, Some(&interval));
                 if recurring.interval_kind == IntervalKind::Time {

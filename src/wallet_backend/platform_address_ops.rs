@@ -38,8 +38,10 @@ use platform_wallet::wallet::platform_addresses::InputSelection;
 const PLATFORM_PAYMENT_ACCOUNT: u32 = 0;
 
 impl WalletBackend {
-    /// Current credit balance platform-wallet's managed Platform-payment
-    /// account holds for `address`, without triggering a network refresh.
+    /// Read the cached P2PKH balance for `address` in the wallet's first
+    /// Platform-payment account (account 0, key class 0) without refreshing.
+    /// An address not listed in that account reads as zero.
+    #[cfg(any(test, feature = "testing"))]
     pub async fn managed_platform_address_balance(
         &self,
         seed_hash: &WalletSeedHash,

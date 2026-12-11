@@ -204,6 +204,8 @@ pub enum DraftInput {
     GroupThreshold(u16),
     MemberIdentity(u16, usize),
     MemberPower(u16, usize),
+    /// The group's Add member button.
+    AddMember(u16),
 }
 
 /// A validation failure retains a typed cause and the field to revisit.

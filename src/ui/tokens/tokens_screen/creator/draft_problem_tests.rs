@@ -843,3 +843,20 @@ fn a_member_power_over_the_requirement_leads_to_that_power() {
         3
     ));
 }
+
+#[test]
+fn a_group_with_too_few_members_leads_to_add_member() {
+    let (mut harness, _dir) = creator(Section::Review, 1260.0);
+    two_groups(&mut harness);
+    let group = &mut harness.state_mut().creator_workspace.draft.groups[1];
+    group.members.remove(0);
+    group.threshold = "1".into();
+    let source = problem_of(&harness, DraftField::Groups);
+    report_failed_check(&mut harness, source);
+    assert!(nth_input_focused_in_view(
+        &mut harness,
+        Role::Button,
+        "Add member",
+        1
+    ));
+}

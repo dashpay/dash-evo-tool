@@ -79,7 +79,9 @@ fn groups(
                     });
                 }
                 if let Some(index) = member_remove { group.members.remove(index); }
-                if ui.button("Add member").clicked() { group.members.push(MemberDraft::default()); }
+                let add = ui.button("Add member");
+                target(ui, DraftInput::AddMember(id), Some(&add));
+                if add.clicked() { group.members.push(MemberDraft::default()); }
                 ui.strong(group.power_summary());
                 if let Err(error) = group.parse(version) { live_error(ui, error); }
                 if references.is_empty() {

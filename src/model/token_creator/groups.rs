@@ -92,7 +92,7 @@ impl GroupDraft {
         }
         if members.len() < 2 {
             return Err(error(
-                DraftInput::Group(position),
+                DraftInput::AddMember(position),
                 DraftIssue::GroupTooSmall,
             ));
         }
@@ -219,6 +219,19 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(error.input, Some(DraftInput::MemberPower(4, 1)));
+    }
+
+    /// A group with one member leads to its Add member button.
+    #[test]
+    fn a_group_with_one_member_leads_to_add_member() {
+        let mut group = GroupDraft::new(2);
+        group.members = vec![member(1, "2")];
+        let error = group.parse(PlatformVersion::latest()).unwrap_err();
+        assert!(
+            matches!(error.issue, DraftIssue::GroupTooSmall),
+            "{error:?}"
+        );
+        assert_eq!(error.input, Some(DraftInput::AddMember(2)));
     }
 
     #[test]

@@ -81,6 +81,12 @@ impl GroupDraft {
         if !VALID_POWER.contains(&required_power) {
             return Err(error(threshold, DraftIssue::GroupPower));
         }
+        if members.len() < 2 {
+            return Err(error(
+                DraftInput::AddMember(position),
+                DraftIssue::GroupTooSmall,
+            ));
+        }
         if total < u64::from(required_power) {
             return Err(error(
                 threshold,
@@ -88,12 +94,6 @@ impl GroupDraft {
                     required: required_power,
                     available: total,
                 },
-            ));
-        }
-        if members.len() < 2 {
-            return Err(error(
-                DraftInput::AddMember(position),
-                DraftIssue::GroupTooSmall,
             ));
         }
         let group = Group::V0(GroupV0 {
@@ -226,6 +226,32 @@ mod tests {
     fn a_group_with_one_member_leads_to_add_member() {
         let mut group = GroupDraft::new(2);
         group.members = vec![member(1, "2")];
+        let error = group.parse(PlatformVersion::latest()).unwrap_err();
+        assert!(
+            matches!(error.issue, DraftIssue::GroupTooSmall),
+            "{error:?}"
+        );
+        assert_eq!(error.input, Some(DraftInput::AddMember(2)));
+    }
+
+    /// An empty group leads to its Add member button instead of Required power.
+    #[test]
+    fn an_empty_group_leads_to_add_member() {
+        let mut group = GroupDraft::new(2);
+        group.members.clear();
+        let error = group.parse(PlatformVersion::latest()).unwrap_err();
+        assert!(
+            matches!(error.issue, DraftIssue::GroupTooSmall),
+            "{error:?}"
+        );
+        assert_eq!(error.input, Some(DraftInput::AddMember(2)));
+    }
+
+    /// A one-member group whose power is below the requirement still leads to Add member.
+    #[test]
+    fn a_one_member_group_below_required_power_leads_to_add_member() {
+        let mut group = GroupDraft::new(2);
+        group.members = vec![member(1, "1")];
         let error = group.parse(PlatformVersion::latest()).unwrap_err();
         assert!(
             matches!(error.issue, DraftIssue::GroupTooSmall),

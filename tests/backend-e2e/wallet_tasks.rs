@@ -4,7 +4,7 @@ use crate::framework::harness::e2e_network;
 
 use crate::framework::harness;
 use crate::framework::task_runner::{
-    expect_asset_lock_broadcast, run_task, run_task_with_nonce_retry,
+    expect_asset_lock_broadcast, run_on_large_stack, run_task, run_task_with_nonce_retry,
 };
 use dash_evo_tool::backend_task::core::CoreTask;
 use dash_evo_tool::backend_task::wallet::WalletTask;
@@ -346,6 +346,73 @@ async fn managed_platform_balance(
         .expect("managed platform address balance")
 }
 
+/// Poll Platform directly via `AddressInfo::fetch` until the network read
+/// reflects a spend from `address` (nonce advanced past `pre_nonce` and
+/// balance at or below `max_balance`), then return the post-spend balance.
+async fn poll_post_spend_address_balance(
+    ctx: &crate::framework::harness::BackendTestContext,
+    address: dash_sdk::dpp::address_funds::PlatformAddress,
+    pre_nonce: u32,
+    max_balance: u64,
+    step: &str,
+) -> u64 {
+    let poll_timeout = harness::MAX_TEST_TIMEOUT;
+    let poll_interval = Duration::from_secs(5);
+    let start = std::time::Instant::now();
+
+    loop {
+        let fetch_result = run_on_large_stack({
+            let sdk = ctx.app_context.sdk();
+            move || async move {
+                use dash_sdk::platform::Fetch;
+                dash_sdk::query_types::AddressInfo::fetch(&sdk, address).await
+            }
+        })
+        .await;
+
+        match fetch_result {
+            Ok(Some(info)) if info.nonce > pre_nonce && info.balance <= max_balance => {
+                tracing::info!(
+                    "{step}: direct AddressInfo confirmed post-spend balance={} nonce={} for {address:?}",
+                    info.balance,
+                    info.nonce
+                );
+                return info.balance;
+            }
+            Ok(Some(info)) => {
+                tracing::info!(
+                    "{step}: direct AddressInfo for {address:?} not yet reflecting spend \
+                     (balance={}, nonce={}, expected nonce>{pre_nonce} and balance<={max_balance}), \
+                     retrying in {poll_interval:?}...",
+                    info.balance,
+                    info.nonce
+                );
+            }
+            Ok(None) => {
+                tracing::info!(
+                    "{step}: direct AddressInfo returned None for {address:?}, \
+                     retrying in {poll_interval:?}..."
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "{step}: direct AddressInfo query failed for {address:?}: {e}, \
+                     retrying in {poll_interval:?}..."
+                );
+            }
+        }
+
+        if start.elapsed() > poll_timeout {
+            panic!(
+                "{step}: direct AddressInfo for {address:?} did not reflect spend within \
+                 {poll_timeout:?} (expected nonce > {pre_nonce} and balance <= {max_balance})"
+            );
+        }
+
+        tokio::time::sleep(poll_interval).await;
+    }
+}
+
 /// Transfer half the funded balance to a second platform address.
 async fn step_transfer_credits(
     ctx: &crate::framework::harness::BackendTestContext,
@@ -378,25 +445,19 @@ async fn step_transfer_credits(
         .await
         .expect("step_transfer_credits: pre-transfer FetchPlatformAddressBalances failed");
 
-    let (source_addr, current_source_balance) = match fetch_result {
+    let (source_addr, current_source_balance, source_nonce_before) = match fetch_result {
         BackendTaskSuccessResult::PlatformAddressBalances { balances, .. } => {
             // Prefer the address we derived (guaranteed in watched_addresses).
             // Fall back to any funded address if the derived one has no balance.
-            if let Some((bal, _)) = balances.get(&source_candidate) {
-                if *bal > 0 {
-                    (source_candidate, *bal)
-                } else {
-                    balances
-                        .iter()
-                        .find(|(_, (balance, _))| *balance > 0)
-                        .map(|(addr, (balance, _))| (*addr, *balance))
-                        .expect("step_transfer_credits: no funded platform address found")
-                }
+            if let Some((bal, nonce)) = balances.get(&source_candidate)
+                && *bal > 0
+            {
+                (source_candidate, *bal, *nonce)
             } else {
                 balances
                     .iter()
                     .find(|(_, (balance, _))| *balance > 0)
-                    .map(|(addr, (balance, _))| (*addr, *balance))
+                    .map(|(addr, (balance, nonce))| (*addr, *balance, *nonce))
                     .expect("step_transfer_credits: no funded platform address found")
             }
         }
@@ -456,8 +517,9 @@ async fn step_transfer_credits(
     // Before any rescan: per address on platform-wallet's managed account,
     // as both stay in this wallet.
     let source_now = managed_platform_balance(ctx, seed_hash, &source_addr).await;
+    let source_max_remaining = current_source_balance - transfer_amount;
     assert!(
-        source_now <= current_source_balance - transfer_amount,
+        source_now <= source_max_remaining,
         "step_transfer_credits: source must show the debit before a refresh \
          (was {current_source_balance}, sent {transfer_amount}, now {source_now})"
     );
@@ -465,6 +527,23 @@ async fn step_transfer_credits(
     assert!(
         dest_now >= transfer_amount,
         "step_transfer_credits: destination must show the credit before a refresh, got {dest_now}"
+    );
+
+    // Compare the pre-refresh managed source snapshot against an independent
+    // post-spend read from Platform so a missing managed entry (which reads as
+    // 0) cannot pass when the source address still holds credits.
+    let source_on_platform = poll_post_spend_address_balance(
+        ctx,
+        source_addr,
+        source_nonce_before,
+        source_max_remaining,
+        "step_transfer_credits",
+    )
+    .await;
+    assert_eq!(
+        source_now, source_on_platform,
+        "step_transfer_credits: pre-refresh managed source balance must equal \
+         authoritative post-spend Platform balance"
     );
 
     // Verify destination has credits after transfer
@@ -569,7 +648,7 @@ async fn step_withdraw(
 
     // The manual fetch always does a full scan, so it picks up the new
     // funding without any checkpoint reset.
-    let (withdrawal_addr, withdrawal_balance) = loop {
+    let (withdrawal_addr, withdrawal_balance, withdrawal_nonce_before) = loop {
         let fetch_task =
             BackendTask::WalletTask(WalletTask::FetchPlatformAddressBalances { seed_hash });
         let fetch_result = run_task(&ctx.app_context, fetch_task)
@@ -577,17 +656,10 @@ async fn step_withdraw(
             .expect("step_withdraw: FetchPlatformAddressBalances failed");
 
         let found = match fetch_result {
-            BackendTaskSuccessResult::PlatformAddressBalances { balances, .. } => {
-                if let Some((bal, _)) = balances.get(&fresh_addr) {
-                    if *bal > 0 {
-                        Some((fresh_addr, *bal))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
+            BackendTaskSuccessResult::PlatformAddressBalances { balances, .. } => balances
+                .get(&fresh_addr)
+                .filter(|(bal, _)| *bal > 0)
+                .map(|(bal, nonce)| (fresh_addr, *bal, *nonce)),
             other => panic!(
                 "step_withdraw: expected PlatformAddressBalances, got: {:?}",
                 other
@@ -673,10 +745,28 @@ async fn step_withdraw(
     // Before any rescan, the withdrawn credits are gone from platform-wallet's
     // managed account for this address.
     let remaining_now = managed_platform_balance(ctx, seed_hash, &withdrawal_addr).await;
+    let max_remaining = withdrawal_balance - amount;
     assert!(
-        remaining_now <= withdrawal_balance - amount,
+        remaining_now <= max_remaining,
         "step_withdraw: address must show the debit before a refresh \
          (was {withdrawal_balance}, withdrew {amount}, now {remaining_now})"
+    );
+
+    // Compare the pre-refresh managed source snapshot against an independent
+    // post-spend read from Platform so a missing managed entry (which reads as
+    // 0) cannot pass when the source address still holds credits.
+    let remaining_on_platform = poll_post_spend_address_balance(
+        ctx,
+        withdrawal_addr,
+        withdrawal_nonce_before,
+        max_remaining,
+        "step_withdraw",
+    )
+    .await;
+    assert_eq!(
+        remaining_now, remaining_on_platform,
+        "step_withdraw: pre-refresh managed source balance must equal \
+         authoritative post-spend Platform balance"
     );
 
     // Verify the source address balance is reduced

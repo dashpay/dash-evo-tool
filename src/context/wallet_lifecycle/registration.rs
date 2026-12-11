@@ -125,6 +125,14 @@ impl AppContext {
     ) -> Result<(WalletSeedHash, Arc<RwLock<Wallet>>), TaskError> {
         let seed_hash = wallet.seed_hash();
         let uses_password = wallet.uses_password;
+        // Hold shared Clear access across the seed write, metadata write, and
+        // session promotion so Clear Database cannot interleave between them.
+        // Lock order: `shielded_lifecycle` -> `wallet_context.writer`.
+        let backend = self.wallet_backend().ok();
+        let _admission = backend
+            .as_ref()
+            .map(|b| b.try_admit_wallet_save())
+            .transpose()?;
 
         let wallet_arc = self.wallet_context().register_hd(wallet, |wallet| {
             if let Some(meta) = WalletMetaView::new(&self.app_kv).get(self.network, &seed_hash) {
@@ -132,6 +140,10 @@ impl AppContext {
                 return Err(TaskError::WalletAlreadyImported { alias });
             }
             self.write_seed_envelope(wallet)?;
+            #[cfg(test)]
+            if let Ok(backend) = self.wallet_backend() {
+                backend.wallet_register_test_pause_point();
+            }
             self.write_wallet_meta(wallet)
         })?;
         self.has_wallet.store(true, Ordering::Relaxed);
@@ -180,9 +192,18 @@ impl AppContext {
         };
         let seed = zeroize::Zeroizing::new(*seed);
         let birth_height = registration_birth_height(origin);
+        let ctx = Arc::clone(self);
         let _ = self
             .subtasks
             .spawn_sync("wallet_upstream_registration", async move {
+                let _admission = backend.shielded_operation_admission().await;
+                if !ctx.wallet_context().contains_hd(&seed_hash) {
+                    tracing::debug!(
+                        wallet = %hex::encode(seed_hash),
+                        "Upstream wallet registration dropped; the wallet was cleared while it waited"
+                    );
+                    return;
+                }
                 if let Err(error) = backend
                     .register_wallet_from_seed(&seed_hash, &seed, birth_height)
                     .await

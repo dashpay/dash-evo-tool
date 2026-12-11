@@ -462,6 +462,9 @@ pub enum TaskError {
     )]
     WalletUnlockDuringClear,
 
+    #[error("Your wallet data is being cleared. Wait for it to finish, then try again.")]
+    WalletSaveDuringClear,
+
     /// Clearing saved wallet data was refused before anything was deleted: a
     /// wallet unlock, bootstrap, shielded bind, payment, signing that re-wraps
     /// a legacy secret, or sync was still running. `source` is upstream's refusal, absent

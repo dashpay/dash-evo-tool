@@ -545,6 +545,8 @@ struct Inner {
     #[cfg(test)]
     hydration_eager_rewrite_test_pause: std::sync::Mutex<Option<Arc<std::sync::Barrier>>>,
     #[cfg(test)]
+    wallet_register_test_pause: std::sync::Mutex<Option<Arc<std::sync::Barrier>>>,
+    #[cfg(test)]
     shielded_admission_requests: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     registration_test_failure: std::sync::atomic::AtomicBool,
@@ -917,6 +919,8 @@ impl WalletBackend {
                 unlock_test_pause: std::sync::Mutex::new(None),
                 #[cfg(test)]
                 hydration_eager_rewrite_test_pause: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                wallet_register_test_pause: std::sync::Mutex::new(None),
                 #[cfg(test)]
                 shielded_admission_requests: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
@@ -1596,6 +1600,16 @@ impl WalletBackend {
             .map_err(|_| TaskError::WalletUnlockDuringClear)
     }
 
+    /// Admit a wallet or imported-key save without blocking the GUI thread during a clear.
+    pub(crate) fn try_admit_wallet_save(
+        &self,
+    ) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, TaskError> {
+        self.inner
+            .shielded_lifecycle
+            .try_read()
+            .map_err(|_| TaskError::WalletSaveDuringClear)
+    }
+
     /// How many shielded operation admissions were requested, granted or not.
     #[cfg(test)]
     pub(crate) fn shielded_admission_requests(&self) -> usize {
@@ -1690,6 +1704,33 @@ impl WalletBackend {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
+    }
+
+    /// Pause the next wallet registration twice on a two-party barrier, after
+    /// writing the seed to the vault and before writing `WalletMeta`.
+    #[cfg(test)]
+    pub(crate) fn set_wallet_register_test_pause(&self) -> Arc<std::sync::Barrier> {
+        let pause = Arc::new(std::sync::Barrier::new(2));
+        *self
+            .inner
+            .wallet_register_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&pause));
+        pause
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wallet_register_test_pause_point(&self) {
+        let pause = self
+            .inner
+            .wallet_register_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(pause) = pause {
+            pause.wait();
+            pause.wait();
+        }
     }
 
     /// Wallet ids the upstream manager holds, including loaded wallets no DET

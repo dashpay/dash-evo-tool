@@ -846,9 +846,17 @@ impl TokensScreen {
         self.json_popup_opening_guard = ModalOpeningGuard::default();
     }
 
-    fn add_token_to_tracked_tokens(&mut self, token_info: TokenInfo) -> Result<AppAction, String> {
-        // Check if token is already added
-        if self.all_known_tokens.contains_key(&token_info.token_id) {
+    fn add_token_to_tracked_tokens(
+        &mut self,
+        token_info: TokenInfo,
+    ) -> Result<AppAction, TaskError> {
+        if self.all_known_tokens.contains_key(&token_info.token_id)
+            && !self
+                .app_context
+                .untracked_token_balances()?
+                .iter()
+                .any(|pair| pair.token_id == token_info.token_id)
+        {
             MessageBanner::set_global(
                 self.app_context.egui_ctx(),
                 "Token already in My Tokens",

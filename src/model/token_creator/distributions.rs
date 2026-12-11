@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use dash_sdk::dpp::data_contract::associated_token::token_perpetual_distribution::distribution_function::DistributionFunction;
 use dash_sdk::dpp::version::PlatformVersion;
-use super::{DraftError, DraftIssue, Section};
+use super::{DraftError, DraftField, DraftIssue, Section};
 use super::amount::{TokenAmountInput};
 
 /// The eight supported recurring functions. Random is not accepted by Platform.
@@ -267,7 +267,11 @@ impl FunctionDraft {
         self.values.get(&key).map_or("", String::as_str).trim()
     }
     fn error(&self, key: Parameter, issue: DraftIssue) -> DraftError {
-        DraftError::new(Section::Distribution, key.label(), issue)
+        DraftError::new(
+            Section::Distribution,
+            DraftField::FunctionParameter(key),
+            issue,
+        )
     }
     fn unsigned(&self, key: Parameter) -> Result<u64, DraftError> {
         let text = self.text(key);
@@ -346,15 +350,17 @@ impl FunctionDraft {
             },
             FunctionKind::Stepwise => {
                 let mut steps = BTreeMap::new();
+                let phase =
+                    |issue| DraftError::new(Section::Distribution, DraftField::PhaseAmount, issue);
                 for (index, amount) in &self.steps {
                     let index = index
                         .parse::<u64>()
-                        .map_err(|_| self.error(S, DraftIssue::Unsigned))?;
+                        .map_err(|_| phase(DraftIssue::PhaseStart))?;
                     let amount = amount
                         .parse(decimals)
-                        .map_err(|source| self.error(Amount, DraftIssue::Amount(source)))?;
+                        .map_err(|source| phase(DraftIssue::Amount(source)))?;
                     if steps.insert(index, amount).is_some() {
-                        return Err(self.error(S, DraftIssue::DuplicateStep));
+                        return Err(phase(DraftIssue::DuplicateStep));
                     }
                 }
                 DistributionFunction::Stepwise(steps)
@@ -415,12 +421,12 @@ impl FunctionDraft {
         let validation = function
             .validate(registration_index, version)
             .map_err(|source| {
-                DraftError::protocol(Section::Distribution, "Recurring function", source)
+                DraftError::protocol(Section::Distribution, DraftField::RecurringFunction, source)
             })?;
         if !validation.is_valid() {
             return Err(DraftError::consensus(
                 Section::Distribution,
-                "Recurring function",
+                DraftField::RecurringFunction,
                 validation.errors,
             ));
         }
@@ -446,14 +452,24 @@ pub fn evaluate_preview(
     let mut rows = Vec::new();
     for index in 0..=10 {
         let x = registration_index.checked_add(index).ok_or_else(|| {
-            DraftError::new(Section::Distribution, "Preview index", DraftIssue::Unsigned)
+            DraftError::new(
+                Section::Distribution,
+                DraftField::PreviewIndex,
+                DraftIssue::Unsigned,
+            )
         })?;
         let amount = function
             .evaluate(registration_index, x, version)
-            .map_err(|source| DraftError::protocol(Section::Distribution, "Preview", source))?;
+            .map_err(|source| {
+                DraftError::protocol(Section::Distribution, DraftField::Preview, source)
+            })?;
         if index > 0 {
             cumulative = cumulative.checked_add(amount).ok_or_else(|| {
-                DraftError::new(Section::Distribution, "Preview total", DraftIssue::Unsigned)
+                DraftError::new(
+                    Section::Distribution,
+                    DraftField::PreviewTotal,
+                    DraftIssue::Unsigned,
+                )
             })?;
         }
         rows.push(EmissionRow {
@@ -506,6 +522,24 @@ mod tests {
             .steps
             .push(("3".into(), TokenAmountInput::tokens("1")));
         assert!(steps.parse(2, 0, version).is_err());
+    }
+
+    #[test]
+    fn an_unreadable_phase_start_names_the_starting_period_index() {
+        for start in ["", "1.5", "18446744073709551616"] {
+            let mut steps = FunctionDraft::example(FunctionKind::Stepwise);
+            steps
+                .steps
+                .push((start.into(), TokenAmountInput::tokens("1")));
+            let error = steps.parse(2, 0, PlatformVersion::latest()).unwrap_err();
+            assert_eq!(error.field, DraftField::PhaseAmount, "{start:?}");
+            assert!(matches!(error.issue, DraftIssue::PhaseStart), "{start:?}");
+            assert_eq!(
+                error.to_string(),
+                "Enter each phase's starting period index as a whole number within the supported range.",
+                "{start:?}"
+            );
+        }
     }
 
     #[test]

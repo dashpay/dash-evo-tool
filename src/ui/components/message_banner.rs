@@ -1,8 +1,9 @@
-use crate::ui::MessageType;
 use crate::ui::components::component_trait::{Component, ComponentResponse};
 use crate::ui::components::technical_details::TechnicalDetails;
 use crate::ui::theme::{DashColors, Shape, Spacing, Typography};
+use crate::ui::{MessageType, RootScreenType};
 use egui::InnerResponse;
+use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,6 +22,30 @@ const BANNER_STATE_ID: &str = "__global_message_banner";
 /// `action_id` here when the user clicks the action button — the app
 /// loop consumes it to dispatch the matching backend task.
 const BANNER_ACTIONS_ID: &str = "__global_message_banner_actions";
+/// Egui context-data slot holding clicked [`BannerHandle::with_typed_action`]
+/// payloads until their owner claims them with
+/// [`MessageBanner::take_typed_action`].
+const BANNER_TYPED_ACTIONS_ID: &str = "__global_message_banner_typed_actions";
+
+/// A payload handed to whichever code claims its type.
+type ActionPayload = Arc<dyn Any + Send + Sync>;
+
+/// A banner button whose payload type names the code that handles it.
+#[derive(Clone)]
+struct TypedAction {
+    label: String,
+    payload: ActionPayload,
+    route: Option<RootScreenType>,
+}
+
+/// A clicked typed action waiting for its owner to claim it.
+#[derive(Clone)]
+struct PendingTypedAction {
+    payload: ActionPayload,
+    route: Option<RootScreenType>,
+    /// Whether the app already opened `route` for it.
+    routed: bool,
+}
 
 /// Monotonic counter for generating unique banner keys.
 static BANNER_KEY_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -98,6 +123,8 @@ struct BannerState {
     /// backend task — banners stay UI-only and never call backend
     /// code directly. See [`BannerHandle::with_action`].
     action: Option<(String, String)>,
+    /// Optional typed action button. See [`BannerHandle::with_typed_action`].
+    typed_action: Option<TypedAction>,
     /// Whether the details section is currently expanded.
     details_expanded: bool,
     /// Whether the banner has been logged (to avoid duplicate log entries on each frame).
@@ -119,6 +146,7 @@ impl BannerState {
             details: None,
             suggestion: None,
             action: None,
+            typed_action: None,
             details_expanded: false,
             logged: false,
         }
@@ -136,6 +164,7 @@ impl BannerState {
         self.details = None;
         self.suggestion = None;
         self.action = None;
+        self.typed_action = None;
         self.details_expanded = false;
         self.logged = false;
     }
@@ -309,6 +338,38 @@ impl BannerHandle {
                 Some((label, action_id))
             };
         })
+    }
+
+    /// Attach an action button whose click hands `payload` to the code that
+    /// claims its type with [`MessageBanner::take_typed_action`], typically the
+    /// screen that raised the banner. A screen-private payload type is its
+    /// route: no other code can take it.
+    ///
+    /// When no code claims a click in the frame it happens, the app opens
+    /// `route` (if any) and gives the screen there one frame to claim it;
+    /// otherwise the click is dropped and logged.
+    ///
+    /// ```ignore
+    /// #[derive(Clone)]
+    /// struct GoToStep(Section);
+    /// handle.with_typed_action("Go to Basics", GoToStep(Section::Basics), Some(root));
+    /// // In the owning screen, every frame:
+    /// if let Some(GoToStep(section)) = MessageBanner::take_typed_action(ctx) { /* ... */ }
+    /// ```
+    ///
+    /// Returns `None` if the banner no longer exists.
+    pub fn with_typed_action<T: Any + Clone + Send + Sync>(
+        &self,
+        label: impl fmt::Display,
+        payload: T,
+        route: Option<RootScreenType>,
+    ) -> Option<&Self> {
+        let action = TypedAction {
+            label: label.to_string(),
+            payload: Arc::new(payload),
+            route,
+        };
+        self.update(|b| b.typed_action = Some(action))
     }
 
     /// Attach an optional recovery suggestion to this banner.
@@ -588,6 +649,50 @@ impl MessageBanner {
         update_actions(ctx, |queue| (!queue.is_empty()).then(|| queue.remove(0)))
     }
 
+    /// Claims the next clicked [`BannerHandle::with_typed_action`] payload of
+    /// type `T`. Owners call this every frame they are shown.
+    pub fn take_typed_action<T: Any + Clone + Send + Sync>(ctx: &egui::Context) -> Option<T> {
+        update_list(
+            ctx,
+            BANNER_TYPED_ACTIONS_ID,
+            |queue: &mut Vec<PendingTypedAction>| {
+                let index = queue
+                    .iter()
+                    .position(|action| (*action.payload).is::<T>())?;
+                (*queue.remove(index).payload).downcast_ref::<T>().cloned()
+            },
+        )
+    }
+
+    /// Settles the typed actions no code claimed this frame. Returns the root
+    /// screen to open for the first one whose route was not opened yet; it
+    /// waits one more frame there. Every other unclaimed action is dropped.
+    /// The app loop calls this once per frame, after the screens.
+    pub fn settle_typed_actions(ctx: &egui::Context) -> Option<RootScreenType> {
+        update_list(
+            ctx,
+            BANNER_TYPED_ACTIONS_ID,
+            |queue: &mut Vec<PendingTypedAction>| {
+                let mut open = None;
+                queue.retain_mut(|action| match action.route {
+                    Some(route) if !action.routed && open.is_none() => {
+                        action.routed = true;
+                        open = Some(route);
+                        true
+                    }
+                    _ => {
+                        debug!(
+                            route = ?action.route,
+                            "No screen claimed a clicked banner action; dropping it"
+                        );
+                        false
+                    }
+                });
+                open
+            },
+        )
+    }
+
     /// Renders all global banners from egui context data.
     /// Call inside `island_central_panel` before content.
     pub fn show_global(ui: &mut egui::Ui) {
@@ -737,6 +842,7 @@ fn process_banner(ui: &mut egui::Ui, state: &mut BannerState) -> BannerStatus {
         state.suggestion.as_deref(),
         state.details.as_deref(),
         state.action.as_ref(),
+        state.typed_action.as_ref(),
         &mut state.details_expanded,
         state.key,
     ) {
@@ -759,6 +865,7 @@ fn render_banner(
     suggestion: Option<&str>,
     details: Option<&str>,
     action: Option<&(String, String)>,
+    typed_action: Option<&TypedAction>,
     details_expanded: &mut bool,
     banner_key: u64,
 ) -> bool {
@@ -855,6 +962,15 @@ fn render_banner(
                 ));
                 if response.clicked() {
                     push_action(ui.ctx(), action_id);
+                }
+            }
+            if let Some(action) = typed_action {
+                ui.add_space(4.0);
+                let response = ui.add(egui::Button::new(
+                    egui::RichText::new(&action.label).color(fg_color).strong(),
+                ));
+                if response.clicked() {
+                    push_typed_action(ui.ctx(), action.payload.clone(), action.route);
                 }
             }
 
@@ -958,6 +1074,21 @@ where
 /// the user clicks an [`BannerHandle::with_action`] button.
 fn push_action(ctx: &egui::Context, action_id: &str) {
     update_actions(ctx, |queue| queue.push(action_id.to_string()));
+}
+
+/// Queues a clicked typed action for its owner.
+fn push_typed_action(ctx: &egui::Context, payload: ActionPayload, route: Option<RootScreenType>) {
+    update_list(
+        ctx,
+        BANNER_TYPED_ACTIONS_ID,
+        |queue: &mut Vec<PendingTypedAction>| {
+            queue.push(PendingTypedAction {
+                payload,
+                route,
+                routed: false,
+            })
+        },
+    );
 }
 
 /// The leading icon for a message of `message_type`, shared with `InlineNotice`.
@@ -1347,5 +1478,65 @@ mod tests {
             output.textures_delta.clear();
         });
         assert_eq!(lost, 0, "banners raised during a frame were lost");
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct OpenStep(u8);
+    #[derive(Clone, Debug, PartialEq)]
+    struct OtherPayload;
+
+    /// Clicking a typed action queues its payload for the one owner that knows
+    /// its type; the string action queue is left alone.
+    #[test]
+    fn a_typed_action_reaches_only_the_owner_of_its_type() {
+        use egui_kittest::kittest::Queryable;
+        let mut harness = crate::test_support::harness_builder_with_app_fonts()
+            .with_size(egui::vec2(900.0, 300.0))
+            .build_ui(MessageBanner::show_global);
+        MessageBanner::set_global(&harness.ctx, "Step 2 needs a change.", MessageType::Error)
+            .with_typed_action("Go to step 2", OpenStep(2), None);
+        harness.run();
+        harness.get_by_label("Go to step 2").click();
+        harness.run();
+        assert!(MessageBanner::take_action(&harness.ctx).is_none());
+        assert!(MessageBanner::take_typed_action::<OtherPayload>(&harness.ctx).is_none());
+        assert_eq!(
+            MessageBanner::take_typed_action::<OpenStep>(&harness.ctx),
+            Some(OpenStep(2))
+        );
+        assert!(MessageBanner::take_typed_action::<OpenStep>(&harness.ctx).is_none());
+    }
+
+    /// An action no screen claimed is kept for one more frame while its route
+    /// opens, then dropped; one without a route is dropped at once.
+    #[test]
+    fn unclaimed_typed_actions_open_their_route_once_then_drop() {
+        use crate::ui::RootScreenType;
+        let ctx = egui::Context::default();
+        push_typed_action(
+            &ctx,
+            Arc::new(OpenStep(1)),
+            Some(RootScreenType::RootScreenTokenCreator),
+        );
+        push_typed_action(&ctx, Arc::new(OtherPayload), None);
+        assert_eq!(
+            MessageBanner::settle_typed_actions(&ctx),
+            Some(RootScreenType::RootScreenTokenCreator)
+        );
+        assert!(MessageBanner::take_typed_action::<OtherPayload>(&ctx).is_none());
+        assert_eq!(MessageBanner::settle_typed_actions(&ctx), None);
+        assert!(MessageBanner::take_typed_action::<OpenStep>(&ctx).is_none());
+
+        push_typed_action(
+            &ctx,
+            Arc::new(OpenStep(3)),
+            Some(RootScreenType::RootScreenTokenCreator),
+        );
+        assert!(MessageBanner::settle_typed_actions(&ctx).is_some());
+        assert_eq!(
+            MessageBanner::take_typed_action::<OpenStep>(&ctx),
+            Some(OpenStep(3)),
+            "the routed screen claims it on the next frame"
+        );
     }
 }

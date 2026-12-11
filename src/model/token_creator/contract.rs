@@ -1,6 +1,6 @@
 //! Contract assembly with an explicit registration ID and protocol version.
 
-use super::{DraftError, Section, TokenContractParams};
+use super::{DraftError, DraftField, Section, TokenContractParams};
 use dash_sdk::dpp::data_contract::accessors::v1::DataContractV1Getters;
 use dash_sdk::dpp::data_contract::associated_token::token_configuration::accessors::v0::TokenConfigurationV0Getters;
 use dash_sdk::dpp::data_contract::associated_token::{
@@ -163,14 +163,15 @@ pub fn canonical_contract(
     version: &PlatformVersion,
 ) -> Result<DataContract, DraftError> {
     let contract_id = DataContract::generate_data_contract_id_v0(owner, nonce);
-    let contract = assemble_contract(owner, contract_id, params, version)
-        .map_err(|source| DraftError::protocol(Section::Documents, "Document types", source))?;
+    let contract = assemble_contract(owner, contract_id, params, version).map_err(|source| {
+        DraftError::protocol(Section::Documents, DraftField::DocumentTypes, source)
+    })?;
     let group_validation = DataContract::validate_groups(contract.groups(), version)
-        .map_err(|source| DraftError::protocol(Section::Groups, "Groups", source))?;
+        .map_err(|source| DraftError::protocol(Section::Groups, DraftField::Groups, source))?;
     if !group_validation.is_valid() {
         return Err(DraftError::consensus(
             Section::Groups,
-            "Groups",
+            DraftField::Groups,
             group_validation.errors,
         ));
     }
@@ -179,22 +180,24 @@ pub fn canonical_contract(
             .distribution_rules()
             .validate_once_per_identity_distribution(version)
             .map_err(|source| {
-                DraftError::protocol(Section::Distribution, "Distribution", source)
+                DraftError::protocol(Section::Distribution, DraftField::Distribution, source)
             })?;
         if !distribution.is_valid() {
             return Err(DraftError::consensus(
                 Section::Distribution,
-                "Distribution",
+                DraftField::Distribution,
                 distribution.errors,
             ));
         }
         let references = token
             .validate_token_config_groups_exist(contract.groups(), version)
-            .map_err(|source| DraftError::protocol(Section::Groups, "Group references", source))?;
+            .map_err(|source| {
+                DraftError::protocol(Section::Groups, DraftField::GroupReferences, source)
+            })?;
         if !references.is_valid() {
             return Err(DraftError::consensus(
                 Section::Groups,
-                "Group references",
+                DraftField::GroupReferences,
                 references.errors,
             ));
         }
@@ -203,19 +206,21 @@ pub fn canonical_contract(
     if !validation.is_valid() {
         return Err(DraftError::consensus(
             Section::Supply,
-            "Token settings",
+            DraftField::TokenSettings,
             validation.errors,
         ));
     }
     let value = DataContractInSerializationFormat::try_from_platform_versioned(&contract, version)
-        .map_err(|source| DraftError::protocol(Section::Review, "Contract", source))?;
+        .map_err(|source| DraftError::protocol(Section::Review, DraftField::Contract, source))?;
     // Drive create/basic_structure/v2 rejects a moderators fee when no moderation
     // team is configured. This creator uses the protocol default (no team).
     if dash_sdk::dpp::data_contract::document_type::action_fees::DocumentActionFees::first_document_type_charging_moderators(value.document_schemas()).is_some() {
-        return Err(DraftError::new(Section::Documents, "Document action fees", super::DraftIssue::DocumentModeratorFees));
+        return Err(DraftError::new(Section::Documents, DraftField::DocumentActionFees, super::DraftIssue::DocumentModeratorFees));
     }
     let canonical = DataContract::try_from_platform_versioned(value, true, &mut vec![], version)
-        .map_err(|source| DraftError::protocol(Section::Documents, "Document types", source))?;
+        .map_err(|source| {
+            DraftError::protocol(Section::Documents, DraftField::DocumentTypes, source)
+        })?;
     // Guard the final normalized representation, not just the original editor text.
     let mut keywords = std::collections::BTreeSet::new();
     if canonical.keywords().len() > 50
@@ -227,7 +232,7 @@ pub fn canonical_contract(
     {
         return Err(DraftError::new(
             Section::Documents,
-            "Search keywords",
+            DraftField::SearchKeywords,
             super::DraftIssue::Keyword,
         ));
     }
@@ -242,7 +247,7 @@ pub fn validate_creation_size(
     if encoded_bytes as u64 > version.system_limits.max_state_transition_size {
         return Err(DraftError::new(
             Section::Review,
-            "Contract size",
+            DraftField::ContractSize,
             super::DraftIssue::CreationSize,
         ));
     }
@@ -263,7 +268,7 @@ pub fn validate_submission_time(contract: &DataContract, now_ms: u64) -> Result<
         {
             return Err(DraftError::new(
                 Section::Distribution,
-                "Scheduled allocation",
+                DraftField::ScheduledAllocation,
                 super::DraftIssue::ScheduleTime,
             ));
         }

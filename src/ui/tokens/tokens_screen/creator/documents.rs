@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::token_creator::DraftField;
 
 pub(super) fn history(ui: &mut Ui, state: &mut CreatorWorkspace) {
     card(ui, |ui| {
@@ -48,30 +49,33 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
     card(ui, |ui| {
         heading(ui, "Search & documents", "documents", &mut state.help);
         ui.label("Help people recognize the token, and optionally define related document types.");
-        text(
-            ui,
-            "Description (optional)",
-            "description",
-            &mut state.draft.description,
-            &mut state.help,
-        );
+        field(ui, state, &[DraftField::Description], |ui, state| {
+            Some(text(
+                ui,
+                "Description (optional)",
+                "description",
+                &mut state.draft.description,
+                &mut state.help,
+            ))
+        });
         ui.small("Explain the token's purpose in plain language. Use 3 to 100 UTF-8 bytes when provided.");
         ui.label("Names marked searchable in Basics are included automatically. Add other keywords separated by commas.");
-        text(
-            ui,
-            "Search keywords",
-            "keywords",
-            &mut state.draft.keywords,
-            &mut state.help,
-        );
-        match state.draft.parse_keywords() {
-            Ok(keywords) => {
-                ui.label(format!("Search keywords: {}", keywords.join(", ")));
+        field(ui, state, &[DraftField::SearchKeywords], |ui, state| {
+            let input = text(
+                ui,
+                "Search keywords",
+                "keywords",
+                &mut state.draft.keywords,
+                &mut state.help,
+            );
+            match state.draft.parse_keywords() {
+                Ok(keywords) => {
+                    ui.label(format!("Search keywords: {}", keywords.join(", ")));
+                }
+                Err(error) => live_error(ui, error),
             }
-            Err(error) => {
-                ui.colored_label(ui.visuals().error_fg_color, error.to_string());
-            }
-        }
+            Some(input)
+        });
         ui.small("Keywords affect registration cost. The actual contract estimate is calculated during preparation.");
     });
     card(ui, |ui| {
@@ -82,25 +86,32 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
             &mut state.help,
         );
         ui.label("Paste a JSON object mapping document type names to schemas. This is not a full-contract import. Clearing the field removes every document type from this draft.");
-        let caption = ui.label("Document types · JSON");
-        ui.add(
-            egui::TextEdit::multiline(&mut state.draft.documents)
-                .code_editor()
-                .desired_rows(15)
-                .desired_width(f32::INFINITY),
-        )
-        .labelled_by(caption.id);
-        match state.draft.parse_documents() {
-            Ok(Some(schemas)) => {
-                ui.label(format!("JSON object parsed: {} document types. Document schema and token rule checks run during preparation.",schemas.len()));
+        let fields = [
+            DraftField::DocumentTypeJson,
+            DraftField::DocumentTypes,
+            DraftField::DocumentActionFees,
+        ];
+        field(ui, state, &fields, |ui, state| {
+            let caption = ui.label("Document types · JSON");
+            let input = ui
+                .add(
+                    egui::TextEdit::multiline(&mut state.draft.documents)
+                        .code_editor()
+                        .desired_rows(15)
+                        .desired_width(f32::INFINITY),
+                )
+                .labelled_by(caption.id);
+            match state.draft.parse_documents() {
+                Ok(Some(schemas)) => {
+                    ui.label(format!("JSON object parsed: {} document types. Document schema and token rule checks run during preparation.",schemas.len()));
+                }
+                Ok(None) => {
+                    ui.label("No document types are included.");
+                }
+                Err(error) => live_error(ui, error),
             }
-            Ok(None) => {
-                ui.label("No document types are included.");
-            }
-            Err(error) => {
-                ui.colored_label(ui.visuals().error_fg_color, error.to_string());
-            }
-        }
+            Some(input)
+        });
         if ui.button("Clear document types").clicked() {
             state.draft.documents.clear();
         }

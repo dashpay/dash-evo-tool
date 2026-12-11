@@ -136,7 +136,7 @@ async fn validate_creator_group_members(
     contract: &DataContract,
     owner: &Identity,
 ) -> Result<(), TaskError> {
-    use crate::model::token_creator::{DraftError, DraftIssue, Section};
+    use crate::model::token_creator::{DraftError, DraftField, DraftIssue, Section};
 
     let members: BTreeSet<_> = contract
         .groups()
@@ -165,7 +165,7 @@ async fn validate_creator_group_members(
                 return Err(TaskError::InvalidTokenDraft {
                     source: Box::new(DraftError::new(
                         Section::Groups,
-                        "Group member identity",
+                        DraftField::GroupMemberIdentity,
                         DraftIssue::GroupMemberNotFound { identity },
                     )),
                 });
@@ -408,7 +408,7 @@ impl AppContext {
                 .map_err(|source| TaskError::InvalidTokenDraft {
                     source: Box::new(crate::model::token_creator::DraftError::protocol(
                         crate::model::token_creator::Section::Review,
-                        "Contract size",
+                        crate::model::token_creator::DraftField::ContractSize,
                         source,
                     )),
                 })?;

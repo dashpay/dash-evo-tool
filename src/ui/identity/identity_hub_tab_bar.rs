@@ -3,8 +3,9 @@
 //! Renders the four top-level tabs — `Home`, `Contacts`, `Tokens`, `Profile`
 //! — as a selectable button strip that sits directly beneath the
 //! identity summary on every hub tab. The selected tab uses the project's
-//! `DashColors::DASH_BLUE` accent fill; unselected tabs use the transparent /
-//! border-light treatment shared with the existing subscreen chooser panels.
+//! theme-aware selected fill; unselected tabs are transparent with a
+//! border-light outline, so the strip reads as tabs. Keyboard focus draws the
+//! shared focus ring.
 //!
 //! This component is **not** a replacement for the per-section chooser panels
 //! under `src/ui/components/*_subscreen_chooser_panel.rs` — those continue to
@@ -22,9 +23,10 @@
 //!   here (private fields, builder methods, `ComponentResponse` trait).
 
 use crate::ui::components::component_trait::ComponentResponse;
+use crate::ui::components::subscreen_chooser_panel::nav_button;
 use crate::ui::identity::IdentityHubTab;
-use crate::ui::theme::{DashColors, ResponseExt, Shape, Spacing, Typography};
-use eframe::egui::{self, CornerRadius, RichText, Stroke, Ui, Vec2};
+use crate::ui::theme::{DashColors, ResponseExt, Spacing};
+use eframe::egui::{Stroke, Ui, Vec2};
 
 /// Response returned by [`IdentityHubTabBar::show`].
 ///
@@ -112,28 +114,13 @@ impl IdentityHubTabBar {
                 let is_selected = tab == self.selected;
                 let label = tab.label();
 
-                let button = if is_selected {
-                    egui::Button::new(
-                        RichText::new(label)
-                            .color(DashColors::WHITE)
-                            .size(Typography::SCALE_SM)
-                            .strong(),
-                    )
-                    .fill(DashColors::DASH_BLUE)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(Shape::RADIUS_MD))
-                    .min_size(Vec2::new(self.min_button_width, 32.0))
-                } else {
-                    egui::Button::new(
-                        RichText::new(label)
-                            .color(DashColors::text_primary(dark_mode))
-                            .size(Typography::SCALE_SM),
-                    )
-                    .fill(egui::Color32::TRANSPARENT)
-                    .stroke(Stroke::new(1.0, DashColors::border_light(dark_mode)))
-                    .corner_radius(CornerRadius::same(Shape::RADIUS_MD))
-                    .min_size(Vec2::new(self.min_button_width, 32.0))
-                };
+                // The navigation style; unselected tabs add an outline so the
+                // strip reads as tabs.
+                let mut button = nav_button(label, is_selected, dark_mode)
+                    .min_size(Vec2::new(self.min_button_width, Spacing::CONTROL_HEIGHT));
+                if !is_selected {
+                    button = button.stroke(Stroke::new(1.0, DashColors::border_light(dark_mode)));
+                }
 
                 let clicked = ui
                     .add(button)
@@ -225,5 +212,39 @@ mod tests {
         // the screen's source of truth.
         let bar = IdentityHubTabBar::new(selected);
         assert_eq!(bar.selected(), IdentityHubTab::Contacts);
+    }
+
+    /// Keyboard focus on a tab draws the shared focus outline.
+    #[test]
+    fn focused_tab_shows_the_focus_ring() {
+        use crate::model::settings::ThemeMode;
+        use crate::test_support::shapes::outlines;
+        use crate::ui::theme::{ComponentStyles, apply_theme};
+        use egui_kittest::kittest::Queryable;
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(Vec2::new(800.0, 200.0))
+                .with_context_setup(move |ctx| {
+                    ctx.set_fonts(crate::bundled::fonts().expect("bundled fonts load"));
+                    apply_theme(ctx, mode);
+                })
+                .build_ui(|ui| {
+                    IdentityHubTabBar::new(IdentityHubTab::Home).show(ui);
+                });
+            harness.run_steps(2);
+            let label = IdentityHubTab::Contacts.label();
+            harness.get_by_label(label).focus();
+            harness.run_steps(2);
+            let rect = harness.get_by_label(label).rect();
+            let color = ComponentStyles::focus_stroke(mode == ThemeMode::Dark).color;
+            assert!(
+                harness.output().shapes.iter().any(|clipped| outlines(
+                    &clipped.shape,
+                    rect,
+                    Some(color)
+                )),
+                "{mode:?}: the focused tab shows no focus ring"
+            );
+        }
     }
 }

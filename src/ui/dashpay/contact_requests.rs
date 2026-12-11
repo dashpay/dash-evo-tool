@@ -486,11 +486,7 @@ impl ContactRequests {
         let mut dismiss_error = false;
         if let Some(err) = &self.error {
             let dark_mode = ui.style().visuals.dark_mode;
-            let error_color = if dark_mode {
-                DashColors::ERROR
-            } else {
-                egui::Color32::DARK_RED
-            };
+            let error_color = DashColors::error_color(dark_mode);
             let error_msg = err.to_string();
             let is_missing_encryption_key = matches!(err, DashPayError::MissingEncryptionKey);
 
@@ -558,7 +554,7 @@ impl ContactRequests {
                 // Loading indicator
                 if self.loading {
                     ui.horizontal(|ui| {
-                        ui.add(egui::widgets::Spinner::default().color(DashColors::DASH_BLUE));
+                        ui.add(ComponentStyles::spinner(ui));
                         ui.label("Loading...");
                     });
                 } else {
@@ -741,7 +737,7 @@ impl ContactRequests {
                 // Loading indicator
                 if self.loading {
                     ui.horizontal(|ui| {
-                        ui.add(egui::widgets::Spinner::default().color(DashColors::DASH_BLUE));
+                        ui.add(ComponentStyles::spinner(ui));
                         ui.label("Loading...");
                     });
                 } else {

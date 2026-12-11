@@ -10,7 +10,7 @@ use crate::model::wallet::WalletSeedHash;
 use crate::ui::ScreenType;
 use crate::ui::components::wallet_unlock_popup::wallet_needs_unlock;
 use crate::ui::helpers::copy_text_to_clipboard;
-use crate::ui::theme::DashColors;
+use crate::ui::theme::{ComponentStyles, DashColors};
 use crate::ui::wallets::send_screen::SendFlow;
 use eframe::egui::{self, Ui};
 use egui::{Color32, Frame, Margin, RichText};
@@ -407,7 +407,7 @@ impl ShieldedTabView {
             .show(ui, |ui| {
                 if let Some(s) = sync {
                     ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(14.0).color(DashColors::DASH_BLUE));
+                        ui.add(ComponentStyles::spinner(ui).size(14.0));
                         ui.label(
                             RichText::new(format!(
                                 "Scanning shielded notes: {} scanned (block {}).",
@@ -422,17 +422,23 @@ impl ShieldedTabView {
                     if t.total_target > 0 {
                         let fraction =
                             (t.leaves_committed as f32 / t.total_target as f32).clamp(0.0, 1.0);
-                        ui.add(
-                            egui::ProgressBar::new(fraction)
-                                .text(format!(
+                        // The count sits beside the bar: one text colour cannot
+                        // contrast with both the track and the fill.
+                        ui.horizontal(|ui| {
+                            let count = ui.label(
+                                RichText::new(format!(
                                     "Checked {} / {} notes",
                                     t.leaves_committed, t.total_target
                                 ))
-                                .fill(DashColors::DASH_BLUE),
-                        );
+                                .size(12.0)
+                                .color(DashColors::text_secondary(dark_mode)),
+                            );
+                            ui.add(egui::ProgressBar::new(fraction).fill(DashColors::DASH_BLUE))
+                                .labelled_by(count.id);
+                        });
                     } else {
                         ui.horizontal(|ui| {
-                            ui.add(egui::Spinner::new().size(14.0).color(DashColors::DASH_BLUE));
+                            ui.add(ComponentStyles::spinner(ui).size(14.0));
                             ui.label(
                                 RichText::new(format!(
                                     "Checking shielded notes: {} committed.",
@@ -545,7 +551,7 @@ impl ShieldedTabView {
         if !self.is_initialized {
             if self.initializing {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().color(DashColors::DASH_BLUE));
+                    ui.add(ComponentStyles::spinner(ui));
                     ui.label("Initializing shielded wallet (deriving ZIP32 keys)...");
                 });
             } else {
@@ -562,7 +568,7 @@ impl ShieldedTabView {
                     );
                 } else {
                     ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().color(DashColors::DASH_BLUE));
+                        ui.add(ComponentStyles::spinner(ui));
                         ui.label("Preparing shielded wallet...");
                     });
                 }
@@ -601,11 +607,11 @@ impl ShieldedTabView {
                     ShieldedIndicator::Verifying => {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            ui.add(egui::Spinner::new().color(DashColors::DASH_BLUE));
+                            ui.add(ComponentStyles::spinner(ui));
                             ui.label(
                                 RichText::new(SHIELDED_VERIFYING_LABEL)
                                     .size(12.0)
-                                    .color(DashColors::DASH_BLUE),
+                                    .color(DashColors::info_color(ui.visuals().dark_mode)),
                             );
                         });
                     }
@@ -1011,6 +1017,38 @@ mod tests {
                 true,
             ),
             ShieldedIndicator::Hidden,
+        );
+    }
+
+    /// The checked-note count is drawn beside the progress bar, never on its
+    /// fill, so it stays readable at every progress value.
+    #[test]
+    fn tree_progress_count_is_shown_beside_the_bar() {
+        use crate::context::connection_status::ShieldedTreeProgress;
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ctx = crate::context::test_support::test_app_context(tmp.path());
+        ctx.connection_status()
+            .set_shielded_tree_progress(Some(ShieldedTreeProgress {
+                leaves_committed: 30,
+                total_target: 40,
+            }));
+        let tab = ShieldedTabView::new(&ctx, WalletSeedHash::default());
+        let mut harness = crate::test_support::harness_builder_with_app_fonts()
+            .with_size(egui::vec2(800.0, 200.0))
+            .build_ui_state(
+                |ui, tab: &mut ShieldedTabView| tab.render_sync_progress(ui, false),
+                tab,
+            );
+        harness.run();
+        let bar = harness.get_by_role(Role::ProgressIndicator).rect();
+        let count = harness
+            .get_by_role_and_label(Role::Label, "Checked 30 / 40 notes")
+            .rect();
+        assert!(
+            !bar.intersects(count),
+            "the count {count:?} must sit beside the bar {bar:?}"
         );
     }
 

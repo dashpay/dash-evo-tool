@@ -13,10 +13,13 @@ use crate::ui::components::contract_chooser_panel::{
 };
 use crate::ui::components::left_panel::add_left_panel;
 use crate::ui::components::message_banner::{BannerHandle, MessageBanner, OptionBannerExt};
+use crate::ui::components::styled::{
+    island_frame, styled_text_edit_multiline, styled_text_edit_singleline,
+};
 use crate::ui::components::top_panel::{add_top_panel_with_global_nav, subdued_everyday_spec};
 use crate::ui::helpers::{ModalOpeningGuard, clicked_outside_window_after_open};
 use crate::ui::state::PendingRequest;
-use crate::ui::theme::{ComponentStyles, DashColors, Shadow, Shape};
+use crate::ui::theme::{ComponentStyles, DashColors};
 use crate::ui::{BackendTaskSuccessResult, MessageType, RootScreenType, ScreenLike, ScreenType};
 use crate::utils::parsers::{DocumentQueryTextInputParser, TextInputParser};
 use dash_sdk::dpp::dashcore::Network;
@@ -26,7 +29,7 @@ use dash_sdk::dpp::data_contract::document_type::{DocumentType, Index};
 use dash_sdk::dpp::platform_value::string_encoding::Encoding;
 use dash_sdk::platform::proto::get_documents_request::get_documents_request_v0::Start;
 use dash_sdk::platform::{Document, DocumentQuery, Identifier};
-use egui::{CentralPanel, Frame, Margin, ScrollArea, Stroke, Ui};
+use egui::{CentralPanel, Frame, Margin, ScrollArea, Ui};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -244,7 +247,7 @@ impl DocumentQueryScreen {
 
             let dark_mode = ui.style().visuals.dark_mode;
             ui.add(
-                egui::TextEdit::singleline(&mut self.document_query)
+                styled_text_edit_singleline(&mut self.document_query)
                     .desired_width(text_width)
                     .text_color(DashColors::text_primary(dark_mode))
                     .background_color(DashColors::input_background(dark_mode)),
@@ -319,7 +322,7 @@ impl DocumentQueryScreen {
         if !self.matching_documents.is_empty() {
             ui.horizontal(|ui| {
                 let filter_label = ui.label("Filter documents:");
-                ui.text_edit_singleline(&mut self.document_search_term)
+                ui.add(styled_text_edit_singleline(&mut self.document_search_term))
                     .labelled_by(filter_label.id);
 
                 if ui.button("Select Properties").clicked() {
@@ -556,7 +559,7 @@ impl DocumentQueryScreen {
         // 3) Display in multiline text
         let dark_mode = ui.style().visuals.dark_mode;
         ui.add(
-            egui::TextEdit::multiline(&mut combined_string)
+            styled_text_edit_multiline(&mut combined_string)
                 .desired_rows(10)
                 // Remove desired_width to respect parent container margins
                 .text_color(DashColors::text_primary(dark_mode))
@@ -845,12 +848,7 @@ impl ScreenLike for DocumentQueryScreen {
                 )
                 .show(ui, |ui| {
                     // Create an island panel with rounded edges
-                    Frame::new()
-                        .fill(DashColors::surface(dark_mode))
-                        .stroke(Stroke::new(1.0, DashColors::border_light(dark_mode)))
-                        .inner_margin(Margin::same(20))
-                        .corner_radius(egui::CornerRadius::same(Shape::RADIUS_LG))
-                        .shadow(Shadow::elevated())
+                    island_frame(dark_mode, Margin::same(20))
                         .show(ui, |ui| {
                             MessageBanner::show_global(ui);
                             let mut inner_action = AppAction::None;

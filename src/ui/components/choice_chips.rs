@@ -167,6 +167,24 @@ impl<T: Clone + PartialEq> Component for ChoiceChips<T> {
                     // Disabled chips carry their own readable colours, so
                     // egui's disabled fade must not dim them further.
                     ui.visuals_mut().disabled_alpha = 1.0;
+                    // A selected chip, with its check mark and thicker border,
+                    // would be taller than the others; every chip takes that
+                    // height, so selecting one does not move the form below.
+                    let label_height = self
+                        .chips
+                        .iter()
+                        .map(|chip| {
+                            egui::WidgetText::from(self.chip_text(chip, true, dark_mode))
+                                .into_galley(ui, None, f32::INFINITY, egui::TextStyle::Body)
+                                .size()
+                                .y
+                        })
+                        .fold(0.0, f32::max);
+                    let min_size = MIN_CHIP_SIZE.max(Vec2::new(
+                        0.0,
+                        label_height
+                            + 2.0 * (ui.spacing().button_padding.y + Shape::BORDER_WIDTH_THICK),
+                    ));
                     for chip in &self.chips {
                         let selected = self.selected.as_ref() == Some(&chip.value);
                         let (fill, stroke) = if selected {
@@ -193,7 +211,7 @@ impl<T: Clone + PartialEq> Component for ChoiceChips<T> {
                             .fill(fill)
                             .stroke(stroke)
                             .corner_radius(Shape::RADIUS_SM)
-                            .min_size(MIN_CHIP_SIZE);
+                            .min_size(min_size);
                         let mut response = ui.add_enabled(chip.is_enabled(), button);
                         let hover = match (&chip.tooltip, self.compact, &chip.detail) {
                             (Some(tooltip), true, Some(detail)) => {
@@ -292,23 +310,6 @@ mod tests {
         assert_eq!(harness.state().selected, Pick::A);
     }
 
-    /// WCAG contrast ratio of two opaque colors.
-    fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f32 {
-        fn luminance(color: egui::Color32) -> f32 {
-            let linear = |channel: u8| {
-                let value = f32::from(channel) / 255.0;
-                if value <= 0.04045 {
-                    value / 12.92
-                } else {
-                    ((value + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
-        }
-        let (a, b) = (luminance(a), luminance(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
-    }
-
     fn flatten(shape: &egui::Shape, out: &mut Vec<egui::Shape>) {
         match shape {
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| flatten(shape, out)),
@@ -360,7 +361,7 @@ mod tests {
             let (glyph, fill) = painted(&harness, "Gamma");
             assert_eq!(glyph.a(), 255, "{theme:?}: the label is not faded");
             assert_eq!(fill.a(), 255, "{theme:?}: the chip is not faded");
-            let ratio = contrast_ratio(glyph, fill);
+            let ratio = DashColors::contrast_ratio(glyph, fill);
             assert!(
                 ratio >= 4.5,
                 "{theme:?}: contrast {ratio:.2} is below 4.5:1"

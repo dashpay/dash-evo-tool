@@ -1095,11 +1095,7 @@ fn render_card(
             ui.set_min_width(CARD_MIN_WIDTH.min(max_width));
             ui.set_max_width(max_width.max(0.0));
             ui.vertical_centered(|ui| {
-                ui.add(
-                    egui::Spinner::new()
-                        .size(SPINNER_SIZE)
-                        .color(DashColors::DASH_BLUE),
-                );
+                ui.add(ComponentStyles::spinner(ui).size(SPINNER_SIZE));
 
                 if let Some((current, total)) = state.step
                     && step_is_renderable(current, total)

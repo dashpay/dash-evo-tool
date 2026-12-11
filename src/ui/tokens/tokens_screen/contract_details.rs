@@ -1,7 +1,7 @@
 use crate::ui::MessageType;
 use crate::ui::components::MessageBanner;
 use crate::ui::tokens::tokens_screen::TokensScreen;
-use crate::{app::AppAction, ui::theme::DashColors};
+use crate::{app::AppAction, ui::theme::ComponentStyles};
 use dash_sdk::dpp::platform_value::string_encoding::Encoding;
 use dash_sdk::platform::Identifier;
 use egui::{Frame, Margin, Ui};
@@ -37,7 +37,7 @@ impl TokensScreen {
         if self.contract_details_loading {
             ui.horizontal(|ui| {
                 ui.label("Loading contract details...");
-                ui.add(egui::widgets::Spinner::default().color(DashColors::DASH_BLUE));
+                ui.add(ComponentStyles::spinner(ui));
             });
             return action;
         }

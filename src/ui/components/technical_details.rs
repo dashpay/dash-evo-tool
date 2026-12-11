@@ -79,7 +79,7 @@ impl<'a> TechnicalDetails<'a> {
                 egui::Button::new(
                     RichText::new("Copy details")
                         .font(Typography::body_small())
-                        .color(DashColors::DASH_BLUE)
+                        .color(DashColors::info_color(dark_mode))
                         .underline(),
                 )
                 .frame(false),
@@ -91,5 +91,38 @@ impl<'a> TechnicalDetails<'a> {
             return TechnicalDetailsAction::Copied;
         }
         TechnicalDetailsAction::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::shapes::text_colors;
+    use crate::ui::theme::{ThemeMode, apply_theme};
+
+    /// The Copy details link reads at 4.5:1 or better on the page and on a surface.
+    #[test]
+    fn copy_details_link_is_readable_in_both_themes() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let dark = mode == ThemeMode::Dark;
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(400.0, 300.0))
+                .with_context_setup(move |ctx| apply_theme(ctx, mode))
+                .build_ui(|ui| {
+                    TechnicalDetails::new("details", "boom").show(ui);
+                });
+            harness.run_steps(2);
+            let mut colors = Vec::new();
+            for clipped in &harness.output().shapes {
+                text_colors(&clipped.shape, "Copy details", &mut colors);
+            }
+            let color = *colors.first().expect("Copy details is painted");
+            for background in [DashColors::background(dark), DashColors::surface(dark)] {
+                assert!(
+                    DashColors::contrast_ratio(color, background) >= 4.5,
+                    "{mode:?}: Copy details {color:?} on {background:?} is too faint"
+                );
+            }
+        }
     }
 }

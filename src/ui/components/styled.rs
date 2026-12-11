@@ -2,9 +2,11 @@ use std::sync::Arc;
 
 use crate::{
     context::AppContext,
-    ui::theme::{DashColors, Shadow, Shape, Spacing, Typography},
+    ui::theme::{ComponentStyles, DashColors, Shape, Spacing, Typography},
 };
-use egui::{Button, CentralPanel, Frame, Margin, Response, RichText, Stroke, TextEdit, Ui, Vec2};
+use egui::{
+    Button, CentralPanel, Frame, Margin, Response, RichText, Stroke, TextBuffer, TextEdit, Ui, Vec2,
+};
 
 // Re-export commonly used components
 pub use super::confirmation_dialog::{ConfirmationDialog, ConfirmationStatus};
@@ -27,30 +29,32 @@ impl StyledButton {
     }
 
     pub fn show(self, ui: &mut Ui) -> Response {
-        let mut button = Button::new(
-            RichText::new(self.text)
-                .size(Typography::SCALE_BASE)
-                .color(DashColors::WHITE),
-        )
-        .fill(if self.enabled {
-            DashColors::DASH_BLUE
-        } else {
-            DashColors::DISABLED
+        ui.scope(|ui| {
+            if let Some(width) = self.min_width {
+                ui.set_min_width(width);
+            }
+            ComponentStyles::add_primary_button_enabled(ui, self.enabled, self.text)
         })
-        .corner_radius(egui::CornerRadius::same(Shape::RADIUS_MD));
-
-        if let Some(min_width) = self.min_width {
-            button = button.min_size(Vec2::new(min_width, 0.0));
-        }
-
-        let response = ui.add_enabled(self.enabled, button);
-
-        if response.hovered() && self.enabled {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-
-        response
+        .inner
     }
+}
+
+/// Secondary explanatory copy, distinct from values and action labels.
+pub(crate) fn muted_label(ui: &mut Ui, text: impl Into<String>) -> Response {
+    ui.label(
+        RichText::new(text)
+            .font(Typography::body())
+            .color(DashColors::text_secondary(ui.visuals().dark_mode)),
+    )
+}
+
+/// A compact explanatory hint using the shared secondary foreground.
+pub(crate) fn hint_label(ui: &mut Ui, text: impl Into<String>) -> Response {
+    ui.label(
+        RichText::new(text)
+            .font(Typography::hint())
+            .color(DashColors::text_secondary(ui.visuals().dark_mode)),
+    )
 }
 
 /// Styled card component
@@ -90,9 +94,16 @@ impl StyledCard {
         egui::Frame::new()
             .fill(DashColors::surface(dark_mode))
             .stroke(stroke)
-            .corner_radius(egui::CornerRadius::same(Shape::RADIUS_MD))
-            .inner_margin(egui::Margin::same(self.padding as i8))
-            .shadow(Shadow::medium())
+            .corner_radius(egui::CornerRadius::same(Shape::RADIUS_LG))
+            .inner_margin(egui::Margin::same(
+                if self.padding == Spacing::CARD_PADDING
+                    && ui.ctx().content_rect().width() <= 1100.0
+                {
+                    Spacing::CARD_PADDING_COMPACT as i8
+                } else {
+                    self.padding as i8
+                },
+            ))
             .show(ui, content)
             .inner
     }
@@ -173,11 +184,26 @@ impl GradientButton {
     }
 }
 
-/// Helper function to style a TextEdit with consistent theme
-pub fn styled_text_edit_singleline(text: &mut String, dark_mode: bool) -> TextEdit<'_> {
+/// Single-line field with the shared form padding and minimum target height.
+pub fn styled_text_edit_singleline(text: &mut dyn TextBuffer) -> TextEdit<'_> {
     TextEdit::singleline(text)
-        .text_color(DashColors::text_primary(dark_mode))
-        .background_color(DashColors::input_background(dark_mode))
+        .margin(Spacing::INPUT_MARGIN)
+        .min_size(Vec2::new(0.0, Spacing::INPUT_HEIGHT))
+}
+
+/// Multiline field with the same typography and padding as single-line fields.
+pub fn styled_text_edit_multiline(text: &mut dyn TextBuffer) -> TextEdit<'_> {
+    TextEdit::multiline(text)
+        .margin(Spacing::INPUT_MARGIN)
+        .min_size(Vec2::new(0.0, Spacing::INPUT_HEIGHT))
+}
+
+/// The rounded island that holds a panel's content: flat, on the app background.
+pub(crate) fn island_frame(dark_mode: bool, inner_margin: Margin) -> Frame {
+    Frame::new()
+        .fill(DashColors::background(dark_mode))
+        .inner_margin(inner_margin)
+        .corner_radius(egui::CornerRadius::same(Shape::RADIUS_LG))
 }
 
 /// Helper function to create an island-style central panel.
@@ -199,13 +225,7 @@ pub fn island_central_panel<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) 
                 20.0 // Minimum 20px to prevent edge touching
             };
 
-            // Create an island panel with rounded edges
-            Frame::new()
-                .fill(DashColors::surface(dark_mode))
-                .stroke(Stroke::new(1.0, DashColors::border_light(dark_mode)))
-                .inner_margin(Margin::same(inner_margin as i8))
-                .corner_radius(egui::CornerRadius::same(Shape::RADIUS_LG))
-                .shadow(Shadow::elevated())
+            island_frame(dark_mode, Margin::same(inner_margin as i8))
                 .show(ui, |ui| {
                     super::MessageBanner::show_global(ui);
                     content(ui)

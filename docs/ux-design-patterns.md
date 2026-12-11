@@ -30,13 +30,18 @@ Exact sizes in `src/ui/theme.rs`.
 | XS      | `caption()`         |
 | SM      | `body_small()`      |
 | BASE    | `body()`, `button()`|
-| LG      | `body_large()`      |
+| LG      | `body_large()`, `subheading()` |
 | XL      | `heading_small()`   |
 | XXL     | `heading_medium()`  |
 | XXXL    | `heading_large()`   |
 | Display | `heading_xlarge()`  |
 
-Font family: Noto Sans (proportional). Monospace: `monospace()` at BASE size.
+Font family: bundled Noto Sans Regular, with Noto Sans Semibold for section headings,
+buttons and field labels. `Typography::page_title()` is the page-level heading;
+egui `Heading` is the section level. `apply_theme()` projects the shared scale into
+egui's text styles, including readable `Small` text. User zoom remains independent.
+`RichText::strong()` changes color only; use the semibold family for font weight.
+Monospace: `monospace()` at BASE size.
 
 ### Border (`Shape`)
 
@@ -45,10 +50,10 @@ Exact values in `src/ui/theme.rs`.
 | Token       | Usage                     |
 |-------------|---------------------------|
 | RADIUS_NONE | No rounding               |
-| RADIUS_SM   | Banners, dialog buttons   |
-| RADIUS_MD   | Buttons, cards, inputs    |
-| RADIUS_LG   | Island panels             |
-| RADIUS_XL   | Glass cards, hero sections|
+| RADIUS_SM   | Inputs, compact surfaces |
+| RADIUS_MD   | Buttons and navigation |
+| RADIUS_LG   | Cards and island panels |
+| RADIUS_XL   | Dialog surfaces |
 | RADIUS_FULL | Pill / circular           |
 
 Width tokens: `BORDER_WIDTH` (standard), `BORDER_WIDTH_THICK` (emphasis/focus).
@@ -60,6 +65,8 @@ All color constants and hex values are defined in `src/ui/theme.rs` (`DashColors
 - All colors via `DashColors` -- never hardcode `Color32` values
 - Theme-aware getters: `text_primary(dark_mode)`, `background(dark_mode)`, `surface(dark_mode)`, `border(dark_mode)`, etc.
 - Dark mode: lighter surfaces for elevation, not shadows
+
+Use theme-aware `info_color()`, `error_color()`, `warning_color()` and `success_color()` for foreground text. Solid action fills such as `DASH_BLUE` and `ERROR` are paired with white button text.
 
 **Semantic color constants**: `DASH_BLUE`, `ERROR`, `WARNING`, `SUCCESS`, `INFO`, `DANGER_RED`, `VALIDATION_WARNING`, `DISABLED`
 
@@ -75,15 +82,20 @@ All color constants and hex values are defined in `src/ui/theme.rs` (`DashColors
 
 ## 3. Buttons
 
-Use `StyledButton` from `src/ui/components/styled.rs`. Never use bare `ui.button()`.
+Use `ComponentStyles::add_primary_button`, `add_secondary_button`,
+`add_danger_button` and `add_toolbar_button` for action hierarchy. When a call
+site needs `add_enabled` or a custom `min_size`, add the matching builder
+(`ComponentStyles::primary_button(..)` and siblings) with `ui.add`.
+`StyledButton` delegates to the primary helper. Ordinary egui buttons inherit
+the shared neutral style and target size.
 
-**Variants**: Primary, Secondary, Danger, Ghost. **Sizes**: Small, Medium, Large. See `StyledButton` for exact fill/stroke/padding/font values.
+See `ComponentStyles` and `Spacing` for fill/stroke/padding/font and target-size tokens.
 
-- Corner radius: `RADIUS_MD`
-- Disabled fill: `DISABLED`
+- Corner radius: `RADIUS_MD` for the shared actions; ordinary egui widgets inherit `RADIUS_SM` from the theme
+- Disabled fill: `ComponentStyles::button_disabled_fill(dark_mode)` with `button_disabled_text(dark_mode)`
 - Hover: pointing hand cursor
-- Min click target: WCAG AA compliant
-- Usage: `StyledButton::new("Label").show(ui)`
+- Min click target: WCAG AA compliant (`Spacing::CONTROL_HEIGHT`)
+- Keyboard focus: the shared actions, the builders and `nav_button` return or use `ActionButton`, which rings focus with `ComponentStyles::paint_focus_ring`; ordinary buttons take the theme's focus outline unless they set their own `.stroke()`, in which case wrap them in `ActionButton::new(button)` instead of painting the ring by hand
 - **Styling**: Use `ComponentStyles` helpers -- `primary_button_fill()`, `primary_button_text()`, `primary_button_stroke()`, `secondary_button_fill()`, `secondary_button_text()`, `secondary_button_stroke()`, `danger_button_fill()`, `danger_button_text()`. Never style buttons ad-hoc at call sites.
 
 ## 4. Dialogs and Modals
@@ -107,9 +119,17 @@ Reference: `AmountInput` in `src/ui/components/amount_input.rs`.
 - Errors inline below field in `VALIDATION_WARNING` color
 - Invalid input sets domain value to `None`
 - Input border: unfocused (`input_stroke()`), focused (`input_stroke_focused()`), validation error (`input_stroke_error()`)
-- Styled text edits: `styled_text_edit_singleline()` / `styled_text_edit_multiline()`
+- All text edits use `styled_text_edit_singleline()` / `styled_text_edit_multiline()`
+  from `components/styled.rs`. These return egui builders, preserving password,
+  read-only, focus, hint, row and width options. The theme gives every text edit
+  the control height (`interact_size.y`) and `button_padding`; the wrappers add the
+  input tokens (`Spacing::INPUT_HEIGHT` and `Spacing::INPUT_MARGIN`), so a direct
+  constructor renders shorter than the fields around it.
+- Cards use `StyledCard`, with responsive padding and a surface fill. Navigation
+  and the workspace use the app background; dialogs use the surface fill.
+- Tables with controls use `Spacing::TABLE_ROW_HEIGHT` so controls fit the row.
 - **Input border helpers**: `ComponentStyles::input_stroke()`, `input_stroke_focused()`, `input_stroke_error()` are the canonical helpers -- never construct input strokes manually
-- **Focus ring for custom clickables**: a hand-painted clickable (card, chip) is allocated once with `Sense::click()` (allocating for hover and then calling `interact` drops keyboard focus every frame) and draws `ComponentStyles::focus_stroke(dark_mode)` while it has focus
+- **Focus ring for custom clickables**: a hand-painted clickable (card, chip) is allocated once with `Sense::click()` (allocating for hover and then calling `interact` drops keyboard focus every frame) and calls `ComponentStyles::paint_focus_ring(ui, &response)`, or strokes its own shape with `ComponentStyles::focus_stroke(dark_mode)`, while it has focus
 - **Accessible names**: every input widget needs a name for screen readers; kittest fails a test on unnamed widgets. Point a field at its visible label with `response.labelled_by(label.id)`; when there is no visible label, set `response.accessible_name(...)` to a short phrase
 - Follow Component pattern: lazy init, private fields, builder API, `ComponentResponse` trait (see `docs/COMPONENT_DESIGN_PATTERN.md`)
 
@@ -117,7 +137,7 @@ Reference: `AmountInput` in `src/ui/components/amount_input.rs`.
 
 Reference: `src/ui/components/wallet_unlock.rs`.
 
-- Mask input: `TextEdit::singleline(&mut text).password(!show_password)`
+- Mask input: `styled_text_edit_singleline(&mut text).password(!show_password)`
 - Hold-to-reveal: use `egui::Button` with eye icon; toggle via `ui.input(|i| i.pointer.any_pressed())` -- show cleartext only while pressed
 - Password strength: display colored bar using `STRENGTH_WEAK`/`FAIR`/`GOOD`/`STRONG` colors
 - Show validation errors only after user interaction, never on initial focus for untouched fields
@@ -161,7 +181,7 @@ Reference: `MessageBanner` in `src/ui/components/message_banner.rs`.
 | Duration | Indicator                                       |
 |----------|-------------------------------------------------|
 | < 1s     | None                                            |
-| 1-10s    | `egui::Spinner` + descriptive text              |
+| 1-10s    | `ComponentStyles::spinner(ui)` + descriptive text |
 | > 10s    | Progress banner with `.with_elapsed()`          |
 
 - Disable triggering action during load (prevent double-submit)
@@ -217,23 +237,25 @@ Reference personas in `docs/personas/`.
 
 - `island_central_panel()` for main content with responsive margins (breakpoints defined in implementation)
 - Use `ui.available_width()` for adaptive layouts
-- `ScrollArea` for overflow content
+- `ScrollArea` for overflow content; a tall form inside `island_central_panel()` wraps its body in a vertical `ScrollArea` so its actions stay reachable at 800x600
+- The theme sets `interact_size.y` to `Spacing::CONTROL_HEIGHT`. egui also uses it as the minimum height of `Grid` rows and `ui.horizontal` rows, so text-only grids and rows that must stay one text line tall set it locally
 - Modal windows resizable for content-heavy dialogs
 
 ## 13. Shadows
 
 Reference: `Shadow` in `src/ui/theme.rs`. Tokens and their exact values defined there.
 
-| Token       | Usage                        |
-|-------------|------------------------------|
-| `small()`   | Subtle depth                 |
-| `medium()`  | Cards, panels                |
-| `large()`   | Elevated elements            |
-| `elevated()`| Major cards, hero panels     |
-| `inner()`   | Glass morphism (white tint)  |
-| `glow()`    | Primary element emphasis     |
+| Token       | Usage                                              |
+|-------------|----------------------------------------------------|
+| `small()`   | Subtle depth (welcome screen cards)                |
+| `medium()`  | Popups (theme `popup_shadow`), floating cards      |
+| `large()`   | Elevated elements                                  |
+| `elevated()`| Windows and dialogs (theme `window_shadow`), overlays, hero cards |
+| `inner()`   | Glass morphism (white tint)                        |
+| `glow()`    | Primary element emphasis                           |
 
-Dark mode uses lighter surfaces for elevation rather than shadows.
+Panels, `StyledCard` and the content island are flat: no shadow. Dark mode uses
+lighter surfaces for elevation rather than shadows.
 
 ---
 

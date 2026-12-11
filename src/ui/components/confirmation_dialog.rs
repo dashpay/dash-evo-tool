@@ -251,6 +251,9 @@ impl ConfirmationDialog {
                 ui.add_space(10.0);
                 if let Some(summary) = &self.summary {
                     let render_rows = |ui: &mut Ui, rows: &[(&str, String)], id: &str| {
+                        // Values take the labels' line height, so a value's
+                        // first line sits level with its label.
+                        let line_height = ui.text_style_height(&egui::TextStyle::Body);
                         egui::Grid::new(id)
                             .num_columns(2)
                             .spacing([Spacing::LG, Spacing::MD])
@@ -261,9 +264,13 @@ impl ConfirmationDialog {
                                             .color(DashColors::text_secondary(dark_mode)),
                                     );
                                     ui.add(
-                                        egui::Label::new(egui::RichText::new(value).monospace())
-                                            .wrap()
-                                            .selectable(true),
+                                        egui::Label::new(
+                                            egui::RichText::new(value)
+                                                .monospace()
+                                                .line_height(Some(line_height)),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
                                     );
                                     ui.end_row();
                                 }
@@ -297,7 +304,7 @@ impl ConfirmationDialog {
                     );
                     ui.add_space(6.0);
                     ui.add(
-                        styled_text_edit_singleline(&mut self.confirmation_input, dark_mode)
+                        styled_text_edit_singleline(&mut self.confirmation_input)
                             .desired_width(f32::INFINITY),
                     );
                     ui.add_space(20.0);

@@ -73,7 +73,7 @@ directory.
 |-----------|------|-------------|
 | `MessageBanner` | `message_banner.rs` | Global error/warning/success/info banners. `set_global()`, `with_details()`, auto-dismiss. Extensions: `OptionBannerExt`, `OptionBannerShowExt`, `ResultBannerExt` |
 | `CopyableId` | `copyable_id.rs` | A shortened monospace ID (full ID on hover) and a 📋 button with an accessible name; a click copies the full ID and confirms with a success banner. `copy_with_confirmation()` gives the same copy and banner to a menu item. Every string is passed whole |
-| `InlineNotice` | `inline_notice.rs` | A notice of one `MessageType` painted in place next to the content it is about, with optional action links (`with_link`, `with_link_unless(label, disabled_reason)`); `InlineNoticeResponse::clicked` is the index of the link clicked. For a screen-local message such as a failed refresh above the list it could not update; app-wide messages stay with `MessageBanner` |
+| `InlineNotice` | `inline_notice.rs` | A notice of one `MessageType` painted in place next to the content it is about, with optional action links (`with_link`, `with_link_unless(label, disabled_reason)`); `InlineNoticeResponse::clicked` is the index of the link clicked. `InlineNotice::show_with(ui, kind, content)` paints the same notice around custom content. For a screen-local message such as a failed refresh above the list it could not update; app-wide messages stay with `MessageBanner` |
 | `TechnicalDetails` | `technical_details.rs` | Selectable monospace error details in a scroll frame with a Copy details action (`TechnicalDetailsAction`; `copy_text()` sets a different clipboard text, e.g. redacted); shared by `MessageBanner` and `StartupErrorDialog` |
 | `ProgressOverlay` | `progress_overlay.rs` | Full-screen blocking progress overlay: spinner, optional step counter, generic buttons (`with_action(label, action_id)`, mirrors `MessageBanner::with_action`), 120s watchdog. A hard block is never keyboard-activatable except via `with_keyboard_escape(action_id)`, which designates one focus-pinned button as a keyboard-reachable escape (Enter/Space) for unbounded blocks (the SPV-sync block). Global path: `set_global()` (raise, mirrors `MessageBanner::set_global`) / `render_global()`, claims input each frame. Companions: `OverlayConfig`, `OverlayHandle`, `OptionOverlayExt` (`raise` — the banner's `replace`, renamed to dodge inherent `Option::replace`), `ProgressOverlayResponse` |
 
@@ -83,6 +83,11 @@ directory.
 |-----------|-------------|
 | `StyledButton` | Primary button following Dash design guidelines |
 | `StyledCard` | Card with padding and border |
+| `styled_text_edit_singleline()` / `styled_text_edit_multiline()` | Text edits with the input tokens (height, margin); use them for every text field |
+| `muted_label()` | Secondary explanatory copy in the secondary text colour |
+| `hint_label()` | Compact hint text (`Typography::hint()`) in the secondary text colour |
+| `ComponentStyles::spinner(ui)` (`ui/theme.rs`) | Spinner in the accent colour; use it for every accent-coloured spinner instead of setting `info_color` by hand (a plain `egui::Spinner` follows the text colour) |
+| `ActionButton` (`ui/theme.rs`) | A shared action button that rings keyboard focus and shows the pointing hand however it is added. The `ComponentStyles` builders and `nav_button` return one; `ActionButton::new(button)` wraps any button with its own fill or stroke. Builders: `min_size`, `stroke`, `selected` |
 | `StyledCheckbox` | Themed checkbox |
 | `GradientButton` | Animated gradient button |
 
@@ -91,12 +96,13 @@ directory.
 | Function/Module | File | Description |
 |-----------------|------|-------------|
 | `island_central_panel()` | `styled.rs` | Responsive central panel, renders global MessageBanners |
+| `island_frame()` | `styled.rs` | The flat rounded frame every panel island uses (central panel, left navigation, sub-screen and Contracts choosers) |
 | `add_location_view()` | `top_panel.rs` | Breadcrumb navigation + connection status |
 | `add_top_panel_with_global_nav()` | `top_panel.rs` | Top panel wired to `global_nav_switcher::render()` for a page that only *reads* the selection — subdued pills (`subdued_everyday_spec`); used by Identities and DashPay. Every root screen not listed here still calls the plain `add_top_panel()` |
 | `add_top_panel_with_global_nav_capturing()` | `top_panel.rs` | Same, but also returns the (already-applied) `GlobalNavEffect` so a page that *consumes* a selection can mirror it into its own state (two-way binding). Used by Wallets (`wallet_only_spec` → mirrors `SwitchWallet` into the page's cached wallet) and Masternodes (`masternodes_page_nav_spec` → mirrors `SelectPageObject` by opening that node) |
 | `add_left_panel()` | `left_panel.rs` | Main icon navigation sidebar |
 | `load_icon()` / `load_svg_icon()` | `icons.rs` | Load & cache embedded raster/SVG icons from `icons/` |
-| Subscreen panels | `*_subscreen_chooser_panel.rs` | Tab navigation for DPNS, DashPay, Tokens, Tools |
+| Subscreen panels | `*_subscreen_chooser_panel.rs` | Tab navigation for DPNS, DashPay, Tokens, Tools. `nav_button(label, is_active, dark_mode)` styles an item but does not mark it selected: callers that expose selection add `.selected(is_active)` (the chooser panels and token creator steps); the identity hub tab bar intentionally does not |
 | `ContractChooserState` | `contract_chooser_panel.rs` | Hierarchical contract tree view |
 
 ## Utility

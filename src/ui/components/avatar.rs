@@ -18,7 +18,7 @@
 use crate::app::AppAction;
 use crate::backend_task::BackendTask;
 use crate::ui::state::AvatarCache;
-use crate::ui::theme::{DashColors, ResponseExt};
+use crate::ui::theme::{ComponentStyles, DashColors, ResponseExt};
 use egui::{ColorImage, RichText, TextureHandle, Ui};
 
 /// A DashPay avatar widget. Configured per call site (size, corner radius,
@@ -167,11 +167,7 @@ impl<'a> Avatar<'a> {
 
     /// Render the in-flight loading spinner.
     fn render_spinner(&self, ui: &mut Ui) {
-        ui.add(
-            egui::Spinner::new()
-                .size(self.size)
-                .color(DashColors::DASH_BLUE),
-        );
+        ui.add(ComponentStyles::spinner(ui).size(self.size));
     }
 }
 

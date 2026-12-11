@@ -49,7 +49,7 @@ use std::sync::Arc;
 /// Builds an on-chain public key. Mirrors the `key()` helper in
 /// `model/qualified_identity/mod.rs::withdrawal_key_tests` so the two test
 /// suites stay in lockstep on fixture shape.
-fn key(id: KeyID, purpose: Purpose) -> IdentityPublicKey {
+pub(crate) fn key(id: KeyID, purpose: Purpose) -> IdentityPublicKey {
     let (mut k, _) = IdentityPublicKey::random_ecdsa_critical_level_authentication_key(
         id,
         Some(id as u64),
@@ -74,7 +74,7 @@ fn payout_key(id: KeyID, hash: [u8; 20]) -> IdentityPublicKey {
 /// `with_private` additionally get local `Clear` private material. Same
 /// fixture shape as the model-layer `withdrawal_key_tests::build_identity`
 /// helper, extended with a live `AppContext`'s network so the screen renders.
-fn build_identity(
+pub(crate) fn build_identity(
     app_context: &Arc<AppContext>,
     identity_type: IdentityType,
     on_chain: Vec<IdentityPublicKey>,
@@ -121,7 +121,7 @@ fn build_identity(
 /// Mounts `WithdrawalScreen::ui()` directly (it manages its own top/left/central
 /// panels, same as when driven through `AppState`) and runs one settle pass.
 fn mount_withdrawal_screen(screen: WithdrawalScreen) -> Harness<'static, WithdrawalScreen> {
-    let mut harness = Harness::builder()
+    let mut harness = crate::support::builder_with_app_theme()
         .with_size(egui::vec2(1100.0, 850.0))
         .build_ui_state(
             |ui, screen: &mut WithdrawalScreen| {
@@ -486,6 +486,76 @@ fn transfer_key_destination_stays_editable() {
         assert!(
             harness.query_by_label("Address:").is_some(),
             "a transfer/payout-key withdrawal must keep the free-text destination field"
+        );
+    });
+}
+
+/// With Advanced Options open the withdrawal form is taller than an 800x600
+/// window; it scrolls so its Withdraw action can be brought into view, and
+/// clicking it there sends nothing while no amount is entered.
+#[test]
+fn withdraw_action_scrolls_into_view_with_advanced_options_open() {
+    use dash_evo_tool::app::AppAction;
+    use egui::accesskit::Role;
+    with_isolated_data_dir(|| {
+        let (_rt, app_context) = fresh_context();
+        let transfer = key(1, Purpose::TRANSFER);
+        let identity = build_identity(
+            &app_context,
+            IdentityType::User,
+            vec![transfer.clone()],
+            vec![transfer],
+        );
+        let screen = WithdrawalScreen::new(identity, &app_context);
+        let mut harness = crate::support::builder_with_app_theme()
+            .with_size(egui::vec2(800.0, 600.0))
+            .build_ui_state(
+                |ui, (screen, actions): &mut (WithdrawalScreen, Vec<AppAction>)| {
+                    actions.push(screen.ui(ui));
+                },
+                (screen, Vec::new()),
+            );
+        harness.run();
+        harness.get_by_label("Show Advanced Options").click();
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label_contains("3. Select the key to sign with")
+                .is_some()
+        );
+        let withdraw = |harness: &Harness<'static, (WithdrawalScreen, Vec<AppAction>)>| {
+            harness
+                .query_all_by_role_and_label(Role::Button, "Withdraw")
+                .rfind(|node| node.rect().top() > 100.0)
+                .expect("the form's Withdraw action, below the breadcrumb")
+                .rect()
+        };
+        harness
+            .query_all_by_role_and_label(Role::Button, "Withdraw")
+            .rfind(|node| node.rect().top() > 100.0)
+            .expect("the form's Withdraw action")
+            .scroll_to_me();
+        harness.run_steps(3);
+        let rect = withdraw(&harness);
+        assert!(
+            harness.ctx.content_rect().contains_rect(rect),
+            "Withdraw must be scrolled fully into view: {rect:?}"
+        );
+        harness
+            .query_all_by_role_and_label(Role::Button, "Withdraw")
+            .rfind(|node| node.rect().top() > 100.0)
+            .expect("the form's Withdraw action")
+            .click();
+        harness.run_steps(3);
+        assert!(
+            !harness.state().1.iter().any(|action| matches!(
+                action,
+                AppAction::BackendTask(_)
+                    | AppAction::BackendTasks(..)
+                    | AppAction::BackendTaskWithContext { .. }
+                    | AppAction::BackendTasksWithContexts(..)
+            )),
+            "no withdrawal may be sent"
         );
     });
 }

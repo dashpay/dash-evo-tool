@@ -15,6 +15,7 @@ use crate::ui::components::confirmation_dialog::{ConfirmationDialog, Confirmatio
 use crate::ui::components::identity_selector::IdentitySelector;
 use crate::ui::components::left_panel::add_left_panel;
 use crate::ui::components::styled::island_central_panel;
+use crate::ui::components::styled::styled_text_edit_singleline;
 use crate::ui::components::tokens_subscreen_chooser_panel::add_tokens_subscreen_chooser_panel;
 use crate::ui::components::top_panel::add_top_panel;
 use crate::ui::components::wallet_unlock_popup::{
@@ -513,281 +514,288 @@ impl ScreenLike for TransferTokensScreen {
         action |= add_tokens_subscreen_chooser_panel(ui, &self.app_context);
 
         let central_panel_action = island_central_panel(ui, |ui| {
-            let dark_mode = ui.style().visuals.dark_mode;
+            // A tall form scrolls so the Send action stays reachable.
+            egui::ScrollArea::vertical()
+                .show(ui, |ui| {
+                    let dark_mode = ui.style().visuals.dark_mode;
 
-            // Show the success screen if the transfer was successful
-            if self.transfer_tokens_status == TransferTokensStatus::Complete {
-                return self.show_success(ui);
-            }
-
-            // Guard: require a loaded identity before rendering interactive content.
-            // Use as_ref() to avoid a per-frame clone of the full QualifiedIdentity.
-            let Some(identity) = self.identity.as_ref() else {
-                ui.colored_label(
-                    DashColors::error_color(dark_mode),
-                    "No identity loaded. Please load an identity and reopen this screen.",
-                );
-                return AppAction::None;
-            };
-
-            // The page heading shares its row with the Advanced Options toggle.
-            ui.horizontal(|ui| {
-                ui.heading(format!("Send {}", self.identity_token_balance.token_alias));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.checkbox(&mut self.show_advanced_options, "Advanced Options");
-                });
-            });
-            ui.add_space(10.0);
-
-            super::recheck_token_action_availability(
-                &self.app_context,
-                &self.identity_token_balance.identity_id,
-                &mut self.token_action_availability,
-            );
-            if super::show_token_actions_unavailable(ui, self.token_action_availability) {
-                return AppAction::None;
-            }
-
-            let followed = self.selected_key.follow_automatic(
-                &self.app_context,
-                identity,
-                TransactionType::TokenTransfer,
-                self.identity_token_balance.data_contract_id,
-            );
-            let key_status = followed.status;
-            if followed.changed {
-                // A pending confirmation was for the previous key.
-                self.confirmation_dialog = None;
-            }
-            if key_status == SigningKeyStatus::ManualChoiceOnly {
-                // Only a contract-group key can sign it: the user picks it below.
-                self.show_advanced_options = true;
-            }
-            if !matches!(
-                key_status,
-                SigningKeyStatus::Usable | SigningKeyStatus::ManualChoiceOnly
-            ) {
-                let identity_type = identity.identity_type;
-                // Extract key data before releasing the borrow (needed for click handlers).
-                let key = [Purpose::AUTHENTICATION, Purpose::TRANSFER]
-                    .into_iter()
-                    .find_map(|purpose| {
-                        identity.identity.get_first_public_key_matching(
-                            purpose,
-                            HashSet::from([SecurityLevel::CRITICAL]),
-                            KeyType::all_key_types().into(),
-                            false,
-                        )
-                    })
-                    .cloned();
-                let message = if key_status == SigningKeyStatus::HeldButUnusable {
-                    "No key on this device can sign this token send. The identity's keys are disabled, expired, reserved for another app or token, or not available on this device. Add a new key, or load the wallet that holds one, then try again.".to_string()
-                } else {
-                    format!(
-                        "You do not have a CRITICAL authentication or transfer key loaded for this {identity_type} identity."
-                    )
-                };
-                ui.colored_label(DashColors::error_color(dark_mode), message);
-                ui.add_space(10.0);
-
-                if let Some(key) = key {
-                    if ui.button("Check Keys").clicked() {
-                        // Clone only on button click, not every frame.
-                        let identity = self.identity.clone().expect("checked above");
-                        return AppAction::AddScreen(Screen::KeyInfoScreen(KeyInfoScreen::new(
-                            identity,
-                            key,
-                            None,
-                            &self.app_context,
-                        )));
+                    // Show the success screen if the transfer was successful
+                    if self.transfer_tokens_status == TransferTokensStatus::Complete {
+                        return self.show_success(ui);
                     }
-                    ui.add_space(5.0);
-                }
 
-                if ui.button("Add key").clicked() {
-                    // Clone only on button click, not every frame.
-                    let identity = self.identity.clone().expect("checked above");
-                    return AppAction::AddScreen(Screen::AddKeyScreen(AddKeyScreen::new(
-                        identity,
-                        &self.app_context,
-                    )));
-                }
-            }
-            {
-                // Key selection (only in advanced mode)
-                if self.show_advanced_options {
-                    ui.heading("1. Select the key to sign the transaction with");
+                    // Guard: require a loaded identity before rendering interactive content.
+                    // Use as_ref() to avoid a per-frame clone of the full QualifiedIdentity.
+                    let Some(identity) = self.identity.as_ref() else {
+                        ui.colored_label(
+                            DashColors::error_color(dark_mode),
+                            "No identity loaded. Please load an identity and reopen this screen.",
+                        );
+                        return AppAction::None;
+                    };
+
+                    // The page heading shares its row with the Advanced Options toggle.
+                    ui.horizontal(|ui| {
+                        ui.heading(format!("Send {}", self.identity_token_balance.token_alias));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.checkbox(&mut self.show_advanced_options, "Advanced Options");
+                        });
+                    });
                     ui.add_space(10.0);
-                    if key_status == SigningKeyStatus::ManualChoiceOnly {
-                        ui.label(super::CONTRACT_GROUP_KEY_NOTE);
-                        ui.add_space(5.0);
+
+                    super::recheck_token_action_availability(
+                        &self.app_context,
+                        &self.identity_token_balance.identity_id,
+                        &mut self.token_action_availability,
+                    );
+                    if super::show_token_actions_unavailable(ui, self.token_action_availability) {
+                        return AppAction::None;
                     }
-                    action |= self.selected_key.show_chooser(
-                        ui,
+
+                    let followed = self.selected_key.follow_automatic(
                         &self.app_context,
                         identity,
                         TransactionType::TokenTransfer,
                         self.identity_token_balance.data_contract_id,
-                        &mut self.selected_wallet,
-                        &mut self.wallet_open_attempted,
                     );
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(10.0);
-                }
-                show_wallet_lock_gate(
-                    ui,
-                    &self.app_context,
-                    self.selected_wallet.as_ref(),
-                    &mut self.wallet_open_attempted,
-                    &mut self.wallet_unlock_popup,
-                );
+                    let key_status = followed.status;
+                    if followed.changed {
+                        // A pending confirmation was for the previous key.
+                        self.confirmation_dialog = None;
+                    }
+                    if key_status == SigningKeyStatus::ManualChoiceOnly {
+                        // Only a contract-group key can sign it: the user picks it below.
+                        self.show_advanced_options = true;
+                    }
+                    if !matches!(
+                        key_status,
+                        SigningKeyStatus::Usable | SigningKeyStatus::ManualChoiceOnly
+                    ) {
+                        let identity_type = identity.identity_type;
+                        // Extract key data before releasing the borrow (needed for click handlers).
+                        let key = [Purpose::AUTHENTICATION, Purpose::TRANSFER]
+                            .into_iter()
+                            .find_map(|purpose| {
+                                identity.identity.get_first_public_key_matching(
+                                    purpose,
+                                    HashSet::from([SecurityLevel::CRITICAL]),
+                                    KeyType::all_key_types().into(),
+                                    false,
+                                )
+                            })
+                            .cloned();
+                        let message = if key_status == SigningKeyStatus::HeldButUnusable {
+                            "No key on this device can sign this token send. The identity's keys \
+                             are disabled, expired, reserved for another app or token, or not \
+                             available on this device. Add a new key, or load the wallet that \
+                             holds one, then try again."
+                                .to_string()
+                        } else {
+                            format!(
+                                "You do not have a CRITICAL authentication or transfer key loaded \
+                                 for this {identity_type} identity."
+                            )
+                        };
+                        ui.colored_label(DashColors::error_color(dark_mode), message);
+                        ui.add_space(10.0);
 
-                crate::ui::identity::sync_signing_wallet(
-                    Some(identity),
-                    self.selected_key.as_ref(),
-                    &mut self.selected_wallet,
-                    &mut self.wallet_open_attempted,
-                );
-                let step_num = if self.show_advanced_options { "2" } else { "1" };
-                ui.heading(format!("{}. Input the amount to send", step_num));
-                ui.add_space(5.0);
+                        if let Some(key) = key {
+                            if ui.button("Check Keys").clicked() {
+                                // Clone only on button click, not every frame.
+                                let identity = self.identity.clone().expect("checked above");
+                                return AppAction::AddScreen(Screen::KeyInfoScreen(
+                                    KeyInfoScreen::new(identity, key, None, &self.app_context),
+                                ));
+                            }
+                            ui.add_space(5.0);
+                        }
 
-                self.render_amount_input(ui);
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(10.0);
-
-                let step_num = if self.show_advanced_options { "3" } else { "2" };
-                ui.heading(format!("{}. ID of the identity to send to", step_num));
-                ui.add_space(5.0);
-                self.render_to_identity_input(ui);
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(10.0);
-
-                // Render text input for the public note
-                let step_num = if self.show_advanced_options { "4" } else { "3" };
-                ui.heading(format!("{}. Public note (optional)", step_num));
-                ui.add_space(5.0);
-                ui.horizontal(|ui| {
-                    let note_label = ui.label("Public note (optional):").info_tooltip(
-                        "A note about the transaction that can be seen by the public.",
-                    );
-                    ui.add_space(10.0);
-                    let mut txt = self.public_note.clone().unwrap_or_default();
-                    if ui
-                        .text_edit_singleline(&mut txt)
-                        .labelled_by(note_label.id)
-                        .changed()
+                        if ui.button("Add key").clicked() {
+                            // Clone only on button click, not every frame.
+                            let identity = self.identity.clone().expect("checked above");
+                            return AppAction::AddScreen(Screen::AddKeyScreen(AddKeyScreen::new(
+                                identity,
+                                &self.app_context,
+                            )));
+                        }
+                    }
                     {
-                        self.public_note = Some(txt);
-                    }
-                });
-                ui.add_space(10.0);
+                        // Key selection (only in advanced mode)
+                        if self.show_advanced_options {
+                            ui.heading("1. Select the key to sign the transaction with");
+                            ui.add_space(10.0);
+                            if key_status == SigningKeyStatus::ManualChoiceOnly {
+                                ui.label(super::CONTRACT_GROUP_KEY_NOTE);
+                                ui.add_space(5.0);
+                            }
+                            action |= self.selected_key.show_chooser(
+                                ui,
+                                &self.app_context,
+                                identity,
+                                TransactionType::TokenTransfer,
+                                self.identity_token_balance.data_contract_id,
+                                &mut self.selected_wallet,
+                                &mut self.wallet_open_attempted,
+                            );
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(10.0);
+                        }
+                        show_wallet_lock_gate(
+                            ui,
+                            &self.app_context,
+                            self.selected_wallet.as_ref(),
+                            &mut self.wallet_open_attempted,
+                            &mut self.wallet_unlock_popup,
+                        );
 
-                // Fee estimation display
-                let fee_estimator = self.app_context.fee_estimator();
-                let estimated_fee = fee_estimator.estimate_token_transition();
+                        crate::ui::identity::sync_signing_wallet(
+                            Some(identity),
+                            self.selected_key.as_ref(),
+                            &mut self.selected_wallet,
+                            &mut self.wallet_open_attempted,
+                        );
+                        let step_num = if self.show_advanced_options { "2" } else { "1" };
+                        ui.heading(format!("{}. Input the amount to send", step_num));
+                        ui.add_space(5.0);
 
-                Frame::new()
-                    .fill(DashColors::surface(dark_mode))
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .corner_radius(5.0)
-                    .show(ui, |ui| {
+                        self.render_amount_input(ui);
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+
+                        let step_num = if self.show_advanced_options { "3" } else { "2" };
+                        ui.heading(format!("{}. ID of the identity to send to", step_num));
+                        ui.add_space(5.0);
+                        self.render_to_identity_input(ui);
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+
+                        // Render text input for the public note
+                        let step_num = if self.show_advanced_options { "4" } else { "3" };
+                        ui.heading(format!("{}. Public note (optional)", step_num));
+                        ui.add_space(5.0);
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Estimated fee:")
-                                    .color(DashColors::text_secondary(dark_mode))
-                                    .size(14.0),
+                            let note_label = ui.label("Public note (optional):").info_tooltip(
+                                "A note about the transaction that can be seen by the public.",
                             );
-                            ui.label(
-                                RichText::new(format_credits_as_dash(estimated_fee))
-                                    .color(DashColors::text_primary(dark_mode))
-                                    .size(14.0),
-                            );
+                            ui.add_space(10.0);
+                            let mut txt = self.public_note.clone().unwrap_or_default();
+                            if ui
+                                .add(styled_text_edit_singleline(&mut txt))
+                                .labelled_by(note_label.id)
+                                .changed()
+                            {
+                                self.public_note = Some(txt);
+                            }
                         });
-                    });
+                        ui.add_space(10.0);
 
-                ui.add_space(10.0);
+                        // Fee estimation display
+                        let fee_estimator = self.app_context.fee_estimator();
+                        let estimated_fee = fee_estimator.estimate_token_transition();
 
-                let identity = self.identity.as_ref().expect("checked above");
-                let has_enough_balance = identity.identity.balance() > estimated_fee;
-                let in_flight = self.transfer_request.is_pending();
-                let ready = matches!(
-                    key_status,
-                    SigningKeyStatus::Usable | SigningKeyStatus::ManualChoiceOnly
-                ) && self.amount.is_some()
-                    && !self.receiver_identity_id.is_empty()
-                    && self.selected_key.as_ref().is_some()
-                    && self
-                        .selected_wallet
-                        .as_ref()
-                        .is_none_or(|wallet| !wallet_needs_unlock(wallet))
-                    && has_enough_balance
-                    && !in_flight;
-                let hover_text = if in_flight {
-                    "Wait for the current transfer to finish.".to_string()
-                } else if !has_enough_balance {
-                    format!(
-                        "Insufficient identity balance for fee (need at least {})",
-                        format_credits_as_dash(estimated_fee)
-                    )
-                } else if self.selected_key.as_ref().is_none() {
-                    super::CHOOSE_SIGNING_KEY.to_string()
-                } else {
-                    "Please ensure all fields are filled correctly".to_string()
-                };
+                        Frame::new()
+                            .fill(DashColors::surface(dark_mode))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .corner_radius(5.0)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Estimated fee:")
+                                            .color(DashColors::text_secondary(dark_mode))
+                                            .size(14.0),
+                                    );
+                                    ui.label(
+                                        RichText::new(format_credits_as_dash(estimated_fee))
+                                            .color(DashColors::text_primary(dark_mode))
+                                            .size(14.0),
+                                    );
+                                });
+                            });
 
-                if ComponentStyles::add_primary_button_enabled(ui, ready, SEND_LABEL)
-                    .disabled_tooltip(&hover_text)
-                    .clicked()
-                {
-                    // Use the amount value directly since it's already parsed
-                    if self.amount.as_ref().is_some_and(|v| v > &self.max_amount) {
-                        self.transfer_tokens_status = TransferTokensStatus::Error;
-                        MessageBanner::set_global(
-                            ui.ctx(),
-                            "Amount exceeds available balance",
-                            MessageType::Error,
-                        );
-                    } else if self.amount.as_ref().is_none_or(|a| a.value() == 0) {
-                        self.transfer_tokens_status = TransferTokensStatus::Error;
-                        MessageBanner::set_global(
-                            ui.ctx(),
-                            "Amount must be greater than zero",
-                            MessageType::Error,
-                        );
-                    } else {
-                        self.open_send_confirmation();
+                        ui.add_space(10.0);
+
+                        let identity = self.identity.as_ref().expect("checked above");
+                        let has_enough_balance = identity.identity.balance() > estimated_fee;
+                        let in_flight = self.transfer_request.is_pending();
+                        let ready = matches!(
+                            key_status,
+                            SigningKeyStatus::Usable | SigningKeyStatus::ManualChoiceOnly
+                        ) && self.amount.is_some()
+                            && !self.receiver_identity_id.is_empty()
+                            && self.selected_key.as_ref().is_some()
+                            && self
+                                .selected_wallet
+                                .as_ref()
+                                .is_none_or(|wallet| !wallet_needs_unlock(wallet))
+                            && has_enough_balance
+                            && !in_flight;
+                        let hover_text = if in_flight {
+                            "Wait for the current transfer to finish.".to_string()
+                        } else if !has_enough_balance {
+                            format!(
+                                "Insufficient identity balance for fee (need at least {})",
+                                format_credits_as_dash(estimated_fee)
+                            )
+                        } else if self.selected_key.as_ref().is_none() {
+                            super::CHOOSE_SIGNING_KEY.to_string()
+                        } else {
+                            "Please ensure all fields are filled correctly".to_string()
+                        };
+
+                        if ComponentStyles::add_primary_button_enabled(ui, ready, SEND_LABEL)
+                            .disabled_tooltip(&hover_text)
+                            .clicked()
+                        {
+                            // Use the amount value directly since it's already parsed
+                            if self.amount.as_ref().is_some_and(|v| v > &self.max_amount) {
+                                self.transfer_tokens_status = TransferTokensStatus::Error;
+                                MessageBanner::set_global(
+                                    ui.ctx(),
+                                    "Amount exceeds available balance",
+                                    MessageType::Error,
+                                );
+                            } else if self.amount.as_ref().is_none_or(|a| a.value() == 0) {
+                                self.transfer_tokens_status = TransferTokensStatus::Error;
+                                MessageBanner::set_global(
+                                    ui.ctx(),
+                                    "Amount must be greater than zero",
+                                    MessageType::Error,
+                                );
+                            } else {
+                                self.open_send_confirmation();
+                            }
+                        }
+
+                        if ready && self.confirmation_dialog.is_some() {
+                            return self.show_confirmation_popup(ui);
+                        }
+
+                        // Handle transfer status messages
+                        ui.add_space(5.0);
+                        match &self.transfer_tokens_status {
+                            TransferTokensStatus::NotStarted => {
+                                // Do nothing
+                            }
+                            TransferTokensStatus::WaitingForResult => {
+                                // Elapsed display is handled by the global MessageBanner
+                            }
+                            TransferTokensStatus::Error => {
+                                // Error display is handled by the global MessageBanner
+                            }
+                            TransferTokensStatus::Complete => {
+                                // Handled above
+                            }
+                        }
                     }
-                }
 
-                if ready && self.confirmation_dialog.is_some() {
-                    return self.show_confirmation_popup(ui);
-                }
-
-                // Handle transfer status messages
-                ui.add_space(5.0);
-                match &self.transfer_tokens_status {
-                    TransferTokensStatus::NotStarted => {
-                        // Do nothing
-                    }
-                    TransferTokensStatus::WaitingForResult => {
-                        // Elapsed display is handled by the global MessageBanner
-                    }
-                    TransferTokensStatus::Error => {
-                        // Error display is handled by the global MessageBanner
-                    }
-                    TransferTokensStatus::Complete => {
-                        // Handled above
-                    }
-                }
-            }
-
-            AppAction::None
+                    AppAction::None
+                })
+                .inner
         });
         action |= central_panel_action;
 

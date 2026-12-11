@@ -12,6 +12,15 @@ use std::time::{Duration, Instant};
 
 pub use data_dir::with_isolated_data_dir;
 
+/// A harness builder with the app's bundled fonts and dark theme installed
+/// before the first frame, as `AppState` renders screens.
+pub fn builder_with_app_theme<State>() -> HarnessBuilder<State> {
+    Harness::builder().with_context_setup(|ctx| {
+        ctx.set_fonts(dash_evo_tool::bundled::fonts().expect("bundled fonts load"));
+        dash_evo_tool::ui::theme::apply_theme(ctx, dash_evo_tool::model::settings::ThemeMode::Dark);
+    })
+}
+
 /// How long storage preparation may go **without visible progress** before a
 /// mount helper gives up.
 ///

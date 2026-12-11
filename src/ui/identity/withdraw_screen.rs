@@ -12,6 +12,7 @@ use crate::ui::components::amount_input::AmountInput;
 use crate::ui::components::confirmation_dialog::{ConfirmationDialog, ConfirmationStatus};
 use crate::ui::components::left_panel::add_left_panel;
 use crate::ui::components::styled::island_central_panel;
+use crate::ui::components::styled::styled_text_edit_singleline;
 use crate::ui::components::top_panel::add_top_panel;
 use crate::ui::components::wallet_unlock_popup::{
     WalletUnlockPopup, WalletUnlockResult, show_wallet_lock_gate,
@@ -201,7 +202,7 @@ impl WithdrawalScreen {
                 "Enter Core address (y.../8...)"
             };
             let response = ui
-                .add(egui::TextEdit::singleline(&mut self.withdrawal_address).hint_text(hint))
+                .add(styled_text_edit_singleline(&mut self.withdrawal_address).hint_text(hint))
                 .labelled_by(address_label.id);
 
             // Validate address when it changes
@@ -231,7 +232,7 @@ impl WithdrawalScreen {
 
             // Show error next to input
             if let Some(error) = &self.withdrawal_address_error {
-                ui.colored_label(DashColors::ERROR, error);
+                ui.colored_label(DashColors::error_color(ui.visuals().dark_mode), error);
             }
         });
     }
@@ -434,215 +435,226 @@ impl ScreenLike for WithdrawalScreen {
         );
 
         action |= island_central_panel(ui, |ui| {
-            let mut inner_action = AppAction::None;
+            // A tall form scrolls so the Withdraw action stays reachable.
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                let mut inner_action = AppAction::None;
 
-            // Show the success screen if the withdrawal was successful
-            if self.withdraw_from_identity_status == WithdrawFromIdentityStatus::Complete {
-                inner_action |= self.show_success(ui);
-                return inner_action;
-            }
-
-            // Heading with checkbox on the same line
-            ui.horizontal(|ui| {
-                ui.heading("Withdraw Funds");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.checkbox(&mut self.show_advanced_options, "Show Advanced Options");
-                });
-            });
-            ui.add_space(10.0);
-
-            // The same choice `can_attempt_withdrawal` gates the entry points on.
-            let key_status = self.identity.withdrawal_key_status();
-            if key_status != SigningKeyStatus::Usable {
-                let message = if key_status == SigningKeyStatus::HeldButUnusable {
-                    "No key on this device can approve a withdrawal from this identity. Its \
-                     keys are disabled, expired, or not available on this device. Load or \
-                     import a key that can send funds from this identity, or load the wallet \
-                     that holds one, then try again."
-                } else {
-                    "This identity has no loaded key that can approve a withdrawal. Load or \
-                     import a key that can send funds from this identity, or use a different \
-                     identity."
-                };
-                ui.colored_label(egui::Color32::DARK_RED, message);
-                ui.add_space(10.0);
-
-                if self.identity.identity_type != IdentityType::User {
-                    ui.label("An evonode can withdraw with the payout address private key or the owner key.".to_string());
-                    ui.label("If the owner key is used you can only withdraw to the Dash Core payout address (where you get your Core rewards).".to_string());
-                    ui.add_space(10.0);
-                }
-
-                let owner_key = self.identity.matching_key_now(KeyRequirements::new(
-                    Purpose::OWNER,
-                    &SecurityLevel::full_range(),
-                    SigningScope::NonBatch,
-                ));
-                let transfer_key = self.identity.matching_key_now(KeyRequirements::new(
-                    Purpose::TRANSFER,
-                    &SecurityLevel::full_range(),
-                    SigningScope::NonBatch,
-                ));
-
-                if let Some(owner_key) = owner_key {
-                    if ui.button("Check Owner Key").clicked() {
-                        inner_action |=
-                            AppAction::AddScreen(Screen::KeyInfoScreen(KeyInfoScreen::new(
-                                self.identity.clone(),
-                                owner_key.clone(),
-                                None,
-                                &self.app_context,
-                            )));
-                    }
-                    ui.add_space(5.0);
-                }
-
-                if let Some(transfer_key) = transfer_key {
-                    let key_type_name = match self.identity.identity_type {
-                        IdentityType::User => "Transfer",
-                        IdentityType::Masternode => "Payout",
-                        IdentityType::Evonode => "Payout",
-                    };
-                    if ui
-                        .button(format!("Check {key_type_name} Address Key"))
-                        .clicked()
-                    {
-                        inner_action |=
-                            AppAction::AddScreen(Screen::KeyInfoScreen(KeyInfoScreen::new(
-                                self.identity.clone(),
-                                transfer_key.clone(),
-                                None,
-                                &self.app_context,
-                            )));
-                    }
-                    ui.add_space(5.0);
-                }
-
-                if ui.button("Add key").clicked() {
-                    inner_action |= AppAction::AddScreen(Screen::AddKeyScreen(AddKeyScreen::new(
-                        self.identity.clone(),
-                        &self.app_context,
-                    )));
-                }
-            } else {
-                if self.selected_key.is_none() {
+                // Show the success screen if the withdrawal was successful
+                if self.withdraw_from_identity_status == WithdrawFromIdentityStatus::Complete {
+                    inner_action |= self.show_success(ui);
                     return inner_action;
                 }
 
-                // Input the amount to withdraw
-                ui.heading("1. Amount to withdraw (Dash)");
-                ui.add_space(5.0);
-
-                // Show identity info
-                let identity_id_string = self.identity.identity.id().to_string(Encoding::Base58);
-                let name = self.app_context.identity_display_label(&self.identity);
-                let identity_label = format!("From: {name} ({identity_id_string})");
-                ui.label(identity_label);
-
-                // Display available balance
-                let balance_dash = self.max_amount as f64 / 100_000_000_000.0;
+                // Heading with checkbox on the same line
                 ui.horizontal(|ui| {
-                    ui.label("Available Balance:");
-                    ui.label(RichText::new(format!("{balance_dash:.4} Dash")));
+                    ui.heading("Withdraw Funds");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.checkbox(&mut self.show_advanced_options, "Show Advanced Options");
+                    });
                 });
-                ui.add_space(5.0);
-
-                self.render_amount_input(ui);
-
-                ui.add_space(10.0);
-                ui.separator();
                 ui.add_space(10.0);
 
-                // Input the address to withdraw to
-                ui.heading("2. Dash address to withdraw to");
-                ui.add_space(5.0);
-                self.render_address_input(ui);
+                // The same choice `can_attempt_withdrawal` gates the entry points on.
+                let key_status = self.identity.withdrawal_key_status();
+                if key_status != SigningKeyStatus::Usable {
+                    let message = if key_status == SigningKeyStatus::HeldButUnusable {
+                        "No key on this device can approve a withdrawal from this identity. Its \
+                         keys are disabled, expired, or not available on this device. Load or \
+                         import a key that can send funds from this identity, or load the wallet \
+                         that holds one, then try again."
+                    } else {
+                        "This identity has no loaded key that can approve a withdrawal. Load or \
+                         import a key that can send funds from this identity, or use a different \
+                         identity."
+                    };
+                    ui.colored_label(egui::Color32::DARK_RED, message);
+                    ui.add_space(10.0);
 
-                // Only show key selection in advanced mode
-                if self.show_advanced_options {
+                    if self.identity.identity_type != IdentityType::User {
+                        ui.label(
+                            "An evonode can withdraw with the payout address private key or \
+                             the owner key.",
+                        );
+                        ui.label(
+                            "If the owner key is used you can only withdraw to the Dash Core \
+                             payout address (where you get your Core rewards).",
+                        );
+                        ui.add_space(10.0);
+                    }
+
+                    let owner_key = self.identity.matching_key_now(KeyRequirements::new(
+                        Purpose::OWNER,
+                        &SecurityLevel::full_range(),
+                        SigningScope::NonBatch,
+                    ));
+                    let transfer_key = self.identity.matching_key_now(KeyRequirements::new(
+                        Purpose::TRANSFER,
+                        &SecurityLevel::full_range(),
+                        SigningScope::NonBatch,
+                    ));
+
+                    if let Some(owner_key) = owner_key {
+                        if ui.button("Check Owner Key").clicked() {
+                            inner_action |=
+                                AppAction::AddScreen(Screen::KeyInfoScreen(KeyInfoScreen::new(
+                                    self.identity.clone(),
+                                    owner_key.clone(),
+                                    None,
+                                    &self.app_context,
+                                )));
+                        }
+                        ui.add_space(5.0);
+                    }
+
+                    if let Some(transfer_key) = transfer_key {
+                        let key_type_name = match self.identity.identity_type {
+                            IdentityType::User => "Transfer",
+                            IdentityType::Masternode => "Payout",
+                            IdentityType::Evonode => "Payout",
+                        };
+                        if ui
+                            .button(format!("Check {key_type_name} Address Key"))
+                            .clicked()
+                        {
+                            inner_action |=
+                                AppAction::AddScreen(Screen::KeyInfoScreen(KeyInfoScreen::new(
+                                    self.identity.clone(),
+                                    transfer_key.clone(),
+                                    None,
+                                    &self.app_context,
+                                )));
+                        }
+                        ui.add_space(5.0);
+                    }
+
+                    if ui.button("Add key").clicked() {
+                        inner_action |= AppAction::AddScreen(Screen::AddKeyScreen(AddKeyScreen::new(
+                            self.identity.clone(),
+                            &self.app_context,
+                        )));
+                    }
+                } else {
+                    if self.selected_key.is_none() {
+                        return inner_action;
+                    }
+
+                    // Input the amount to withdraw
+                    ui.heading("1. Amount to withdraw (Dash)");
+                    ui.add_space(5.0);
+
+                    // Show identity info
+                    let identity_id_string =
+                        self.identity.identity.id().to_string(Encoding::Base58);
+                    let name = self.app_context.identity_display_label(&self.identity);
+                    let identity_label = format!("From: {name} ({identity_id_string})");
+                    ui.label(identity_label);
+
+                    // Display available balance
+                    let balance_dash = self.max_amount as f64 / 100_000_000_000.0;
+                    ui.horizontal(|ui| {
+                        ui.label("Available Balance:");
+                        ui.label(RichText::new(format!("{balance_dash:.4} Dash")));
+                    });
+                    ui.add_space(5.0);
+
+                    self.render_amount_input(ui);
+
                     ui.add_space(10.0);
                     ui.separator();
                     ui.add_space(10.0);
 
-                    ui.heading("3. Select the key to sign with");
-                    inner_action |= self.render_key_selection(ui);
-                }
-                if show_wallet_lock_gate(
-                    ui,
-                    &self.app_context,
-                    self.selected_wallet.as_ref(),
-                    &mut self.wallet_open_attempted,
-                    &mut self.wallet_unlock_popup,
-                ) {
-                    self.confirmation_dialog = None;
-                    self.confirmed_withdrawal = None;
-                    return inner_action;
-                }
+                    // Input the address to withdraw to
+                    ui.heading("2. Dash address to withdraw to");
+                    ui.add_space(5.0);
+                    self.render_address_input(ui);
 
-                ui.add_space(10.0);
+                    // Only show key selection in advanced mode
+                    if self.show_advanced_options {
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(10.0);
 
-                // Fee estimation display
-                let fee_estimator = self.app_context.fee_estimator();
-                let estimated_fee = fee_estimator.estimate_credit_withdrawal();
+                        ui.heading("3. Select the key to sign with");
+                        inner_action |= self.render_key_selection(ui);
+                    }
+                    if show_wallet_lock_gate(
+                        ui,
+                        &self.app_context,
+                        self.selected_wallet.as_ref(),
+                        &mut self.wallet_open_attempted,
+                        &mut self.wallet_unlock_popup,
+                    ) {
+                        self.confirmation_dialog = None;
+                        self.confirmed_withdrawal = None;
+                        return inner_action;
+                    }
 
-                let dark_mode = ui.style().visuals.dark_mode;
-                Frame::new()
-                    .fill(DashColors::surface(dark_mode))
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .corner_radius(5.0)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Estimated fee:")
-                                    .color(DashColors::text_secondary(dark_mode))
-                                    .size(14.0),
-                            );
-                            ui.label(
-                                RichText::new(format_credits_as_dash(estimated_fee))
-                                    .color(DashColors::text_primary(dark_mode))
-                                    .size(14.0),
-                            );
+                    ui.add_space(10.0);
+
+                    // Fee estimation display
+                    let fee_estimator = self.app_context.fee_estimator();
+                    let estimated_fee = fee_estimator.estimate_credit_withdrawal();
+
+                    let dark_mode = ui.style().visuals.dark_mode;
+                    Frame::new()
+                        .fill(DashColors::surface(dark_mode))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .corner_radius(5.0)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Estimated fee:")
+                                        .color(DashColors::text_secondary(dark_mode))
+                                        .size(14.0),
+                                );
+                                ui.label(
+                                    RichText::new(format_credits_as_dash(estimated_fee))
+                                        .color(DashColors::text_primary(dark_mode))
+                                        .size(14.0),
+                                );
+                            });
                         });
-                    });
 
-                ui.add_space(10.0);
+                    ui.add_space(10.0);
 
-                // Withdraw button
-                let has_valid_amount = self.withdrawal_amount.is_some();
-                let has_address_error = self.withdrawal_address_error.is_some();
-                let has_enough_balance = self.max_amount > estimated_fee;
-                let ready = has_valid_amount && !has_address_error && has_enough_balance;
+                    // Withdraw button
+                    let has_valid_amount = self.withdrawal_amount.is_some();
+                    let has_address_error = self.withdrawal_address_error.is_some();
+                    let has_enough_balance = self.max_amount > estimated_fee;
+                    let ready = has_valid_amount && !has_address_error && has_enough_balance;
 
-                let hover_text = if !has_valid_amount {
-                    "Please enter a valid amount to withdraw".to_string()
-                } else if has_address_error {
-                    "Please enter a valid withdrawal address".to_string()
-                } else if !has_enough_balance {
-                    format!(
-                        "Insufficient balance for withdrawal fee (need at least {fee})",
-                        fee = format_credits_as_dash(estimated_fee)
-                    )
-                } else {
-                    String::new()
-                };
+                    let hover_text = if !has_valid_amount {
+                        "Please enter a valid amount to withdraw".to_string()
+                    } else if has_address_error {
+                        "Please enter a valid withdrawal address".to_string()
+                    } else if !has_enough_balance {
+                        format!(
+                            "Insufficient balance for withdrawal fee (need at least {fee})",
+                            fee = format_credits_as_dash(estimated_fee)
+                        )
+                    } else {
+                        String::new()
+                    };
 
-                if ComponentStyles::add_primary_button_enabled(ui, ready, "Withdraw")
-                    .disabled_tooltip(&hover_text)
-                    .clicked()
-                    && self.confirmation_dialog.is_none()
-                {
-                    // Create dialog directly in show_confirmation_popup with correct message
-                    inner_action |= self.show_confirmation_popup(ui);
+                    if ComponentStyles::add_primary_button_enabled(ui, ready, "Withdraw")
+                        .disabled_tooltip(&hover_text)
+                        .clicked()
+                        && self.confirmation_dialog.is_none()
+                    {
+                        // Create dialog directly in show_confirmation_popup with correct message
+                        inner_action |= self.show_confirmation_popup(ui);
+                    }
+
+                    if self.confirmation_dialog.is_some() {
+                        inner_action |= self.show_confirmation_popup(ui);
+                    }
+
+                    // Status display is handled by the global MessageBanner
                 }
 
-                if self.confirmation_dialog.is_some() {
-                    inner_action |= self.show_confirmation_popup(ui);
-                }
-
-                // Status display is handled by the global MessageBanner
-            }
-
-            inner_action
+                inner_action
+            })
+            .inner
         });
 
         // Show wallet unlock popup if open

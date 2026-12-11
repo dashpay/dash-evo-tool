@@ -7,6 +7,7 @@ use crate::model::send_route::{AutoMax, AutoSource, PayFromKind, RouteRefusal};
 use crate::model::spend_limit::CoreSendShortfall;
 use crate::model::wallet::balance_summary::{WalletChoice, format_selector_balance};
 use crate::ui::components::choice_chips::{ChoiceChip, ChoiceChips};
+use crate::ui::components::styled::styled_text_edit_singleline;
 use crate::ui::components::wallet_selector::WalletSelector;
 use crate::ui::state::send_form::{PayFrom, PinNotice, ReceiveInto, ToMode};
 use crate::ui::theme::{ResponseExt, Shape};
@@ -80,9 +81,11 @@ fn status_line(ui: &mut Ui, text: impl Into<String>) {
 /// The room of one status line, kept while there is nothing to say so the
 /// form below does not jump when a line comes and goes.
 fn reserved_status_line(ui: &mut Ui) {
-    let height = ui
-        .ctx()
-        .fonts_mut(|fonts| fonts.row_height(&egui::FontId::proportional(13.0)));
+    // Measured like a status label, whose height is rounded to the pixel grid.
+    let height = egui::WidgetText::from(RichText::new(" ").size(13.0))
+        .into_galley(ui, None, f32::INFINITY, egui::TextStyle::Body)
+        .size()
+        .y;
     ui.allocate_exact_size(egui::vec2(0.0, height), egui::Sense::hover());
 }
 
@@ -699,7 +702,7 @@ impl WalletSendScreen {
                         if row.ticked {
                             let mut amount = row.amount.clone();
                             let edit = ui.add(
-                                egui::TextEdit::singleline(&mut amount)
+                                styled_text_edit_singleline(&mut amount)
                                     .hint_text(RichText::new("Amount (optional)").color(Color32::GRAY))
                                     .desired_width(130.0),
                             );
@@ -1047,12 +1050,12 @@ impl WalletSendScreen {
             ui.horizontal(|ui| {
                 let row = &mut self.form.recipients_mut()[index];
                 ui.add(
-                    egui::TextEdit::singleline(&mut row.address)
+                    styled_text_edit_singleline(&mut row.address)
                         .hint_text("Address")
                         .desired_width(address_width),
                 );
                 ui.add(
-                    egui::TextEdit::singleline(&mut row.amount)
+                    styled_text_edit_singleline(&mut row.amount)
                         .hint_text(RichText::new("0.0").color(Color32::GRAY))
                         .desired_width(AMOUNT_WIDTH),
                 );

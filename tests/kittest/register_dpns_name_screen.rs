@@ -70,7 +70,7 @@ fn dpns_overlay_names_the_username_and_asks_to_keep_the_app_open() {
 
         let mut screen = screen_with_context();
         screen.type_label_for_test("alice");
-        let mut harness = Harness::builder()
+        let mut harness = crate::support::builder_with_app_theme()
             .with_size(egui::vec2(420.0, 360.0))
             .build_ui(|ui| {
                 ProgressOverlay::render_global(ui.ctx(), false);
@@ -129,7 +129,7 @@ fn assert_registration_outcome_copy(outcome: DpnsRegistrationOutcome, expected: 
             fee_result: FeeResult::new(0, 0),
         });
 
-        let mut harness = Harness::builder().build_ui(move |ui| {
+        let mut harness = crate::support::builder_with_app_theme().build_ui(move |ui| {
             screen.ui(ui);
         });
         harness.run();

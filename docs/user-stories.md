@@ -1271,6 +1271,7 @@ As a developer, I want to create a new token contract with full configuration so
 - Configure names and languages, exact token amounts and precision, all action performers and administrators, all recurring functions, absolute scheduled allocations, groups, history, search, and document types.
 - Compare all changes before applying a supply example or protocol template, cancel without changes, and undo an applied proposal, including unfinished date/time input.
 - Reject duplicate members, unreachable group power, duplicate recipient/time allocations, external document references, and duplicate JSON names without silently replacing input.
+- Check each input when the user leaves it and explain a problem under it. After a failed check, mark the step and offer "Go to", which opens the step and focuses the exact input in error, also in a later language, phase, scheduled allocation, group or member.
 - Prepare an immutable review bound to the current network, owner, signing key and exact contract ID, then acknowledge the irreversible choices separately before paying.
 - Inspect, copy or save the complete reviewed contract; show the protocol registration charge separately from additional processing and storage charges.
 - Sign the reviewed payload unchanged. A changed creation sequence or expired allocation returns to review before any broadcast.

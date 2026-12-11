@@ -186,12 +186,41 @@ impl std::fmt::Display for DraftField {
     }
 }
 
+/// The input a problem points to within a field of several inputs. Rows
+/// count from zero; scheduled allocations go by their id and groups by their
+/// draft position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftInput {
+    NameSingular(usize),
+    NamePlural(usize),
+    NameLanguage(usize),
+    /// The choice of what recurring intervals are based on.
+    IntervalKind,
+    RecurringRecipient,
+    PhaseStart(usize),
+    PhaseAmount(usize),
+    ScheduleTime(u64),
+    ScheduleRecipient(u64),
+    ScheduleAmount(u64),
+    /// The date of the scheduled allocations at this instant, for a check
+    /// that sees only the contract.
+    ScheduleInstant(u64),
+    Group(u16),
+    GroupThreshold(u16),
+    MemberIdentity(u16, usize),
+    MemberPower(u16, usize),
+    /// The group's Add member button.
+    AddMember(u16),
+}
+
 /// A validation failure retains a typed cause and the field to revisit.
 #[derive(Debug, thiserror::Error)]
 #[error("{issue}")]
 pub struct DraftError {
     pub section: Section,
     pub field: DraftField,
+    /// The failing input, when `field` has several.
+    pub input: Option<DraftInput>,
     #[source]
     pub issue: DraftIssue,
 }
@@ -202,8 +231,14 @@ impl DraftError {
         Self {
             section,
             field,
+            input: None,
             issue,
         }
+    }
+    /// Points the failure at one input of its field.
+    pub fn at(mut self, input: DraftInput) -> Self {
+        self.input = Some(input);
+        self
     }
     /// Preserves a protocol failure without displaying its technical text.
     pub fn protocol(

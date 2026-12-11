@@ -135,6 +135,7 @@ async fn validate_creator_group_members(
     sdk: &Sdk,
     contract: &DataContract,
     owner: &Identity,
+    draft: &TokenDraft,
 ) -> Result<(), TaskError> {
     use crate::model::token_creator::{DraftError, DraftField, DraftIssue, Section};
 
@@ -162,12 +163,14 @@ async fn validate_creator_group_members(
                     .is_some_and(has_master_key)
             };
             if !eligible {
+                let mut source = DraftError::new(
+                    Section::Groups,
+                    DraftField::GroupMemberIdentity,
+                    DraftIssue::GroupMemberNotFound { identity },
+                );
+                source.input = draft.member_input(identity);
                 return Err(TaskError::InvalidTokenDraft {
-                    source: Box::new(DraftError::new(
-                        Section::Groups,
-                        DraftField::GroupMemberIdentity,
-                        DraftIssue::GroupMemberNotFound { identity },
-                    )),
+                    source: Box::new(source),
                 });
             }
             Ok::<_, TaskError>(())
@@ -276,7 +279,7 @@ impl AppContext {
                 source: Box::new(source),
             }
         })?;
-        validate_creator_group_members(sdk, &contract, &identity.identity).await?;
+        validate_creator_group_members(sdk, &contract, &identity.identity, &draft).await?;
         // The transition is built here, not by `PutContract`, so run its preflight.
         dash_sdk::platform::transition::put_contract::ensure_private_document_entries_fit(
             &contract, None,

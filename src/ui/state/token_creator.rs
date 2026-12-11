@@ -1,7 +1,7 @@
 //! Retained draft, navigation, and reversible comparison state for Token Creator.
 
 use crate::model::token_creator::rules::RuleKind;
-use crate::model::token_creator::{DraftError, DraftField, Section, TokenDraft};
+use crate::model::token_creator::{DraftError, DraftField, DraftInput, Section, TokenDraft};
 use crate::ui::components::local_schedule_input::LocalScheduleInput;
 use crate::ui::components::message_banner::BannerHandle;
 use dash_sdk::platform::Identifier;
@@ -60,6 +60,8 @@ pub struct CreatorWorkspace {
 pub struct DraftProblems {
     /// Each field's current problem: its step and message.
     shown: BTreeMap<DraftField, (Section, String)>,
+    /// The failing input of each shown field that has several.
+    inputs: BTreeMap<DraftField, DraftInput>,
     /// The owner and draft the shown problems were checked against.
     checked: Option<(Option<Identifier>, TokenDraft)>,
     /// Whether Continue checked an owner. Until then the creation dialog has
@@ -94,8 +96,7 @@ impl DraftProblems {
         message: String,
         lead: bool,
     ) {
-        self.shown
-            .insert(error.field, (error.section, error.to_string()));
+        self.show(error);
         self.reported = Some(checked.1.clone());
         self.checked = Some(checked);
         if lead {
@@ -107,6 +108,7 @@ impl DraftProblems {
     /// Clears every problem after the complete check passed.
     pub fn passed(&mut self) {
         self.shown.clear();
+        self.inputs.clear();
         self.arrive = None;
         self.raise = None;
         if let Some((_, banner)) = self.banner.take() {
@@ -120,6 +122,8 @@ impl DraftProblems {
     pub fn passed_offline(&mut self, draft: &TokenDraft, judges: impl Fn(DraftField) -> bool) {
         let unchanged = self.reported.as_ref() == Some(draft);
         self.shown.retain(|field, _| unchanged && !judges(*field));
+        self.inputs
+            .retain(|field, _| self.shown.contains_key(field));
         self.arrive = None;
         self.raise = None;
         if let Some((_, banner)) = self
@@ -136,6 +140,25 @@ impl DraftProblems {
             .iter()
             .find_map(|field| self.shown.get(field))
             .map(|(_, text)| text.as_str())
+    }
+
+    /// The failing input of `field`'s shown problem, when it has several.
+    pub fn input(&self, field: DraftField) -> Option<DraftInput> {
+        self.inputs.get(&field).copied()
+    }
+
+    fn show(&mut self, error: &DraftError) {
+        self.shown
+            .insert(error.field, (error.section, error.to_string()));
+        match error.input {
+            Some(input) => self.inputs.insert(error.field, input),
+            None => self.inputs.remove(&error.field),
+        };
+    }
+
+    fn hide(&mut self, field: DraftField) {
+        self.shown.remove(&field);
+        self.inputs.remove(&field);
     }
 
     /// Whether a field of `section` shows a problem.
@@ -175,10 +198,9 @@ impl DraftProblems {
             for field in fields {
                 match check(field) {
                     Some(result) => {
-                        self.shown.remove(&field);
+                        self.hide(field);
                         if let Err(error) = result {
-                            self.shown
-                                .insert(error.field, (error.section, error.to_string()));
+                            self.show(&error);
                         }
                     }
                     None if self
@@ -186,7 +208,7 @@ impl DraftProblems {
                         .get(&field)
                         .is_some_and(|(shown, _)| *shown == section) =>
                     {
-                        self.shown.remove(&field);
+                        self.hide(field);
                     }
                     None => {}
                 }

@@ -38,6 +38,23 @@ use platform_wallet::wallet::platform_addresses::InputSelection;
 const PLATFORM_PAYMENT_ACCOUNT: u32 = 0;
 
 impl WalletBackend {
+    /// Current credit balance platform-wallet's managed Platform-payment
+    /// account holds for `address`, without triggering a network refresh.
+    pub async fn managed_platform_address_balance(
+        &self,
+        seed_hash: &WalletSeedHash,
+        address: &PlatformAddress,
+    ) -> Result<Credits, TaskError> {
+        let wallet = self.resolve_wallet(seed_hash).await?;
+        Ok(wallet
+            .platform()
+            .addresses_with_balances()
+            .await
+            .into_iter()
+            .find_map(|(addr, balance)| (addr == *address).then_some(balance))
+            .unwrap_or(0))
+    }
+
     /// Generate the public addresses of every DET-owned slot `addresses`
     /// names in platform-wallet's managed pools, so upstream records the
     /// spend's balances for them. Upstream drops a proof entry whose address
@@ -1311,5 +1328,19 @@ mod tests {
 
         let older = record_spend_proof(&pw, &infos(&[(owned, 80_000, 2)]), 400).await;
         assert!(older.is_empty(), "older proof is skipped: {older:?}");
+        assert_eq!(
+            backend
+                .managed_platform_address_balance(&seed_hash, &owned)
+                .await
+                .expect("managed balance"),
+            41_000
+        );
+        assert_eq!(
+            backend
+                .managed_platform_address_balance(&seed_hash, &PlatformAddress::P2pkh([0x99; 20]))
+                .await
+                .expect("unfunded managed balance"),
+            0
+        );
     }
 }

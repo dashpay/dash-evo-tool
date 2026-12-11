@@ -328,26 +328,22 @@ async fn step_fetch_balances(
     }
 }
 
-/// DET's balance for `address` as a spend task left it, read before any
-/// rescan. A spend writes back only what platform-wallet committed from its
-/// proof, so this is platform-wallet's post-spend figure too.
-fn det_platform_balance(
+/// Platform-wallet's balance for `address` in its managed Platform-payment
+/// account, read before any rescan. Background sync can record a spend before
+/// the spend task's own reconciliation runs, leaving the spend's changeset
+/// empty; reading the managed account directly verifies the immediate
+/// post-spend balance without depending on coordinator dispatch to DET's copy.
+async fn managed_platform_balance(
     ctx: &crate::framework::harness::BackendTestContext,
     seed_hash: WalletSeedHash,
     address: &dash_sdk::dpp::address_funds::PlatformAddress,
 ) -> u64 {
-    let wallet = ctx
-        .app_context
-        .wallet_context()
-        .hd_wallet(&seed_hash)
-        .expect("framework wallet missing");
-    let wallet = wallet.read().expect("wallet lock");
-    let address = address
-        .to_address_with_network(e2e_network())
-        .expect("p2pkh platform address");
-    wallet
-        .get_platform_address_info(&address)
-        .map_or(0, |info| info.balance)
+    ctx.app_context
+        .wallet_backend()
+        .expect("wallet backend wired")
+        .managed_platform_address_balance(&seed_hash, address)
+        .await
+        .expect("managed platform address balance")
 }
 
 /// Transfer half the funded balance to a second platform address.
@@ -457,14 +453,15 @@ async fn step_transfer_credits(
         ),
     }
 
-    // Before any rescan: per address, as both stay in this wallet.
-    let source_now = det_platform_balance(ctx, seed_hash, &source_addr);
+    // Before any rescan: per address on platform-wallet's managed account,
+    // as both stay in this wallet.
+    let source_now = managed_platform_balance(ctx, seed_hash, &source_addr).await;
     assert!(
         source_now <= current_source_balance - transfer_amount,
         "step_transfer_credits: source must show the debit before a refresh \
          (was {current_source_balance}, sent {transfer_amount}, now {source_now})"
     );
-    let dest_now = det_platform_balance(ctx, seed_hash, &dest_addr);
+    let dest_now = managed_platform_balance(ctx, seed_hash, &dest_addr).await;
     assert!(
         dest_now >= transfer_amount,
         "step_transfer_credits: destination must show the credit before a refresh, got {dest_now}"
@@ -673,8 +670,9 @@ async fn step_withdraw(
         ),
     }
 
-    // Before any rescan, the withdrawn credits are gone from the address.
-    let remaining_now = det_platform_balance(ctx, seed_hash, &withdrawal_addr);
+    // Before any rescan, the withdrawn credits are gone from platform-wallet's
+    // managed account for this address.
+    let remaining_now = managed_platform_balance(ctx, seed_hash, &withdrawal_addr).await;
     assert!(
         remaining_now <= withdrawal_balance - amount,
         "step_withdraw: address must show the debit before a refresh \

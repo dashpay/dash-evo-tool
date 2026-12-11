@@ -1874,6 +1874,45 @@ pub enum TaskError {
         source: crate::wallet_backend::KvAdapterError,
     },
 
+    #[error("Another file chooser is still open. Close it, or enter a file path and save.")]
+    TokenJsonChooserBusy,
+
+    #[error("The file chooser could not open. Enter a file path and save, or try Browse again.")]
+    TokenJsonChooserFailed {
+        #[source]
+        source: tokio::task::JoinError,
+    },
+
+    #[error("The contract file could not be saved. Choose a writable folder, check available disk space and try again.")]
+    TokenJsonSaveFailed {
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("Enter the full file path, including all of its folders, or choose a location with Browse.")]
+    TokenJsonPathNotAbsolute,
+
+    #[error("This path is a folder. Add a file name, such as contract.json, to the end of the path and save again.")]
+    TokenJsonDestinationIsFolder,
+
+    #[error("This file name is reserved because it matches, or could stand for, one of the application's own files. Choose a different file name and save again.")]
+    TokenJsonDestinationProtected {
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("This destination is a link or a special file and cannot be replaced safely. Choose a different file name and save again.")]
+    TokenJsonDestinationRefused {
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("The contract file could not be saved. Try saving it again.")]
+    TokenJsonSaveWorkerFailed {
+        #[source]
+        source: tokio::task::JoinError,
+    },
+
     /// A serialized token configuration blob could not be decoded.
     #[error("Saved token data is unreadable. Refresh the token list to fetch it again.")]
     TokenConfigEncoding {

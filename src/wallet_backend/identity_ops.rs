@@ -364,6 +364,9 @@ impl WalletBackend {
                         keys_map,
                         identity_signer,
                         &asset_lock_signer,
+                        // DET registers secp256k1 keys only; each takes its
+                        // derivation breadcrumb by type, so no seed is needed.
+                        None,
                         settings,
                     )
                     .await
@@ -378,8 +381,7 @@ impl WalletBackend {
     ///
     /// **Precondition: `seed_hash` owns `identity`** — its DET wallet link names
     /// this wallet. Registering another wallet's identity here files that
-    /// identity's keys under this wallet, which its next load cannot resolve,
-    /// and displaces whatever this wallet already holds at `identity_index`.
+    /// identity's keys under this wallet, which its next load cannot resolve.
     ///
     /// Idempotent: a no-op once the identity is managed, and a concurrent
     /// `IdentityAlreadyExists` is treated as success. Touches only public-key
@@ -391,7 +393,9 @@ impl WalletBackend {
     /// # Errors
     /// [`TaskError::WalletNotLoaded`] if the wallet is not yet upstream
     /// registered; [`TaskError::WalletStateInconsistent`] if the resolved wallet
-    /// has no manager entry; [`TaskError::WalletBackend`] on an upstream add
+    /// has no manager entry; [`TaskError::IdentityWalletIndexHeld`] if the
+    /// wallet holds another identity at `identity_index`;
+    /// [`TaskError::WalletBackend`] on an upstream add
     /// failure other than the swallowed `IdentityAlreadyExists`.
     pub(crate) async fn ensure_identity_managed(
         &self,
@@ -424,6 +428,18 @@ impl WalletBackend {
         // Re-check under the write lock — another task may have raced us in.
         if info.identity_manager.identity(&id).is_some() {
             return Ok(false);
+        }
+        // Upstream refuses a second identity at a held index with an untyped
+        // error; check it here to report it structurally.
+        if info
+            .identity_manager
+            .identity_id_at_index(&wallet_id, identity_index)
+            .is_some()
+        {
+            return Err(TaskError::IdentityWalletIndexHeld {
+                identity_id: id,
+                identity_index,
+            });
         }
         match info.identity_manager.add_identity(
             identity.clone(),

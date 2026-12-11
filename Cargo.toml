@@ -20,7 +20,7 @@ nix = { version = "0.32.0", features = ["signal"] }
 eframe = { version = "0.37.0", features = ["persistence", "wgpu"] }
 base64 = "0.23.1"
 secp256k1 = { version = "=0.33.1", features = ["recovery"] }
-dash-sdk = { git = "https://github.com/dashpay/platform", rev = "9b3bb433708daa33e0118be2c80ad056796b074c", features = [
+dash-sdk = { git = "https://github.com/dashpay/platform", rev = "e6456e490b109d41c3fa56e342c8367a33ed4f0b", features = [
     "core_key_wallet",
     "core_key_wallet_manager",
     "core_bincode",
@@ -30,21 +30,28 @@ dash-sdk = { git = "https://github.com/dashpay/platform", rev = "9b3bb433708daa3
     "core_spv",
     "shielded",
 ] }
-rs-sdk-trusted-context-provider = { git = "https://github.com/dashpay/platform", rev = "9b3bb433708daa33e0118be2c80ad056796b074c" }
-platform-wallet = { git = "https://github.com/dashpay/platform", rev = "9b3bb433708daa33e0118be2c80ad056796b074c", features = [
+# Not used by name: turns on dpp's local JSON Schema checks of protocol versions
+# 1 to 14, which dash-sdk leaves out (dashpay/platform#6714). Without them a
+# contract with document types cannot be validated, registered or updated
+# while the network is at protocol 14. Same rev as dash-sdk, so Cargo unifies it.
+dpp = { git = "https://github.com/dashpay/platform", rev = "e6456e490b109d41c3fa56e342c8367a33ed4f0b", default-features = false, features = [
+    "legacy-schema-validation",
+] }
+rs-sdk-trusted-context-provider = { git = "https://github.com/dashpay/platform", rev = "e6456e490b109d41c3fa56e342c8367a33ed4f0b" }
+platform-wallet = { git = "https://github.com/dashpay/platform", rev = "e6456e490b109d41c3fa56e342c8367a33ed4f0b", features = [
     "serde",
     "shielded",
 ] }
 # `serde` backs `model::secret::Secret`'s `Deserialize`: the upstream
 # visitor copies a borrowed `&str` straight into guarded memory instead of
 # routing through a transient `String`. Secret schemas are included by `secrets`.
-platform-wallet-storage = { git = "https://github.com/dashpay/platform", rev = "9b3bb433708daa33e0118be2c80ad056796b074c", features = [
+platform-wallet-storage = { git = "https://github.com/dashpay/platform", rev = "e6456e490b109d41c3fa56e342c8367a33ed4f0b", features = [
     "shielded",
     "serde",
 ] }
 # Names `ShutdownReport`/`WorkerStatus` (returned by `platform-wallet`) so
 # their panic text can be redacted before logging.
-dash-async = { git = "https://github.com/dashpay/platform", rev = "9b3bb433708daa33e0118be2c80ad056796b074c" }
+dash-async = { git = "https://github.com/dashpay/platform", rev = "e6456e490b109d41c3fa56e342c8367a33ed4f0b" }
 grovestark = { git = "https://www.github.com/dashpay/grovestark", rev = "5b9e289cca54c79b1305d5f4f40bf1148f1eb0e3" }
 rayon = "1.12.0"
 thiserror = "2.0.21"
@@ -291,3 +298,7 @@ check-cfg = [
 
 [lints.clippy]
 uninlined_format_args = "allow"
+
+[package.metadata.cargo-machete]
+# Enabled for a feature only (see its entry under [dependencies]).
+ignored = ["dpp"]

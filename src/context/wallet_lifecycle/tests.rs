@@ -6159,6 +6159,60 @@ async fn ensure_identity_managed_registers_then_noops_while_locked() {
     backend.shutdown().await;
 }
 
+/// A wallet holds one identity per identity index. Registering a second
+/// identity at an index the wallet holds is refused with a typed error naming
+/// the identity, and the holder stays managed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ensure_identity_managed_refuses_an_index_held_by_another_identity() {
+    use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
+
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("ensure_wallet_backend should succeed offline");
+    let backend = ctx.wallet_backend().expect("backend wired");
+
+    let seed = crate::test_support::keys::seed();
+    let wallet = crate::model::wallet::Wallet::new_from_seed(seed, Network::Testnet, None, None)
+        .expect("build wallet");
+    let seed_hash = wallet.seed_hash();
+    backend
+        .register_wallet_from_seed(&seed_hash, &seed, None)
+        .await
+        .expect("register wallet with upstream manager");
+
+    let holder = basic_test_identity();
+    let other = basic_test_identity();
+    assert!(
+        backend
+            .ensure_identity_managed(&seed_hash, &holder, 3)
+            .await
+            .expect("the holder registers")
+    );
+
+    let refused = backend
+        .ensure_identity_managed(&seed_hash, &other, 3)
+        .await
+        .expect_err("a second identity at a held index is refused");
+    assert!(
+        matches!(
+            refused,
+            TaskError::IdentityWalletIndexHeld { identity_id, identity_index: 3 }
+                if identity_id == other.id()
+        ),
+        "Expected IdentityWalletIndexHeld, got: {refused:?}"
+    );
+    assert!(
+        !backend
+            .ensure_identity_managed(&seed_hash, &holder, 3)
+            .await
+            .expect("the holder is still managed"),
+        "the holder must stay managed"
+    );
+
+    backend.shutdown().await;
+}
+
 /// `reconcile_managed_identities` registers exactly the wallet-owned
 /// identities (`wallet_index.is_some()` and matching `seed_hash`) and leaves
 /// index-less sidecar entries alone — proven via the idempotent
@@ -6210,10 +6264,11 @@ async fn reconcile_managed_identities_registers_only_wallet_owned() {
             .expect("owned_b"),
         "wallet-owned identity B must already be managed after reconcile"
     );
-    // The index-less identity was skipped → ensure newly registers it.
+    // The index-less identity was skipped → ensure newly registers it, at an
+    // index neither owned identity holds (a wallet holds one per index).
     assert!(
         backend
-            .ensure_identity_managed(&seed_hash, &detached.identity, 0)
+            .ensure_identity_managed(&seed_hash, &detached.identity, 2)
             .await
             .expect("detached"),
         "index-less identity must have been skipped by the reconcile filter"

@@ -57,9 +57,11 @@ pub async fn load_profile(
             .unwrap_or_default();
 
         let payment_address = |kind: ProfilePaymentAddressKind| {
-            doc.get(kind.property_name())
-                .and_then(|value| value.as_bytes_slice().ok())
-                .map(<[u8]>::to_vec)
+            kind.property_names().iter().find_map(|property| {
+                doc.get(property)
+                    .and_then(|value| value.as_bytes_slice().ok())
+                    .map(<[u8]>::to_vec)
+            })
         };
 
         // A completed save invalidates older profile reads.

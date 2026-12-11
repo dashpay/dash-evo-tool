@@ -783,6 +783,40 @@ mod tests {
         .await;
     }
 
+    /// A network at protocol 14 or lower judges document schemas by the JSON
+    /// Schema rules only a build with dpp's `legacy-schema-validation` has.
+    /// The pasted contract still gets a local verdict there: a valid one
+    /// parses, an invalid one is refused for its schema, never "not supported".
+    #[test]
+    fn interop_protocol14_contract_json_is_validated_locally() {
+        use dash_sdk::dpp::ProtocolError;
+
+        let platform_version =
+            dash_sdk::dpp::version::PlatformVersion::get(14).expect("protocol 14");
+        let contract = |property_type: &str| {
+            serde_json::json!({
+                "$formatVersion": "1",
+                "id": dash_sdk::platform::Identifier::from([7; 32]).to_string(Encoding::Base58),
+                "ownerId": dash_sdk::platform::Identifier::from([8; 32]).to_string(Encoding::Base58),
+                "version": 1,
+                "documentSchemas": { "note": {
+                    "type": "object",
+                    "properties": { "text": { "type": property_type, "position": 0 } },
+                    "additionalProperties": false
+                } }
+            })
+        };
+
+        DataContract::from_json(contract("string"), true, platform_version)
+            .expect("a valid contract parses at protocol 14");
+        let refused = DataContract::from_json(contract("not-a-type"), true, platform_version)
+            .expect_err("an invalid schema is refused at protocol 14");
+        assert!(
+            !matches!(refused, ProtocolError::NotSupported(_)),
+            "the schema must be judged locally, got: {refused:?}"
+        );
+    }
+
     #[tokio::test]
     async fn interop_protocol14_contract_create_selects_limited_key() {
         use crate::context::test_support::{

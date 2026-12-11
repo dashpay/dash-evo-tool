@@ -328,6 +328,28 @@ async fn step_fetch_balances(
     }
 }
 
+/// DET's balance for `address` as a spend task left it, read before any
+/// rescan. A spend writes back only what platform-wallet committed from its
+/// proof, so this is platform-wallet's post-spend figure too.
+fn det_platform_balance(
+    ctx: &crate::framework::harness::BackendTestContext,
+    seed_hash: WalletSeedHash,
+    address: &dash_sdk::dpp::address_funds::PlatformAddress,
+) -> u64 {
+    let wallet = ctx
+        .app_context
+        .wallet_context()
+        .hd_wallet(&seed_hash)
+        .expect("framework wallet missing");
+    let wallet = wallet.read().expect("wallet lock");
+    let address = address
+        .to_address_with_network(e2e_network())
+        .expect("p2pkh platform address");
+    wallet
+        .get_platform_address_info(&address)
+        .map_or(0, |info| info.balance)
+}
+
 /// Transfer half the funded balance to a second platform address.
 async fn step_transfer_credits(
     ctx: &crate::framework::harness::BackendTestContext,
@@ -434,6 +456,19 @@ async fn step_transfer_credits(
             other
         ),
     }
+
+    // Before any rescan: per address, as both stay in this wallet.
+    let source_now = det_platform_balance(ctx, seed_hash, &source_addr);
+    assert!(
+        source_now <= current_source_balance - transfer_amount,
+        "step_transfer_credits: source must show the debit before a refresh \
+         (was {current_source_balance}, sent {transfer_amount}, now {source_now})"
+    );
+    let dest_now = det_platform_balance(ctx, seed_hash, &dest_addr);
+    assert!(
+        dest_now >= transfer_amount,
+        "step_transfer_credits: destination must show the credit before a refresh, got {dest_now}"
+    );
 
     // Verify destination has credits after transfer
     let verify_task =
@@ -637,6 +672,14 @@ async fn step_withdraw(
             other
         ),
     }
+
+    // Before any rescan, the withdrawn credits are gone from the address.
+    let remaining_now = det_platform_balance(ctx, seed_hash, &withdrawal_addr);
+    assert!(
+        remaining_now <= withdrawal_balance - amount,
+        "step_withdraw: address must show the debit before a refresh \
+         (was {withdrawal_balance}, withdrew {amount}, now {remaining_now})"
+    );
 
     // Verify the source address balance is reduced
     let verify_task =

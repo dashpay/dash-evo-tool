@@ -3416,6 +3416,132 @@ async fn wallet_registration_is_refused_while_clear_database_runs() {
     backend.shutdown().await;
 }
 
+/// Imported-key registration persists metadata before writing the private key
+/// to the vault. Clear Database must be refused while the import is in flight
+/// so it cannot delete the metadata and leave an orphaned private key behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_database_is_refused_while_single_key_import_writes_secret() {
+    use crate::model::wallet::alias::AliasSource;
+    use crate::wallet_backend::secret_seam::SecretScheme;
+    use crate::wallet_backend::single_key::ImportPassphrase;
+
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let raw = crate::test_support::keys::secret_bytes();
+    let wif = testnet_wif_from_raw(&raw);
+    let priv_key = dash_sdk::dpp::dashcore::PrivateKey::from_wif(&wif).expect("parse test wif");
+    let address = dash_sdk::dpp::dashcore::Address::p2pkh(&priv_key.public_key(), Network::Testnet)
+        .to_string();
+
+    let pause = ctx.wallet_context().set_single_key_import_test_pause();
+    let import = {
+        let ctx = Arc::clone(&ctx);
+        let wif = wif.clone();
+        tokio::task::spawn_blocking(move || {
+            ctx.import_single_key_wif(
+                &wif,
+                AliasSource::UserEntered("Race key".to_string()),
+                ImportPassphrase::default(),
+            )
+        })
+    };
+    // Import has persisted metadata and has not written the vault secret yet.
+    pass_test_pause(&pause).await;
+    let refused = clear_while_paused_and_release(&ctx, &pause).await;
+    let imported = import.await.expect("import task");
+    let key_left = single_key_scheme(&ctx, &address) != SecretScheme::Absent;
+
+    assert!(
+        !(refused.is_ok() && key_left),
+        "a Clear reported complete must leave no orphaned imported key"
+    );
+    assert!(
+        matches!(refused, Err(TaskError::WalletDataClearShieldedBusy { .. })),
+        "Clear must be refused while single-key import writes a secret: {refused:?}"
+    );
+    imported.expect("single-key import completes after the refused Clear");
+    assert_eq!(
+        single_key_scheme(&ctx, &address),
+        SecretScheme::Unprotected,
+        "imported key was saved to the vault"
+    );
+
+    ctx.clear_network_database()
+        .await
+        .expect("clear after single-key import");
+    assert_eq!(
+        single_key_scheme(&ctx, &address),
+        SecretScheme::Absent,
+        "second Clear leaves no copy of the imported key"
+    );
+    backend.shutdown().await;
+}
+
+/// While Clear Database holds exclusive access, importing a private key must
+/// be refused immediately without writing any secret or metadata.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_key_import_is_refused_while_clear_database_runs() {
+    use crate::model::wallet::alias::AliasSource;
+    use crate::wallet_backend::secret_seam::SecretScheme;
+    use crate::wallet_backend::single_key::ImportPassphrase;
+
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let raw = crate::test_support::keys::secret_bytes();
+    let wif = testnet_wif_from_raw(&raw);
+    let priv_key = dash_sdk::dpp::dashcore::PrivateKey::from_wif(&wif).expect("parse test wif");
+    let address = dash_sdk::dpp::dashcore::Address::p2pkh(&priv_key.public_key(), Network::Testnet)
+        .to_string();
+
+    let pause = backend.set_clear_test_pause();
+    let clear = {
+        let ctx = Arc::clone(&ctx);
+        tokio::spawn(async move { ctx.clear_network_database().await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("clear acquired admission");
+
+    let imported = ctx.import_single_key_wif(
+        &wif,
+        AliasSource::UserEntered("Blocked key".to_string()),
+        ImportPassphrase::default(),
+    );
+    let scheme_during_clear = single_key_scheme(&ctx, &address);
+    let persisted_during_clear = backend.single_key().list_persisted();
+
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("release clear");
+    clear.await.expect("clear task").expect("clear wallet data");
+
+    assert!(
+        matches!(imported, Err(TaskError::WalletSaveDuringClear)),
+        "single-key import must be refused while Clear runs: {imported:?}"
+    );
+    assert_eq!(
+        scheme_during_clear,
+        SecretScheme::Absent,
+        "a refused single-key import must write no secret"
+    );
+    assert!(
+        persisted_during_clear.is_empty(),
+        "a refused single-key import must write no metadata"
+    );
+    assert_eq!(
+        single_key_scheme(&ctx, &address),
+        SecretScheme::Absent,
+        "Clear leaves no copy of the imported key"
+    );
+    backend.shutdown().await;
+}
+
 #[cfg(any(feature = "mcp", feature = "cli"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn headless_shielded_init_requests_admission_before_opening_a_session() {

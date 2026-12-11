@@ -46,6 +46,10 @@ impl AppContext {
         TaskError,
     > {
         let backend = self.wallet_backend()?;
+        // Hold shared Clear access across metadata + vault write so Clear
+        // Database cannot delete metadata before the private key lands.
+        // Lock order: `shielded_lifecycle` -> `wallet_context.writer`.
+        let _admission = backend.try_admit_wallet_save()?;
         let (imported, wallet) = backend
             .single_key()
             .import_with_wallet(wif, alias, passphrase)?;
@@ -63,6 +67,7 @@ impl AppContext {
         alias: crate::model::wallet::alias::AliasSource,
     ) -> Result<Option<crate::model::single_key::ImportedKey>, TaskError> {
         let backend = self.wallet_backend()?;
+        let _admission = backend.try_admit_wallet_save()?;
         let imported = backend.single_key().import_wif_if_absent(wif, alias)?;
         if imported.is_some() {
             self.has_wallet.store(true, Ordering::Relaxed);

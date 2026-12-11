@@ -879,3 +879,46 @@ fn an_evonode_interval_problem_leads_to_the_epochs_choice() {
         0
     ));
 }
+
+#[test]
+fn an_allocation_expired_before_broadcast_leads_to_its_date() {
+    use crate::model::token_creator::amount::TokenAmountInput;
+    use crate::model::token_creator::contract::{canonical_contract, validate_submission_time};
+    use crate::model::token_creator::{Recipient, ScheduleDraft};
+    let (mut harness, _dir) = creator(Section::Review, 1260.0);
+    let owner = Identifier::from([7; 32]);
+    let draft = &mut harness.state_mut().creator_workspace.draft;
+    draft.scheduled_enabled = true;
+    for (id, timestamp) in [(0, 4_000_000_060_000), (1, 4_000_000_000_000)] {
+        draft.scheduled.push(ScheduleDraft {
+            id,
+            timestamp: Some(timestamp),
+            recipient: Recipient::Owner,
+            amount: TokenAmountInput::tokens("1"),
+        });
+    }
+    harness.state_mut().creator_workspace.next_schedule_id = 2;
+    let screen = harness.state();
+    let version = PlatformVersion::latest();
+    let params = screen
+        .creator_workspace
+        .draft
+        .parse(owner, screen.app_context.network, version, 0)
+        .expect("the allocations are valid when prepared");
+    let contract = canonical_contract(owner, 1, params, version).expect("a contract");
+    let source = validate_submission_time(&contract, 4_000_000_030_000)
+        .expect_err("the second row's allocation expired during review");
+    report_failed_check(&mut harness, source);
+    settle(&mut harness);
+    let dates: Vec<_> = harness
+        .query_all_by(|node| {
+            node.role() == Role::TextInput
+                && node
+                    .label()
+                    .is_some_and(|label| label.starts_with("Allocation date and time ("))
+        })
+        .collect();
+    assert_eq!(dates.len(), 2);
+    assert!(dates[1].is_focused());
+    assert!(whole_in_view(&harness, &dates[1]));
+}

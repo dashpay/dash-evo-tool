@@ -219,6 +219,13 @@ fn scheduled(ui: &mut Ui, state: &mut CreatorWorkspace) -> Option<egui::Response
                 DraftInput::ScheduleTime(row.id),
                 Some(shown.date_input()),
             );
+            if let Some(timestamp) = row.timestamp {
+                target(
+                    ui,
+                    DraftInput::ScheduleInstant(timestamp),
+                    Some(shown.date_input()),
+                );
+            }
             shown.update(&mut row.timestamp);
             if let Some(timestamp) = row.timestamp {
                 ui.small(format!(

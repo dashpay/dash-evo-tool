@@ -202,6 +202,9 @@ pub enum DraftInput {
     ScheduleTime(u64),
     ScheduleRecipient(u64),
     ScheduleAmount(u64),
+    /// The date of the scheduled allocations at this instant, for a check
+    /// that sees only the contract.
+    ScheduleInstant(u64),
     Group(u16),
     GroupThreshold(u16),
     MemberIdentity(u16, usize),

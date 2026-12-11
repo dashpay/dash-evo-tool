@@ -33,9 +33,10 @@ impl AppContext {
             return Err(TaskError::WalletDataClearShieldedBusy { source: None });
         }
 
-        // Exclude wallet unlocks, bootstraps, shielded binds, payments and lazy
-        // legacy secret re-wraps for the whole wipe. Upstream's admission covers
-        // only the shielded reset.
+        // Exclude wallet unlocks, create/import saves, imported-key imports,
+        // hydration eager seed re-stores, upstream registrations, bootstraps,
+        // shielded binds, payments and lazy legacy secret re-wraps for the whole
+        // wipe. Upstream's admission covers only the shielded reset.
         let _shielded_exclusion = backend.try_exclude_shielded_operations()?;
         #[cfg(test)]
         backend.clear_test_pause_point().await;

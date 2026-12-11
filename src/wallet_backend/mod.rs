@@ -523,10 +523,13 @@ struct Inner {
     token_sync_admission: TokenSyncAdmission,
     /// `WalletSeedHash` → upstream `WalletId`. See [`WalletId`].
     id_map: std::sync::RwLock<std::collections::BTreeMap<WalletSeedHash, WalletId>>,
-    /// Wallet unlocks, bootstraps, shielded binds, payments and lazy legacy
-    /// secret re-wraps (shared with [`SecretAccess`]) hold shared access.
-    /// Clear Database holds exclusive access from before the shielded reset
-    /// until it finishes deleting keys and wallets.
+    /// Wallet unlocks, create/import saves, imported-key imports, hydration
+    /// eager seed re-stores, upstream registrations, bootstraps, shielded
+    /// binds, payments and lazy legacy secret re-wraps (shared with
+    /// [`SecretAccess`]) hold shared access. Clear Database holds exclusive
+    /// access (under `prepare_gate`, which also excludes storage preparation
+    /// and migration) from before the shielded reset until it finishes
+    /// deleting keys and wallets.
     shielded_lifecycle: Arc<tokio::sync::RwLock<()>>,
     #[cfg(test)]
     shielded_bind_test_barrier: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
@@ -1586,9 +1589,10 @@ impl WalletBackend {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Admission for a shielded bind or payment, held for its whole run. Waits
-    /// while Clear Database runs, so an operation that started behind it finds
-    /// the wallet already gone.
+    /// Shared Clear Database admission for async wallet operations (upstream
+    /// registration, bootstrap, shielded bind or payment), held for the
+    /// operation's whole run. Waits while Clear Database runs, so an operation
+    /// that started behind it finds the wallet already gone.
     pub(crate) async fn shielded_operation_admission(
         &self,
     ) -> tokio::sync::RwLockReadGuard<'_, ()> {
@@ -1654,9 +1658,11 @@ impl WalletBackend {
         }
     }
 
-    /// Admit Clear Database only when no wallet unlock, bootstrap, shielded
-    /// bind, payment or lazy legacy secret re-wrap holds shared access. The
-    /// clear never queues.
+    /// Admit Clear Database only when no wallet unlock, create/import save,
+    /// imported-key import, hydration eager seed re-store, upstream
+    /// registration, bootstrap, shielded bind, payment or lazy legacy secret
+    /// re-wrap holds shared access. Storage preparation and migration are
+    /// excluded separately via `prepare_gate`. The clear never queues.
     pub(crate) fn try_exclude_shielded_operations(
         &self,
     ) -> Result<tokio::sync::RwLockWriteGuard<'_, ()>, TaskError> {

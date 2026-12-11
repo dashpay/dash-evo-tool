@@ -33,6 +33,11 @@ impl AppContext {
     /// [`AliasSource::Preserved`](crate::model::wallet::alias::AliasSource::Preserved)
     /// keeps a legacy alias's absence as stored, but disambiguates a legacy
     /// duplicate with a `_1`, `_2`, … suffix rather than keeping it exact.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TaskError::WalletSaveDuringClear`] if Clear Database is
+    /// currently running.
     pub fn import_single_key_wif(
         &self,
         wif: &str,
@@ -61,6 +66,11 @@ impl AppContext {
     /// overwritten; missing public metadata can be repaired. Returns `Ok(None)`
     /// when both secret and metadata are present. See
     /// [`SingleKeyView::import_wif_if_absent`](crate::wallet_backend::single_key::SingleKeyView::import_wif_if_absent).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TaskError::WalletSaveDuringClear`] if Clear Database is
+    /// currently running.
     pub(crate) fn import_single_key_wif_if_absent(
         &self,
         wif: &str,
@@ -122,6 +132,11 @@ impl AppContext {
     /// missing alias becomes the smallest unused "Wallet N", and an alias
     /// another loaded HD wallet already uses is rejected with
     /// [`TaskError::WalletAliasAlreadyUsed`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TaskError::WalletSaveDuringClear`] if Clear Database is
+    /// currently running.
     pub fn register_wallet(
         self: &Arc<Self>,
         wallet: Wallet,

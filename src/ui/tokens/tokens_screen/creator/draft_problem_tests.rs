@@ -815,3 +815,31 @@ fn a_group_problem_leads_to_the_input_of_its_group_and_member() {
         0
     ));
 }
+
+/// Two groups; the second is where the problem is.
+fn two_groups(harness: &mut Harness<'static, TokensScreen>) {
+    use crate::model::token_creator::groups::GroupDraft;
+    use dash_sdk::dpp::platform_value::string_encoding::Encoding;
+    let draft = &mut harness.state_mut().creator_workspace.draft;
+    let member = |byte| Identifier::from([byte; 32]).to_string(Encoding::Base58);
+    draft.groups = vec![GroupDraft::new(0), GroupDraft::new(3)];
+    for (group, byte) in draft.groups.iter_mut().zip([1, 3]) {
+        group.members[0].identity = member(byte);
+        group.members[1].identity = member(byte + 1);
+    }
+}
+
+#[test]
+fn a_member_power_over_the_requirement_leads_to_that_power() {
+    let (mut harness, _dir) = creator(Section::Review, 1260.0);
+    two_groups(&mut harness);
+    harness.state_mut().creator_workspace.draft.groups[1].members[1].weight = "3".into();
+    let source = problem_of(&harness, DraftField::Groups);
+    report_failed_check(&mut harness, source);
+    assert!(nth_input_focused_in_view(
+        &mut harness,
+        Role::TextInput,
+        "Power",
+        3
+    ));
+}

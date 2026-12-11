@@ -2,6 +2,7 @@
 
 use super::rules::parse_identity;
 use super::{DraftError, DraftField, DraftInput, DraftIssue, Section};
+use dash_sdk::dpp::consensus::{ConsensusError, basic::basic_error::BasicError};
 use dash_sdk::dpp::data_contract::group::{Group, v0::GroupV0};
 use dash_sdk::dpp::version::PlatformVersion;
 use std::collections::BTreeMap;
@@ -108,12 +109,24 @@ impl GroupDraft {
                 .at(DraftInput::Group(position))
         })?;
         if !validation.is_valid() {
+            let input = match validation.errors.first() {
+                Some(ConsensusError::BasicError(
+                    BasicError::GroupMemberHasPowerOverLimitError(error),
+                )) => self
+                    .members
+                    .iter()
+                    .position(|member| {
+                        parse_identity(&member.identity).ok() == Some(error.member_id())
+                    })
+                    .map(|index| DraftInput::MemberPower(position, index)),
+                _ => None,
+            };
             return Err(DraftError::consensus(
                 Section::Groups,
                 DraftField::Group,
                 validation.errors,
             )
-            .at(DraftInput::Group(position)));
+            .at(input.unwrap_or(DraftInput::Group(position))));
         }
         Ok(group)
     }
@@ -192,6 +205,20 @@ mod tests {
             group.parse(PlatformVersion::latest()).unwrap_err().issue,
             DraftIssue::UnreachableGroup { .. }
         ));
+    }
+
+    /// Platform refuses a member whose power alone exceeds the requirement;
+    /// the problem leads to that member's power.
+    #[test]
+    fn a_member_with_power_over_the_requirement_leads_to_its_power() {
+        let mut group = GroupDraft::new(4);
+        group.members = vec![member(1, "1"), member(2, "3")];
+        let error = group.parse(PlatformVersion::latest()).unwrap_err();
+        assert!(
+            matches!(error.issue, DraftIssue::Consensus { .. }),
+            "{error:?}"
+        );
+        assert_eq!(error.input, Some(DraftInput::MemberPower(4, 1)));
     }
 
     #[test]

@@ -450,6 +450,15 @@ impl FunctionDraft {
                 Some(ConsensusError::BasicError(
                     BasicError::InvalidTokenDistributionFunctionInvalidParameterError(error),
                 )) => self.kind.parameter_named(error.parameter()),
+                Some(ConsensusError::BasicError(
+                    BasicError::InvalidTokenDistributionFunctionDivideByZeroError(error),
+                )) if matches!(
+                    error.distribution_function(),
+                    DistributionFunction::Linear { d: 0, .. }
+                ) =>
+                {
+                    Some(Parameter::D)
+                }
                 _ => None,
             };
             return Err(DraftError::consensus(
@@ -617,6 +626,36 @@ mod tests {
                 draft
                     .amounts
                     .insert(Parameter::Minimum, TokenAmountInput::tokens("0.30"));
+            }),
+            DraftField::RecurringFunction
+        );
+    }
+
+    /// A zero Linear scaling divisor leads to `d`; a divide-by-zero error that
+    /// does not identify a single input falls back to the function chooser.
+    #[test]
+    fn a_zero_linear_divisor_names_the_divisor_parameter() {
+        let version = PlatformVersion::latest();
+        let field = |kind, edit: &dyn Fn(&mut FunctionDraft)| {
+            let mut draft = FunctionDraft::example(kind);
+            edit(&mut draft);
+            let error = draft.parse(2, 0, version).unwrap_err();
+            assert!(
+                matches!(error.issue, DraftIssue::Consensus { .. }),
+                "{error:?}"
+            );
+            error.field
+        };
+        assert_eq!(
+            field(FunctionKind::Linear, &|draft| {
+                draft.values.insert(Parameter::D, "0".into());
+            }),
+            DraftField::FunctionParameter(Parameter::D)
+        );
+        assert_eq!(
+            field(FunctionKind::Polynomial, &|draft| {
+                draft.values.insert(Parameter::D, "0".into());
+                draft.values.insert(Parameter::N, "0".into());
             }),
             DraftField::RecurringFunction
         );

@@ -630,6 +630,8 @@ pub async fn run(app_context: &Arc<AppContext>) -> Result<bool, TaskError> {
     let _run_guard = match app_context.try_lock_prepare_gate() {
         Ok(guard) => guard,
         Err(_) => {
+            #[cfg(test)]
+            app_context.notify_finish_unwire_gate_wait_test();
             let guard = app_context.lock_prepare_gate().await;
             match app_context.migration_status().state().as_ref() {
                 MigrationState::Failed { error }

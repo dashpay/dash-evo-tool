@@ -3757,28 +3757,41 @@ async fn finish_unwire_waits_while_clear_database_runs() {
         .await
         .expect("clear acquired admission");
 
-    let mut migration = {
+    let gate_held_by_clear = ctx.try_lock_prepare_gate().is_err();
+    let gate_wait = ctx.set_finish_unwire_gate_wait_test_signal();
+    let migration = {
         let ctx = Arc::clone(&ctx);
         tokio::spawn(async move { crate::backend_task::migration::finish_unwire::run(&ctx).await })
     };
-    let finished_during_clear =
-        tokio::time::timeout(std::time::Duration::from_millis(250), &mut migration)
+    let reached_gate_wait = if gate_held_by_clear {
+        tokio::time::timeout(std::time::Duration::from_secs(30), gate_wait)
             .await
-            .is_ok();
+            .is_ok_and(|res| res.is_ok())
+    } else {
+        false
+    };
     let seed_written_during_clear = view.contains(&seed_hash).expect("vault read");
+    let finished_during_clear = migration.is_finished();
 
+    // Release Clear before any assertion so a failure cannot hang CI.
     tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
         .await
         .expect("release clear");
     clear.await.expect("clear task").expect("clear wallet data");
-    if !finished_during_clear {
-        tokio::time::timeout(std::time::Duration::from_secs(30), migration)
-            .await
-            .expect("finish_unwire completes after clear")
-            .expect("finish_unwire task")
-            .expect("finish_unwire ok");
-    }
+    tokio::time::timeout(std::time::Duration::from_secs(30), migration)
+        .await
+        .expect("finish_unwire completes after clear")
+        .expect("finish_unwire task")
+        .expect("finish_unwire ok");
 
+    assert!(
+        gate_held_by_clear,
+        "Clear Database must hold prepare_gate while running"
+    );
+    assert!(
+        reached_gate_wait,
+        "FinishUnwire must reach and wait on prepare_gate while Clear Database runs"
+    );
     assert!(
         !finished_during_clear,
         "FinishUnwire must wait while Clear Database holds prepare_gate"

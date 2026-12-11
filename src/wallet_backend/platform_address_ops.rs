@@ -245,10 +245,15 @@ impl WalletBackend {
     /// poisoned or inconsistent wallet map refuses the spend without a
     /// passphrase prompt. `None` when platform-wallet has not registered the
     /// wallet yet: [`Self::resolve_or_register_wallet`] then registers it.
+    /// Called under the lifecycle admission: a wallet a Clear Database run
+    /// removed while the spend waited is not found, not registered again.
     async fn resolve_paying_wallet(
         &self,
         seed_hash: &WalletSeedHash,
     ) -> Result<Option<Arc<platform_wallet::PlatformWallet>>, TaskError> {
+        if !self.inner.wallet_context.contains_hd(seed_hash) {
+            return Err(TaskError::WalletNotFound);
+        }
         match self.resolve_wallet(seed_hash).await {
             Ok(wallet) => Ok(Some(wallet)),
             Err(TaskError::WalletNotLoaded { .. } | TaskError::WalletLockedNotLoaded { .. }) => {
@@ -817,6 +822,87 @@ mod tests {
                 0,
             )
             .await
+        })
+        .await;
+    }
+
+    /// Start `spend` while Clear Database holds its admission, remove the
+    /// wallet from DET as the clear does, then let the spend run. The seed
+    /// stays in the vault, as after an incomplete clear.
+    async fn spend_queued_behind_clear<F>(
+        spend: impl FnOnce(Arc<WalletBackend>, WalletSeedHash, PlatformPathIndex, PlatformAddress) -> F,
+    ) where
+        F: std::future::Future<Output = Result<Vec<PlatformAddressEntry>, TaskError>>
+            + Send
+            + 'static,
+    {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ctx = crate::context::test_support::wired_mock_sdk_test_app_context(dir.path()).await;
+        let backend = ctx.wallet_backend().expect("wired backend");
+        let (seed_hash, path_index, owned) = wallet_not_registered_upstream(&ctx, None).await;
+        backend.set_platform_spend_test_proof(AddressInfos::new(), 1);
+
+        let clear = backend
+            .try_exclude_shielded_operations()
+            .expect("clear admitted");
+        let task = tokio::spawn(spend(Arc::clone(&backend), seed_hash, path_index, owned));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        ctx.wallet_context()
+            .remove_wallet(&seed_hash)
+            .expect("the clear removes the wallet");
+        drop(clear);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+            .await
+            .expect("the spend finishes")
+            .expect("spend task");
+
+        assert!(
+            matches!(result, Err(TaskError::WalletNotFound)),
+            "a spend behind Clear Database must find its wallet gone: {result:?}"
+        );
+        assert!(
+            !backend.is_wallet_registered(&seed_hash),
+            "the cleared wallet must not be registered again"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transfer_queued_behind_clear_database_finds_the_wallet_gone() {
+        spend_queued_behind_clear(|backend, seed_hash, path_index, owned| async move {
+            backend
+                .transfer_platform_address_credits(
+                    &seed_hash,
+                    &path_index,
+                    BTreeMap::from([(owned, 1_000_000)]),
+                    BTreeMap::from([(PlatformAddress::P2pkh([0x99; 20]), 1_000_000)]),
+                    vec![
+                        dash_sdk::dpp::address_funds::AddressFundsFeeStrategyStep::DeductFromInput(
+                            0,
+                        ),
+                    ],
+                )
+                .await
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn withdrawal_queued_behind_clear_database_finds_the_wallet_gone() {
+        spend_queued_behind_clear(|backend, seed_hash, path_index, owned| async move {
+            backend
+                .withdraw_platform_address_credits(
+                    &seed_hash,
+                    |_| Ok(path_index),
+                    BTreeMap::from([(owned, 10_000_000)]),
+                    CoreScript::new_p2pkh([0x42; 20]),
+                    1,
+                    vec![
+                        dash_sdk::dpp::address_funds::AddressFundsFeeStrategyStep::DeductFromInput(
+                            0,
+                        ),
+                    ],
+                )
+                .await
         })
         .await;
     }

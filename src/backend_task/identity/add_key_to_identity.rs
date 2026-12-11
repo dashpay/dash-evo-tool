@@ -2233,4 +2233,209 @@ mod tests {
             "{source_error:?}"
         );
     }
+
+    /// Regression test: `persist_added_identity_key` and `clear_network_database`
+    /// both serialize on `identity_record_lock`, and whichever order runs, no
+    /// vaulted identity key is orphaned after Clear Database completes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn add_key_seal_and_clear_database_leave_no_orphaned_key() {
+        use crate::context::lock_probe::{LockProbe, LockSite};
+        use crate::context::test_staging::stage_identity_with_vaulted_keys_using_prompt;
+        use crate::model::secret::Secret;
+        use crate::wallet_backend::secret_seam::SecretScheme;
+
+        const PW: &str = "identity-object-passwordpw";
+        const NEW_KEY_ID: KeyID = 9;
+        const REACH_LOCK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+        let target = PrivateKeyTarget::PrivateKeyOnMainIdentity;
+
+        // Ordering 1: Clear Database runs before `persist_added_identity_key`.
+        // Hold `identity_record_lock` while spawning `persist_added_identity_key`
+        // to prove it blocks on the same lock before checking `is_identity_listed`.
+        {
+            let secret_aa = crate::test_support::keys::secret_bytes();
+            let secret_bb = crate::test_support::keys::secret_bytes();
+            let secret_cd = crate::test_support::keys::secret_bytes();
+            let prompt = Arc::new(TestPrompt::new([ScriptedAnswer::once(PW)]));
+            let staged = stage_identity_with_vaulted_keys_using_prompt(
+                Network::Testnet,
+                Some(prompt),
+                secret_aa,
+                secret_bb,
+            )
+            .await;
+            let ctx = &staged.ctx;
+            ctx.protect_identity_keys(staged.id, Secret::new(PW), None)
+                .expect("seal identity Tier-2");
+            let mut snapshot = ctx
+                .get_local_qualified_identity(&staged.id)
+                .expect("read identity")
+                .expect("identity present");
+            let verify_scope = ctx
+                .protected_identity_verify_scope(&snapshot)
+                .expect("verify scope")
+                .expect("protected identity has verify scope");
+            let password = ctx
+                .wallet_backend()
+                .expect("backend wired")
+                .secret_access()
+                .verify_identity_object_password(&verify_scope)
+                .await
+                .expect("verify password");
+
+            ctx.clear_network_database()
+                .await
+                .expect("clear database before add-key seal");
+
+            let public_key = add_new_key_to_snapshot(&mut snapshot, NEW_KEY_ID, secret_cd);
+            let lock = ctx.identity_record_lock(staged.id);
+            let guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let probe = LockProbe::new();
+            let worker = {
+                let ctx = Arc::clone(ctx);
+                let probe = probe.clone();
+                let target = target.clone();
+                std::thread::spawn(move || {
+                    let _attached = probe.attach();
+                    ctx.persist_added_identity_key(
+                        &snapshot,
+                        (target, NEW_KEY_ID),
+                        &public_key,
+                        Some(&secret_cd),
+                        Some(password),
+                        BalanceProvenance::Unobserved,
+                    )
+                })
+            };
+            let worker = probe.wait_for(LockSite::RecordRequest, worker, REACH_LOCK_DEADLINE);
+            drop(guard);
+            let err = worker
+                .join()
+                .expect("add-key worker thread")
+                .expect_err("add-key seal must refuse once Clear removed the identity");
+            assert!(
+                matches!(err, TaskError::IdentityKeyAddedButIdentityUnloaded),
+                "expected IdentityKeyAddedButIdentityUnloaded, got {err:?}",
+            );
+
+            let view =
+                crate::wallet_backend::IdentityKeyView::new(&staged.store, staged.id.to_buffer());
+            for key_id in [1, 2, 3, NEW_KEY_ID] {
+                assert_eq!(
+                    view.scheme(&target, key_id).expect("vault scheme"),
+                    SecretScheme::Absent,
+                    "key {key_id} must not exist after Clear + refused add-key seal",
+                );
+            }
+            ctx.wallet_backend()
+                .expect("backend wired")
+                .shutdown()
+                .await;
+        }
+
+        // Ordering 2: `persist_added_identity_key` seals first, then Clear runs.
+        // Prove both sides acquire `identity_record_lock` on the same identity.
+        {
+            let secret_aa = crate::test_support::keys::secret_bytes();
+            let secret_bb = crate::test_support::keys::secret_bytes();
+            let secret_cd = crate::test_support::keys::secret_bytes();
+            let prompt = Arc::new(TestPrompt::new([ScriptedAnswer::once(PW)]));
+            let staged = stage_identity_with_vaulted_keys_using_prompt(
+                Network::Testnet,
+                Some(prompt),
+                secret_aa,
+                secret_bb,
+            )
+            .await;
+            let ctx = &staged.ctx;
+            ctx.protect_identity_keys(staged.id, Secret::new(PW), None)
+                .expect("seal identity Tier-2");
+            let mut snapshot = ctx
+                .get_local_qualified_identity(&staged.id)
+                .expect("read identity")
+                .expect("identity present");
+            let verify_scope = ctx
+                .protected_identity_verify_scope(&snapshot)
+                .expect("verify scope")
+                .expect("protected identity has verify scope");
+            let password = ctx
+                .wallet_backend()
+                .expect("backend wired")
+                .secret_access()
+                .verify_identity_object_password(&verify_scope)
+                .await
+                .expect("verify password");
+
+            let public_key = add_new_key_to_snapshot(&mut snapshot, NEW_KEY_ID, secret_cd);
+            let lock = ctx.identity_record_lock(staged.id);
+            let guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let writer_probe = LockProbe::new();
+            let writer = {
+                let ctx = Arc::clone(ctx);
+                let probe = writer_probe.clone();
+                let target = target.clone();
+                std::thread::spawn(move || {
+                    let _attached = probe.attach();
+                    ctx.persist_added_identity_key(
+                        &snapshot,
+                        (target, NEW_KEY_ID),
+                        &public_key,
+                        Some(&secret_cd),
+                        Some(password),
+                        BalanceProvenance::Unobserved,
+                    )
+                })
+            };
+            let writer =
+                writer_probe.wait_for(LockSite::RecordRequest, writer, REACH_LOCK_DEADLINE);
+            drop(guard);
+            writer
+                .join()
+                .expect("add-key worker thread")
+                .expect("add-key seal succeeds before Clear");
+
+            let view =
+                crate::wallet_backend::IdentityKeyView::new(&staged.store, staged.id.to_buffer());
+            assert_eq!(
+                view.scheme(&target, NEW_KEY_ID).expect("vault scheme"),
+                SecretScheme::Protected,
+                "new key is sealed Tier-2 before Clear",
+            );
+
+            let guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let clear_probe = LockProbe::new();
+            let handle = tokio::runtime::Handle::current();
+            let clear = {
+                let ctx = Arc::clone(ctx);
+                let probe = clear_probe.clone();
+                std::thread::spawn(move || {
+                    let _attached = probe.attach();
+                    handle.block_on(ctx.clear_network_database())
+                })
+            };
+            let clear = clear_probe.wait_for(LockSite::RecordRequest, clear, REACH_LOCK_DEADLINE);
+            drop(guard);
+            clear
+                .join()
+                .expect("clear worker thread")
+                .expect("clear database after add-key seal");
+            for key_id in [1, 2, 3, NEW_KEY_ID] {
+                assert_eq!(
+                    view.scheme(&target, key_id).expect("vault scheme"),
+                    SecretScheme::Absent,
+                    "Clear must remove key {key_id} including the newly sealed key",
+                );
+            }
+            ctx.wallet_backend()
+                .expect("backend wired")
+                .shutdown()
+                .await;
+        }
+    }
 }

@@ -24,9 +24,19 @@ impl AppContext {
             .wallet_backend()
             .map_err(|_| TaskError::WalletDataClearUnavailable)?;
 
-        // Exclude wallet unlocks, bootstraps, shielded binds, payments and lazy
-        // legacy secret re-wraps for the whole wipe. Upstream's admission covers
-        // only the shielded reset.
+        // Exclude storage preparation and FinishUnwire for the whole wipe.
+        // Lock order: `prepare_gate` -> `shielded_lifecycle` -> `identity_record_lock`.
+        let prepare_gate = self
+            .try_lock_prepare_gate()
+            .map_err(|_| TaskError::WalletDataClearShieldedBusy { source: None })?;
+        if self.migration_status().state().is_in_progress() {
+            return Err(TaskError::WalletDataClearShieldedBusy { source: None });
+        }
+
+        // Exclude wallet unlocks, create/import saves, imported-key imports,
+        // hydration eager seed re-stores, upstream registrations, bootstraps,
+        // shielded binds, payments and lazy legacy secret re-wraps for the whole
+        // wipe. Upstream's admission covers only the shielded reset.
         let _shielded_exclusion = backend.try_exclude_shielded_operations()?;
         #[cfg(test)]
         backend.clear_test_pause_point().await;
@@ -92,7 +102,9 @@ impl AppContext {
                     // Wipe each identity's vault keys and det:identity:* records too —
                     // Tier-1 keyless identity keys (incl. masternode voting/owner/payout)
                     // are plaintext-recoverable, so a full wipe must remove them as well.
-                    if let Err(e) = self.delete_local_qualified_identity(&owner) {
+                    if let Err(e) =
+                        self.delete_local_qualified_identity_gated(&owner, &prepare_gate)
+                    {
                         tracing::warn!(
                             owner = %owner,
                             "Identity private-key wipe failed during clear: {e:?}"

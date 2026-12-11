@@ -523,10 +523,13 @@ struct Inner {
     token_sync_admission: TokenSyncAdmission,
     /// `WalletSeedHash` → upstream `WalletId`. See [`WalletId`].
     id_map: std::sync::RwLock<std::collections::BTreeMap<WalletSeedHash, WalletId>>,
-    /// Wallet unlocks, bootstraps, shielded binds, payments and lazy legacy
-    /// secret re-wraps (shared with [`SecretAccess`]) hold shared access.
-    /// Clear Database holds exclusive access from before the shielded reset
-    /// until it finishes deleting keys and wallets.
+    /// Wallet unlocks, create/import saves, imported-key imports, hydration
+    /// eager seed re-stores, upstream registrations, bootstraps, shielded
+    /// binds, payments and lazy legacy secret re-wraps (shared with
+    /// [`SecretAccess`]) hold shared access. Clear Database holds exclusive
+    /// access (under `prepare_gate`, which also excludes storage preparation
+    /// and migration) from before the shielded reset until it finishes
+    /// deleting keys and wallets.
     shielded_lifecycle: Arc<tokio::sync::RwLock<()>>,
     #[cfg(test)]
     shielded_bind_test_barrier: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
@@ -542,6 +545,15 @@ struct Inner {
     clear_test_pause: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
     unlock_test_pause: std::sync::Mutex<Option<Arc<std::sync::Barrier>>>,
+    #[cfg(test)]
+    hydration_eager_rewrite_test_pause: std::sync::Mutex<Option<Arc<std::sync::Barrier>>>,
+    #[cfg(test)]
+    wallet_register_test_pause: std::sync::Mutex<Option<Arc<std::sync::Barrier>>>,
+    #[cfg(test)]
+    upstream_register_subtask_test_pause: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    #[cfg(test)]
+    upstream_register_subtask_admitted_test_pause:
+        std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
     shielded_admission_requests: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -914,6 +926,14 @@ impl WalletBackend {
                 #[cfg(test)]
                 unlock_test_pause: std::sync::Mutex::new(None),
                 #[cfg(test)]
+                hydration_eager_rewrite_test_pause: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                wallet_register_test_pause: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                upstream_register_subtask_test_pause: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                upstream_register_subtask_admitted_test_pause: std::sync::Mutex::new(None),
+                #[cfg(test)]
                 shielded_admission_requests: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
                 registration_test_failure: std::sync::atomic::AtomicBool::new(false),
@@ -1072,19 +1092,28 @@ impl WalletBackend {
     /// post-migration re-run migrated wallets stay invisible until the second
     /// restart.
     pub(crate) fn hydrate_context_wallets(&self, ctx: &Arc<AppContext>) -> Result<(), TaskError> {
+        // Hold shared Clear access across hydration when idle so Clear Database
+        // cannot delete metadata while eager no-password seed re-store writes
+        // `seed.raw.v1`. Lock order: `shielded_lifecycle` -> `wallet_context.writer`.
+        let clear_guard = self.inner.shielded_lifecycle.try_read().ok();
+        let allow_eager_migrate = clear_guard.is_some();
         self.inner.wallet_context.hydrate(|| {
             let view = self.single_key();
             Ok(crate::wallet_backend::wallet_context::WalletHydration {
                 single: view.list_persisted(),
                 single_wallets: view.hydrate_wallets_from_storage(),
-                wallets: hydration::hydrate_hd_wallets_from_views(
+                wallets: hydration::hydrate_hd_wallets_from_views_with_options(
                     &self.wallet_seeds(),
                     &WalletMetaView::new(&self.inner.app_kv),
                     ctx.network,
+                    allow_eager_migrate,
+                    #[cfg(test)]
+                    self.take_hydration_eager_rewrite_test_pause().as_deref(),
                 )?,
                 hd: self.load_wallet_metadata()?,
             })
         })?;
+        drop(clear_guard);
         ctx.has_wallet.store(
             ctx.wallet_context().has_any_wallet(),
             std::sync::atomic::Ordering::Relaxed,
@@ -1560,9 +1589,10 @@ impl WalletBackend {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Admission for a shielded bind or payment, held for its whole run. Waits
-    /// while Clear Database runs, so an operation that started behind it finds
-    /// the wallet already gone.
+    /// Shared Clear Database admission for async wallet operations (upstream
+    /// registration, bootstrap, shielded bind or payment), held for the
+    /// operation's whole run. Waits while Clear Database runs, so an operation
+    /// that started behind it finds the wallet already gone.
     pub(crate) async fn shielded_operation_admission(
         &self,
     ) -> tokio::sync::RwLockReadGuard<'_, ()> {
@@ -1581,6 +1611,16 @@ impl WalletBackend {
             .shielded_lifecycle
             .try_read()
             .map_err(|_| TaskError::WalletUnlockDuringClear)
+    }
+
+    /// Admit a wallet or imported-key save without blocking the GUI thread during a clear.
+    pub(crate) fn try_admit_wallet_save(
+        &self,
+    ) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, TaskError> {
+        self.inner
+            .shielded_lifecycle
+            .try_read()
+            .map_err(|_| TaskError::WalletSaveDuringClear)
     }
 
     /// How many shielded operation admissions were requested, granted or not.
@@ -1618,9 +1658,11 @@ impl WalletBackend {
         }
     }
 
-    /// Admit Clear Database only when no wallet unlock, bootstrap, shielded
-    /// bind, payment or lazy legacy secret re-wrap holds shared access. The
-    /// clear never queues.
+    /// Admit Clear Database only when no wallet unlock, create/import save,
+    /// imported-key import, hydration eager seed re-store, upstream
+    /// registration, bootstrap, shielded bind, payment or lazy legacy secret
+    /// re-wrap holds shared access. Storage preparation and migration are
+    /// excluded separately via `prepare_gate`. The clear never queues.
     pub(crate) fn try_exclude_shielded_operations(
         &self,
     ) -> Result<tokio::sync::RwLockWriteGuard<'_, ()>, TaskError> {
@@ -1654,6 +1696,112 @@ impl WalletBackend {
         if let Some(pause) = pause {
             pause.wait();
             pause.wait();
+        }
+    }
+
+    /// Pause the next hydration eager seed re-store twice on a two-party
+    /// barrier, after reading the legacy envelope and before writing `seed.raw.v1`.
+    #[cfg(test)]
+    pub(crate) fn set_hydration_eager_rewrite_test_pause(&self) -> Arc<std::sync::Barrier> {
+        let pause = Arc::new(std::sync::Barrier::new(2));
+        *self
+            .inner
+            .hydration_eager_rewrite_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&pause));
+        pause
+    }
+
+    #[cfg(test)]
+    fn take_hydration_eager_rewrite_test_pause(&self) -> Option<Arc<std::sync::Barrier>> {
+        self.inner
+            .hydration_eager_rewrite_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    /// Pause the next wallet registration twice on a two-party barrier, after
+    /// writing the seed to the vault and before writing `WalletMeta`.
+    #[cfg(test)]
+    pub(crate) fn set_wallet_register_test_pause(&self) -> Arc<std::sync::Barrier> {
+        let pause = Arc::new(std::sync::Barrier::new(2));
+        *self
+            .inner
+            .wallet_register_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&pause));
+        pause
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wallet_register_test_pause_point(&self) {
+        let pause = self
+            .inner
+            .wallet_register_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(pause) = pause {
+            pause.wait();
+            pause.wait();
+        }
+    }
+
+    /// Pause the next `wallet_upstream_registration` subtask twice on a
+    /// two-party barrier, before it requests `shielded_operation_admission`.
+    #[cfg(test)]
+    pub(crate) fn set_upstream_register_subtask_test_pause(&self) -> Arc<tokio::sync::Barrier> {
+        let pause = Arc::new(tokio::sync::Barrier::new(2));
+        *self
+            .inner
+            .upstream_register_subtask_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&pause));
+        pause
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn upstream_register_subtask_test_pause_point(&self) {
+        let pause = self
+            .inner
+            .upstream_register_subtask_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(pause) = pause {
+            pause.wait().await;
+            pause.wait().await;
+        }
+    }
+
+    /// Pause the next `wallet_upstream_registration` subtask twice on a
+    /// two-party barrier, after it acquires `shielded_operation_admission`
+    /// and passes the `contains_hd` check, before `register_wallet_from_seed`.
+    #[cfg(test)]
+    pub(crate) fn set_upstream_register_subtask_admitted_test_pause(
+        &self,
+    ) -> Arc<tokio::sync::Barrier> {
+        let pause = Arc::new(tokio::sync::Barrier::new(2));
+        *self
+            .inner
+            .upstream_register_subtask_admitted_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&pause));
+        pause
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn upstream_register_subtask_admitted_test_pause_point(&self) {
+        let pause = self
+            .inner
+            .upstream_register_subtask_admitted_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(pause) = pause {
+            pause.wait().await;
+            pause.wait().await;
         }
     }
 

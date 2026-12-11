@@ -162,6 +162,57 @@ impl AppContext {
         self.lock_prepare_gate().await
     }
 
+    /// Pause the next `FinishUnwire` twice on a two-party barrier, after
+    /// copying legacy wallet seeds to the vault and before copying `WalletMeta`.
+    #[cfg(test)]
+    pub(crate) fn set_finish_unwire_seed_copy_test_pause(&self) -> Arc<tokio::sync::Barrier> {
+        let pause = Arc::new(tokio::sync::Barrier::new(2));
+        *self
+            .finish_unwire_seed_copy_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&pause));
+        pause
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn finish_unwire_seed_copy_test_pause_point(&self) {
+        let pause = self
+            .finish_unwire_seed_copy_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(pause) = pause {
+            pause.wait().await;
+            pause.wait().await;
+        }
+    }
+
+    /// Signal the returned oneshot when the next `FinishUnwire` finds
+    /// `prepare_gate` busy and is about to block on `lock_prepare_gate`.
+    #[cfg(test)]
+    pub(crate) fn set_finish_unwire_gate_wait_test_signal(
+        &self,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *self
+            .finish_unwire_gate_wait_test_signal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tx);
+        rx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notify_finish_unwire_gate_wait_test(&self) {
+        if let Some(tx) = self
+            .finish_unwire_gate_wait_test_signal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = tx.send(());
+        }
+    }
+
     /// Drive the pending vault-cleanup sweep once, under the held gate.
     ///
     /// The sweep is the only recovery path for vault keys an interrupted

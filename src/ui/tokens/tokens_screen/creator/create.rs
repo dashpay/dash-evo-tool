@@ -301,6 +301,7 @@ impl TokensScreen {
         {
             let draft = self.creator_workspace.draft.clone();
             self.creator_workspace.pending_draft = Some((owner, draft.clone()));
+            self.creator_workspace.problems.owner_chosen = true;
             return self.begin_workspace_task(TokenTask::PrepareTokenCreation {
                 draft: Box::new(draft),
                 owner,

@@ -236,6 +236,92 @@ fn create_opens_the_dialog_when_only_the_selected_owner_conflicts() {
 }
 
 #[test]
+fn owner_rows_are_checked_against_the_owner_continue_checked() {
+    use crate::backend_task::error::TaskError;
+    use crate::model::token_creator::{
+        DraftError, DraftField, DraftIssue, Recipient, ScheduleDraft, amount::TokenAmountInput,
+    };
+    use dash_sdk::dpp::platform_value::string_encoding::Encoding;
+    let (dir, context) = context();
+    let mut screen = with_owner(&context);
+    let owner = Identifier::from([17; 32]);
+    let before = screen.creator_workspace.draft.clone();
+    let draft = &mut screen.creator_workspace.draft;
+    draft.scheduled_enabled = true;
+    for (id, recipient) in [
+        Recipient::Owner,
+        Recipient::Identity(owner.to_string(Encoding::Base58)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        draft.scheduled.push(ScheduleDraft {
+            id: id as u64,
+            timestamp: Some(4_000_000_000_000),
+            recipient,
+            amount: TokenAmountInput::tokens("1"),
+        });
+    }
+    draft.reconcile_policy();
+    // A shown schedule problem is checked again once the draft has changed.
+    let empty = DraftError::new(
+        Section::Distribution,
+        DraftField::ScheduledAllocation,
+        DraftIssue::EmptySchedule,
+    );
+    let message = empty.to_string();
+    screen
+        .creator_workspace
+        .problems
+        .report(&empty, (Some(owner), before), message, false);
+    let mut creator = creator(dir, screen, egui::vec2(1260.0, 780.0));
+    let shown = |harness: &Harness<'static, TokensScreen>| {
+        harness
+            .state()
+            .creator_workspace
+            .problems
+            .problem(&[DraftField::ScheduledAllocation])
+            .map(str::to_owned)
+    };
+    // The preselected identity is not the owner yet: the dialog chooses it.
+    assert_eq!(shown(&creator.harness), None);
+
+    click(&mut creator.harness, "Create");
+    click(&mut creator.harness, "Continue");
+    let request = creator
+        .harness
+        .state()
+        .creator_workspace
+        .pending
+        .clone()
+        .expect("Continue checks the owner");
+    let duplicate = DraftError::new(
+        Section::Distribution,
+        DraftField::ScheduledAllocation,
+        DraftIssue::DuplicateSchedule,
+    );
+    let expected = duplicate.to_string();
+    creator.harness.state_mut().workspace_error(
+        &request,
+        &TaskError::InvalidTokenDraft {
+            source: Box::new(duplicate),
+        },
+    );
+    creator
+        .harness
+        .state_mut()
+        .creator_workspace
+        .draft
+        .description = "Edited".into();
+    creator.harness.run_steps(SETTLE);
+    assert_eq!(
+        shown(&creator.harness),
+        Some(expected),
+        "the owner Continue checked keeps its problem"
+    );
+}
+
+#[test]
 fn a_passing_create_clears_the_shown_problems() {
     use crate::backend_task::error::TaskError;
     use crate::model::token_creator::{DraftError, DraftField, DraftIssue};

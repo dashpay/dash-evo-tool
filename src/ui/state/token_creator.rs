@@ -62,6 +62,9 @@ pub struct DraftProblems {
     shown: BTreeMap<DraftField, (Section, String)>,
     /// The owner and draft the shown problems were checked against.
     checked: Option<(Option<Identifier>, TokenDraft)>,
+    /// Whether Continue checked an owner. Until then the creation dialog has
+    /// not chosen one, and field checks compare owner rows only with each other.
+    pub owner_chosen: bool,
     /// The steps marked at the end of the last frame.
     marked: Vec<Section>,
     /// A newly marked step whose tab should be scrolled into view.

@@ -283,9 +283,8 @@ impl TokensScreen {
         );
         let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
         let owner = self
-            .selected_identity
-            .as_ref()
-            .map(|identity| identity.identity.id());
+            .creator_owner()
+            .filter(|_| self.creator_workspace.problems.owner_chosen);
         let workspace = &mut self.creator_workspace;
         let changed =
             workspace

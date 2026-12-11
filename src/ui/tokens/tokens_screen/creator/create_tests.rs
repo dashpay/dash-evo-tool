@@ -321,30 +321,44 @@ fn owner_rows_are_checked_against_the_owner_continue_checked() {
     );
 }
 
-#[test]
-fn a_passing_create_clears_the_shown_problems() {
+/// The creator after Continue reported an unavailable group member for
+/// `checked`, a problem only the check before payment judges.
+fn missing_member(context: &Arc<crate::context::AppContext>, edited: bool) -> TokensScreen {
     use crate::backend_task::error::TaskError;
     use crate::model::token_creator::{DraftError, DraftField, DraftIssue};
-    let size = || {
+    let source = || {
         DraftError::new(
-            Section::Review,
-            DraftField::ContractSize,
-            DraftIssue::CreationSize,
+            Section::Groups,
+            DraftField::GroupMemberIdentity,
+            DraftIssue::GroupMemberNotFound {
+                identity: Identifier::from([5; 32]),
+            },
         )
     };
-    let (dir, context) = context();
-    let mut screen = screen(&context);
-    // A problem only the check before payment judges, already fixed in another step.
+    let mut screen = screen(context);
+    let mut checked = screen.creator_workspace.draft.clone();
+    if edited {
+        checked.description = "Before the correction".into();
+    }
     let message = TaskError::InvalidTokenDraft {
-        source: Box::new(size()),
+        source: Box::new(source()),
     }
     .to_string();
-    let checked = (None, screen.creator_workspace.draft.clone());
     screen
         .creator_workspace
         .problems
-        .report(&size(), checked, message, false);
-    let mut creator = creator(dir, screen, egui::vec2(1260.0, 780.0));
+        .report(&source(), (None, checked), message, false);
+    screen
+}
+
+#[test]
+fn a_passing_create_clears_the_problems_of_an_edited_draft() {
+    let (dir, context) = context();
+    let mut creator = creator(
+        dir,
+        missing_member(&context, true),
+        egui::vec2(1260.0, 780.0),
+    );
     assert!(!global_banner_texts(&creator.harness.ctx).is_empty());
     click(&mut creator.harness, "Create");
 
@@ -360,7 +374,32 @@ fn a_passing_create_clears_the_shown_problems() {
             .state()
             .creator_workspace
             .problems
-            .marks(Section::Review)
+            .marks(Section::Groups)
+    );
+}
+
+#[test]
+fn a_passing_create_keeps_a_problem_it_cannot_check() {
+    let (dir, context) = context();
+    let mut creator = creator(
+        dir,
+        missing_member(&context, false),
+        egui::vec2(1260.0, 780.0),
+    );
+    let banners = global_banner_texts(&creator.harness.ctx);
+    assert!(!banners.is_empty());
+    click(&mut creator.harness, "Create");
+
+    // The dialog opens so Continue can check the member again.
+    let harness = &creator.harness;
+    harness.get_by_label(TITLE);
+    assert_eq!(global_banner_texts(&harness.ctx), banners);
+    assert!(
+        harness
+            .state()
+            .creator_workspace
+            .problems
+            .marks(Section::Groups)
     );
 }
 

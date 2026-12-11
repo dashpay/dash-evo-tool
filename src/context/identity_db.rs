@@ -1615,18 +1615,37 @@ impl AppContext {
             .and_then(IdentitySidecarCleanup::require_complete)
     }
 
+    /// [`Self::delete_local_qualified_identity`] for a caller that already owns
+    /// [`AppContext::prepare_gate`], proved by the borrowed guard.
+    pub(crate) fn delete_local_qualified_identity_gated(
+        &self,
+        identifier: &Identifier,
+        gate: &crate::context::PrepareGateGuard<'_>,
+    ) -> std::result::Result<(), TaskError> {
+        self.delete_local_qualified_identity_with_outcome_gated(identifier, gate)
+            .and_then(IdentitySidecarCleanup::require_complete)
+    }
+
     /// Perform identity removal and report whether secondary local data was
     /// fully cleared after the irreversible key deletion completed.
     pub(crate) fn delete_local_qualified_identity_with_outcome(
         &self,
         identifier: &Identifier,
     ) -> std::result::Result<IdentitySidecarCleanup, TaskError> {
-        let _migration_guard = self
+        let migration_guard = self
             .try_lock_prepare_gate()
             .map_err(|_| TaskError::WalletStorageNotReady)?;
         if self.migration_status().state().is_in_progress() {
             return Err(TaskError::WalletStorageNotReady);
         }
+        self.delete_local_qualified_identity_with_outcome_gated(identifier, &migration_guard)
+    }
+
+    fn delete_local_qualified_identity_with_outcome_gated(
+        &self,
+        identifier: &Identifier,
+        _gate: &crate::context::PrepareGateGuard<'_>,
+    ) -> std::result::Result<IdentitySidecarCleanup, TaskError> {
         // Lock order: the storage-migration mutex above, then this identity's
         // record guard — the same order the legacy-recovery write takes.
         let lock = self.identity_record_lock(*identifier);

@@ -1019,6 +1019,8 @@ async fn drain_wallets(
         step: MigrationStep::WalletSeeds,
     });
     migrate_wallet_seeds_rows(app_context)?;
+    #[cfg(test)]
+    app_context.finish_unwire_seed_copy_test_pause_point().await;
 
     // T-W-00 — mirror legacy `wallet` rows (alias / `is_main` /
     // `core_wallet_name` / master xpub) into the DET wallet-metadata

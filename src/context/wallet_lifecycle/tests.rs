@@ -3542,6 +3542,161 @@ async fn single_key_import_is_refused_while_clear_database_runs() {
     backend.shutdown().await;
 }
 
+/// `FinishUnwire` copies legacy HD wallet seeds into the vault before copying
+/// `WalletMeta`. Clear Database must be refused while `FinishUnwire` is in
+/// flight so it cannot miss the migrated seed and report a clean wipe while
+/// migration restores the wallet right afterward.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_database_is_refused_while_finish_unwire_copies_seeds() {
+    use crate::database::test_helpers::seed_legacy_unprotected_hd_wallet_row;
+
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    let seed = crate::test_support::keys::seed();
+    let seed_hash: WalletSeedHash = crate::model::wallet::ClosedKeyItem::compute_seed_hash(&seed);
+    let epk = legacy_master_epk_bytes(&seed);
+    seed_legacy_unprotected_hd_wallet_row(
+        &ctx.db,
+        &seed_hash,
+        &seed,
+        &epk,
+        "FinishUnwire race wallet",
+        Network::Testnet,
+    )
+    .expect("insert legacy wallet row");
+
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let store = ctx.secret_store();
+    let view = WalletSeedView::new(&store);
+
+    let pause = ctx.set_finish_unwire_seed_copy_test_pause();
+    let migration = {
+        let ctx = Arc::clone(&ctx);
+        tokio::spawn(async move { crate::backend_task::migration::finish_unwire::run(&ctx).await })
+    };
+    // FinishUnwire has copied the legacy seed envelope and has not copied WalletMeta yet.
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("finish_unwire paused after seed copy");
+
+    let refused = ctx.clear_network_database().await;
+    let seed_kept = view.contains(&seed_hash).expect("vault read");
+
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("release finish_unwire");
+    let migrated = tokio::time::timeout(std::time::Duration::from_secs(30), migration)
+        .await
+        .expect("finish_unwire finishes")
+        .expect("finish_unwire task")
+        .expect("finish_unwire succeeds");
+
+    assert!(
+        !(refused.is_ok() && seed_kept),
+        "a Clear reported complete must leave no migrated seed behind"
+    );
+    assert!(
+        matches!(refused, Err(TaskError::WalletDataClearShieldedBusy { .. })),
+        "Clear must be refused while FinishUnwire copies seeds: {refused:?}"
+    );
+    assert!(seed_kept, "a refused Clear deletes nothing");
+    assert!(migrated, "FinishUnwire migrated the legacy wallet");
+
+    let _ = ctx.subtasks.shutdown_async().await;
+    // Wait for the detached post-migration DAPI refresh to release `prepare_gate`.
+    drop(
+        tokio::time::timeout(std::time::Duration::from_secs(30), ctx.lock_prepare_gate())
+            .await
+            .expect("prepare_gate released after FinishUnwire"),
+    );
+    ctx.clear_network_database()
+        .await
+        .expect("clear after FinishUnwire");
+    assert!(
+        !view.contains(&seed_hash).expect("vault read"),
+        "second Clear leaves no copy of the migrated seed"
+    );
+    assert!(
+        WalletMetaView::new(&ctx.app_kv())
+            .get(Network::Testnet, &seed_hash)
+            .is_none(),
+        "second Clear removes migrated wallet metadata"
+    );
+    backend.shutdown().await;
+}
+
+/// While Clear Database holds `prepare_gate`, `FinishUnwire` must wait until
+/// Clear completes instead of copying legacy seeds concurrently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finish_unwire_waits_while_clear_database_runs() {
+    use crate::database::test_helpers::seed_legacy_unprotected_hd_wallet_row;
+
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    let seed = crate::test_support::keys::seed();
+    let seed_hash: WalletSeedHash = crate::model::wallet::ClosedKeyItem::compute_seed_hash(&seed);
+    let epk = legacy_master_epk_bytes(&seed);
+    seed_legacy_unprotected_hd_wallet_row(
+        &ctx.db,
+        &seed_hash,
+        &seed,
+        &epk,
+        "FinishUnwire wait wallet",
+        Network::Testnet,
+    )
+    .expect("insert legacy wallet row");
+
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let store = ctx.secret_store();
+    let view = WalletSeedView::new(&store);
+
+    let pause = backend.set_clear_test_pause();
+    let clear = {
+        let ctx = Arc::clone(&ctx);
+        tokio::spawn(async move { ctx.clear_network_database().await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("clear acquired admission");
+
+    let mut migration = {
+        let ctx = Arc::clone(&ctx);
+        tokio::spawn(async move { crate::backend_task::migration::finish_unwire::run(&ctx).await })
+    };
+    let finished_during_clear =
+        tokio::time::timeout(std::time::Duration::from_millis(250), &mut migration)
+            .await
+            .is_ok();
+    let seed_written_during_clear = view.contains(&seed_hash).expect("vault read");
+
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("release clear");
+    clear.await.expect("clear task").expect("clear wallet data");
+    if !finished_during_clear {
+        tokio::time::timeout(std::time::Duration::from_secs(30), migration)
+            .await
+            .expect("finish_unwire completes after clear")
+            .expect("finish_unwire task")
+            .expect("finish_unwire ok");
+    }
+
+    assert!(
+        !finished_during_clear,
+        "FinishUnwire must wait while Clear Database holds prepare_gate"
+    );
+    assert!(
+        !seed_written_during_clear,
+        "FinishUnwire must not write seeds while Clear Database runs"
+    );
+    let _ = ctx.subtasks.shutdown_async().await;
+    backend.shutdown().await;
+}
+
 #[cfg(any(feature = "mcp", feature = "cli"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn headless_shielded_init_requests_admission_before_opening_a_session() {

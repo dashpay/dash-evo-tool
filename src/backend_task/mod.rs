@@ -434,15 +434,17 @@ impl BackendTask {
                 | DashPayTask::SendContactRequest { identity, .. }
                 | DashPayTask::SendContactRequestWithProof { identity, .. }
                 | DashPayTask::AcceptContactRequest { identity, .. }
-                | DashPayTask::RejectContactRequest { identity, .. }
-                | DashPayTask::CancelContactRequest { identity, .. }
                 | DashPayTask::UpdateContactInfo { identity, .. } => identity,
-                // A contact payment is paid from the wallet's Core funds.
+                // A contact payment is paid from the wallet's Core funds;
+                // declining and withdrawing are recorded on this device only.
                 DashPayTask::SendPaymentToContact { .. }
+                | DashPayTask::RejectContactRequest { .. }
+                | DashPayTask::CancelContactRequest { .. }
                 | DashPayTask::LoadProfile { .. }
                 | DashPayTask::LoadContacts { .. }
                 | DashPayTask::LoadContactsOffline { .. }
                 | DashPayTask::LoadContactRequests { .. }
+                | DashPayTask::LoadContactDetails { .. }
                 | DashPayTask::FetchContactProfile { .. }
                 | DashPayTask::FetchAvatar { .. }
                 | DashPayTask::SearchProfiles { .. }
@@ -499,6 +501,11 @@ pub enum BackendTaskContext {
     DashPayProfileUpdate(Identifier),
     /// A direct contact-details write, including failures before its handler runs.
     DashPayContactInfoUpdate {
+        identity_id: Identifier,
+        contact_id: Identifier,
+    },
+    /// A read of the details shown for one contact.
+    DashPayContactDetailsLoad {
         identity_id: Identifier,
         contact_id: Identifier,
     },
@@ -805,6 +812,17 @@ impl BackendTaskContext {
         }
     }
 
+    /// Identify a contact-details read through dispatch wrappers.
+    pub(crate) fn dashpay_contact_details_target(&self) -> Option<(Identifier, Identifier)> {
+        match self.operation() {
+            Self::DashPayContactDetailsLoad {
+                identity_id,
+                contact_id,
+            } => Some((*identity_id, *contact_id)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn dashpay_profile_update_identity(&self) -> Option<Identifier> {
         match self.operation() {
             Self::DashPayProfileUpdate(identity_id) => Some(*identity_id),
@@ -981,6 +999,13 @@ impl From<&BackendTask> for BackendTaskContext {
                     network: identity.network,
                     identity_id: identity.identity.id(),
                     kind: crate::model::dashpay::ContactsLoadKind::Requests,
+                },
+                DashPayTask::LoadContactDetails {
+                    identity,
+                    contact_id,
+                } => Self::DashPayContactDetailsLoad {
+                    identity_id: identity.identity.id(),
+                    contact_id: *contact_id,
                 },
                 DashPayTask::UpdateProfile { identity, .. } => {
                     Self::DashPayProfileUpdate(identity.identity.id())
@@ -1206,6 +1231,9 @@ pub enum BackendTaskSuccessResult {
         /// [`BackendTaskSuccessResult::DashPayContactRequests`].
         identity: Identifier,
         contacts: Vec<ContactData>,
+        /// How many contacts platform-wallet holds as established, which
+        /// decides whether a details save publishes; `None` without a wallet.
+        established_contacts: Option<usize>,
     },
     DashPayPaymentHistory(Vec<(String, String, u64, bool, String)>), // (tx_id, contact_name, amount, is_incoming, memo)
     DashPayProfileUpdated(crate::model::dashpay::ProfileSnapshot),
@@ -1217,11 +1245,20 @@ pub enum BackendTaskSuccessResult {
         request_id: Identifier,
         contact_id: Identifier,
     },
+    /// The details shown for one contact; see `DashPayTask::LoadContactDetails`.
+    DashPayContactDetails {
+        identity: Identifier,
+        contact_id: Identifier,
+        details: crate::model::dashpay::ContactDetails,
+    },
     DashPayContactInfoUpdated {
         /// Identity that owns the encrypted `contactInfo` document.
         identity: Identifier,
         /// Contact whose private details were updated.
         contact_id: Identifier,
+        /// Whether the details reached Platform. `false` when they are saved on
+        /// this device only, until the identity has two contacts (DIP-0015).
+        published: bool,
     },
     DashPayPaymentSent(String, String, u64), // (recipient, address, amount in duffs)
     /// Result of a [`FetchAvatar`](crate::backend_task::dashpay::DashPayTask::FetchAvatar):
@@ -3126,7 +3163,7 @@ mod tests {
     #[test]
     fn paid_tasks_name_the_identity_that_pays_for_them() {
         use crate::backend_task::tokens::TokenContractParams;
-        use crate::model::dashpay::{ContactInfoUpdate, ContactQr, UnreadableContactInfoPolicy};
+        use crate::model::dashpay::{ContactInfoUpdate, ContactQr};
         use crate::model::qualified_contract::QualifiedContract;
         use crate::ui::tokens::tokens_screen::IdentityTokenInfo;
         use dash_sdk::dpp::data_contract::TokenConfiguration;
@@ -3423,16 +3460,6 @@ mod tests {
                 identity: payer.clone(),
                 request_id: other,
             }),
-            dashpay(DashPayTask::RejectContactRequest {
-                identity: payer.clone(),
-                request_id: other,
-                unreadable: UnreadableContactInfoPolicy::Abort,
-            }),
-            dashpay(DashPayTask::CancelContactRequest {
-                identity: payer.clone(),
-                request_id: other,
-                unreadable: UnreadableContactInfoPolicy::Abort,
-            }),
             dashpay(DashPayTask::UpdateContactInfo {
                 identity: payer.clone(),
                 contact_id: other,
@@ -3469,6 +3496,19 @@ mod tests {
             )),
             dashpay(DashPayTask::LoadProfile {
                 identity: payer.clone(),
+            }),
+            dashpay(DashPayTask::LoadContactDetails {
+                identity: payer.clone(),
+                contact_id: other,
+            }),
+            // Declining and withdrawing are recorded on this device only.
+            dashpay(DashPayTask::RejectContactRequest {
+                identity: payer.clone(),
+                request_id: other,
+            }),
+            dashpay(DashPayTask::CancelContactRequest {
+                identity: payer.clone(),
+                request_id: other,
             }),
             dashpay(DashPayTask::SendPaymentToContact {
                 identity: payer.clone(),
@@ -3704,7 +3744,6 @@ mod tests {
     #[test]
     fn dashpay_request_id_extracts_only_the_three_contact_actions() {
         use crate::backend_task::dashpay::DashPayTask;
-        use crate::model::dashpay::UnreadableContactInfoPolicy;
 
         let request_id = Identifier::from([0x11; 32]);
         let dashpay = |t: DashPayTask| BackendTask::DashPayTask(Box::new(t));
@@ -3720,7 +3759,6 @@ mod tests {
             dashpay_request_id(&dashpay(DashPayTask::RejectContactRequest {
                 identity: qualified_identity(1),
                 request_id,
-                unreadable: UnreadableContactInfoPolicy::Abort,
             })),
             Some(request_id)
         );
@@ -3728,7 +3766,6 @@ mod tests {
             dashpay_request_id(&dashpay(DashPayTask::CancelContactRequest {
                 identity: qualified_identity(1),
                 request_id,
-                unreadable: UnreadableContactInfoPolicy::Abort,
             })),
             Some(request_id)
         );

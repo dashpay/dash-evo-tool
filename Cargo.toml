@@ -42,6 +42,9 @@ platform-wallet-storage = { git = "https://github.com/dashpay/platform", rev = "
     "shielded",
     "serde",
 ] }
+# DIP-15 contactInfo AES primitives for the host-side `ContactCryptoProvider`;
+# the same crate platform-wallet seals and opens with.
+platform-encryption = { git = "https://github.com/dashpay/platform", rev = "9b3bb433708daa33e0118be2c80ad056796b074c" }
 # Names `ShutdownReport`/`WorkerStatus` (returned by `platform-wallet`) so
 # their panic text can be redacted before logging.
 dash-async = { git = "https://github.com/dashpay/platform", rev = "9b3bb433708daa33e0118be2c80ad056796b074c" }

@@ -350,7 +350,9 @@ pub enum DraftIssue {
     Interval,
     #[error("Choose epoch-based intervals for EvoNode participation allocations.")]
     EvoNodeInterval,
-    #[error("Enter the starting period index of each phase as a whole number.")]
+    #[error(
+        "Enter each phase's starting period index as a whole number within the supported range."
+    )]
     PhaseStart,
     #[error("Use a different starting index for each step.")]
     DuplicateStep,

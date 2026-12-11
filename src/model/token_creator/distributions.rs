@@ -554,7 +554,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_phase_start_names_the_starting_period_index() {
-        for start in ["", "1.5"] {
+        for start in ["", "1.5", "18446744073709551616"] {
             let mut steps = FunctionDraft::example(FunctionKind::Stepwise);
             steps
                 .steps
@@ -562,9 +562,10 @@ mod tests {
             let error = steps.parse(2, 0, PlatformVersion::latest()).unwrap_err();
             assert_eq!(error.field, DraftField::PhaseAmount, "{start:?}");
             assert!(matches!(error.issue, DraftIssue::PhaseStart), "{start:?}");
-            assert!(
-                error.to_string().contains("starting period index"),
-                "{error}"
+            assert_eq!(
+                error.to_string(),
+                "Enter each phase's starting period index as a whole number within the supported range.",
+                "{start:?}"
             );
         }
     }

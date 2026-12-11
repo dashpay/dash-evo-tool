@@ -94,10 +94,14 @@ prototype to make the native application pass.
    focus returns to the opener. Check accessible names for text fields, selectors
    and help buttons. **Video tutorial** points to the approved tutorial folder.
 9. Open **Review** without an identity. The draft overview remains readable.
-   Select **Create** in the footer: the **Create your token** dialog opens,
-   **Continue** stays unavailable and the dialog explains how to choose an
-   owner. Close it with **Cancel**. Nothing in this procedure spends credits or
-   produces a success receipt.
+   With the invalid document definition from step 7 as the remaining draft
+   error, selecting **Create** in the footer validates the draft offline and
+   returns to **Search & documents** without opening the dialog. Verify that
+   correction path, then clear the definition or restore valid JSON and resolve
+   any other draft errors. Return to **Review** and select **Create**: the
+   **Create your token** dialog opens, **Continue** stays unavailable and the
+   dialog explains how to choose an owner. Close it with **Cancel**. Nothing in
+   this procedure spends credits or produces a success receipt.
 10. Repeat the important layouts in light and dark themes, at a normal desktop
     width and a narrower window. The selected section stays visible in the
     horizontal row; summary and navigation remain reachable. Inspect all seven

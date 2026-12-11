@@ -623,3 +623,57 @@ fn back_to_owner_explains_why_it_waits_for_a_request() {
     creator.harness.run_steps(30);
     assert_eq!(creator.harness.query_all_by_label(WAIT).count(), shown + 1);
 }
+
+/// A problem only the complete check judges (an oversized private document)
+/// stays at its field after Create, whether or not an identity is preselected.
+#[test]
+fn create_keeps_a_whole_draft_problem_at_its_field_with_a_preselected_identity() {
+    use crate::model::token_creator::DraftField;
+    for preselected in [false, true] {
+        let (dir, context) = context();
+        let mut screen = if preselected {
+            with_owner(&context)
+        } else {
+            screen(&context)
+        };
+        screen.creator_workspace.draft.documents = serde_json::json!({
+            "request": {
+                "type": "object", "private": {"entrySize": 376},
+                "documentsMutable": false, "canBeDeleted": false,
+                "properties": {"key": {
+                    "type": "array", "byteArray": true, "position": 0, "maxItems": 5000,
+                }},
+                "required": ["key"],
+                "additionalProperties": false,
+            }
+        })
+        .to_string();
+        let mut creator = creator(dir, screen, egui::vec2(1260.0, 780.0));
+        click(&mut creator.harness, "Create");
+        let harness = &creator.harness;
+        assert!(harness.query_by_label(TITLE).is_none(), "{preselected}");
+        assert_eq!(
+            harness.state().creator_workspace.section,
+            Section::Documents,
+            "{preselected}"
+        );
+        assert!(
+            harness
+                .state()
+                .creator_workspace
+                .problems
+                .problem(&[DraftField::DocumentTypes])
+                .is_some(),
+            "preselected={preselected}: the field lost its problem; banners {:?}",
+            global_banner_texts(&harness.ctx)
+        );
+        assert!(
+            harness
+                .state()
+                .creator_workspace
+                .problems
+                .marks(Section::Documents),
+            "{preselected}"
+        );
+    }
+}

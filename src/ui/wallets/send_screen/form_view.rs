@@ -127,6 +127,9 @@ pub(super) enum AmountProblem {
     ShieldedPaused,
     /// The explicit source can send at most `max`.
     OverMax { kind: PayFromKind, max: u64 },
+    /// The amount is above the private balance, before the wallet's quote
+    /// says how much it can send after the fee.
+    OverPrivateBalance,
     /// The ticked Advanced addresses hold at most `max`.
     OverTicked { max: u64 },
     /// No amount the source can fund covers the network fee.
@@ -447,6 +450,9 @@ impl WalletSendScreen {
                     ),
                 ),
                 AutoMax::QuoteFailed { kind } => self.render_auto_quote_failed(ui, kind),
+                AutoMax::NoFunds if self.route.auto_shortfall.is_some() => {
+                    status_line(ui, self.route.auto_shortfall.unwrap_or_default())
+                }
                 AutoMax::NoFunds if self.auto_waits_for_shielded() => {
                     status_line(ui, "Auto: your private balance is still being checked.")
                 }
@@ -497,13 +503,9 @@ impl WalletSendScreen {
                     "Auto: another transaction from {wallet} is still in progress. Wait for it to finish, or choose a balance under Pay from."
                 ),
             ),
-            Some(AutoSource::NoFunds) if self.route.auto_shortfall.is_some() => status_line(
-                ui,
-                self.route
-                    .auto_shortfall
-                    .map(CoreSendShortfall::message)
-                    .unwrap_or_default(),
-            ),
+            Some(AutoSource::NoFunds) if self.route.auto_shortfall.is_some() => {
+                status_line(ui, self.route.auto_shortfall.unwrap_or_default())
+            }
             Some(AutoSource::NoFunds) if self.auto_waits_for_shielded() => {
                 status_line(ui, "Auto: your private balance is still being checked.")
             }
@@ -1298,6 +1300,28 @@ impl WalletSendScreen {
                     AutoMax::Checking { .. } | AutoMax::Withheld { .. } | AutoMax::QuoteFailed { .. }
                 )
             );
+        // Another payment from the private balance changes what a private Max
+        // covers: Max and its amount are cleared, and the user chooses again.
+        // A Max that no longer pays from that private balance forgets it;
+        // while Auto has no source yet, the record stays.
+        let other_source = self.selected_source.as_ref().is_some_and(|source| {
+            !matches!(source, SourceSelection::Shielded(seed_hash, _)
+                if self.private_max_revision.is_some_and(|(recorded, _)| recorded == *seed_hash))
+        });
+        if other_source {
+            self.private_max_revision = None;
+        }
+        if let Some((seed_hash, revision)) = self.private_max_revision
+            && (!self.form.max_intent()
+                || self.app_context.private_spend_quote_revision(&seed_hash) != revision)
+        {
+            self.private_max_revision = None;
+            if self.form.max_intent() {
+                self.form.amount_edited();
+                self.amount = None;
+                self.amount_input = None;
+            }
+        }
         let amount_input = self.amount_input.get_or_insert_with(Self::new_amount_input);
         amount_input.set_max_amount(max_credits);
         amount_input.set_caption(limits.as_ref().and_then(|limits| limits.hint.clone()));
@@ -1306,6 +1330,15 @@ impl WalletSendScreen {
         // Max is an intent: it follows the source's maximum until the amount
         // is edited (spec §6).
         if self.form.max_intent() {
+            if let (Some(SourceSelection::Shielded(seed_hash, _)), Some(_)) =
+                (&self.selected_source, max_credits)
+                && self
+                    .private_max_revision
+                    .is_none_or(|(recorded, _)| recorded != *seed_hash)
+            {
+                let revision = self.app_context.private_spend_quote_revision(seed_hash);
+                self.private_max_revision = Some((*seed_hash, revision));
+            }
             match max_credits {
                 Some(max) if self.amount.as_ref().map(Amount::value) != Some(max) => {
                     let amount = Amount::new(max, DASH_DECIMAL_PLACES).with_unit_name("DASH");
@@ -1326,7 +1359,11 @@ impl WalletSendScreen {
         }
         response.inner.update(&mut self.amount);
         if fee_not_covered {
-            inline_warning(ui, FUNDING_FEE_NOT_COVERED);
+            let message = match self.selected_source {
+                Some(SourceSelection::Shielded(..)) => PRIVATE_PAYMENT_TOO_SMALL,
+                _ => FUNDING_FEE_NOT_COVERED,
+            };
+            inline_warning(ui, message);
         }
         if self.form.max_intent()
             && let (Some(source), Some(max)) = (&self.selected_source, max_credits)
@@ -1381,11 +1418,16 @@ impl WalletSendScreen {
         {
             return Some(AmountProblem::OverTicked { max: held });
         }
-        match limits.max_credits {
-            Some(max) if requested > max => Some(AmountProblem::OverMax {
+        match (limits.max_credits, source) {
+            (Some(max), _) if requested > max => Some(AmountProblem::OverMax {
                 kind: Self::source_kind(source),
                 max,
             }),
+            // Until the private quote arrives, the balance still bounds the
+            // amount, but no amount after the fee is known to offer.
+            (None, SourceSelection::Shielded(_, balance)) if requested > *balance => {
+                Some(AmountProblem::OverPrivateBalance)
+            }
             _ => None,
         }
     }
@@ -1440,6 +1482,13 @@ impl WalletSendScreen {
                 );
                 Some((max, format!("Use {max}", max = format_credits_as_dash(max))))
             }
+            Some(AmountProblem::OverPrivateBalance) => {
+                inline_warning(
+                    ui,
+                    "The amount is more than your private balance. Lower the amount.",
+                );
+                None
+            }
             Some(AmountProblem::OverTicked { max }) => {
                 inline_warning(
                     ui,
@@ -1451,13 +1500,7 @@ impl WalletSendScreen {
                 None
             }
             Some(AmountProblem::NoFunds) if self.route.auto_shortfall.is_some() => {
-                inline_warning(
-                    ui,
-                    self.route
-                        .auto_shortfall
-                        .map(CoreSendShortfall::message)
-                        .unwrap_or_default(),
-                );
+                inline_warning(ui, self.route.auto_shortfall.unwrap_or_default());
                 None
             }
             Some(AmountProblem::NoFunds) if self.paying_identities().is_empty() => {

@@ -11,7 +11,8 @@
 
 use crate::backend_task::error::TaskError;
 use crate::model::spend_limit::{
-    CoreDestinationScript, CoreSendQuoteFee, CoreSendShortfall, SpendLimitKind, SpendLimitQuote,
+    CoreDestinationScript, CoreSendQuoteFee, CoreSendShortfall, ShieldedSpendFee, SpendLimitKind,
+    SpendLimitQuote,
 };
 use crate::model::wallet::WalletSeedHash;
 use dash_sdk::dpp::balances::credits::CREDITS_PER_DUFF;
@@ -869,6 +870,34 @@ impl WalletBackend {
                     }),
                 }
             }
+            SpendLimitKind::ShieldedSpend { fee } => {
+                use platform_wallet::wallet::shielded::{ShieldedStore, SubwalletId};
+                // As for a shield from Platform: the UI keys this quote on the
+                // revision it read before dispatch.
+                self.private_spend_quote_key(seed_hash)?;
+                let coordinator = self.shielded_coordinator_arc().await?;
+                // The account every private payment spends from.
+                let id = SubwalletId {
+                    wallet_id: wallet.wallet_id(),
+                    account_index: 0,
+                };
+                let unspent = coordinator
+                    .store()
+                    .read()
+                    .await
+                    .get_unspent_notes(id)
+                    .map_err(|source| TaskError::SpendLimitQueryFailed {
+                        source: Arc::new(source.into()),
+                    })?;
+                shielded_spend_max(&unspent, fee, self.sdk().version())
+                    .map(|max_credits| SpendLimitQuote {
+                        max_credits,
+                        core_fee: None,
+                    })
+                    .map_err(|source| TaskError::SpendLimitQueryFailed {
+                        source: Arc::new(source.into()),
+                    })
+            }
             SpendLimitKind::ShieldFromPlatform => {
                 // As for a Core send: the UI keys this quote on the revision
                 // it read before dispatch, so a shield opening after this
@@ -1488,6 +1517,19 @@ impl PooledScratch {
         }
         Ok((transaction, fee))
     }
+}
+
+/// The largest amount upstream note selection funds from `unspent` for a
+/// private payment of kind `fee`: the model's Max over the same
+/// largest-first notes, fee formula and per-transition note limit, which
+/// the tests below check against the selection.
+fn shielded_spend_max(
+    unspent: &[platform_wallet::wallet::shielded::ShieldedNote],
+    fee: ShieldedSpendFee,
+    platform_version: &PlatformVersion,
+) -> Result<u64, Box<dash_sdk::dpp::ProtocolError>> {
+    let values: Vec<u64> = unspent.iter().map(|note| note.value).collect();
+    crate::model::fee_estimation::shielded_spend_max_credits(&values, fee, platform_version)
 }
 
 /// The largest single payment of at most `upper_duffs` the pooled send
@@ -2222,6 +2264,97 @@ mod tests {
         // Every reservation was released: the coin still funds a real build.
         let (inputs, _) = pooled_build_charge(&wallet, &info, payment_recipient(), PAYMENT_DUFFS);
         assert_eq!(inputs, 1);
+    }
+
+    /// A private-balance Max is the largest amount upstream note selection
+    /// funds for each kind of payment: the Max, and never one credit more.
+    #[test]
+    fn shielded_spend_max_is_the_largest_amount_note_selection_funds() {
+        use crate::model::fee_estimation::SHIELDED_SPEND_MIN_ACTIONS;
+        use crate::model::spend_limit::ShieldedSpendFee;
+        use platform_wallet::wallet::shielded::note_selection::{
+            ShieldedFeeKind, select_notes_with_fee,
+        };
+        let pv = dash_sdk::dpp::version::PlatformVersion::latest();
+        let note_sets: [&[u64]; 4] = [
+            &[5_000_000_000],
+            &[2_000_000_000, 5_000_000_000, 3_000_000_000],
+            &[5_000_000_000, 1, 4_000_000_000],
+            &[1_000],
+        ];
+        for values in note_sets {
+            let notes: Vec<_> = values.iter().copied().map(shielded_note).collect();
+            for (fee, kind) in [
+                (ShieldedSpendFee::Transfer, ShieldedFeeKind::Base),
+                (ShieldedSpendFee::Unshield, ShieldedFeeKind::Unshield),
+                (ShieldedSpendFee::Withdrawal, ShieldedFeeKind::Withdrawal),
+            ] {
+                let funds = |amount| {
+                    select_notes_with_fee(&notes, amount, SHIELDED_SPEND_MIN_ACTIONS, kind, pv)
+                        .is_ok()
+                };
+                let max = super::shielded_spend_max(&notes, fee, pv).expect("fee formula");
+                assert!(max == 0 || funds(max), "{values:?} {fee:?}: Max {max}");
+                assert!(!funds(max + 1), "{values:?} {fee:?}: Max {max} + 1");
+            }
+        }
+    }
+
+    /// An unspent private note worth `value` credits; selection reads only
+    /// its value.
+    fn shielded_note(value: u64) -> platform_wallet::wallet::shielded::ShieldedNote {
+        platform_wallet::wallet::shielded::ShieldedNote {
+            position: 0,
+            cmx: [0; 32],
+            nullifier: rand::random(),
+            block_height: 0,
+            is_spent: false,
+            value,
+            note_data: Vec::new(),
+        }
+    }
+
+    /// One transition carries at most six notes through protocol 15 (a
+    /// seven-note unshield is over the 20,480-byte limit,
+    /// dashpay/platform#5573) and 16 from protocol 16. With more notes, Max is
+    /// an amount selection funds from at most that many, and one credit more
+    /// is not.
+    #[test]
+    fn shielded_spend_max_is_funded_by_the_notes_one_transition_carries() {
+        use crate::model::fee_estimation::SHIELDED_SPEND_MIN_ACTIONS;
+        use crate::model::spend_limit::ShieldedSpendFee;
+        use platform_wallet::wallet::shielded::note_selection::{
+            ShieldedFeeKind, select_notes_with_fee,
+        };
+        let notes: Vec<_> = [10_000_000_000; 20]
+            .into_iter()
+            .map(shielded_note)
+            .collect();
+        for (protocol_version, notes_per_transition) in [(14, 6), (16, 16)] {
+            let pv = dash_sdk::dpp::version::PlatformVersion::get(protocol_version)
+                .expect("protocol version");
+            for (fee, kind) in [
+                (ShieldedSpendFee::Transfer, ShieldedFeeKind::Base),
+                (ShieldedSpendFee::Unshield, ShieldedFeeKind::Unshield),
+                (ShieldedSpendFee::Withdrawal, ShieldedFeeKind::Withdrawal),
+            ] {
+                let notes_for = |amount| {
+                    select_notes_with_fee(&notes, amount, SHIELDED_SPEND_MIN_ACTIONS, kind, pv)
+                        .ok()
+                        .map(|(selected, ..)| selected.len())
+                };
+                let max = super::shielded_spend_max(&notes, fee, pv).expect("fee formula");
+                assert!(
+                    notes_for(max).is_some_and(|count| count <= notes_per_transition),
+                    "protocol {protocol_version} {fee:?}: Max {max} from {:?} notes",
+                    notes_for(max)
+                );
+                assert!(
+                    !notes_for(max + 1).is_some_and(|count| count <= notes_per_transition),
+                    "protocol {protocol_version} {fee:?}: Max {max} + 1"
+                );
+            }
+        }
     }
 
     /// Build a payment of `amount` to `recipient` the way the pooled send
@@ -3483,6 +3616,34 @@ mod tests {
         assert!(
             !matches!(settled, Err(TaskError::SpendInProgress)),
             "{settled:?}"
+        );
+    }
+
+    /// A payment from the private balance reserves notes the displayed
+    /// balance keeps showing, so while one is in flight no private Max is
+    /// quoted, and its key moves when the payment opens and when it settles.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_private_max_is_quoted_while_a_private_payment_is_in_flight() {
+        let (_dir, _ctx, backend, seed_hash, _platform_wallet) =
+            backend_with_registered_wallet().await;
+        let kind = crate::model::spend_limit::SpendLimitKind::ShieldedSpend {
+            fee: crate::model::spend_limit::ShieldedSpendFee::Transfer,
+        };
+        let idle_key = backend.private_spend_quote_revision(&seed_hash);
+        let idle = backend.spend_limit_credits(&seed_hash, kind).await;
+        assert!(!matches!(idle, Err(TaskError::SpendInProgress)), "{idle:?}");
+
+        let paying = backend.begin_private_spend(&seed_hash);
+        let busy = backend.spend_limit_credits(&seed_hash, kind).await;
+        assert!(matches!(busy, Err(TaskError::SpendInProgress)), "{busy:?}");
+        let in_flight_key = backend.private_spend_quote_revision(&seed_hash);
+        assert_ne!(in_flight_key, idle_key, "opening a payment moves the key");
+        drop(paying);
+
+        assert_ne!(
+            backend.private_spend_quote_revision(&seed_hash),
+            in_flight_key,
+            "settling a payment moves the key"
         );
     }
 

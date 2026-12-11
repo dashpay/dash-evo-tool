@@ -2320,6 +2320,9 @@ async fn clear_network_database_wipes_wallet_meta_and_seed_envelope() {
     let seed_hash = wallet.seed_hash();
     ctx.register_wallet(wallet, &seed, WalletOrigin::Fresh)
         .expect("register wallet");
+    // Wait for the background upstream-registration subtask to release its
+    // Clear Database admission before clearing.
+    let _ = ctx.subtasks.shutdown_async().await;
 
     // Preconditions: both the meta sidecar and the seed envelope exist.
     assert!(
@@ -2401,6 +2404,9 @@ async fn clear_network_database_removes_an_auth_pubkey_cache_rewritten_mid_clear
     let seed_hash = wallet.seed_hash();
     ctx.register_wallet(wallet, &seed, WalletOrigin::Fresh)
         .expect("register wallet");
+    // Wait for the background upstream-registration subtask to release its
+    // Clear Database admission before clearing.
+    let _ = ctx.subtasks.shutdown_async().await;
 
     let backend = ctx.wallet_backend().expect("backend wired");
     let late_writer = Arc::clone(&backend);
@@ -2661,6 +2667,9 @@ async fn clear_network_database_deletes_nothing_when_upstream_refuses_the_shield
     let seed_hash = wallet.seed_hash();
     ctx.register_wallet(wallet, &seed, WalletOrigin::Fresh)
         .expect("register wallet");
+    // Wait for the background upstream-registration subtask to release its
+    // Clear Database admission so Clear reaches upstream's shielded refusal.
+    let _ = ctx.subtasks.shutdown_async().await;
     let backend = ctx.wallet_backend().expect("backend wired");
     backend.set_clear_shielded_test_refusal(true);
 

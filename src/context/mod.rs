@@ -261,6 +261,9 @@ pub struct AppContext {
     app_kv: Arc<DetKv>,
     #[cfg(test)]
     det_kv_override: Mutex<Option<DetKv>>,
+    /// TEST SEAM: the protocol version a shield from Core is sized at.
+    #[cfg(test)]
+    shield_from_core_version_override: Mutex<Option<&'static PlatformVersion>>,
     /// Shared encrypted HD-seed vault at `<data_dir>/secrets/det-secrets.pwsvault`.
     /// Opened once and handed to every per-network `AppContext` and to the
     /// `WalletBackend`, because the file backend takes an exclusive advisory
@@ -645,6 +648,8 @@ impl AppContext {
             app_kv,
             #[cfg(test)]
             det_kv_override: Mutex::new(None),
+            #[cfg(test)]
+            shield_from_core_version_override: Mutex::new(None),
             secret_store,
             subtasks,
             active_token_balance_refresh: ArcSwapOption::empty(),
@@ -769,6 +774,14 @@ impl AppContext {
             return Ok(kv);
         }
         Ok(self.wallet_backend()?.kv())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_shield_from_core_version_for_test(&self, version: &'static PlatformVersion) {
+        *self
+            .shield_from_core_version_override
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(version);
     }
 
     #[cfg(test)]
@@ -1522,6 +1535,14 @@ impl AppContext {
     /// app's own SDK once that has been rebuilt. Before the backend is wired
     /// nothing can be sent, and the app's own SDK stands in.
     pub(crate) fn shield_from_core_protocol_version(&self) -> (u32, &'static PlatformVersion) {
+        #[cfg(test)]
+        if let Some(version) = *self
+            .shield_from_core_version_override
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            return (version.protocol_version, version);
+        }
         let version_of = |sdk: &Sdk| (sdk.protocol_version_number(), sdk.version());
         match self.wallet_backend() {
             Ok(backend) => version_of(backend.sdk()),
@@ -1920,6 +1941,16 @@ impl AppContext {
             .unwrap_or_default()
     }
 
+    pub(crate) fn asset_lock_deposit_snapshot(
+        &self,
+        seed_hash: &WalletSeedHash,
+        address: &dash_sdk::dpp::dashcore::Address,
+    ) -> Option<crate::wallet_backend::AssetLockDepositSnapshot> {
+        self.wallet_backend()
+            .ok()
+            .map(|backend| backend.asset_lock_deposit_snapshot(seed_hash, address))
+    }
+
     /// The revision a Core send Max quote is made against; see
     /// [`crate::wallet_backend::WalletBackend::core_send_quote_revision`].
     pub fn core_send_quote_revision(&self, seed_hash: &WalletSeedHash) -> u64 {
@@ -1934,17 +1965,6 @@ impl AppContext {
         self.wallet_backend()
             .map(|wallet_backend| wallet_backend.platform_shield_quote_revision(seed_hash))
             .unwrap_or_default()
-    }
-
-    /// Number of UTXOs in the wallet's display snapshot, in every account.
-    /// Sizes the Core fee a wallet deposit is asked to bring on top.
-    ///
-    /// DISPLAY-ONLY: like the other snapshot reads, this never drives coin
-    /// selection or a Max amount — those come from the backend builder.
-    pub fn snapshot_utxo_count(&self, seed_hash: &WalletSeedHash) -> usize {
-        self.wallet_backend()
-            .map(|wb| wb.utxo_count(seed_hash))
-            .unwrap_or(0)
     }
 
     /// Fee, in duffs, shown for a pooled Core payment of `amount_duffs` to a

@@ -115,6 +115,7 @@ pub use kv::{DetKv, DetScope, KvAdapterError, SCHEMA_VERSION as KV_SCHEMA_VERSIO
 pub use loader::LoadedWallets;
 pub use payments::AssetLockMaxAmountQuote;
 pub use single_key::SingleKeyView;
+pub(crate) use snapshot::AssetLockDepositSnapshot;
 use snapshot::SnapshotStore;
 pub use snapshot::{
     AssetLockInputState, DetUtxo, DetWalletBalance, TransactionHistoryStatus, WalletSnapshot,
@@ -1499,6 +1500,15 @@ impl WalletBackend {
                 source: Arc::clone(source),
             }),
         }
+    }
+
+    /// Open a reserving Core operation on `seed_hash` until the guard drops.
+    #[cfg(test)]
+    pub(crate) fn begin_core_spend_for_test(
+        &self,
+        seed_hash: &WalletSeedHash,
+    ) -> spend_activity::SpendGuard {
+        self.begin_core_spend(seed_hash)
     }
 
     /// Make the registered wallet track `lock`, as if found on the chain.

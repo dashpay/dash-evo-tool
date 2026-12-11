@@ -5,6 +5,7 @@ use crate::model::asset_lock::{
     validate_asset_lock_minimum,
 };
 use crate::model::fee_estimation::{estimate_asset_lock_core_fee_duffs, format_duffs_as_dash};
+use crate::model::spend_limit::CoreDestinationScript;
 use crate::model::wallet::Wallet;
 use crate::ui::components::amount_input::AmountInput;
 use crate::ui::state::TrackedAssetLockCache;
@@ -197,19 +198,199 @@ pub fn required_wallet_credits(minimum_duffs: Option<u64>, reserve_duffs: u64) -
         .saturating_mul(CREDITS_PER_DUFF)
 }
 
-/// What a deposit must bring, in credits, to leave an amount covering the
-/// network fee once it is spent whole into a funding together with the
-/// wallet's other payments, `payments` in all: [`required_wallet_credits`]
-/// plus the Core transaction fee the funding builder takes out of what it
-/// spends.
-pub fn required_deposit_credits(
-    minimum_duffs: Option<u64>,
-    reserve_duffs: u64,
-    payments: usize,
-) -> u64 {
-    required_wallet_credits(minimum_duffs, reserve_duffs).saturating_add(
-        estimate_asset_lock_core_fee_duffs(payments).saturating_mul(CREDITS_PER_DUFF),
-    )
+/// A single incoming payment must fund the operation and its own Core fee.
+/// After it arrives the wallet's live builder determines what can be spent.
+pub fn required_deposit_credits(minimum_duffs: Option<u64>, reserve_duffs: u64) -> u64 {
+    required_wallet_credits(minimum_duffs, reserve_duffs)
+        .saturating_add(estimate_asset_lock_core_fee_duffs(1).saturating_mul(CREDITS_PER_DUFF))
+}
+
+/// Which payment the QR requests and why the deposit form is still waiting.
+pub(super) enum DepositRequest {
+    Initial {
+        required_duffs: u64,
+        received_duffs: u64,
+    },
+    AwaitingConfirmation(u64),
+    Checking(u64),
+    Additional(u64),
+    SeparatePayment(u64),
+}
+
+impl DepositRequest {
+    pub(super) fn for_wallet(
+        ctx: &crate::context::AppContext,
+        seed: Option<crate::model::wallet::WalletSeedHash>,
+        address: &Address,
+        quotes: &crate::ui::state::AssetLockBalanceCache,
+        minimum_duffs: Option<u64>,
+        reserve_duffs: u64,
+        last_received_duffs: u64,
+    ) -> Self {
+        let single = required_deposit_credits(minimum_duffs, reserve_duffs) / CREDITS_PER_DUFF;
+        let observation = seed.and_then(|seed| {
+            ctx.asset_lock_deposit_snapshot(&seed, address)
+                .map(|snapshot| (seed, snapshot))
+        });
+        let received = observation
+            .as_ref()
+            .map_or(last_received_duffs, |(_, snapshot)| snapshot.received_duffs);
+        if received == 0 {
+            return Self::Initial {
+                required_duffs: single,
+                received_duffs: 0,
+            };
+        }
+        let target = required_wallet_credits(minimum_duffs, reserve_duffs) / CREDITS_PER_DUFF;
+        if let Some((seed, snapshot)) = observation {
+            if snapshot.has_unconfirmed && received >= single {
+                return Self::AwaitingConfirmation(single);
+            }
+            if snapshot.final_duffs == received
+                && !quotes.should_offer_retry(&seed)
+                && let Some(max) = quotes.get_current(&seed, &snapshot.inputs)
+            {
+                let wallet_shortfall = target.saturating_sub(max);
+                let address_shortfall = target.saturating_sub(received);
+                if wallet_shortfall > 0 && (max == 0 || !snapshot.has_input_capacity) {
+                    // There may be no room in the transaction for one more input.
+                    // An independent one-input payment avoids that assumption.
+                    return Self::SeparatePayment(single);
+                }
+                let wallet_payment = if wallet_shortfall == 0 {
+                    0
+                } else {
+                    wallet_shortfall
+                        .saturating_add(crate::model::fee_estimation::asset_lock_input_fee_duffs())
+                };
+                let additional = address_shortfall.max(wallet_payment).min(single);
+                if additional > 0 {
+                    let dust = CoreDestinationScript::of(address).dust_threshold_duffs();
+                    return Self::Additional(additional.max(dust));
+                }
+            }
+        }
+        if received >= single {
+            Self::Checking(single)
+        } else {
+            Self::Initial {
+                required_duffs: single,
+                received_duffs: received,
+            }
+        }
+    }
+
+    pub(super) fn show(
+        self,
+        ui: &mut Ui,
+        address: &Address,
+        qr: &mut Option<crate::ui::components::qr_code_image::QrCodeImage>,
+        initial_hint: impl FnOnce(&str) -> String,
+    ) {
+        use crate::model::amount::Amount;
+        use crate::ui::MessageType;
+        use crate::ui::components::MessageBanner;
+        let duffs = match self {
+            Self::Initial { required_duffs, .. }
+            | Self::AwaitingConfirmation(required_duffs)
+            | Self::Checking(required_duffs)
+            | Self::Additional(required_duffs)
+            | Self::SeparatePayment(required_duffs) => required_duffs,
+        };
+        let dash = match self {
+            // New deposits retain the four-decimal QR convention. A shortfall
+            // already observed by the builder can be shown to the duff.
+            Self::Additional(_) | Self::SeparatePayment(_) => {
+                Amount::dash_from_duffs(duffs).to_string_without_unit()
+            }
+            _ => initial_deposit_amount(duffs),
+        };
+        let amount = format!("{dash} DASH");
+        let uri = format!("dash:{address}?amount={dash}");
+        qr.get_or_insert_with(|| {
+            crate::ui::components::qr_code_image::QrCodeImage::new().with_fallback_text(
+                "Could not create the deposit QR code. Copy the address below instead.",
+            )
+        })
+        .show(ui, &uri);
+        ui.add_space(10.0);
+        ui.label(match self {
+            Self::Additional(_) => format!("Your deposits are confirmed. An additional payment of about {amount} may cover the remaining amount and fee."),
+            Self::SeparatePayment(_) => format!("Your deposits are confirmed, but the wallet cannot combine enough of them. The estimated amount for a separate payment is {amount}."),
+            _ => initial_hint(&amount),
+        });
+        ui.add_space(5.0);
+        let address_text = address.to_string();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(&address_text).font(egui::FontId::monospace(12.0)));
+            if ui.button("Copy address").clicked() {
+                ui.ctx().copy_text(address_text.clone());
+                MessageBanner::set_global(
+                    ui.ctx(),
+                    "Address copied to clipboard.",
+                    MessageType::Success,
+                );
+            }
+        });
+        ui.add_space(8.0);
+        match self {
+            Self::AwaitingConfirmation(_) => {
+                ui.label("Your deposit has arrived. Waiting for the network to confirm it.");
+            }
+            Self::Checking(_) => {
+                ui.label("Checking how much of this deposit your wallet can spend.");
+            }
+            Self::Initial {
+                received_duffs: 0, ..
+            } => {
+                ui.label("Waiting for your deposit to arrive. You can leave this open — your funds are safe once they reach this address.");
+            }
+            Self::Initial { received_duffs, .. } => {
+                ui.label(format!(
+                    "This address has {received_amount} available. Waiting for at least {amount}.",
+                    received_amount = Amount::dash_from_duffs(received_duffs)
+                ));
+            }
+            Self::Additional(_) | Self::SeparatePayment(_) => {}
+        }
+    }
+}
+
+/// The Platform fee comes out of the funding and the Core fee is paid on top.
+pub fn show_wallet_funding_fees(
+    ui: &mut Ui,
+    quotes: &mut crate::ui::state::AssetLockFeeCache,
+    key: &crate::ui::state::AssetLockFeeKey,
+    platform_fee_credits: u64,
+) -> bool {
+    if let Some(core_fee) = quotes.get(key) {
+        let platform_fee =
+            crate::model::fee_estimation::format_credits_as_dash(platform_fee_credits);
+        let total = format_duffs_as_dash(key.lock_amount_duffs().saturating_add(core_fee));
+        let core_fee = format_duffs_as_dash(core_fee);
+        ui.label(format!(
+            "Estimated Platform fee deducted from the funding amount: {platform_fee}."
+        ));
+        ui.label(format!(
+            "Core transaction fee paid from your wallet: {core_fee}."
+        ));
+        ui.label(format!("Total from your wallet: {total}."));
+        true
+    } else {
+        if quotes.is_busy(key) {
+            ui.label(crate::model::spend_limit::FEE_CHECK_WAITS_FOR_SPEND_MESSAGE);
+        } else if quotes.is_failed(key) {
+            ui.label(
+                "The Core transaction fee could not be checked. Try again or lower the amount.",
+            );
+            if ui.button("Retry fee check").clicked() {
+                quotes.invalidate();
+            }
+        } else {
+            ui.label("Checking the Core transaction fee…");
+        }
+        false
+    }
 }
 
 /// Why `amount_duffs` cannot be sent, for network-fee reasons, from a wallet
@@ -328,11 +509,10 @@ pub fn receive_deposit_ceiling_duffs(wallet_ceiling_duffs: u64, address_balance_
     wallet_ceiling_duffs.min(address_balance_duffs)
 }
 
-/// Round a DASH amount up to 4 decimal places — the precision of the `dash:`
-/// payment URI. Rounding up (never to nearest) guarantees the amount shown in
-/// the hint and encoded in the QR never understates the true minimum needed.
-pub fn round_up_dash_4dp(dash: f64) -> f64 {
-    (dash * 10_000.0).ceil() / 10_000.0
+/// The initial deposit request rounds up to four decimal places in DASH.
+fn initial_deposit_amount(duffs: u64) -> String {
+    let units = duffs.div_ceil(10_000);
+    format!("{}.{:04}", units / 10_000, units % 10_000)
 }
 
 /// Duffs received, in this event, by the one address shown to the user as their
@@ -557,10 +737,10 @@ mod tests {
     /// already at 4dp is left unchanged.
     #[test]
     fn round_up_dash_4dp_never_understates_the_minimum() {
-        assert_eq!(format!("{:.4}", round_up_dash_4dp(0.00011)), "0.0002");
-        assert_eq!(format!("{:.4}", round_up_dash_4dp(0.00019)), "0.0002");
-        assert_eq!(format!("{:.4}", round_up_dash_4dp(0.0001)), "0.0001");
-        assert_eq!(format!("{:.4}", round_up_dash_4dp(0.0)), "0.0000");
+        assert_eq!(initial_deposit_amount(11_000), "0.0002");
+        assert_eq!(initial_deposit_amount(19_000), "0.0002");
+        assert_eq!(initial_deposit_amount(10_000), "0.0001");
+        assert_eq!(initial_deposit_amount(0), "0.0000");
     }
 
     #[test]

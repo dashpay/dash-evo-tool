@@ -64,8 +64,8 @@ impl AddNewIdentityScreen {
             DashColors::WARNING,
             format!(
                 "Your wallet does not have enough Dash to create an identity yet. \
-                 Add at least {amount} to continue.",
-                amount = format_credits_as_dash(minimum_credits)
+                 A deposit of {amount} in one payment can cover the funding and its Core fee.",
+                amount = format_credits_as_dash(self.deposit_minimum_credits())
             ),
         );
         ui.add_space(8.0);
@@ -106,7 +106,7 @@ impl AddNewIdentityScreen {
         let failed = self.asset_lock_balance.is_failed(&seed_hash);
         let loading = self.asset_lock_quote_is_loading(&seed_hash);
         if self.asset_lock_balance.is_busy(&seed_hash) {
-            // Only Max is withheld: the form stays usable for an explicit amount.
+            // The amount stays editable; the fee check below waits for that transaction.
             ui.label(crate::model::spend_limit::SPEND_IN_PROGRESS_MESSAGE);
         } else if failed || loading {
             ui.label(if failed {
@@ -153,38 +153,14 @@ impl AddNewIdentityScreen {
             return action;
         }
 
-        // Display estimated fee before action button
-        let key_count = self.identity_keys.others.len() + 1; // +1 for master key
-        let estimated_fee = self
-            .app_context
-            .fee_estimator()
-            .estimate_identity_create(key_count);
-        ui.add_space(10.0);
-        let dark_mode = ui.style().visuals.dark_mode;
-        egui::Frame::new()
-            .fill(DashColors::surface(dark_mode))
-            .inner_margin(egui::Margin::symmetric(10, 8))
-            .corner_radius(5.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Estimated Fee:")
-                            .color(DashColors::text_secondary(dark_mode)),
-                    );
-                    ui.label(
-                        RichText::new(format_credits_as_dash(estimated_fee))
-                            .color(DashColors::text_primary(dark_mode))
-                            .strong(),
-                    );
-                });
-            });
+        let fee_ready = self.show_funding_fees(ui, seed_hash);
         ui.add_space(10.0);
 
         let button = egui::Button::new(RichText::new("Create Identity").color(Color32::WHITE))
             .fill(DashColors::DASH_BLUE)
             .frame(true)
             .corner_radius(3.0);
-        if ui.add(button).clicked() {
+        if ui.add_enabled(fee_ready, button).clicked() {
             action = self.register_identity_clicked(FundingMethod::UseWalletBalance);
         }
 

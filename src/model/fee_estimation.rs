@@ -126,15 +126,6 @@ pub mod tolerance {
     /// A pooled Core send. Upstream's pooled Max is an amount its build
     /// accepts, and the fee is priced the same way, so no headroom is needed.
     pub const CORE_SEND: EstimateTolerance = EstimateTolerance::NONE;
-    /// The Core fee of an asset lock. No upstream function sizes its payload,
-    /// so the plain-transaction size gets this reserve on top.
-    pub const ASSET_LOCK_CORE_FEE: EstimateTolerance = EstimateTolerance::percent(15);
-    /// The Core fee of shielding from the Core wallet. No upstream function
-    /// sizes that transaction, so a flat floor covering Core's minimum relay
-    /// fee stands in for it.
-    pub const SHIELD_FROM_CORE_L1_FEE: EstimateTolerance =
-        EstimateTolerance::NONE.with_floor(3_000);
-
     /// Upstream's minimum fee for a Platform transition, which is what the
     /// network checks the balance against.
     pub const PLATFORM_MIN_FEE: EstimateTolerance = EstimateTolerance::NONE;
@@ -489,23 +480,12 @@ impl PlatformFeeEstimator {
             .max(smallest_named_amount)
     }
 
-    /// Fees (in duffs) for shielding from the Core wallet.
-    ///
-    /// Returns `(platform_fee_duffs, l1_tx_fee_duffs)`:
-    /// - Platform fee: what the network takes from the funding before the rest
-    ///   reaches the shielded pool, rounded up to whole duffs
-    /// - L1 tx fee: flat estimate covering Core minimum relay fee (~3000 duffs)
-    ///
-    /// `platform_version` is the version the shield is sized at, which may
-    /// differ from the estimator's.
-    pub fn estimate_shield_from_core_fees_duffs(
+    /// The Platform fee deducted from a shield's Core funding, rounded up to whole duffs.
+    pub fn estimate_shield_from_core_platform_fee_duffs(
         &self,
         platform_version: &PlatformVersion,
-    ) -> Result<(u64, u64), Box<ProtocolError>> {
-        let platform_fee_duffs =
-            shield_from_core_pool_fee_credits(platform_version)?.div_ceil(CREDITS_PER_DUFF);
-        let l1_tx_fee_duffs = tolerance::SHIELD_FROM_CORE_L1_FEE.apply_fee(0);
-        Ok((platform_fee_duffs, l1_tx_fee_duffs))
+    ) -> Result<u64, Box<ProtocolError>> {
+        Ok(shield_from_core_pool_fee_credits(platform_version)?.div_ceil(CREDITS_PER_DUFF))
     }
 
     /// What shielding `amount_duffs` from the Core wallet locks, and what
@@ -1504,19 +1484,38 @@ pub fn estimate_core_l1_send_size_bytes(num_inputs: usize, num_outputs: usize) -
     estimate_tx_size(num_inputs.max(1), num_outputs.max(1), true)
 }
 
-/// Core transaction fee, in duffs, to allow for when `num_inputs` payments
-/// received by the wallet are spent into one funding transaction.
-///
-/// What the funding builder can lock is the spent amount less this fee, so a
-/// deposit meant to be used whole must bring it on top. Never understates
-/// what the builder charges: the transaction is sized as two plain outputs
-/// (the burn output and the credit output carried in the payload), and
-/// [`tolerance::ASSET_LOCK_CORE_FEE`] covers the payload bytes upstream does
-/// not size. A test in `wallet_backend::payments` holds this against the
-/// builder.
+/// The same single P2PKH credit output the funding wallet puts in an asset lock.
+/// Its public key hash affects neither the size nor coin selection.
+pub(crate) fn asset_lock_quote_payload(
+    value: u64,
+) -> dash_sdk::dpp::dashcore::blockdata::transaction::special_transaction::TransactionPayload {
+    use dash_sdk::dpp::dashcore::blockdata::transaction::special_transaction::{
+        TransactionPayload, asset_lock::AssetLockPayload,
+    };
+    use dash_sdk::dpp::dashcore::{PubkeyHash, ScriptBuf, TxOut};
+    TransactionPayload::AssetLockPayloadType(AssetLockPayload::new(vec![TxOut {
+        value,
+        script_pubkey: ScriptBuf::new_p2pkh(&PubkeyHash::all_zeros()),
+    }]))
+}
+
+/// The fee added by one P2PKH input in the asset-lock builder.
+pub(crate) fn asset_lock_input_fee_duffs() -> u64 {
+    let bytes = estimate_tx_size(1, 0, false) - estimate_tx_size(0, 0, false);
+    platform_wallet::core_fee_rate().calculate_fee(bytes)
+}
+
+/// Core fee when `num_inputs` deposits are spent whole into one P2PKH credit
+/// output. Key-wallet prices the burn as one standard output and appends the
+/// length-prefixed payload. A full spend creates no change.
 pub fn estimate_asset_lock_core_fee_duffs(num_inputs: usize) -> u64 {
-    let size = estimate_tx_size(num_inputs.max(1), 2, false);
-    tolerance::ASSET_LOCK_CORE_FEE.apply_fee(core_fee_rate().calculate_fee(size))
+    use dash_sdk::dpp::dashcore::consensus::encode::VarInt;
+    use dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::transaction_builder::MAX_STANDARD_ASSET_LOCK_INPUTS;
+    let inputs = num_inputs.clamp(1, MAX_STANDARD_ASSET_LOCK_INPUTS);
+    let payload_size = asset_lock_quote_payload(0).max_signed_size();
+    let size =
+        estimate_tx_size(inputs, 1, false) + VarInt(payload_size as u64).len() + payload_size;
+    platform_wallet::core_fee_rate().calculate_fee(size)
 }
 
 /// Compute the exact shielded fee for a given number of Orchard actions.
@@ -2793,14 +2792,16 @@ mod tests {
         }
     }
 
-    /// The asset-lock Core fee keeps its reserve over the plain size: the
-    /// builder's payload bytes are not in upstream's estimate.
+    /// The pinned builder prices these no-change deposits at 229 and 377 bytes,
+    /// including the length-prefixed asset-lock payload.
     #[test]
-    fn asset_lock_core_fee_reserves_over_the_upstream_size() {
-        // 10 + 148 + 2 × 34 = 226 bytes, plus 15 %.
-        assert_eq!(estimate_asset_lock_core_fee_duffs(1), 259);
-        // 10 + 296 + 68 = 374 bytes, plus 15 %.
-        assert_eq!(estimate_asset_lock_core_fee_duffs(2), 430);
+    fn asset_lock_core_fee_prices_the_length_prefixed_payload_without_change() {
+        for (inputs, signed_bytes) in [(1, 229), (2, 377)] {
+            assert_eq!(
+                estimate_asset_lock_core_fee_duffs(inputs),
+                platform_wallet::core_fee_for_size(signed_bytes).unwrap()
+            );
+        }
     }
 
     /// The fees that are upstream's minimum come from upstream's functions at
@@ -2945,8 +2946,8 @@ mod tests {
             let network_fee_credits = network_shield_from_core_fee_credits(platform_version);
             assert_eq!(network_fee_credits, fee_credits, "protocol {protocol}");
             for multiplier in [1000, 3000] {
-                let (fee_duffs, _) = PlatformFeeEstimator::latest_with_fee_multiplier(multiplier)
-                    .estimate_shield_from_core_fees_duffs(platform_version)
+                let fee_duffs = PlatformFeeEstimator::latest_with_fee_multiplier(multiplier)
+                    .estimate_shield_from_core_platform_fee_duffs(platform_version)
                     .expect("known version");
                 assert_eq!(
                     fee_duffs,
@@ -3025,7 +3026,7 @@ mod tests {
         let estimator = PlatformFeeEstimator::latest();
         assert!(
             estimator
-                .estimate_shield_from_core_fees_duffs(&platform_version)
+                .estimate_shield_from_core_platform_fee_duffs(&platform_version)
                 .is_err()
         );
         assert!(

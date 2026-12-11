@@ -3129,6 +3129,179 @@ async fn clear_database_is_refused_while_wallet_unlock_saves_the_seed() {
     backend.shutdown().await;
 }
 
+/// Seed a no-password wallet on disk using only the legacy `envelope.v1` and
+/// `WalletMeta` (no `seed.raw.v1`), so hydration will attempt eager re-store.
+fn seed_legacy_no_password_wallet_on_disk(ctx: &Arc<AppContext>) -> (WalletSeedHash, [u8; 64]) {
+    let seed = crate::test_support::keys::seed();
+    let wallet = Wallet::new_from_seed(seed, Network::Testnet, None, None)
+        .expect("build no-password wallet");
+    let seed_hash = wallet.seed_hash();
+    let xpub_encoded = wallet
+        .master_bip44_ecdsa_extended_public_key
+        .encode()
+        .to_vec();
+    let store = ctx.secret_store();
+    let view = WalletSeedView::new(&store);
+    view.set(
+        &seed_hash,
+        &StoredSeedEnvelope {
+            encrypted_seed: zeroize::Zeroizing::new(seed.to_vec()),
+            salt: Vec::new(),
+            nonce: Vec::new(),
+            password_hint: None,
+            uses_password: false,
+            xpub_encoded: xpub_encoded.clone(),
+        },
+    )
+    .expect("write legacy no-password envelope");
+    WalletMetaView::new(&ctx.app_kv())
+        .set(
+            Network::Testnet,
+            &seed_hash,
+            &WalletMeta {
+                alias: "Legacy hydration wallet".to_string(),
+                is_main: false,
+                core_wallet_name: None,
+                xpub_encoded,
+                uses_password: false,
+                password_hint: None,
+            },
+        )
+        .expect("write wallet meta");
+    assert_eq!(
+        view.scheme(&seed_hash).expect("vault scheme"),
+        crate::wallet_backend::secret_seam::SecretScheme::Absent,
+        "precondition: only the legacy envelope holds the seed"
+    );
+    (seed_hash, seed)
+}
+
+/// Run Clear Database while a writer is paused at `pause` (which may hold
+/// `wallet_context.writer`), then release `pause`. When Clear is refused
+/// immediately it returns before `pause` is released; if Clear instead runs
+/// into `wallet_context().clear()` and blocks on the paused writer, the
+/// timeout releases `pause` so the test fails cleanly rather than hanging.
+async fn clear_while_paused_and_release(
+    ctx: &Arc<AppContext>,
+    pause: &Arc<std::sync::Barrier>,
+) -> Result<(), TaskError> {
+    let mut clear = {
+        let ctx = Arc::clone(ctx);
+        tokio::spawn(async move { ctx.clear_network_database().await })
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(3), &mut clear).await {
+        Ok(result) => {
+            pass_test_pause(pause).await;
+            result.expect("clear task")
+        }
+        Err(_) => {
+            pass_test_pause(pause).await;
+            tokio::time::timeout(std::time::Duration::from_secs(30), clear)
+                .await
+                .expect("clear finishes after pause release")
+                .expect("clear task")
+        }
+    }
+}
+
+/// Hydration eagerly re-stores a legacy no-password seed envelope as
+/// `seed.raw.v1`. Clear Database must be refused while that re-store is in
+/// flight so it cannot delete the metadata and leave an orphaned raw seed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_database_is_refused_while_hydration_rewrites_no_password_seed() {
+    use crate::wallet_backend::secret_seam::SecretScheme;
+
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let (seed_hash, _seed) = seed_legacy_no_password_wallet_on_disk(&ctx);
+    let store = ctx.secret_store();
+    let view = WalletSeedView::new(&store);
+
+    let pause = backend.set_hydration_eager_rewrite_test_pause();
+    let hydration = {
+        let backend = Arc::clone(&backend);
+        let ctx = Arc::clone(&ctx);
+        tokio::task::spawn_blocking(move || backend.hydrate_context_wallets(&ctx))
+    };
+    // Hydration has read the legacy envelope and has not written `seed.raw.v1` yet.
+    pass_test_pause(&pause).await;
+    let refused = clear_while_paused_and_release(&ctx, &pause).await;
+    let hydrated = hydration.await.expect("hydration task");
+    let seed_left = view.contains(&seed_hash).expect("vault read");
+
+    assert!(
+        !(refused.is_ok() && seed_left),
+        "a Clear reported complete must leave no orphaned seed"
+    );
+    assert!(
+        matches!(refused, Err(TaskError::WalletDataClearShieldedBusy { .. })),
+        "Clear must be refused while hydration rewrites a legacy seed: {refused:?}"
+    );
+    hydrated.expect("hydration completes after the refused Clear");
+    assert_eq!(
+        view.scheme(&seed_hash).expect("vault scheme"),
+        SecretScheme::Unprotected,
+        "hydration eagerly re-stored the no-password seed"
+    );
+
+    ctx.clear_network_database()
+        .await
+        .expect("clear after hydration");
+    assert!(
+        !view.contains(&seed_hash).expect("vault read"),
+        "second Clear leaves no copy of the seed"
+    );
+    backend.shutdown().await;
+}
+
+/// While Clear Database holds exclusive access, hydration must skip its eager
+/// `seed.raw.v1` re-store so no raw seed is written during the wipe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hydration_skips_eager_seed_restore_while_clear_runs() {
+    use crate::wallet_backend::secret_seam::SecretScheme;
+
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let (seed_hash, _seed) = seed_legacy_no_password_wallet_on_disk(&ctx);
+    let store = ctx.secret_store();
+    let view = WalletSeedView::new(&store);
+
+    let pause = backend.set_clear_test_pause();
+    let clear = {
+        let ctx = Arc::clone(&ctx);
+        tokio::spawn(async move { ctx.clear_network_database().await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("clear acquired admission");
+
+    backend
+        .hydrate_context_wallets(&ctx)
+        .expect("hydration still reconstructs while Clear holds admission");
+    let scheme_during_clear = view.scheme(&seed_hash).expect("vault scheme");
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("release clear");
+    clear.await.expect("clear task").expect("clear wallet data");
+
+    assert_eq!(
+        scheme_during_clear,
+        SecretScheme::Absent,
+        "hydration must skip eager seed re-store while Clear runs"
+    );
+    assert!(
+        !view.contains(&seed_hash).expect("vault read"),
+        "Clear leaves no copy of the seed"
+    );
+    backend.shutdown().await;
+}
+
 #[cfg(any(feature = "mcp", feature = "cli"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn headless_shielded_init_requests_admission_before_opening_a_session() {

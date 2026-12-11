@@ -543,6 +543,8 @@ struct Inner {
     #[cfg(test)]
     unlock_test_pause: std::sync::Mutex<Option<Arc<std::sync::Barrier>>>,
     #[cfg(test)]
+    hydration_eager_rewrite_test_pause: std::sync::Mutex<Option<Arc<std::sync::Barrier>>>,
+    #[cfg(test)]
     shielded_admission_requests: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     registration_test_failure: std::sync::atomic::AtomicBool,
@@ -914,6 +916,8 @@ impl WalletBackend {
                 #[cfg(test)]
                 unlock_test_pause: std::sync::Mutex::new(None),
                 #[cfg(test)]
+                hydration_eager_rewrite_test_pause: std::sync::Mutex::new(None),
+                #[cfg(test)]
                 shielded_admission_requests: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
                 registration_test_failure: std::sync::atomic::AtomicBool::new(false),
@@ -1072,19 +1076,28 @@ impl WalletBackend {
     /// post-migration re-run migrated wallets stay invisible until the second
     /// restart.
     pub(crate) fn hydrate_context_wallets(&self, ctx: &Arc<AppContext>) -> Result<(), TaskError> {
+        // Hold shared Clear access across hydration when idle so Clear Database
+        // cannot delete metadata while eager no-password seed re-store writes
+        // `seed.raw.v1`. Lock order: `shielded_lifecycle` -> `wallet_context.writer`.
+        let clear_guard = self.inner.shielded_lifecycle.try_read().ok();
+        let allow_eager_migrate = clear_guard.is_some();
         self.inner.wallet_context.hydrate(|| {
             let view = self.single_key();
             Ok(crate::wallet_backend::wallet_context::WalletHydration {
                 single: view.list_persisted(),
                 single_wallets: view.hydrate_wallets_from_storage(),
-                wallets: hydration::hydrate_hd_wallets_from_views(
+                wallets: hydration::hydrate_hd_wallets_from_views_with_options(
                     &self.wallet_seeds(),
                     &WalletMetaView::new(&self.inner.app_kv),
                     ctx.network,
+                    allow_eager_migrate,
+                    #[cfg(test)]
+                    self.take_hydration_eager_rewrite_test_pause().as_deref(),
                 )?,
                 hd: self.load_wallet_metadata()?,
             })
         })?;
+        drop(clear_guard);
         ctx.has_wallet.store(
             ctx.wallet_context().has_any_wallet(),
             std::sync::atomic::Ordering::Relaxed,
@@ -1655,6 +1668,28 @@ impl WalletBackend {
             pause.wait();
             pause.wait();
         }
+    }
+
+    /// Pause the next hydration eager seed re-store twice on a two-party
+    /// barrier, after reading the legacy envelope and before writing `seed.raw.v1`.
+    #[cfg(test)]
+    pub(crate) fn set_hydration_eager_rewrite_test_pause(&self) -> Arc<std::sync::Barrier> {
+        let pause = Arc::new(std::sync::Barrier::new(2));
+        *self
+            .inner
+            .hydration_eager_rewrite_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&pause));
+        pause
+    }
+
+    #[cfg(test)]
+    fn take_hydration_eager_rewrite_test_pause(&self) -> Option<Arc<std::sync::Barrier>> {
+        self.inner
+            .hydration_eager_rewrite_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 
     /// Wallet ids the upstream manager holds, including loaded wallets no DET

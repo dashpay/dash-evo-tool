@@ -11,7 +11,7 @@ use dash_sdk::dpp::version::PlatformVersion;
 use dash_sdk::platform::Identifier;
 use egui::accesskit::Role;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 
 const NAME_FORMAT: &str = "Use 3 to 25 UTF-8 bytes without spaces or control characters.";
 const NARROW: f32 = 600.0;
@@ -585,20 +585,47 @@ fn a_default_recipient_problem_focuses_the_recipient_chooser() {
     );
 }
 
-/// Whether the `index`-th text input labelled `label` holds focus and is
-/// inside the window.
+/// The `index`-th input labelled `label`.
+fn nth_input<'a>(
+    harness: &'a Harness<'static, TokensScreen>,
+    role: Role,
+    label: &'a str,
+    index: usize,
+) -> egui_kittest::Node<'a> {
+    harness
+        .query_all_by_role_and_label(role, label)
+        .nth(index)
+        .unwrap_or_else(|| panic!("input {index} labelled {label} is shown"))
+}
+
+/// Runs one more frame: after `Harness::run`, egui can still report the
+/// widget rects from before the last scroll.
+fn settle(harness: &mut Harness<'static, TokensScreen>) {
+    harness.step();
+}
+
+/// Whether `node` shows whole: the editor's scroll view clips nothing of it.
+/// Call [`settle`] first.
+fn whole_in_view(harness: &Harness<'static, TokensScreen>, node: &egui_kittest::Node<'_>) -> bool {
+    // SAFETY: the value is an egui `Id` that egui itself gave to AccessKit.
+    let id = unsafe { egui::Id::from_high_entropy_bits(node.accesskit_node().locate().0.0) };
+    harness
+        .ctx
+        .read_response(id)
+        .is_some_and(|input| input.interact_rect.contains_rect(input.rect))
+}
+
+/// Whether the `index`-th input labelled `label` holds focus and shows whole
+/// in the editor.
 fn nth_input_focused_in_view(
-    harness: &Harness<'static, TokensScreen>,
+    harness: &mut Harness<'static, TokensScreen>,
     role: Role,
     label: &str,
     index: usize,
 ) -> bool {
-    let node = harness
-        .query_all_by_role_and_label(role, label)
-        .nth(index)
-        .unwrap_or_else(|| panic!("input {index} labelled {label} is shown"));
-    let rect = node.rect();
-    node.is_focused() && rect.top() >= 0.0 && rect.bottom() <= 780.0
+    settle(harness);
+    let node = nth_input(harness, role, label, index);
+    node.is_focused() && whole_in_view(harness, &node)
 }
 
 #[test]
@@ -621,7 +648,7 @@ fn a_name_problem_in_a_later_language_leads_to_that_input() {
 
     assert_eq!(harness.state().creator_workspace.section, Section::Basics);
     assert!(nth_input_focused_in_view(
-        &harness,
+        &mut harness,
         Role::TextInput,
         "Plural name",
         1
@@ -635,7 +662,7 @@ fn a_name_problem_in_a_later_language_leads_to_that_input() {
         .click();
     harness.run();
     assert!(nth_input_focused_in_view(
-        &harness,
+        &mut harness,
         Role::TextInput,
         "Plural name",
         1
@@ -674,7 +701,7 @@ fn a_recurring_problem_leads_to_its_parameter_or_phase() {
         Section::Distribution
     );
     assert!(nth_input_focused_in_view(
-        &harness,
+        &mut harness,
         Role::TextInput,
         Parameter::A.label(),
         0
@@ -691,7 +718,7 @@ fn a_recurring_problem_leads_to_its_parameter_or_phase() {
     let source = problem_of(&harness, DraftField::RecurringFunction);
     report_failed_check(&mut harness, source);
     assert!(nth_input_focused_in_view(
-        &harness,
+        &mut harness,
         Role::TextInput,
         "Amount until the next phase",
         1
@@ -717,7 +744,7 @@ fn a_scheduled_problem_leads_to_the_input_of_its_row() {
     let source = problem_of(&harness, DraftField::ScheduledAllocation);
     report_failed_check(&mut harness, source);
     assert!(nth_input_focused_in_view(
-        &harness,
+        &mut harness,
         Role::TextInput,
         "Scheduled amount",
         1
@@ -746,7 +773,7 @@ fn a_group_problem_leads_to_the_input_of_its_group_and_member() {
     use crate::model::token_creator::groups::GroupDraft;
     use crate::model::token_creator::rules::ActorDraft;
     use dash_sdk::dpp::platform_value::string_encoding::Encoding;
-    let (mut harness, _dir) = creator(Section::Review, 1260.0);
+    let (mut harness, _dir) = creator(Section::Groups, 1260.0);
     let draft = &mut harness.state_mut().creator_workspace.draft;
     let member = |byte| Identifier::from([byte; 32]).to_string(Encoding::Base58);
     draft.groups = vec![GroupDraft::new(0), GroupDraft::new(3)];
@@ -755,11 +782,20 @@ fn a_group_problem_leads_to_the_input_of_its_group_and_member() {
         group.members[1].identity = member(byte + 1);
     }
     draft.groups[1].members[1].identity = "not an identity".into();
+    harness.run();
+    settle(&mut harness);
+    assert!(
+        !whole_in_view(
+            &harness,
+            &nth_input(&harness, Role::TextInput, "Member identity ID", 3)
+        ),
+        "the input starts below the editor's view"
+    );
     let source = problem_of(&harness, DraftField::Groups);
     report_failed_check(&mut harness, source);
     assert_eq!(harness.state().creator_workspace.section, Section::Groups);
     assert!(nth_input_focused_in_view(
-        &harness,
+        &mut harness,
         Role::TextInput,
         "Member identity ID",
         3
@@ -773,7 +809,7 @@ fn a_group_problem_leads_to_the_input_of_its_group_and_member() {
     let source = problem_of(&harness, DraftField::MainGroupReplacement);
     report_failed_check(&mut harness, source);
     assert!(nth_input_focused_in_view(
-        &harness,
+        &mut harness,
         Role::ComboBox,
         "Who can change the main group",
         0

@@ -922,3 +922,28 @@ fn an_allocation_expired_before_broadcast_leads_to_its_date() {
     assert!(dates[1].is_focused());
     assert!(whole_in_view(&harness, &dates[1]));
 }
+
+#[test]
+fn inputs_are_recorded_as_targets_only_while_a_problem_is_followed() {
+    let (mut harness, _dir) = creator(Section::Groups, 1260.0);
+    two_groups(&mut harness);
+    harness.run();
+    let recorded = |harness: &Harness<'static, TokensScreen>| {
+        harness.ctx.data_mut(|data| {
+            data.get_temp::<super::Targets>(egui::Id::unique(super::TARGETS))
+                .map_or(0, |targets| targets.len())
+        })
+    };
+    assert_eq!(recorded(&harness), 0, "no problem is being followed");
+
+    harness.state_mut().creator_workspace.draft.groups[1].members[1].weight = "3".into();
+    let source = problem_of(&harness, DraftField::Groups);
+    report_failed_check(&mut harness, source);
+    assert!(nth_input_focused_in_view(
+        &mut harness,
+        Role::TextInput,
+        "Power",
+        3
+    ));
+    assert_eq!(recorded(&harness), 0, "the followed problem has arrived");
+}

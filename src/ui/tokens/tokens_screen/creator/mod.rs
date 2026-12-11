@@ -427,6 +427,9 @@ enum Target {
 /// replaces an earlier one, and `None` means the input shows from a later frame.
 const TARGETS: &str = "creator_targets";
 type Targets = Vec<(Target, Option<(egui::Id, egui::Rect)>)>;
+/// The targets [`target`] records: the failing input and its field, only
+/// while a problem is being followed.
+const WANTED: &str = "creator_wanted_targets";
 
 impl From<DraftField> for Target {
     fn from(field: DraftField) -> Self {
@@ -443,6 +446,13 @@ impl From<DraftInput> for Target {
 /// Records `input` as where a problem at `target` leads.
 fn target(ui: &Ui, target: impl Into<Target>, input: Option<&egui::Response>) {
     let target = target.into();
+    let wanted = egui::Id::unique(WANTED);
+    if !ui.data(|data| {
+        data.get_temp::<[Target; 2]>(wanted)
+            .is_some_and(|w| w.contains(&target))
+    }) {
+        return;
+    }
     ui.data_mut(|data| {
         data.get_temp_mut_or_default::<Targets>(egui::Id::unique(TARGETS))
             .push((target, input.map(|input| (input.id, input.rect))))
@@ -471,7 +481,24 @@ fn field(
     let live = egui::Id::unique(LIVE_ERRORS);
     ui.data_mut(|data| data.remove::<Vec<String>>(live));
     let targets = egui::Id::unique(TARGETS);
-    ui.data_mut(|data| data.remove::<Targets>(targets));
+    let wanted = egui::Id::unique(WANTED);
+    let arrive = state
+        .problems
+        .arrive
+        .filter(|arrive| fields.contains(arrive));
+    ui.data_mut(|data| {
+        data.remove::<Targets>(targets);
+        match arrive {
+            Some(arrive) => {
+                let input = state
+                    .problems
+                    .input(arrive)
+                    .map_or(Target::Field(arrive), Target::Input);
+                data.insert_temp(wanted, [input, Target::Field(arrive)]);
+            }
+            None => data.remove::<[Target; 2]>(wanted),
+        }
+    });
     let shown = ui
         .scope_builder(egui::UiBuilder::new().scope_id(scope), |ui| {
             egui::Frame::new()
@@ -498,13 +525,12 @@ fn field(
     {
         state.problems.focused(fields[0], id);
     }
-    if let Some(arrive) = state
-        .problems
-        .arrive
-        .filter(|arrive| fields.contains(arrive))
-    {
+    if let Some(arrive) = arrive {
         let targets = ui
-            .data_mut(|data| data.remove_temp::<Targets>(targets))
+            .data_mut(|data| {
+                data.remove::<[Target; 2]>(wanted);
+                data.remove_temp::<Targets>(targets)
+            })
             .unwrap_or_default();
         let found = |wanted| targets.iter().rev().find(|(target, _)| *target == wanted);
         let found = state

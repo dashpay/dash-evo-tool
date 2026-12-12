@@ -346,38 +346,89 @@ async fn managed_platform_balance(
         .expect("managed platform address balance")
 }
 
-/// Poll Platform directly via `AddressInfo::fetch` until the network read
-/// reflects a spend from `address` (nonce advanced past `pre_nonce` and
-/// balance at or below `max_balance`), then return the post-spend balance.
-async fn poll_post_spend_address_balance(
-    ctx: &crate::framework::harness::BackendTestContext,
+const POST_SPEND_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+struct PostSpendPoll {
     address: dash_sdk::dpp::address_funds::PlatformAddress,
     pre_nonce: u32,
     max_balance: u64,
+    timeout: Duration,
+    interval: Duration,
+}
+
+/// Drive `make_fut` on the large-stack SDK runtime, cancelling it on that
+/// runtime and stopping the caller's wait at the same absolute `deadline`.
+async fn run_on_large_stack_until<Fut, T>(
+    deadline: std::time::Instant,
+    make_fut: impl FnOnce() -> Fut + Send + 'static,
+) -> Option<T>
+where
+    Fut: std::future::Future<Output = T>,
+    T: Send + 'static,
+{
+    if std::time::Instant::now() >= deadline {
+        return None;
+    }
+    let sdk_deadline = tokio::time::Instant::from_std(deadline);
+    let worker = run_on_large_stack(move || async move {
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::timeout_at(sdk_deadline, make_fut()).await.ok()
+    });
+    match tokio::time::timeout_at(sdk_deadline, worker).await {
+        Ok(Some(value)) if std::time::Instant::now() < deadline => Some(value),
+        _ => None,
+    }
+}
+
+async fn sleep_before_deadline(interval: Duration, deadline: std::time::Instant) -> bool {
+    tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
+        tokio::time::sleep(interval),
+    )
+    .await
+    .is_ok()
+}
+
+async fn poll_post_spend_address_balance_with<E, Fut, SleepFut>(
+    poll: PostSpendPoll,
     step: &str,
-) -> u64 {
-    let poll_timeout = harness::MAX_TEST_TIMEOUT;
-    let poll_interval = Duration::from_secs(5);
-    let start = std::time::Instant::now();
+    now: impl Fn() -> std::time::Instant,
+    mut fetch: impl FnMut(std::time::Instant) -> Fut,
+    mut sleep: impl FnMut(Duration, std::time::Instant) -> SleepFut,
+) -> Option<u64>
+where
+    E: std::fmt::Display,
+    Fut:
+        std::future::Future<Output = Option<Result<Option<dash_sdk::query_types::AddressInfo>, E>>>,
+    SleepFut: std::future::Future<Output = bool>,
+{
+    let PostSpendPoll {
+        address,
+        pre_nonce,
+        max_balance,
+        timeout: poll_timeout,
+        interval: poll_interval,
+    } = poll;
+    let deadline = now().checked_add(poll_timeout)?;
 
     loop {
-        let fetch_result = run_on_large_stack({
-            let sdk = ctx.app_context.sdk();
-            move || async move {
-                use dash_sdk::platform::Fetch;
-                dash_sdk::query_types::AddressInfo::fetch(&sdk, address).await
-            }
-        })
-        .await;
+        if now() >= deadline {
+            return None;
+        }
 
-        match fetch_result {
+        match fetch(deadline).await? {
             Ok(Some(info)) if info.nonce > pre_nonce && info.balance <= max_balance => {
+                if now() >= deadline {
+                    return None;
+                }
                 tracing::info!(
                     "{step}: direct AddressInfo confirmed post-spend balance={} nonce={} for {address:?}",
                     info.balance,
                     info.nonce
                 );
-                return info.balance;
+                return Some(info.balance);
             }
             Ok(Some(info)) => {
                 tracing::info!(
@@ -402,14 +453,394 @@ async fn poll_post_spend_address_balance(
             }
         }
 
-        if start.elapsed() > poll_timeout {
-            panic!(
-                "{step}: direct AddressInfo for {address:?} did not reflect spend within \
-                 {poll_timeout:?} (expected nonce > {pre_nonce} and balance <= {max_balance})"
-            );
+        if now()
+            .checked_add(poll_interval)
+            .is_none_or(|next| next >= deadline)
+            || !sleep(poll_interval, deadline).await
+        {
+            return None;
         }
+    }
+}
 
-        tokio::time::sleep(poll_interval).await;
+/// Poll Platform directly via `AddressInfo::fetch` until the network read
+/// reflects a spend from `address` (nonce advanced past `pre_nonce` and
+/// balance at or below `max_balance`), then return the post-spend balance.
+async fn poll_post_spend_address_balance(
+    ctx: &crate::framework::harness::BackendTestContext,
+    address: dash_sdk::dpp::address_funds::PlatformAddress,
+    pre_nonce: u32,
+    max_balance: u64,
+    step: &str,
+) -> u64 {
+    let poll_timeout = harness::MAX_TEST_TIMEOUT;
+    let sdk = ctx.app_context.sdk();
+    poll_post_spend_address_balance_with(
+        PostSpendPoll {
+            address,
+            pre_nonce,
+            max_balance,
+            timeout: poll_timeout,
+            interval: POST_SPEND_POLL_INTERVAL,
+        },
+        step,
+        std::time::Instant::now,
+        move |deadline| {
+            let sdk = sdk.clone();
+            run_on_large_stack_until(deadline, move || async move {
+                use dash_sdk::platform::Fetch;
+                dash_sdk::query_types::AddressInfo::fetch(&sdk, address).await
+            })
+        },
+        sleep_before_deadline,
+    )
+    .await
+    .unwrap_or_else(|| {
+        panic!(
+            "{step}: direct AddressInfo for {address:?} did not reflect spend within \
+             {poll_timeout:?} (expected nonce > {pre_nonce} and balance <= {max_balance})"
+        )
+    })
+}
+
+mod tc_014_poll_post_spend_tests {
+    use super::*;
+    use dash_sdk::dpp::address_funds::PlatformAddress;
+    use dash_sdk::query_types::AddressInfo;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn test_poll(timeout: Duration, interval: Duration) -> PostSpendPoll {
+        PostSpendPoll {
+            address: PlatformAddress::P2pkh([7; 20]),
+            pre_nonce: 1,
+            max_balance: 500,
+            timeout,
+            interval,
+        }
+    }
+
+    fn info(balance: u64, nonce: u32) -> AddressInfo {
+        AddressInfo {
+            address: PlatformAddress::P2pkh([7; 20]),
+            balance,
+            nonce,
+        }
+    }
+
+    struct DropNotify(Option<tokio::sync::oneshot::Sender<()>>);
+
+    impl Drop for DropNotify {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tc_014_poll_post_spend_passes_on_in_time_matching_result() {
+        let base = std::time::Instant::now();
+        let elapsed = Rc::new(Cell::new(Duration::ZERO));
+        let attempts = Rc::new(Cell::new(0usize));
+        let poll = test_poll(harness::MAX_TEST_TIMEOUT, POST_SPEND_POLL_INTERVAL);
+
+        let result = poll_post_spend_address_balance_with(
+            poll,
+            "step_transfer_credits",
+            {
+                let elapsed = Rc::clone(&elapsed);
+                move || base + elapsed.get()
+            },
+            {
+                let elapsed = Rc::clone(&elapsed);
+                let attempts = Rc::clone(&attempts);
+                move |_deadline| {
+                    let n = attempts.get() + 1;
+                    attempts.set(n);
+                    let elapsed = Rc::clone(&elapsed);
+                    async move {
+                        elapsed.set(elapsed.get() + Duration::from_secs(1));
+                        match n {
+                            1 => Some(Ok(Some(info(600, 1)))),
+                            2 => Some(Ok(None)),
+                            3 => Some(Err("transient")),
+                            _ => Some(Ok(Some(info(450, 2)))),
+                        }
+                    }
+                }
+            },
+            {
+                let elapsed = Rc::clone(&elapsed);
+                move |interval, deadline| {
+                    let elapsed = Rc::clone(&elapsed);
+                    async move {
+                        let next = base + elapsed.get() + interval;
+                        if next >= deadline {
+                            elapsed.set(deadline.saturating_duration_since(base));
+                            false
+                        } else {
+                            elapsed.set(elapsed.get() + interval);
+                            true
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(result, Some(450));
+        assert_eq!(attempts.get(), 4);
+
+        // Also confirm an in-time fetch succeeds on the real large-stack SDK runtime.
+        let ran_on_sdk_thread = Arc::new(AtomicBool::new(false));
+        let ran_on_sdk_thread_worker = Arc::clone(&ran_on_sdk_thread);
+        let live_result = poll_post_spend_address_balance_with(
+            test_poll(Duration::from_secs(2), Duration::from_millis(20)),
+            "step_withdraw",
+            std::time::Instant::now,
+            move |deadline| {
+                let flag = Arc::clone(&ran_on_sdk_thread_worker);
+                run_on_large_stack_until(deadline, move || async move {
+                    flag.store(
+                        std::thread::current().name() == Some("e2e-sdk"),
+                        Ordering::SeqCst,
+                    );
+                    Ok::<_, &'static str>(Some(info(400, 2)))
+                })
+            },
+            sleep_before_deadline,
+        )
+        .await;
+        assert_eq!(live_result, Some(400));
+        assert!(
+            ran_on_sdk_thread.load(Ordering::SeqCst),
+            "fetch must execute on the e2e-sdk large-stack runtime"
+        );
+    }
+
+    #[tokio::test]
+    async fn tc_014_poll_post_spend_rejects_stale_at_359s_followed_by_5s_sleep() {
+        let base = std::time::Instant::now();
+        let elapsed = Rc::new(Cell::new(Duration::ZERO));
+        let attempts = Rc::new(Cell::new(0usize));
+        let poll = test_poll(harness::MAX_TEST_TIMEOUT, POST_SPEND_POLL_INTERVAL);
+
+        let result = poll_post_spend_address_balance_with(
+            poll,
+            "step_transfer_credits",
+            {
+                let elapsed = Rc::clone(&elapsed);
+                move || base + elapsed.get()
+            },
+            {
+                let elapsed = Rc::clone(&elapsed);
+                let attempts = Rc::clone(&attempts);
+                move |_deadline| {
+                    let n = attempts.get() + 1;
+                    attempts.set(n);
+                    let elapsed = Rc::clone(&elapsed);
+                    async move {
+                        if n == 1 {
+                            elapsed.set(Duration::from_secs(359));
+                            Some(Ok::<_, &'static str>(Some(info(600, 1))))
+                        } else {
+                            // Would succeed if polled after the 5s sleep (364s > 360s).
+                            Some(Ok(Some(info(450, 2))))
+                        }
+                    }
+                }
+            },
+            {
+                let elapsed = Rc::clone(&elapsed);
+                move |interval, _deadline| {
+                    let elapsed = Rc::clone(&elapsed);
+                    async move {
+                        elapsed.set(elapsed.get() + interval);
+                        true
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert!(
+            result.is_none(),
+            "stale attempt at 359s followed by 5s sleep must time out instead of succeeding: {result:?}"
+        );
+        assert_eq!(
+            attempts.get(),
+            1,
+            "must not start a post-deadline fetch after the 359s stale attempt"
+        );
+        assert!(
+            elapsed.get() <= harness::MAX_TEST_TIMEOUT,
+            "poll must not exceed the 360s budget, reached {:?}",
+            elapsed.get()
+        );
+    }
+
+    #[tokio::test]
+    async fn tc_014_poll_post_spend_rejects_late_matching_result_after_deadline() {
+        let base = std::time::Instant::now();
+        let elapsed = Rc::new(Cell::new(Duration::ZERO));
+        let poll = test_poll(harness::MAX_TEST_TIMEOUT, POST_SPEND_POLL_INTERVAL);
+
+        let result = poll_post_spend_address_balance_with(
+            poll,
+            "step_withdraw",
+            {
+                let elapsed = Rc::clone(&elapsed);
+                move || base + elapsed.get()
+            },
+            {
+                let elapsed = Rc::clone(&elapsed);
+                move |_deadline| {
+                    let elapsed = Rc::clone(&elapsed);
+                    async move {
+                        elapsed.set(Duration::from_secs(360));
+                        Some(Ok::<_, &'static str>(Some(info(450, 2))))
+                    }
+                }
+            },
+            |_interval, _deadline| async move { true },
+        )
+        .await;
+
+        assert!(
+            result.is_none(),
+            "matching result arriving at or after the 360s deadline must be rejected: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tc_014_poll_post_spend_cancels_pending_fetch_on_large_stack_runtime() {
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let dropped_tx = Arc::new(std::sync::Mutex::new(Some(dropped_tx)));
+        let ran_on_sdk_thread = Arc::new(AtomicBool::new(false));
+        let attempts = Arc::new(AtomicUsize::new(0));
+
+        let poll_future = poll_post_spend_address_balance_with(
+            test_poll(Duration::from_millis(60), Duration::from_secs(5)),
+            "step_transfer_credits",
+            std::time::Instant::now,
+            {
+                let dropped_tx = Arc::clone(&dropped_tx);
+                let ran_on_sdk_thread = Arc::clone(&ran_on_sdk_thread);
+                let attempts = Arc::clone(&attempts);
+                move |deadline| {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    let tx = dropped_tx.lock().expect("lock").take();
+                    let flag = Arc::clone(&ran_on_sdk_thread);
+                    run_on_large_stack_until(deadline, move || async move {
+                        flag.store(
+                            std::thread::current().name() == Some("e2e-sdk"),
+                            Ordering::SeqCst,
+                        );
+                        let _guard = DropNotify(tx);
+                        std::future::pending::<Result<Option<AddressInfo>, &'static str>>().await
+                    })
+                }
+            },
+            sleep_before_deadline,
+        );
+
+        let result = tokio::time::timeout(Duration::from_secs(2), poll_future)
+            .await
+            .expect("poll must time out at its budget instead of hanging on pending fetch");
+        assert!(result.is_none(), "pending fetch must fail with timeout");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(
+            ran_on_sdk_thread.load(Ordering::SeqCst),
+            "pending fetch must have started on e2e-sdk runtime"
+        );
+        tokio::time::timeout(Duration::from_secs(1), dropped_rx)
+            .await
+            .expect("pending SDK future must be cancelled and dropped on sdk_runtime at deadline")
+            .expect("drop guard channel closed");
+    }
+
+    #[tokio::test]
+    async fn tc_014_poll_post_spend_cancels_late_fetch_on_large_stack_runtime() {
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let dropped_tx = Arc::new(std::sync::Mutex::new(Some(dropped_tx)));
+        let completed_after_deadline = Arc::new(AtomicBool::new(false));
+
+        let poll_future = poll_post_spend_address_balance_with(
+            test_poll(Duration::from_millis(60), Duration::from_secs(5)),
+            "step_withdraw",
+            std::time::Instant::now,
+            {
+                let dropped_tx = Arc::clone(&dropped_tx);
+                let completed_after_deadline = Arc::clone(&completed_after_deadline);
+                move |deadline| {
+                    let tx = dropped_tx.lock().expect("lock").take();
+                    let completed = Arc::clone(&completed_after_deadline);
+                    run_on_large_stack_until(deadline, move || async move {
+                        let _guard = DropNotify(tx);
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        completed.store(true, Ordering::SeqCst);
+                        Ok::<_, &'static str>(Some(info(400, 2)))
+                    })
+                }
+            },
+            sleep_before_deadline,
+        );
+
+        let result = tokio::time::timeout(Duration::from_secs(2), poll_future)
+            .await
+            .expect("poll must time out at its budget instead of waiting for late fetch");
+        assert!(result.is_none(), "late fetch must fail with timeout");
+        tokio::time::timeout(Duration::from_secs(1), dropped_rx)
+            .await
+            .expect("late SDK future must be cancelled and dropped on sdk_runtime at deadline")
+            .expect("drop guard channel closed");
+        assert!(
+            !completed_after_deadline.load(Ordering::SeqCst),
+            "late SDK future must be cancelled before completing past deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn tc_014_poll_post_spend_bounds_worker_wait_and_expired_deadline() {
+        assert_eq!(harness::MAX_TEST_TIMEOUT, Duration::from_secs(360));
+
+        // Already-expired deadline must not spawn or run the SDK future.
+        let started = Arc::new(AtomicBool::new(false));
+        let started_worker = Arc::clone(&started);
+        let expired = run_on_large_stack_until(std::time::Instant::now(), move || async move {
+            started_worker.store(true, Ordering::SeqCst);
+            42u64
+        })
+        .await;
+        assert_eq!(expired, None);
+        assert!(!started.load(Ordering::SeqCst));
+
+        // A worker blocked past the deadline must not hold up the caller or
+        // allow its late matching result to be accepted.
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            poll_post_spend_address_balance_with(
+                test_poll(Duration::from_millis(50), Duration::from_secs(5)),
+                "step_transfer_credits",
+                std::time::Instant::now,
+                |deadline| {
+                    run_on_large_stack_until(deadline, || async move {
+                        std::thread::sleep(Duration::from_millis(250));
+                        Ok::<_, &'static str>(Some(info(400, 2)))
+                    })
+                },
+                sleep_before_deadline,
+            ),
+        )
+        .await
+        .expect("caller must stop waiting for blocked worker at deadline");
+        assert!(
+            result.is_none(),
+            "blocked worker completing after deadline must time out: {result:?}"
+        );
     }
 }
 

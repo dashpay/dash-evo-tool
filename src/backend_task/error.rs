@@ -415,7 +415,7 @@ pub enum TaskError {
     },
     #[error("The token creation check took too long. Check the connection and try checking again.")]
     TokenCreatorReadTimeout { #[source] source: tokio::time::error::Elapsed },
-    #[error("The token draft needs a correction. Return to the indicated section and prepare it again.")]
+    #[error("The {section} step needs a correction. {field}: {issue}", section = .source.section.label(), field = .source.field, issue = .source.issue)]
     InvalidTokenDraft { #[source] source: Box<crate::model::token_creator::DraftError> },
     #[error("The creation details have changed. Prepare and review the token again before creating it.")]
     TokenCreatorChanged,

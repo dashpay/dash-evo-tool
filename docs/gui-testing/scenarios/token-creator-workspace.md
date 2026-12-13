@@ -93,9 +93,15 @@ prototype to make the native application pass.
    parameter. Verify examples and consequences. Press Tab twice, then Escape;
    focus returns to the opener. Check accessible names for text fields, selectors
    and help buttons. **Video tutorial** points to the approved tutorial folder.
-9. Open **Review** without an identity. The draft overview remains readable;
-   creation is unavailable and the screen explains how to choose an owner.
-   Nothing in this procedure spends credits or produces a success receipt.
+9. Open **Review** without an identity. The draft overview remains readable.
+   With the invalid document definition from step 7 as the remaining draft
+   error, selecting **Create** in the footer validates the draft offline and
+   returns to **Search & documents** without opening the dialog. Verify that
+   correction path, then clear the definition or restore valid JSON and resolve
+   any other draft errors. Return to **Review** and select **Create**: the
+   **Create your token** dialog opens, **Continue** stays unavailable and the
+   dialog explains how to choose an owner. Close it with **Cancel**. Nothing in
+   this procedure spends credits or produces a success receipt.
 10. Repeat the important layouts in light and dark themes, at a normal desktop
     width and a narrower window. The selected section stays visible in the
     horizontal row; summary and navigation remain reachable. Inspect all seven
@@ -115,12 +121,13 @@ one registration and a maximum spend first. Account for the registration charge
 plus additional processing/storage charges; the app does not promise an exact
 settled total. An equivalent fixture is required for each build in an A/B run.
 
-1. Load and unlock the fixture owner. Select an eligible signing key and use
-   **Check settings**. Inspect owner, network, amounts, powers, distribution,
+1. Load and unlock the fixture owner. On **Review**, select **Create**, choose
+   the owner and an eligible signing key in the dialog and select
+   **Continue**. Inspect owner, network, amounts, powers, distribution,
    group positions, history, documents and the full JSON. Compare the displayed
    registration charge and owner balance in DASH and credits.
-2. Edit one setting after the check. Creation must require another check and
-   review. If another client changes the owner's state before creation, the app
+2. Edit one setting after the check. Creation must require **Continue** again
+   and another review. If another client changes the owner's state before creation, the app
    must return to review before broadcasting a changed payload.
 3. Acknowledge the reviewed settings and select **Create token and pay fees**
    once. Navigate away and back during the request. No second paid submission

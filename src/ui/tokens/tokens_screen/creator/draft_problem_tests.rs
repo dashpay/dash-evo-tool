@@ -261,6 +261,8 @@ fn check_fails_while_on_supply(
     let request = BackendTaskContext::for_dispatch_on(&BackendTask::None, network);
     screen.creator_workspace.pending = Some(request.clone());
     screen.creator_workspace.pending_draft = Some((owner, checked));
+    // Continue chose the owner it checks.
+    screen.creator_workspace.problems.owner_chosen = true;
     screen.display_backend_task_error(
         &request,
         &TaskError::InvalidTokenDraft {

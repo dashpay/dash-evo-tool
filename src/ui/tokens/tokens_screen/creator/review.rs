@@ -8,9 +8,7 @@ use crate::model::token_creator::{
 };
 use crate::ui::{MessageType, components::MessageBanner};
 use dash_sdk::dpp::{
-    data_contract::accessors::{v0::DataContractV0Getters, v1::DataContractV1Getters},
-    identity::identity_public_key::accessors::v0::IdentityPublicKeyGettersV0,
-    platform_value::string_encoding::Encoding,
+    data_contract::accessors::v1::DataContractV1Getters, platform_value::string_encoding::Encoding,
     version::PlatformVersion,
 };
 
@@ -65,16 +63,7 @@ impl TokensScreen {
                 }
                 if record.status == RegistrationStatus::Confirmed {
                     ui.label("These identifiers come from the accepted contract. A draft or a broadcast alone is not proof of creation.");
-                    if self
-                        .creator_workspace
-                        .outcome
-                        .as_ref()
-                        .is_none_or(|outcome| {
-                            !outcome.local_cache_saved
-                                || !outcome.journal_saved
-                                || outcome.record != record
-                        })
-                    {
+                    if !self.receipt_saved(&record) {
                         ui.label("The token was created, but a local save did not finish. Restore the local receipt to save it and the token again; this does not create or pay for another token.");
                     }
                     if ui.button("Open contract").clicked() {
@@ -96,16 +85,7 @@ impl TokensScreen {
                     }
                     if ui
                         .add_enabled(
-                            !pending
-                                && self
-                                    .creator_workspace
-                                    .outcome
-                                    .as_ref()
-                                    .is_some_and(|outcome| {
-                                        outcome.journal_saved
-                                            && outcome.local_cache_saved
-                                            && outcome.record == record
-                                    }),
+                            !pending && self.receipt_saved(&record),
                             egui::Button::new("Create another token"),
                         )
                         .clicked()
@@ -179,18 +159,6 @@ impl TokensScreen {
             });
             return action;
         }
-        self.invalidate_creator_review();
-        self.selected_key = self.selected_identity.as_ref().and_then(|identity| {
-            self.selected_key.as_ref().and_then(|key| {
-                crate::ui::helpers::signable_key_now(
-                    identity,
-                    key,
-                    self.app_context.contract_signing_scope(),
-                )
-                .cloned()
-            })
-        });
-        let mut unlocked = false;
         card(ui, |ui| {
             heading(
                 ui,
@@ -199,180 +167,28 @@ impl TokensScreen {
                 &mut self.creator_workspace.help,
             );
             ui.label("Check the choices your holders will live with.");
-            ui.label("Check the settings and owner without spending credits. You will confirm creation separately. Editing the draft requires another check.");
-            heading(
-                ui,
-                "Issuer, fees & readiness",
-                "readiness",
-                &mut self.creator_workspace.help,
-            );
-            let mut issuers = self
-                .identities
-                .values()
-                .filter(|identity| super::super::offered_by_token_creator(identity))
-                .peekable();
-            let no_issuers = issuers.peek().is_none();
-            let previous_issuer = self.selected_identity.as_ref().map(|qi| qi.identity.id());
-            ui.add_enabled_ui(!pending, |ui| {
-                action |= crate::ui::helpers::add_identity_key_chooser(
-                    ui,
-                    &self.app_context,
-                    issuers,
-                    &mut self.selected_identity,
-                    &mut self.selected_key,
-                    crate::ui::helpers::TransactionType::RegisterContract,
-                    self.app_context.contract_signing_scope(),
-                );
-            });
-            let issuer = self.selected_identity.as_ref().map(|qi| qi.identity.id());
-            if issuer != previous_issuer {
-                self.app_context.set_selected_identity(issuer);
-            }
-            if no_issuers && ui.button("Load identity").clicked() {
-                action = AppAction::AddScreen(
-                    crate::ui::ScreenType::AddExistingIdentity.create_screen(&self.app_context),
-                );
-            }
-            self.update_selected_wallet();
-            unlocked = self.ensure_wallet_unlocked(ui);
-            let binding = self
-                .selected_identity
-                .as_ref()
-                .zip(self.selected_key.as_ref());
-            if self
-                .creator_workspace
-                .prepared
-                .as_ref()
-                .is_some_and(|prepared| {
-                    binding.is_none_or(|(owner, key)| {
-                        owner.identity.id() != prepared.contract.owner_id() || *key != prepared.key
-                    }) || prepared.network != self.app_context.network
-                        || prepared.protocol_version
-                            != self.app_context.platform_version().protocol_version
-                })
-            {
-                self.creator_workspace.prepared = None;
-                self.creator_workspace.acknowledged = false;
-            }
-            if let Some((owner, key)) = binding {
-                ui.label(format!(
-                    "Selected owner: {}",
-                    owner.identity.id().to_string(Encoding::Base58)
-                ));
-                ui.label(format!("Signing key: {}", key.id()));
-            } else {
-                ui.label(
-                    "Choose an identity and an available authentication key to prepare the review.",
-                );
-            }
-            if ui
-                .add_enabled(
-                    !pending && unlocked && binding.is_some(),
-                    egui::Button::new("Check settings"),
-                )
-                .clicked()
-                && let Some((owner, key)) = binding
-            {
-                let task = TokenTask::PrepareTokenCreation {
-                    draft: Box::new(self.creator_workspace.draft.clone()),
-                    owner: owner.identity.id(),
-                    signing_key: Box::new(key.clone()),
-                };
-                self.creator_workspace.pending_draft =
-                    Some((owner.identity.id(), self.creator_workspace.draft.clone()));
-                action = self.begin_workspace_task(task);
-            }
+            ui.label("When the draft is ready, choose Create. You then choose the owner identity, check the settings without spending credits, and confirm the charge.");
         });
-        if self.creator_workspace.prepared.is_none() {
-            card(ui, |ui| {
-                ui.heading("Draft overview");
-                ui.label("Inspect these settings while drafting. Choose an owner and check the settings when you are ready for the final review.");
-                human_review(ui, &self.creator_workspace.draft);
-            });
-        }
-        if let (Some(prepared), Some(draft)) = (
-            self.creator_workspace.prepared.clone(),
-            self.creator_workspace.reviewed_draft.clone(),
-        ) {
-            card(ui, |ui| {
-                ui.heading("Final review");
-                ui.label(format!("Network: {}", prepared.network));
-                egui::CollapsingHeader::new("Technical details").show(ui, |ui| {
-                    ui.label(format!("Protocol version: {}", prepared.protocol_version));
-                });
-                copy_id(ui, "Owner", prepared.contract.owner_id());
-                copy_id(ui, "Contract ID to be signed", prepared.contract.id());
-                if let Some(id) = prepared.contract.token_id(0) {
-                    copy_id(ui, "Token ID to be created", id);
-                }
-                ui.label("These IDs are prepared, not registered. If another operation changes the creation details, a new review is required.");
-                label(
-                    ui,
-                    "Creation charge",
-                    "fee",
-                    &mut self.creator_workspace.help,
-                );
-                ui.label(format!(
-                    "Registration charge: {dash} ({credits} credits)",
-                    dash = crate::model::fee_estimation::format_credits_as_dash(
-                        prepared.registration_cost
-                    ),
-                    credits = prepared.registration_cost,
-                ));
-                ui.label(format!(
-                    "Owner balance when checked: {dash} ({credits} credits)",
-                    dash = crate::model::fee_estimation::format_credits_as_dash(
-                        prepared.owner_balance
-                    ),
-                    credits = prepared.owner_balance,
-                ));
-                ui.label("Processing and storage charges are additional. This is not a settled total fee; the app does not yet receive an exact final fee for this operation.");
-                if prepared.owner_balance < prepared.registration_cost {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        "Add credits to this identity, then prepare the review again.",
-                    );
-                    if let Some(identity) = self.selected_identity.clone()
-                        && ui.button("Add identity credits").clicked()
-                    {
-                        action = AppAction::AddScreen(
-                            crate::ui::ScreenType::TopUpIdentity(identity)
-                                .create_screen(&self.app_context),
-                        );
-                    }
-                }
-                human_review(ui, &draft);
-                if let Ok(version) = PlatformVersion::get(prepared.protocol_version) {
-                    json_tools(ui, &prepared.contract, version);
-                }
-                checkbox(
-                    ui,
-                    "I reviewed the amounts, recipients, permissions and irreversible settings.",
-                    "review",
-                    &mut self.creator_workspace.acknowledged,
-                    &mut self.creator_workspace.help,
-                );
-                if ui
-                    .add_enabled(
-                        !pending
-                            && self.creator_workspace.acknowledged
-                            && unlocked
-                            && prepared.owner_balance >= prepared.registration_cost,
-                        egui::Button::new("Create token and pay fees"),
-                    )
-                    .clicked()
-                {
-                    self.creator_workspace.pending_draft =
-                        Some((prepared.contract.owner_id(), draft));
-                    action = self.begin_workspace_task(TokenTask::SubmitTokenCreation {
-                        prepared: Box::new(prepared),
-                    });
-                }
-            });
-        }
+        card(ui, |ui| {
+            ui.heading("Draft overview");
+            human_review(ui, &self.creator_workspace.draft);
+        });
         action
     }
-    fn begin_workspace_task(&mut self, task: TokenTask) -> AppAction {
+    /// Both local saves of this confirmed creation finished.
+    pub(super) fn receipt_saved(
+        &self,
+        record: &crate::model::token_creator::registration::RegistrationRecord,
+    ) -> bool {
+        self.creator_workspace
+            .outcome
+            .as_ref()
+            .is_some_and(|outcome| {
+                outcome.journal_saved && outcome.local_cache_saved && outcome.record == *record
+            })
+    }
+
+    pub(super) fn begin_workspace_task(&mut self, task: TokenTask) -> AppAction {
         if self.creator_workspace.pending.is_some() {
             return AppAction::None;
         }
@@ -406,6 +222,7 @@ impl TokensScreen {
                 self.creator_workspace.acknowledged = false;
             }
             BackendTaskSuccessResult::TokenCreationOutcome(outcome) => {
+                self.close_create_dialog();
                 self.creator_workspace.recovery = Some(outcome.record.clone());
                 self.creator_workspace.outcome = Some(*outcome.clone());
                 self.creator_workspace.prepared = None;
@@ -425,23 +242,11 @@ impl TokensScreen {
         self.creator_workspace.pending = None;
         self.creator_workspace.prepared = None;
         if let TaskError::InvalidTokenDraft { source } = error {
-            // The banner and the field show the problem; only a check of the
-            // draft and owner still in place moves there.
-            let owner = self
-                .selected_identity
-                .as_ref()
-                .map(|identity| identity.identity.id());
             let checked = self.creator_workspace.pending_draft.clone().map_or_else(
-                || (owner, self.creator_workspace.draft.clone()),
+                || (self.checked_owner(), self.creator_workspace.draft.clone()),
                 |(owner, draft)| (Some(owner), draft),
             );
-            let current = checked.0 == owner && checked.1 == self.creator_workspace.draft;
-            if current {
-                self.creator_workspace.section = source.section;
-            }
-            self.creator_workspace
-                .problems
-                .report(source, checked, error.to_string(), current);
+            self.show_draft_problem(source, error.to_string(), checked);
         } else {
             self.creator_workspace.notice = Some(error.to_string());
         }
@@ -470,7 +275,7 @@ impl TokensScreen {
     }
 }
 
-fn copy_id(ui: &mut Ui, caption: &str, id: dash_sdk::platform::Identifier) {
+pub(super) fn copy_id(ui: &mut Ui, caption: &str, id: dash_sdk::platform::Identifier) {
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("{caption}: {}", id.to_string(Encoding::Base58)));
         if ui.button(format!("Copy {caption}")).clicked() {
@@ -478,7 +283,11 @@ fn copy_id(ui: &mut Ui, caption: &str, id: dash_sdk::platform::Identifier) {
         }
     });
 }
-fn json_tools(ui: &mut Ui, contract: &dash_sdk::platform::DataContract, version: &PlatformVersion) {
+pub(super) fn json_tools(
+    ui: &mut Ui,
+    contract: &dash_sdk::platform::DataContract,
+    version: &PlatformVersion,
+) {
     match review_json(contract, version) {
         Ok(json) => {
             ui.horizontal(|ui| {
@@ -506,7 +315,7 @@ fn json_tools(ui: &mut Ui, contract: &dash_sdk::platform::DataContract, version:
         }
     }
 }
-fn human_review(ui: &mut Ui, draft: &TokenDraft) {
+pub(super) fn human_review(ui: &mut Ui, draft: &TokenDraft) {
     for section in Section::ALL
         .into_iter()
         .filter(|section| *section != Section::Review)
@@ -550,6 +359,7 @@ fn human_review(ui: &mut Ui, draft: &TokenDraft) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dash_sdk::dpp::data_contract::accessors::v0::DataContractV0Getters;
     fn prepared(
         context: &crate::context::AppContext,
     ) -> crate::model::token_creator::registration::PreparedRegistration {
@@ -877,7 +687,9 @@ mod tests {
             .unwrap();
         let message = source.to_string();
         let (mut harness, _) = render_review(screen);
-        harness.get_by_label("Check settings").click();
+        harness.state_mut().creator_workspace.creating = true;
+        harness.run_steps(15);
+        harness.get_by_label("Continue").click();
         harness.run_steps(2);
         let request = harness.state().creator_workspace.pending.clone().unwrap();
         harness.state_mut().display_backend_task_error(
@@ -941,14 +753,17 @@ mod tests {
         prepared.protocol_version = version.protocol_version;
         screen.creator_workspace.recovery_loaded = true;
         let (mut harness, actions) = render_review(screen);
-        harness.get_by_label("Check settings").click();
+        harness.state_mut().creator_workspace.creating = true;
+        harness.run_steps(15);
+        harness.get_by_label("Continue").click();
         harness.run_steps(2);
         let request = harness.state().creator_workspace.pending.clone().unwrap();
         harness.state_mut().display_backend_task_result(
             &request,
             BackendTaskSuccessResult::TokenCreationPrepared(Box::new(prepared)),
         );
-        harness.run_steps(2);
+        // The dialog finishes opening the reviewed sections before the click.
+        harness.run_steps(40);
         harness
             .get_by_label(
                 "I reviewed the amounts, recipients, permissions and irreversible settings.",
@@ -1109,18 +924,19 @@ mod tests {
     }
 
     fn render_review(
-        screen: TokensScreen,
+        mut screen: TokensScreen,
     ) -> (
         egui_kittest::Harness<'static, TokensScreen>,
         std::rc::Rc<std::cell::RefCell<Vec<AppAction>>>,
     ) {
         let actions = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let seen = actions.clone();
+        screen.creator_workspace.section = Section::Review;
         let mut harness = crate::test_support::harness_builder_with_app_fonts()
             .with_size(egui::vec2(1000.0, 3200.0))
             .build_ui_state(
                 move |ui, screen: &mut TokensScreen| {
-                    let action = screen.render_workspace_review(ui);
+                    let action = screen.render_token_workspace(&ui.ctx().clone(), ui);
                     if !matches!(action, AppAction::None) {
                         seen.borrow_mut().push(action);
                     }

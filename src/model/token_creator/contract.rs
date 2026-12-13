@@ -264,13 +264,14 @@ pub fn validate_submission_time(contract: &DataContract, now_ms: u64) -> Result<
     for token in contract.tokens().values() {
         if let Some(TokenPreProgrammedDistribution::V0(schedule)) =
             token.distribution_rules().pre_programmed_distribution()
-            && schedule.distributions.keys().any(|time| *time <= now_ms)
+            && let Some(time) = schedule.distributions.keys().find(|time| **time <= now_ms)
         {
             return Err(DraftError::new(
                 Section::Distribution,
                 DraftField::ScheduledAllocation,
                 super::DraftIssue::ScheduleTime,
-            ));
+            )
+            .at(super::DraftInput::ScheduleInstant(*time)));
         }
     }
     Ok(())
@@ -281,6 +282,34 @@ mod tests {
     use super::*;
     use crate::model::token_creator::TokenDraft;
     use dash_sdk::dpp::dashcore::Network;
+
+    /// The check before broadcast sees only the contract; its problem names
+    /// the earliest expired instant, which the draft's row shows.
+    #[test]
+    fn an_allocation_expired_before_broadcast_names_its_instant() {
+        use crate::model::token_creator::{
+            DraftInput, Recipient, ScheduleDraft, amount::TokenAmountInput,
+        };
+        let owner = Identifier::from([8; 32]);
+        let mut draft = TokenDraft::example(false);
+        draft.scheduled_enabled = true;
+        for (id, timestamp) in [(0, 3_000), (1, 2_000)] {
+            draft.scheduled.push(ScheduleDraft {
+                id,
+                timestamp: Some(timestamp),
+                recipient: Recipient::Owner,
+                amount: TokenAmountInput::tokens("1"),
+            });
+        }
+        draft.reconcile_policy();
+        let version = PlatformVersion::latest();
+        let params = draft.parse(owner, Network::Testnet, version, 0).unwrap();
+        let contract = canonical_contract(owner, 1, params, version).unwrap();
+        assert!(validate_submission_time(&contract, 1_999).is_ok());
+        let error = validate_submission_time(&contract, 2_500).unwrap_err();
+        assert_eq!(error.field, DraftField::ScheduledAllocation);
+        assert_eq!(error.input, Some(DraftInput::ScheduleInstant(2_000)));
+    }
 
     #[test]
     fn once_per_identity_canonical_validation_checks_protocol() {

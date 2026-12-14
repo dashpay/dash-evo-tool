@@ -415,7 +415,7 @@ pub enum TaskError {
     },
     #[error("The token creation check took too long. Check the connection and try checking again.")]
     TokenCreatorReadTimeout { #[source] source: tokio::time::error::Elapsed },
-    #[error("The token draft needs a correction. Return to the indicated section and prepare it again.")]
+    #[error("The {section} step needs a correction. {field}: {issue}", section = .source.section.label(), field = .source.field, issue = .source.issue)]
     InvalidTokenDraft { #[source] source: Box<crate::model::token_creator::DraftError> },
     #[error("The creation details have changed. Prepare and review the token again before creating it.")]
     TokenCreatorChanged,
@@ -468,11 +468,11 @@ pub enum TaskError {
 
     /// Clearing saved wallet data was refused before anything was deleted: a
     /// wallet unlock, bootstrap, shielded bind, payment, Platform-address
-    /// spend or sync was still running. `source` is upstream's refusal, absent
-    /// when DET's own operation gate refused. Clearing again once it has
-    /// finished deletes everything.
+    /// spend, signing that re-wraps a legacy secret, or sync was still running.
+    /// `source` is upstream's refusal, absent when DET's own operation gate
+    /// refused. Clearing again once it has finished deletes everything.
     #[error(
-        "A wallet setup, unlock, transaction or shielded balance update is still running, so nothing was cleared. Wait for it to finish, then clear your data again."
+        "Another wallet task is still running, so nothing was cleared. Wait for it to finish, then clear your data again."
     )]
     WalletDataClearShieldedBusy {
         #[source]
@@ -3596,6 +3596,30 @@ pub enum TaskError {
         token_position: u16,
         #[source]
         source_error: Box<SdkError>,
+    },
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // indexOnly documents (protocol version 14)
+    // ──────────────────────────────────────────────────────────────────────────
+    /// The network does not accept the delete of an indexOnly entry yet.
+    #[error(
+        "This network does not support deleting entries of this document type yet. Try again after the network upgrades."
+    )]
+    IndexOnlyDeleteNotSupported,
+
+    /// An action other than a delete by values was asked of an indexOnly
+    /// entry: such entries are rebuilt from the network's indexes and can
+    /// only be deleted, by the values they were created with.
+    #[error(
+        "Entries of this document type are read-only: they cannot be edited, replaced, transferred or sold. Use Delete Document if this type and network support deletion by values."
+    )]
+    IndexOnlyDocumentReadOnly,
+
+    /// The values an indexOnly delete was asked with would be refused.
+    #[error(transparent)]
+    IndexOnlyDeleteRefused {
+        #[from]
+        source: crate::model::index_only_document::IndexOnlyDeleteError,
     },
 
     // ──────────────────────────────────────────────────────────────────────────

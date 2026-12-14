@@ -252,6 +252,12 @@ struct SecretAccessInner {
     /// Network used for BIP-32/derivation by consumers (carried for
     /// signer construction; not used by decryption itself).
     network: Network,
+    /// Clear Database's exclusion, shared with the wallet backend. A lazy
+    /// legacy re-wrap runs only under shared access, so it never lands after
+    /// Clear has deleted the entry it read.
+    clear_exclusion: Arc<tokio::sync::RwLock<()>>,
+    #[cfg(test)]
+    legacy_rewrite_test_pause: std::sync::Mutex<Option<Arc<std::sync::Barrier>>>,
 }
 
 /// Minimal prompt-copy metadata for a secret that may be password-protected —
@@ -290,10 +296,11 @@ impl std::fmt::Debug for VerifiedIdentityPassword {
 }
 
 impl SecretAccess {
-    /// Build a chokepoint over `secret_store`, prompting through `prompt`.
-    ///
-    /// Standalone instances start with unnamed metadata. Backend instances
-    /// share WalletContext so displays and prompts use the same labels.
+    /// Build a standalone chokepoint over `secret_store`, prompting through
+    /// `prompt`, with unnamed metadata and its own Clear Database exclusion.
+    /// Test-only: production code uses `WalletBackend::secret_access()`, whose
+    /// instance shares the backend's labels and Clear exclusion.
+    #[cfg(test)]
     pub fn new(
         secret_store: Arc<SecretStore>,
         prompt: Arc<dyn SecretPrompt>,
@@ -304,17 +311,20 @@ impl SecretAccess {
             prompt,
             network,
             Arc::new(crate::wallet_backend::wallet_context::WalletContext::default()),
+            Arc::new(tokio::sync::RwLock::new(())),
         )
     }
 
-    /// Bind the chokepoint to the backend's shared wallet context. Prompt copy
-    /// then reads the same committed HD and imported-key metadata that
-    /// imports, renames, removals and hydration publish there.
+    /// Bind the chokepoint to the backend's shared wallet context and Clear
+    /// Database exclusion. Prompt copy then reads the same committed HD and
+    /// imported-key metadata that imports, renames, removals and hydration
+    /// publish there.
     pub(crate) fn with_wallet_context(
         secret_store: Arc<SecretStore>,
         prompt: Arc<dyn SecretPrompt>,
         network: Network,
         wallet_context: Arc<crate::wallet_backend::wallet_context::WalletContext>,
+        clear_exclusion: Arc<tokio::sync::RwLock<()>>,
     ) -> Self {
         Self {
             inner: Arc::new(SecretAccessInner {
@@ -324,6 +334,9 @@ impl SecretAccess {
                 prompt,
                 session: RwLock::new(HashMap::new()),
                 network,
+                clear_exclusion,
+                #[cfg(test)]
+                legacy_rewrite_test_pause: std::sync::Mutex::new(None),
             }),
         }
     }
@@ -931,10 +944,20 @@ impl SecretAccess {
                     // raw); an unprotected one goes to the raw label. An absent
                     // envelope ⇒ the secret is gone (loud, never a silent miss).
                     // The scheme probe prefers the new label on subsequent reads.
+                    // Shared Clear access spans the read and the re-wrap; while
+                    // Clear runs the seed is served but not re-wrapped.
                     SecretScheme::Absent => {
+                        let clear_admission = self.inner.clear_exclusion.try_read().ok();
                         let envelope = view.get(seed_hash)?.ok_or(TaskError::SecretSeamMissing)?;
+                        #[cfg(test)]
+                        self.legacy_rewrite_test_pause_point();
                         let seed = decrypt_hd_seed(&envelope, passphrase)?;
-                        if envelope.uses_password {
+                        if clear_admission.is_none() {
+                            tracing::debug!(
+                                target = "wallet_backend::secret_access",
+                                "HD seed lazy re-wrap skipped while Clear Database runs",
+                            );
+                        } else if envelope.uses_password {
                             let pw = passphrase.ok_or(TaskError::HdPassphraseIncorrect)?;
                             handle_lazy_tier2_rewrap_result(
                                 view.set_protected(seed_hash, &seed, pw),
@@ -942,6 +965,8 @@ impl SecretAccess {
                         } else {
                             view.set_raw(seed_hash, &seed)?;
                         }
+                        #[cfg(test)]
+                        self.legacy_rewrite_test_pause_point();
                         Ok(Plaintext::HdSeed(seed))
                     }
                 }
@@ -977,13 +1002,26 @@ impl SecretAccess {
                         // protected entry was just decrypted with the user's
                         // passphrase — LAZY re-wrap it to Tier-2 under the SAME
                         // password (the upsert replaces the AES-GCM framing),
-                        // KEEPING protection. Idempotent.
+                        // KEEPING protection. Idempotent. Skipped while Clear
+                        // runs, like the HD re-wrap above.
+                        let clear_admission = self.inner.clear_exclusion.try_read().ok();
                         let entry = self.load_single_key_entry(address)?;
+                        #[cfg(test)]
+                        self.legacy_rewrite_test_pause_point();
                         let raw = entry.decrypt(passphrase.map(|p| p.expose_secret()))?;
                         if entry.has_passphrase {
                             let pw = passphrase.ok_or(TaskError::SingleKeyPassphraseIncorrect)?;
-                            self.migrate_single_key_to_tier2(address, &raw, pw);
+                            if clear_admission.is_some() {
+                                self.migrate_single_key_to_tier2(address, &raw, pw);
+                            } else {
+                                tracing::debug!(
+                                    target = "wallet_backend::secret_access",
+                                    "Single-key lazy Tier-2 re-wrap skipped while Clear Database runs",
+                                );
+                            }
                         }
+                        #[cfg(test)]
+                        self.legacy_rewrite_test_pause_point();
                         Ok(Plaintext::SingleKey(raw))
                     }
                 }
@@ -1019,6 +1057,33 @@ impl SecretAccess {
                     SecretScheme::Absent => Err(TaskError::IdentityKeyMissing),
                 }
             }
+        }
+    }
+
+    /// Pause every legacy HD or single-key resolution twice on a two-party
+    /// barrier at two points: after the legacy read, and after the re-wrap.
+    #[cfg(test)]
+    pub(crate) fn set_legacy_rewrite_test_pause(&self) -> Arc<std::sync::Barrier> {
+        let pause = Arc::new(std::sync::Barrier::new(2));
+        *self
+            .inner
+            .legacy_rewrite_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&pause));
+        pause
+    }
+
+    #[cfg(test)]
+    fn legacy_rewrite_test_pause_point(&self) {
+        let pause = self
+            .inner
+            .legacy_rewrite_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(pause) = pause {
+            pause.wait();
+            pause.wait();
         }
     }
 
@@ -1323,6 +1388,7 @@ mod tests {
             Arc::new(NullSecretPrompt),
             Network::Testnet,
             Arc::clone(&index),
+            Arc::new(tokio::sync::RwLock::new(())),
         );
 
         let view = SingleKeyView::from_views(&store, &index, Network::Testnet, None);
@@ -2882,6 +2948,130 @@ mod tests {
         assert!(
             view.get_raw(&seed_hash).is_err(),
             "raw read of a protected seed must fail, never strip protection"
+        );
+    }
+
+    /// While Clear Database holds its exclusion, a legacy seed still resolves
+    /// but is not re-wrapped: a copy written then could outlive Clear's delete.
+    #[tokio::test]
+    async fn legacy_seed_resolves_without_rewrap_while_clear_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = fresh_store(dir.path());
+        let seed_hash: WalletSeedHash = [0x74; 32];
+        store_protected_hd(&store, &seed_hash, &SENTINEL_SEED, SENTINEL_PASSPHRASE);
+        let prompt = Arc::new(TestPrompt::new([ScriptedAnswer::once(SENTINEL_PASSPHRASE)]));
+        let sa = access(Arc::clone(&store), prompt);
+        let clear = sa
+            .inner
+            .clear_exclusion
+            .try_write()
+            .expect("no shared access");
+
+        let seed = sa
+            .with_secret(&SecretScope::HdSeed { seed_hash }, |pt| {
+                Ok(pt.expose_hd_seed().copied())
+            })
+            .await
+            .expect("a legacy seed resolves while Clear runs");
+        drop(clear);
+
+        assert_eq!(seed, Some(*SENTINEL_SEED));
+        let view = WalletSeedView::new(&store);
+        assert_eq!(
+            view.scheme(&seed_hash).unwrap(),
+            SecretScheme::Absent,
+            "no current copy may be written while Clear runs"
+        );
+        assert!(
+            view.get(&seed_hash).unwrap().is_some(),
+            "the legacy envelope stays for Clear to delete"
+        );
+    }
+
+    /// A legacy no-password seed is not re-stored raw while Clear Database
+    /// holds its exclusion, and is once Clear has finished.
+    #[tokio::test]
+    async fn legacy_unprotected_seed_is_restored_raw_only_after_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = fresh_store(dir.path());
+        let seed_hash: WalletSeedHash = [0x75; 32];
+        store_unprotected_hd(&store, &seed_hash, &SENTINEL_SEED);
+        let sa = access(Arc::clone(&store), Arc::new(TestPrompt::never()));
+        let scope = SecretScope::HdSeed { seed_hash };
+        let view = WalletSeedView::new(&store);
+        let clear = sa
+            .inner
+            .clear_exclusion
+            .try_write()
+            .expect("no shared access");
+
+        let during_clear = sa
+            .with_secret(&scope, |pt| Ok(pt.expose_hd_seed().copied()))
+            .await
+            .expect("a legacy no-password seed resolves while Clear runs");
+        let scheme_during_clear = view.scheme(&seed_hash).unwrap();
+        drop(clear);
+
+        assert_eq!(during_clear, Some(*SENTINEL_SEED));
+        assert_eq!(
+            scheme_during_clear,
+            SecretScheme::Absent,
+            "no raw copy may be written while Clear runs"
+        );
+        assert!(
+            view.get(&seed_hash).unwrap().is_some(),
+            "the legacy envelope stays for Clear to delete"
+        );
+
+        let after_clear = sa
+            .with_secret(&scope, |pt| Ok(pt.expose_hd_seed().copied()))
+            .await
+            .expect("the legacy seed resolves after Clear");
+        assert_eq!(after_clear, Some(*SENTINEL_SEED));
+        assert_eq!(
+            view.scheme(&seed_hash).unwrap(),
+            SecretScheme::Unprotected,
+            "the deferred re-store lands once Clear has finished"
+        );
+    }
+
+    /// While Clear Database holds its exclusion, a legacy protected single key
+    /// still resolves but is not re-wrapped to Tier-2.
+    #[tokio::test]
+    async fn legacy_single_key_resolves_without_rewrap_while_clear_runs() {
+        use dash_sdk::dpp::dashcore::PrivateKey;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = fresh_store(dir.path());
+        let address = write_legacy_protected_key(&store, SENTINEL_PASSPHRASE);
+        let expected: [u8; 32] = *PrivateKey::from_wif(&known_testnet_wif())
+            .unwrap()
+            .inner
+            .to_bytes();
+        let prompt = Arc::new(TestPrompt::new([ScriptedAnswer::once(SENTINEL_PASSPHRASE)]));
+        let sa = access(Arc::clone(&store), prompt);
+        let clear = sa
+            .inner
+            .clear_exclusion
+            .try_write()
+            .expect("no shared access");
+
+        let scope = SecretScope::SingleKey {
+            address: address.clone(),
+        };
+        let key = sa
+            .with_secret(&scope, |pt| Ok(pt.expose_single_key().copied()))
+            .await
+            .expect("a legacy single key resolves while Clear runs");
+        drop(clear);
+
+        assert_eq!(key, Some(expected));
+        assert_eq!(
+            SecretSeam::new(&store)
+                .scheme(&single_key_namespace_id(), &label_for_address(&address))
+                .unwrap(),
+            SecretScheme::Unprotected,
+            "the legacy entry must not be re-wrapped to Tier-2 while Clear runs"
         );
     }
 

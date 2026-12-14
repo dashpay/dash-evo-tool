@@ -1383,7 +1383,7 @@ As a user, I want to stop tracking a token balance for one of my identities so t
 - "Stop Tracking Balance" removes the chosen identity-token pair from the list.
 - The balance is un-watched so the background sync stops fetching it and the row does not reappear.
 - The dismissal is remembered: "Refresh My Tokens" leaves the row gone, and only that identity-token pair is affected — other identities keep tracking the same token.
-- The row comes back when the user asks for it again: re-importing the token restores it for every identity that dismissed it, and checking that one balance restores just that pair.
+- The row comes back when the user asks for it again: re-importing the token by ID or from search, even while it is still in this device's token list, restores it for every identity that dismissed it, and checking that one balance restores just that pair.
 
 ---
 
@@ -1541,6 +1541,22 @@ As a contract owner or moderator, I want to see what my contract's document fees
 - Only an identity that receives a pot can claim it; the owner pot goes to the owner, the moderators pot to the whole moderation team.
 - A pot can be claimed once per epoch. The app shows the last payout's epoch but does not block a claim on it; a second claim in the same epoch is refused by the network, and the message says to try again once the next epoch starts.
 - After a claim, the pot and the claimant's new balance are shown.
+
+---
+
+### DOC-013: Delete an entry of an indexOnly document type [Implemented]
+**Persona:** Jordan
+
+As a developer working with a contract whose document type keeps only index entries (`indexOnly`, protocol version 14), I want to see that its entries are read-only and delete one by the values it was created with, so that I can clean up test data without paying for actions the network will refuse.
+
+- Query results for such a type say that its entries are rebuilt from the network's indexes, read-only, and carry computed IDs.
+- Replace, transfer, purchase and set price are not offered for such a type.
+- Selecting a fetched entry prefills its values as editable JSON. Before sending, the form explains invalid JSON, unknown fields, missing required values and missing or invalid `$createdAt` when required by the index.
+- The confirmation explains that the network deletes the entry matching the supplied values and still charges the fee when no entry matches.
+- Deletion is available for a type that permits it once the app verifies a network version it supports with deletion by values (introduced in protocol 14). The form asks the user to wait for verification, update the app for a newer network, or wait for a network upgrade when an older version lacks deletion.
+- The user's entries can be fetched, and so deleted, only when the type has an index that starts with the owner (`$ownerId`). Otherwise the form says so; without a selected identity it asks the user to select one.
+
+---
 
 ## Developer and Power Tools (DEV)
 

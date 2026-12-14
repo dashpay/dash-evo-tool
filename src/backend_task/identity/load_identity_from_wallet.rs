@@ -10,7 +10,7 @@ use crate::model::qualified_identity::qualified_identity_public_key::QualifiedId
 use crate::model::qualified_identity::{
     IdentityStatus, IdentityType, PrivateKeyTarget, QualifiedIdentity,
 };
-use crate::model::wallet::WalletArcRef;
+use crate::model::wallet::{WalletArcRef, WalletSeedHash};
 use dash_sdk::Sdk;
 use dash_sdk::dpp::identity::KeyType;
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
@@ -73,6 +73,7 @@ impl AppContext {
                 return Err(TaskError::WalletIdentityNotFound {
                     identity_index,
                     auth_key_count: AUTH_KEY_LOOKUP_WINDOW as usize,
+                    wallet_seed_hash: wallet_arc_ref.seed_hash,
                 });
             }
         };
@@ -247,13 +248,14 @@ impl AppContext {
             )
             .await?;
 
-        wallet_search_result(summary, seed_identity_index)
+        wallet_search_result(summary, seed_identity_index, wallet_arc_ref.seed_hash)
     }
 }
 
 fn wallet_search_result(
     summary: crate::model::identity_discovery::DiscoverySummary,
     seed_identity_index: u32,
+    wallet_seed_hash: WalletSeedHash,
 ) -> Result<BackendTaskSuccessResult, TaskError> {
     if let Some((identity_id, node_type)) = summary.first_node {
         return Err(TaskError::WalletSearchSkippedNodes {
@@ -269,6 +271,7 @@ fn wallet_search_result(
     if summary.found == 0 {
         return Err(TaskError::NoWalletIdentitiesFound {
             max_index: seed_identity_index,
+            wallet_seed_hash,
         });
     }
 
@@ -305,6 +308,7 @@ mod rolling_node_import_tests {
                     first_node: Some((id, IdentityType::Evonode)),
                 },
                 0,
+                [0; 32],
             );
             match result {
                 Err(TaskError::WalletSearchSkippedNodes {
@@ -332,6 +336,7 @@ mod rolling_node_import_tests {
                 ..Default::default()
             },
             0,
+            [0; 32],
         )
         .unwrap();
         assert!(matches!(

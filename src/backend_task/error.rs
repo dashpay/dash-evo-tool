@@ -415,7 +415,7 @@ pub enum TaskError {
     },
     #[error("The token creation check took too long. Check the connection and try checking again.")]
     TokenCreatorReadTimeout { #[source] source: tokio::time::error::Elapsed },
-    #[error("The token draft needs a correction. Return to the indicated section and prepare it again.")]
+    #[error("The {section} step needs a correction. {field}: {issue}", section = .source.section.label(), field = .source.field, issue = .source.issue)]
     InvalidTokenDraft { #[source] source: Box<crate::model::token_creator::DraftError> },
     #[error("The creation details have changed. Prepare and review the token again before creating it.")]
     TokenCreatorChanged,
@@ -435,10 +435,14 @@ pub enum TaskError {
     TokenCreatorLock { #[source] source: std::io::Error },
     #[error("The creation request was not sent. Wait for a connection, then prepare and confirm the token again.")]
     TokenCreatorNotSent { #[source] source: Box<dash_sdk::Error> },
-    #[error("Token creation is not yet confirmed for contract {contract_id}. Check its status before making another creation attempt.")]
-    TokenCreatorUnconfirmed { contract_id: dash_sdk::platform::Identifier, #[source] source: Box<dash_sdk::Error> },
-    #[error("Contract {contract_id} contains different settings from this review. Inspect the existing contract before preparing any new token.")]
-    TokenCreatorConflict { contract_id: dash_sdk::platform::Identifier },
+    #[error("The network could not find group member {member_id}. Correct the member ID and prepare the token again.")]
+    RegistrationGroupMemberNotFound { member_id: Identifier, #[source] source: Box<SdkError> },
+    #[error("Registration failed for contract {contract_id} on {network}. {source}")]
+    TokenCreatorRejected { network: Network, owner: Identifier, contract_id: Identifier, #[source] source: std::sync::Arc<TaskError> },
+    #[error("{}", crate::model::token_creator::registration::RegistrationStatus::reported(source.consensus_error()).pending_message(*network, *contract_id))]
+    TokenCreatorUnconfirmed { network: Network, contract_id: dash_sdk::platform::Identifier, #[source] source: Box<dash_sdk::Error> },
+    #[error("Contract {contract_id} on {network} contains different settings from this review. Inspect the existing contract before preparing any new token.")]
+    TokenCreatorConflict { network: Network, contract_id: dash_sdk::platform::Identifier },
     /// A verified network is older than DET's supported range.
     #[error("This network is running an older version that this app no longer supports. Wait for the network to upgrade, or choose another network in Settings.")]
     PlatformNetworkTooOld { verified_version: u32 },
@@ -2792,8 +2796,8 @@ pub enum TaskError {
 
     /// The token name length is outside the allowed range.
     #[error(
-        "The token {form} is {actual} characters long, but must be between {min} and {max}. \
-         Please adjust the name length and try again."
+        "The token {form} is {actual} UTF-8 bytes long, but must be {min} to {max} UTF-8 bytes. \
+         Please adjust its length and try again."
     )]
     InvalidTokenNameLength {
         form: String,
@@ -3580,6 +3584,30 @@ pub enum TaskError {
     },
 
     // ──────────────────────────────────────────────────────────────────────────
+    // indexOnly documents (protocol version 14)
+    // ──────────────────────────────────────────────────────────────────────────
+    /// The network does not accept the delete of an indexOnly entry yet.
+    #[error(
+        "This network does not support deleting entries of this document type yet. Try again after the network upgrades."
+    )]
+    IndexOnlyDeleteNotSupported,
+
+    /// An action other than a delete by values was asked of an indexOnly
+    /// entry: such entries are rebuilt from the network's indexes and can
+    /// only be deleted, by the values they were created with.
+    #[error(
+        "Entries of this document type are read-only: they cannot be edited, replaced, transferred or sold. Use Delete Document if this type and network support deletion by values."
+    )]
+    IndexOnlyDocumentReadOnly,
+
+    /// The values an indexOnly delete was asked with would be refused.
+    #[error(transparent)]
+    IndexOnlyDeleteRefused {
+        #[from]
+        source: crate::model::index_only_document::IndexOnlyDeleteError,
+    },
+
+    // ──────────────────────────────────────────────────────────────────────────
     // Contract fee pots (protocol version 14)
     // ──────────────────────────────────────────────────────────────────────────
     /// The claiming identity has no key allowed to sign a fee claim.
@@ -3968,6 +3996,7 @@ pub enum TaskError {
     WalletIdentityNotFound {
         identity_index: u32,
         auth_key_count: usize,
+        wallet_seed_hash: crate::model::wallet::WalletSeedHash,
     },
 
     /// The identity returned by the platform does not contain the queried authentication key.
@@ -3990,7 +4019,7 @@ pub enum TaskError {
 
     /// Wallet scan completed but no identities were found up to the requested index.
     #[error("No identities found up to wallet index {max_index}. Try a higher search range.")]
-    NoWalletIdentitiesFound { max_index: u32 },
+    NoWalletIdentitiesFound { max_index: u32, wallet_seed_hash: crate::model::wallet::WalletSeedHash },
 
     /// An identity-authentication key could not be derived without unlocking the
     /// wallet, and the caller asked not to prompt. The background identity sweep
@@ -8921,6 +8950,17 @@ mod tests {
             msg.contains("adjust"),
             "Expected actionable guidance, got: {msg}"
         );
+    }
+
+    /// Platform measures token names and language codes in UTF-8 bytes.
+    #[test]
+    fn invalid_token_name_length_counts_utf8_bytes() {
+        let consensus =
+            ConsensusError::from(InvalidTokenNameLengthError::new(30, 3, 25, "singular form"));
+        let msg = TaskError::from(SdkError::from(consensus)).to_string();
+        assert!(msg.contains("singular form"), "{msg}");
+        assert!(msg.contains("30 UTF-8 bytes"), "{msg}");
+        assert!(msg.contains("3 to 25 UTF-8 bytes"), "{msg}");
     }
 
     #[test]

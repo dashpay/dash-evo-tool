@@ -40,7 +40,12 @@ impl DomainFeedback for IdentityFeedback {
             );
         }
         clear_profile_saving_banner_after_success(feedback.ctx, context, result);
-        show(feedback.ctx, result);
+        // An open search form shows its own success, and ignores a superseded search's.
+        if feedback.delivery.sender_gone
+            || !matches!(result, BackendTaskSuccessResult::IdentitiesLoaded { .. })
+        {
+            show(feedback.ctx, result);
+        }
         Vec::new()
     }
 
@@ -48,12 +53,15 @@ impl DomainFeedback for IdentityFeedback {
         &self,
         feedback: &Feedback<'_>,
         context: &BackendTaskContext,
-        _error: &TaskError,
+        error: &TaskError,
     ) -> bool {
         finish_top_up(feedback.ctx, context, false, true);
         finish_key_limits_raise(feedback.ctx, context);
         clear_profile_saving_banner_after_error(feedback.ctx, context);
-        context.key_remaining_budgets_identity().is_some()
+        matches!(
+            error,
+            TaskError::NoWalletIdentitiesFound { .. } | TaskError::WalletIdentityNotFound { .. }
+        ) || context.key_remaining_budgets_identity().is_some()
     }
 }
 
@@ -208,6 +216,85 @@ mod tests {
             crate::ui::components::message_banner::global_banner_texts(&ctx),
             vec![warning.to_string()]
         );
+    }
+
+    /// A search whose form is still open reports success there, and only if it
+    /// is still that form's search; save warnings are shown either way.
+    #[test]
+    fn a_search_success_is_left_to_its_open_form() {
+        use crate::ui::components::message_banner::global_banner_texts;
+        use crate::ui::task_feedback::{DomainFeedback, Feedback, ResultDelivery};
+        let react = |ctx: &egui::Context, sender_gone: bool, result: &BackendTaskSuccessResult| {
+            let feedback = Feedback {
+                ctx,
+                active_network: Network::Testnet,
+                contexts: &Default::default(),
+                delivery: ResultDelivery {
+                    sender_in_view: !sender_gone,
+                    sender_gone,
+                },
+            };
+            IdentityFeedback.on_success(&feedback, &BackendTaskContext::Unknown, result);
+        };
+        let found = BackendTaskSuccessResult::IdentitiesLoaded { count: 1 };
+        let warning = IdentitySaveWarning::WalletFreeUnconfirmed {
+            source: std::sync::Arc::new(TaskError::TaskManagerShuttingDown),
+        };
+        let warned = BackendTaskSuccessResult::LoadedIdentity {
+            identity: crate::context::test_support::bare_user_identity(
+                Identifier::from([3; 32]),
+                Network::Testnet,
+            ),
+            warning: Some(warning.clone()),
+        };
+        let ctx = egui::Context::default();
+        react(&ctx, false, &found);
+        react(&ctx, false, &warned);
+        assert_eq!(global_banner_texts(&ctx), vec![warning.to_string()]);
+
+        let ctx = egui::Context::default();
+        react(&ctx, true, &found);
+        assert_eq!(
+            global_banner_texts(&ctx),
+            vec!["Successfully loaded 1 identity from your wallet.".to_string()]
+        );
+    }
+
+    /// An empty wallet search never reaches the app's banner: an open form
+    /// shows it in place, and a closed form's result is not shown at all.
+    #[test]
+    fn an_empty_wallet_search_stays_off_the_banner_whether_its_form_is_open_or_closed() {
+        use crate::ui::components::message_banner::global_banner_texts;
+        use crate::ui::task_feedback::{self, Feedback, ResultDelivery};
+        for error in [
+            TaskError::WalletIdentityNotFound {
+                identity_index: 7,
+                auth_key_count: 12,
+                wallet_seed_hash: [1; 32],
+            },
+            TaskError::NoWalletIdentitiesFound {
+                max_index: 5,
+                wallet_seed_hash: [1; 32],
+            },
+        ] {
+            for (sender_in_view, sender_gone) in [(true, false), (false, false), (false, true)] {
+                let ctx = egui::Context::default();
+                let feedback = Feedback {
+                    ctx: &ctx,
+                    active_network: Network::Testnet,
+                    contexts: &Default::default(),
+                    delivery: ResultDelivery {
+                        sender_in_view,
+                        sender_gone,
+                    },
+                };
+                assert!(
+                    task_feedback::on_error(&feedback, &BackendTaskContext::Unknown, &error),
+                    "{error:?} raised the app's error banner (sender_gone: {sender_gone})"
+                );
+                assert!(global_banner_texts(&ctx).is_empty(), "{error:?}");
+            }
+        }
     }
 
     #[test]

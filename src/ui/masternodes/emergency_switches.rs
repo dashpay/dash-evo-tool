@@ -441,6 +441,16 @@ impl EmergencySwitchesView {
             })
     }
 
+    /// Whether the switches can be voted from now: read recently, with no read
+    /// out and none due. The one test for showing the vote buttons, opening a
+    /// confirmation and sending a vote, so none of them works from a read that
+    /// is about to be replaced.
+    fn switches_settled(&self, now_ms: u64) -> bool {
+        !self.read_request.is_pending()
+            && !self.refresh_due(now_ms)
+            && self.switch_read_usable(now_ms)
+    }
+
     /// Whether a read of the switches is due and not yet sent: asked for, or a
     /// refresh interval past the last one sent.
     fn refresh_due(&self, now_ms: u64) -> bool {
@@ -894,6 +904,15 @@ impl EmergencySwitchesView {
             }
             return;
         }
+        // Nor while the switches are being read again: what is shown is about
+        // to be replaced.
+        if !self.switches_settled(crate::utils::time::now_ms()) {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Reading the switches again…");
+            });
+            return;
+        }
         // No vote is offered before the evonode's own vote is read: the
         // offer is the opposite of it. The same test the confirmation makes
         // before it sends.
@@ -993,11 +1012,11 @@ impl EmergencySwitchesView {
         }
     }
 
-    /// The confirmation of `subject` from the latest read, when that read is
-    /// recent enough to vote from ([`Self::switch_read_usable`]) and offers
-    /// the vote ([`Self::offered_confirmation`]).
+    /// The confirmation of `subject` from the latest read, when the switches
+    /// are settled ([`Self::switches_settled`]) and the read offers the vote
+    /// ([`Self::offered_confirmation`]).
     fn current_confirmation(&self, subject: VoteSubject) -> Option<VoteConfirmation> {
-        if !self.switch_read_usable(crate::utils::time::now_ms()) {
+        if !self.switches_settled(crate::utils::time::now_ms()) {
             return None;
         }
         self.offered_confirmation(subject, true)
@@ -1663,6 +1682,37 @@ mod tests {
             view.answer_confirmation(ConfirmationStatus::Confirmed),
             Some(subject(true))
         );
+    }
+
+    /// No confirmation opens while the switches are being read again, or a
+    /// refresh is due: it would show numbers about to be replaced.
+    #[test]
+    fn no_confirmation_opens_while_the_switches_are_read_again() {
+        let (mut view, _dir) = view();
+        open_with_voter(&mut view);
+        let status = snapshot(vec![(EmergencySwitch::ShieldedPools, advanced(10, 100))]);
+        answer_read(&mut view, status.clone());
+        answer_own_vote(&mut view, None);
+        assert!(view.current_confirmation(subject(true)).is_some());
+
+        view.read_due = true;
+        assert!(
+            view.current_confirmation(subject(true)).is_none(),
+            "a refresh is due"
+        );
+        let AppAction::BackendTaskWithContext { context, .. } = view.next_read() else {
+            panic!("the refresh goes out");
+        };
+        assert!(
+            view.current_confirmation(subject(true)).is_none(),
+            "a refresh is out"
+        );
+        view.absorb_result(
+            &context,
+            &BackendTaskSuccessResult::EmergencySwitchesRead(EmergencySwitchesRead::Active(status)),
+        );
+        answer_own_vote(&mut view, None);
+        assert!(view.current_confirmation(subject(true)).is_some());
     }
 
     /// No vote is offered from switches whose last read failed.

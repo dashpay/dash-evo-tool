@@ -222,12 +222,13 @@ impl MasternodesScreen {
             } else {
                 "Votes".to_owned()
             };
-            // Counted from the last read: features paused or off right now.
-            let stopped = self.emergency_switches.incident_count();
-            let switches_label = if stopped > 0 {
-                format!("Emergency switches ({stopped})")
-            } else {
-                "Emergency switches".to_owned()
+            // Features paused or off, from a fresh read only.
+            let switches_label = match self
+                .emergency_switches
+                .incident_count(crate::utils::time::now_ms())
+            {
+                Some(stopped) if stopped > 0 => format!("Emergency switches ({stopped})"),
+                _ => "Emergency switches".to_owned(),
             };
             for (segment, label) in [
                 (MasternodesSegment::Votes, votes_label),
@@ -828,14 +829,14 @@ impl ScreenLike for MasternodesScreen {
         self.apply_node_result(result);
     }
 
-    /// A read of the emergency switches sent while their segment was hidden
-    /// fails quietly: the segment reads again, and reports, when it is opened.
+    /// A read of an evonode's own vote that a refresh or a vote replaced fails
+    /// quietly: the read that replaced it reports.
     fn should_suppress_backend_task_error(
         &self,
         context: &crate::backend_task::BackendTaskContext,
         _error: &crate::backend_task::error::TaskError,
     ) -> bool {
-        self.emergency_switches.is_background_read(context)
+        self.emergency_switches.is_superseded(context)
     }
 
     /// Drop every secret the open view holds — the load form's keys and
@@ -983,11 +984,6 @@ impl ScreenLike for MasternodesScreen {
                     DpnsVotingPreference::MasternodesSegment(segment),
                 ),
             ));
-        }
-        // Keep the Emergency switches label counting while another segment
-        // shows, last so it never displaces anything above.
-        if action == AppAction::None && self.segment != MasternodesSegment::EmergencySwitches {
-            action = self.emergency_switches.background_read();
         }
 
         action

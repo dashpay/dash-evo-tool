@@ -18,6 +18,7 @@ use eframe::egui::{self, Color32, RichText, Ui};
 
 use crate::app::AppAction;
 use crate::backend_task::emergency_switches::EmergencySwitchTask;
+use crate::backend_task::error::TaskError;
 use crate::backend_task::{BackendTask, BackendTaskContext, BackendTaskSuccessResult};
 use crate::context::AppContext;
 use crate::model::datetime::local_date_time_from_unix_millis;
@@ -143,9 +144,9 @@ pub struct EmergencySwitchesView {
     read_failed: bool,
     /// When the last read was sent, device time.
     last_read_sent_ms: Option<u64>,
-    /// The outstanding read of the switches; its subject says whether it was
-    /// sent while the segment was hidden, whose failure is not reported.
-    read_request: PendingRequest<bool>,
+    /// When the last read answered, device time.
+    last_answer_ms: Option<u64>,
+    read_request: PendingRequest,
     /// The switch open in detail.
     open: Option<EmergencySwitch>,
     /// The loaded masternodes and evonodes, refreshed from the store.
@@ -164,12 +165,19 @@ pub struct EmergencySwitchesView {
     confirmation: Option<PendingConfirmation>,
     /// A confirmed vote was not sent because the switch or the evonode's vote
     /// no longer allowed it.
-    confirmation_expired: bool,
+    confirmation_expired: Option<VoteSubject>,
+    /// Own-vote reads a refresh or a vote replaced before they answered. Their
+    /// answers are dropped, and their failures raise no banner.
+    superseded_own_vote_reads: Vec<BackendTaskContext>,
     vote_request: PendingRequest<VoteSubject>,
     /// A read is due on the next frame that sends nothing else.
     read_due: bool,
     /// What the operator asked of the Nodes segment.
     node_request: Option<NodeRequest>,
+    /// The loaded nodes have been read, or their read failed for good. They
+    /// are read when the segment is first drawn, not when it is built, as the
+    /// store may not be ready yet when the app starts.
+    nodes_loaded: bool,
     /// The last read of the loaded nodes failed; the nodes read before it are
     /// kept, and no vote is offered until a read succeeds.
     nodes_read_failed: bool,
@@ -178,11 +186,12 @@ pub struct EmergencySwitchesView {
 impl EmergencySwitchesView {
     /// The segment for `app_context`'s network, with nothing read yet.
     pub fn new(app_context: &Arc<AppContext>) -> Self {
-        let mut view = Self {
+        Self {
             app_context: app_context.clone(),
             read: None,
             read_failed: false,
             last_read_sent_ms: None,
+            last_answer_ms: None,
             read_request: PendingRequest::default(),
             open: None,
             nodes: Vec::new(),
@@ -192,14 +201,14 @@ impl EmergencySwitchesView {
             own_vote_failed: Default::default(),
             own_vote_request: PendingRequest::default(),
             confirmation: None,
-            confirmation_expired: false,
+            confirmation_expired: None,
+            superseded_own_vote_reads: Vec::new(),
             vote_request: PendingRequest::default(),
             read_due: false,
             node_request: None,
+            nodes_loaded: false,
             nodes_read_failed: false,
-        };
-        view.reload_nodes();
-        view
+        }
     }
 
     /// Start over on the network `app_context` now names: nothing read on the
@@ -221,11 +230,19 @@ impl EmergencySwitchesView {
         }
     }
 
-    /// How many switches stop their feature, by the last read.
-    pub fn incident_count(&self) -> usize {
+    /// How many switches stop their feature, by the last read, while that read
+    /// is fresh. `None` when nothing is read or the read is older than two
+    /// refreshes: the switches are read only while their segment shows, so an
+    /// old count is not offered as the current one.
+    pub fn incident_count(&self, now_ms: u64) -> Option<usize> {
+        let fresh = self.last_answer_ms.is_some_and(|answered| {
+            now_ms.saturating_sub(answered) < 2 * REFRESH_INTERVAL.as_millis() as u64
+        });
         match &self.read {
-            Some(EmergencySwitchesRead::Active(snapshot)) => Incidents::of(snapshot).count(),
-            _ => 0,
+            Some(EmergencySwitchesRead::Active(snapshot)) if fresh => {
+                Some(Incidents::of(snapshot).count())
+            }
+            _ => None,
         }
     }
 
@@ -235,40 +252,17 @@ impl EmergencySwitchesView {
         self.node_request.take()
     }
 
-    /// Whether `context` is a read of the switches sent while the segment was
-    /// hidden. Its failure is not reported: the segment reads again, and
-    /// reports, when the operator opens it.
-    pub fn is_background_read(&self, context: &BackendTaskContext) -> bool {
-        self.read_request.subject_for(context) == Some(&true)
-    }
-
-    /// A read of the switches while another Masternodes segment is showing,
-    /// so the segment's label keeps counting stopped features. Sends only the
-    /// switches read, and only when the last one is stale.
-    pub fn background_read(&mut self) -> AppAction {
-        let now = crate::utils::time::now_ms();
-        let stale = self
-            .last_read_sent_ms
-            .is_none_or(|sent| now.saturating_sub(sent) >= REFRESH_INTERVAL.as_millis() as u64);
-        if self.read_request.is_pending() || !stale {
-            return AppAction::None;
-        }
-        self.last_read_sent_ms = Some(now);
-        self.start_read_generation();
-        self.read_request.dispatch_on_with(
-            BackendTask::EmergencySwitchTask(EmergencySwitchTask::ReadSwitches),
-            self.app_context.network,
-            true,
-        )
-    }
-
     /// Re-read the loaded nodes from the store. The chosen evonode stays chosen
     /// while it can still vote; otherwise the first one that can is chosen. A
     /// failed read keeps the nodes and the choice it had, and is reported.
     pub fn reload_nodes(&mut self) {
         let identities = match self.app_context.load_local_masternode_identities() {
             Ok(identities) => identities,
+            // The store opens shortly after the app starts: read again later,
+            // with nothing to report.
+            Err(TaskError::WalletBackendNotYetWired) => return,
             Err(error) => {
+                self.nodes_loaded = true;
                 self.nodes_read_failed = true;
                 MessageBanner::set_global(
                     self.app_context.egui_ctx(),
@@ -279,6 +273,7 @@ impl EmergencySwitchesView {
                 return;
             }
         };
+        self.nodes_loaded = true;
         self.nodes_read_failed = false;
         let mut nodes: Vec<LoadedNode> = identities
             .into_iter()
@@ -327,12 +322,14 @@ impl EmergencySwitchesView {
             {
                 self.read = Some(read.clone());
                 self.read_failed = false;
+                self.last_answer_ms = Some(crate::utils::time::now_ms());
             }
             BackendTaskSuccessResult::EmergencySwitchOwnVote {
                 switch,
                 evonode_id,
                 own,
             } => {
+                self.forget_superseded(context);
                 if let Some((_, _, generation)) = self.own_vote_request.settle(context) {
                     self.own_vote_failed.remove(&(*switch, *evonode_id));
                     self.own_votes
@@ -354,6 +351,7 @@ impl EmergencySwitchesView {
     /// Take the failure of a task this view asked for. The error itself is
     /// shown by the app's banner.
     pub fn absorb_error(&mut self, context: &BackendTaskContext) {
+        self.forget_superseded(context);
         if self.read_request.settle(context).is_some() {
             self.read_failed = true;
         }
@@ -370,6 +368,9 @@ impl EmergencySwitchesView {
     /// has an action this frame, such as navigation, which an automatic read
     /// must not replace.
     pub fn ui(&mut self, ui: &mut Ui, background_allowed: bool) -> AppAction {
+        if !self.nodes_loaded {
+            self.reload_nodes();
+        }
         let mut action = AppAction::None;
         let network_accent =
             DashColors::network_accent(self.app_context.network, ui.visuals().dark_mode);
@@ -396,10 +397,10 @@ impl EmergencySwitchesView {
             });
 
         if let Some(confirmed) = self.show_confirmation(ui) {
-            self.confirmation_expired = false;
+            self.confirmation_expired = None;
             // A read of the evonode's vote sent before this vote would answer
             // with the vote this one replaces.
-            self.own_vote_request.clear();
+            self.supersede_own_vote_read();
             action = self.vote_request.dispatch_on_with(
                 BackendTask::EmergencySwitchTask(EmergencySwitchTask::Vote {
                     switch: confirmed.switch,
@@ -423,8 +424,43 @@ impl EmergencySwitchesView {
     /// its answer or failure is dropped, and a failure before it is retried.
     fn start_read_generation(&mut self) {
         self.read_generation += 1;
-        self.own_vote_request.clear();
+        self.supersede_own_vote_read();
         self.own_vote_failed.clear();
+    }
+
+    /// Stop waiting on the own-vote read still out, remembering it so its
+    /// late failure stays quiet.
+    fn supersede_own_vote_read(&mut self) {
+        if let Some(context) = self.own_vote_request.context().cloned() {
+            self.superseded_own_vote_reads.push(context);
+        }
+        self.own_vote_request.clear();
+    }
+
+    /// Whether `context` is an own-vote read a refresh or a vote replaced. Its
+    /// failure is not the operator's to see: the read that replaced it
+    /// reports.
+    pub fn is_superseded(&self, context: &BackendTaskContext) -> bool {
+        self.superseded_own_vote_reads.contains(context)
+    }
+
+    /// Forget a replaced read once it has answered or failed.
+    fn forget_superseded(&mut self, context: &BackendTaskContext) {
+        self.superseded_own_vote_reads
+            .retain(|read| read != context);
+    }
+
+    /// The evonode's own vote on the switch, when a vote can be offered from
+    /// it: read, not failed since, and the loaded nodes read. `None` while
+    /// no vote can be offered.
+    fn actionable_own_vote(
+        &self,
+        key: (EmergencySwitch, Identifier),
+    ) -> Option<Option<EmergencySwitchFlip>> {
+        if !self.nodes_loaded || self.nodes_read_failed || self.own_vote_failed.contains(&key) {
+            return None;
+        }
+        self.own_votes.get(&key).map(|(_, own)| *own)
     }
 
     /// The read to send this frame, if one is due and none is out.
@@ -440,7 +476,7 @@ impl EmergencySwitchesView {
             return self.read_request.dispatch_on_with(
                 BackendTask::EmergencySwitchTask(EmergencySwitchTask::ReadSwitches),
                 self.app_context.network,
-                false,
+                (),
             );
         }
         // The open switch's own vote, once the switches are read. A feature
@@ -578,6 +614,13 @@ impl EmergencySwitchesView {
     /// Which evonode votes, or why none can. Returns whether a vote can be
     /// offered.
     fn show_voter_choice(&mut self, ui: &mut Ui) -> bool {
+        if !self.nodes_loaded {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Reading the nodes loaded on this device…");
+            });
+            return false;
+        }
         if self.nodes_read_failed {
             let notice = InlineNotice::new(
                 MessageType::Warning,
@@ -605,9 +648,9 @@ impl EmergencySwitchesView {
             let (text, link, request) = match keyless {
                 Some((id, label)) => (
                     format!(
-                        "Your evonode {label} has no voting key on this device. Add its voting key to vote."
+                        "Your evonode {label} has no active voting key on this device. Add its current voting key to vote."
                     ),
-                    "Add its voting key",
+                    "Add its current voting key",
                     NodeRequest::AddVotingKey(id),
                 ),
                 None if self
@@ -755,6 +798,17 @@ impl EmergencySwitchesView {
                 .color(DashColors::text_primary(dark_mode)),
         );
         ui.add_space(Spacing::XS);
+        if self
+            .confirmation_expired
+            .is_some_and(|expired| expired.switch == entry.switch())
+        {
+            InlineNotice::new(
+                MessageType::Warning,
+                "Nothing was sent: the switch or your evonode's vote changed while the confirmation was open. Review it and vote again.",
+            )
+            .show(ui);
+            ui.add_space(Spacing::XS);
+        }
         let effect = entry.effect();
         if matches!(effect, EmergencySwitchEffect::Off { .. }) {
             ui.label("This feature is off for good. No vote changes it.");
@@ -770,14 +824,6 @@ impl EmergencySwitchesView {
         let key = (switch, voter);
         let limit = flip_change_limit(snapshot_platform_version(snapshot));
         ui.add_space(Spacing::XS);
-        if self.confirmation_expired {
-            InlineNotice::new(
-                MessageType::Warning,
-                "Nothing was sent: the switch or your evonode's vote changed while the confirmation was open. Review it and vote again.",
-            )
-            .show(ui);
-            ui.add_space(Spacing::XS);
-        }
         // No vote is offered before the evonode's own vote is read: the
         // offer is the opposite of it.
         // A failed read is reported even over a vote read before it, which
@@ -848,7 +894,7 @@ impl EmergencySwitchesView {
                 evonode_id: voter,
                 flip,
             };
-            self.confirmation_expired = false;
+            self.confirmation_expired = None;
             if let Some(confirmation) = self.current_confirmation(subject) {
                 self.confirmation = Some(PendingConfirmation {
                     subject,
@@ -861,7 +907,10 @@ impl EmergencySwitchesView {
 
     /// The confirmation of `subject` from the latest read, or `None` when that
     /// read no longer offers this vote: the switch is gone or off, the
-    /// evonode's vote is not known, or it now asks for the other vote.
+    /// evonode can no longer vote here, its vote is not known or its last read
+    /// failed, or it now asks for the other vote. The same test as the vote
+    /// section's, so a confirmation never sends what the section would not
+    /// offer.
     fn current_confirmation(&self, subject: VoteSubject) -> Option<VoteConfirmation> {
         let Some(EmergencySwitchesRead::Active(snapshot)) = &self.read else {
             return None;
@@ -870,7 +919,13 @@ impl EmergencySwitchesView {
             .switches()
             .iter()
             .find(|entry| entry.switch() == subject.switch)?;
-        let (_, own) = self.own_votes.get(&(subject.switch, subject.evonode_id))?;
+        if !self
+            .voting_evonodes()
+            .any(|node| node.id == subject.evonode_id)
+        {
+            return None;
+        }
+        let own = &self.actionable_own_vote((subject.switch, subject.evonode_id))?;
         let offered = match vote_offer(entry.effect(), *own) {
             VoteOffer::Flip => true,
             VoteOffer::Withdraw => false,
@@ -1016,7 +1071,7 @@ impl EmergencySwitchesView {
             return None;
         }
         let Some(mut current) = self.current_confirmation(subject) else {
-            self.confirmation_expired = true;
+            self.confirmation_expired = Some(subject);
             return None;
         };
         if current.reviewed() == reviewed {
@@ -1282,7 +1337,9 @@ mod tests {
         assert!(!confirmation.danger);
         let summary = confirmation.summary.to_string();
         assert!(
-            summary.contains("so the count stays at 25 of 100 evonodes until the pause ends"),
+            summary.contains(
+                "Your withdrawal would not reduce the current count of 25 of 100 evonodes."
+            ),
             "{summary}"
         );
         assert!(
@@ -1357,7 +1414,15 @@ mod tests {
         );
     }
 
+    /// Open the ShieldedPools switch with a loaded evonode that can vote.
     fn open_with_voter(view: &mut EmergencySwitchesView) {
+        view.nodes_loaded = true;
+        view.nodes.push(LoadedNode {
+            id: subject(true).evonode_id,
+            label: "evo".to_owned(),
+            identity_type: IdentityType::Evonode,
+            can_vote: true,
+        });
         view.open = Some(EmergencySwitch::ShieldedPools);
         view.voter = Some(subject(true).evonode_id);
     }
@@ -1444,6 +1509,60 @@ mod tests {
         }
     }
 
+    /// A confirmation left open while the evonode's vote fails to read again
+    /// sends nothing, as the vote section offers nothing then.
+    #[test]
+    fn a_confirmation_sends_nothing_after_the_evonodes_vote_fails_to_read() {
+        let (mut view, _dir) = view();
+        open_with_voter(&mut view);
+        let status = snapshot(vec![(EmergencySwitch::ShieldedPools, advanced(10, 100))]);
+        answer_read(&mut view, status.clone());
+        answer_own_vote(&mut view, None);
+        let confirmation = view.current_confirmation(subject(true)).expect("a flip");
+        view.confirmation = Some(PendingConfirmation {
+            subject: subject(true),
+            reviewed: confirmation.reviewed(),
+            dialog: confirmation.into_dialog(),
+        });
+        // A refresh, and its read of the evonode's vote fails.
+        view.read_due = true;
+        answer_read(&mut view, status);
+        let AppAction::BackendTaskWithContext { context, .. } = view.next_read() else {
+            panic!("the evonode's vote is read again");
+        };
+        view.absorb_error(&context);
+
+        assert_eq!(
+            view.answer_confirmation(ConfirmationStatus::Confirmed),
+            None
+        );
+        assert_eq!(view.confirmation_expired, Some(subject(true)));
+    }
+
+    /// An own-vote read a refresh replaced fails without a banner; the read
+    /// that replaced it is reported as usual.
+    #[test]
+    fn a_replaced_own_vote_read_fails_quietly() {
+        let (mut view, _dir) = view();
+        open_with_voter(&mut view);
+        let status = snapshot(vec![(EmergencySwitch::ShieldedPools, advanced(10, 100))]);
+        answer_read(&mut view, status);
+        let AppAction::BackendTaskWithContext {
+            context: replaced, ..
+        } = view.next_read()
+        else {
+            panic!("the evonode's vote is read");
+        };
+        assert!(!view.is_superseded(&replaced));
+        view.read_due = true;
+        let AppAction::BackendTaskWithContext { .. } = view.next_read() else {
+            panic!("the refresh is sent");
+        };
+        assert!(view.is_superseded(&replaced), "its failure must stay quiet");
+        view.absorb_error(&replaced);
+        assert!(!view.is_superseded(&replaced), "forgotten once it ended");
+    }
+
     /// A read that changes what a vote does, while its confirmation is open,
     /// shows the new confirmation instead of sending the vote.
     #[test]
@@ -1514,7 +1633,11 @@ mod tests {
             None
         );
         assert!(view.confirmation.is_none());
-        assert!(view.confirmation_expired);
+        assert_eq!(
+            view.confirmation_expired,
+            Some(subject(true)),
+            "the notice belongs to the vote that was not sent, on its switch"
+        );
     }
 
     /// Two evonodes may share an alias, so a voter is always named with its
@@ -1528,32 +1651,24 @@ mod tests {
         assert_eq!(voter_label(id, None), short);
     }
 
-    /// A read sent while the segment is hidden is marked so its failure stays
-    /// quiet, and is not repeated while it is fresh.
+    /// The segment label counts stopped features only from a fresh read: the
+    /// switches are read only while their segment shows.
     #[test]
-    fn a_background_read_is_quiet_and_not_repeated_while_fresh() {
+    fn the_incident_count_is_offered_only_while_fresh() {
         let (mut view, _dir) = view();
-        let AppAction::BackendTaskWithContext { context, task } = view.background_read() else {
-            panic!("a first background read is due");
-        };
-        assert_eq!(
-            task,
-            BackendTask::EmergencySwitchTask(EmergencySwitchTask::ReadSwitches)
+        assert_eq!(view.incident_count(crate::utils::time::now_ms()), None);
+        answer_read(
+            &mut view,
+            snapshot(vec![(EmergencySwitch::ShieldedPools, advanced(25, 100))]),
         );
-        assert!(view.is_background_read(&context));
-        view.absorb_error(&context);
+        let answered = view.last_answer_ms.expect("the read answered");
+        assert_eq!(view.incident_count(answered), Some(1));
+        let stale = answered + 2 * REFRESH_INTERVAL.as_millis() as u64;
         assert_eq!(
-            view.background_read(),
-            AppAction::None,
-            "fresh until a minute passes"
+            view.incident_count(stale),
+            None,
+            "an old count is not shown"
         );
-        // Opening the segment after a failed background read reads again, and
-        // that read is reported.
-        view.arrive();
-        let AppAction::BackendTaskWithContext { context, .. } = view.next_read() else {
-            panic!("arrival reads again");
-        };
-        assert!(!view.is_background_read(&context));
     }
 
     /// A result or error another dispatch is waiting on is not this view's.

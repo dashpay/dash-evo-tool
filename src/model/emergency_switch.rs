@@ -603,7 +603,8 @@ pub fn flip_consequence_sentence(
 
 /// What withdrawing one flip would leave, as the sentence a confirmation
 /// shows. Steps already taken are never undone. While the feature is paused
-/// the network refuses a withdrawal, so the count is said to stay.
+/// the network refuses a withdrawal, so this one would not lower the count;
+/// other evonodes' flips still move it.
 pub fn withdraw_consequence_sentence(
     status: &EmergencySwitchStatus,
     effect: EmergencySwitchEffect,
@@ -612,7 +613,7 @@ pub fn withdraw_consequence_sentence(
     if matches!(effect, EmergencySwitchEffect::Paused { .. }) {
         let flipped = status.flipped_evonodes();
         return format!(
-            "While the feature is paused, the network refuses to withdraw a flip, so the count stays at {flipped} of {total} evonodes until the pause ends."
+            "The network refuses withdrawals while the feature is paused. Your withdrawal would not reduce the current count of {flipped} of {total} evonodes."
         );
     }
     if total == 0 {
@@ -998,7 +999,7 @@ mod tests {
         let effect = paused.effect_at(NOW);
         assert_eq!(
             withdraw_consequence_sentence(&paused, effect),
-            "While the feature is paused, the network refuses to withdraw a flip, so the count stays at 25 of 100 evonodes until the pause ends."
+            "The network refuses withdrawals while the feature is paused. Your withdrawal would not reduce the current count of 25 of 100 evonodes."
         );
         let running = advanced(10, 100);
         assert!(

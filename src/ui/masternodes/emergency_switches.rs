@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
+use dash_sdk::dpp::platform_value::string_encoding::Encoding;
 use dash_sdk::platform::Identifier;
 use eframe::egui::{self, Color32, RichText, Ui};
 
@@ -28,9 +29,10 @@ use crate::model::emergency_switch::{
     own_vote_sentence, share_label, snapshot_platform_version, switch_copy, switch_steps,
     tally_sentence, technical_name, vote_offer, withdraw_consequence_sentence,
 };
-use crate::model::identity_name::masternode_label;
+use crate::model::identity_name::shorten_id;
 use crate::model::qualified_identity::IdentityType;
 use crate::ui::MessageType;
+use crate::ui::components::MessageBanner;
 use crate::ui::components::component_trait::Component;
 use crate::ui::components::confirmation_dialog::{
     ConfirmationDialog, ConfirmationStatus, ConfirmationSummary,
@@ -48,6 +50,27 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const TURN_OFF_CONFIRMATION_TEXT: &str = "OFF";
 const TURNS_OFF_PROMPT: &str = "Your vote turns this feature off for good. Type OFF to confirm.";
 const MAY_TURN_OFF_PROMPT: &str = "This tool cannot rule out that your vote turns this feature off for good. Type OFF to confirm.";
+
+/// What the operator asked of the Nodes segment from the vote section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeRequest {
+    /// Open the load form for an evonode.
+    LoadEvonode,
+    /// Open this loaded evonode, whose voting key is missing, so its key can
+    /// be added.
+    AddVotingKey(Identifier),
+}
+
+/// How a node is named where it votes: its alias with its shortened
+/// ProTxHash, since two nodes may share an alias, or the shortened ProTxHash
+/// alone.
+fn voter_label(id: Identifier, alias: Option<&str>) -> String {
+    let short = shorten_id(&id.to_string(Encoding::Hex));
+    match alias.map(str::trim).filter(|alias| !alias.is_empty()) {
+        Some(alias) => format!("{alias} ({short})"),
+        None => short,
+    }
+}
 
 /// A loaded masternode or evonode, as the vote section lists it.
 #[derive(Debug, Clone, PartialEq)]
@@ -120,7 +143,9 @@ pub struct EmergencySwitchesView {
     read_failed: bool,
     /// When the last read was sent, device time.
     last_read_sent_ms: Option<u64>,
-    read_request: PendingRequest,
+    /// The outstanding read of the switches; its subject says whether it was
+    /// sent while the segment was hidden, whose failure is not reported.
+    read_request: PendingRequest<bool>,
     /// The switch open in detail.
     open: Option<EmergencySwitch>,
     /// The loaded masternodes and evonodes, refreshed from the store.
@@ -143,8 +168,11 @@ pub struct EmergencySwitchesView {
     vote_request: PendingRequest<VoteSubject>,
     /// A read is due on the next frame that sends nothing else.
     read_due: bool,
-    /// The operator asked to load a node.
-    load_node_requested: bool,
+    /// What the operator asked of the Nodes segment.
+    node_request: Option<NodeRequest>,
+    /// The last read of the loaded nodes failed; the nodes read before it are
+    /// kept, and no vote is offered until a read succeeds.
+    nodes_read_failed: bool,
 }
 
 impl EmergencySwitchesView {
@@ -167,7 +195,8 @@ impl EmergencySwitchesView {
             confirmation_expired: false,
             vote_request: PendingRequest::default(),
             read_due: false,
-            load_node_requested: false,
+            node_request: None,
+            nodes_read_failed: false,
         };
         view.reload_nodes();
         view
@@ -185,7 +214,9 @@ impl EmergencySwitchesView {
         let fresh = self.last_read_sent_ms.is_some_and(|sent| {
             crate::utils::time::now_ms().saturating_sub(sent) < REFRESH_INTERVAL.as_millis() as u64
         });
-        if !fresh || self.read.is_none() {
+        // A read already out, such as one sent while the segment was hidden,
+        // answers the arrival.
+        if !self.read_request.is_pending() && (!fresh || self.read.is_none() || self.read_failed) {
             self.read_due = true;
         }
     }
@@ -198,22 +229,62 @@ impl EmergencySwitchesView {
         }
     }
 
-    /// Whether the operator asked to load a node; asking again needs a new click.
-    pub fn take_load_node_request(&mut self) -> bool {
-        std::mem::take(&mut self.load_node_requested)
+    /// What the operator asked of the Nodes segment, once; asking again needs a
+    /// new click.
+    pub fn take_node_request(&mut self) -> Option<NodeRequest> {
+        self.node_request.take()
+    }
+
+    /// Whether `context` is a read of the switches sent while the segment was
+    /// hidden. Its failure is not reported: the segment reads again, and
+    /// reports, when the operator opens it.
+    pub fn is_background_read(&self, context: &BackendTaskContext) -> bool {
+        self.read_request.subject_for(context) == Some(&true)
+    }
+
+    /// A read of the switches while another Masternodes segment is showing,
+    /// so the segment's label keeps counting stopped features. Sends only the
+    /// switches read, and only when the last one is stale.
+    pub fn background_read(&mut self) -> AppAction {
+        let now = crate::utils::time::now_ms();
+        let stale = self
+            .last_read_sent_ms
+            .is_none_or(|sent| now.saturating_sub(sent) >= REFRESH_INTERVAL.as_millis() as u64);
+        if self.read_request.is_pending() || !stale {
+            return AppAction::None;
+        }
+        self.last_read_sent_ms = Some(now);
+        self.read_generation += 1;
+        self.read_request.dispatch_on_with(
+            BackendTask::EmergencySwitchTask(EmergencySwitchTask::ReadSwitches),
+            self.app_context.network,
+            true,
+        )
     }
 
     /// Re-read the loaded nodes from the store. The chosen evonode stays chosen
-    /// while it can still vote; otherwise the first one that can is chosen.
+    /// while it can still vote; otherwise the first one that can is chosen. A
+    /// failed read keeps the nodes and the choice it had, and is reported.
     pub fn reload_nodes(&mut self) {
-        let mut nodes: Vec<LoadedNode> = self
-            .app_context
-            .load_local_masternode_identities()
-            .unwrap_or_default()
+        let identities = match self.app_context.load_local_masternode_identities() {
+            Ok(identities) => identities,
+            Err(error) => {
+                self.nodes_read_failed = true;
+                MessageBanner::set_global(
+                    self.app_context.egui_ctx(),
+                    "Could not read the masternodes loaded on this device. Try again, and restart Dash Evo Tool if this keeps happening.",
+                    MessageType::Error,
+                )
+                .with_details(error);
+                return;
+            }
+        };
+        self.nodes_read_failed = false;
+        let mut nodes: Vec<LoadedNode> = identities
             .into_iter()
             .map(|identity| LoadedNode {
                 id: identity.identity.id(),
-                label: masternode_label(identity.identity.id(), identity.alias.as_deref()),
+                label: voter_label(identity.identity.id(), identity.alias.as_deref()),
                 identity_type: identity.identity_type,
                 can_vote: identity.can_cast_masternode_vote(),
             })
@@ -241,7 +312,7 @@ impl EmergencySwitchesView {
             .iter()
             .find(|node| node.id == id)
             .map(|node| node.label.clone())
-            .unwrap_or_else(|| masternode_label(id, None))
+            .unwrap_or_else(|| voter_label(id, None))
     }
 
     /// Take a result this view asked for. Others are left alone.
@@ -362,7 +433,7 @@ impl EmergencySwitchesView {
             return self.read_request.dispatch_on_with(
                 BackendTask::EmergencySwitchTask(EmergencySwitchTask::ReadSwitches),
                 self.app_context.network,
-                (),
+                false,
             );
         }
         // The open switch's own vote, once the switches are read. A feature
@@ -497,29 +568,65 @@ impl EmergencySwitchesView {
         }
     }
 
-    /// Which evonode votes, or why none can.
-    fn show_voter_choice(&mut self, ui: &mut Ui) {
+    /// Which evonode votes, or why none can. Returns whether a vote can be
+    /// offered.
+    fn show_voter_choice(&mut self, ui: &mut Ui) -> bool {
+        if self.nodes_read_failed {
+            let notice = InlineNotice::new(
+                MessageType::Warning,
+                "Could not read the nodes loaded on this device, so no vote is offered.",
+            )
+            .with_link("Try again")
+            .show(ui);
+            if notice.clicked == Some(0) {
+                self.reload_nodes();
+            }
+            return false;
+        }
         let evonodes: Vec<(Identifier, String)> = self
             .voting_evonodes()
             .map(|node| (node.id, node.label.clone()))
             .collect();
         if evonodes.is_empty() {
-            let has_masternodes = self
+            // An evonode already loaded needs only its voting key, added from
+            // its own page; loading it again would be refused.
+            let keyless = self
                 .nodes
                 .iter()
-                .any(|node| node.identity_type == IdentityType::Masternode);
-            let text = if has_masternodes {
-                "Only evonodes can vote on emergency switches. To vote, load an evonode with its voting key."
-            } else {
-                "To vote, load an evonode with its voting key."
+                .find(|node| node.identity_type == IdentityType::Evonode)
+                .map(|node| (node.id, node.label.clone()));
+            let (text, link, request) = match keyless {
+                Some((id, label)) => (
+                    format!(
+                        "Your evonode {label} has no voting key on this device. Add its voting key to vote."
+                    ),
+                    "Add its voting key",
+                    NodeRequest::AddVotingKey(id),
+                ),
+                None if self
+                    .nodes
+                    .iter()
+                    .any(|node| node.identity_type == IdentityType::Masternode) =>
+                {
+                    (
+                        "Only evonodes can vote on emergency switches. To vote, load an evonode with its voting key.".to_owned(),
+                        "Load an evonode",
+                        NodeRequest::LoadEvonode,
+                    )
+                }
+                None => (
+                    "To vote, load an evonode with its voting key.".to_owned(),
+                    "Load an evonode",
+                    NodeRequest::LoadEvonode,
+                ),
             };
-            let notice = InlineNotice::new(MessageType::Info, text)
-                .with_link("Load a node")
+            let notice = InlineNotice::new(MessageType::Info, &text)
+                .with_link(link)
                 .show(ui);
             if notice.clicked == Some(0) {
-                self.load_node_requested = true;
+                self.node_request = Some(request);
             }
-            return;
+            return false;
         }
         ui.horizontal(|ui| {
             ui.label("Voting evonode:");
@@ -537,6 +644,7 @@ impl EmergencySwitchesView {
                 .response
                 .accessible_name("Voting evonode");
         });
+        true
     }
 
     /// One switch in full: what it stops, where it stands, its steps, and the
@@ -645,7 +753,9 @@ impl EmergencySwitchesView {
             ui.label("This feature is off for good. No vote changes it.");
             return;
         }
-        self.show_voter_choice(ui);
+        if !self.show_voter_choice(ui) {
+            return;
+        }
         let Some(voter) = self.voter else {
             return;
         };
@@ -1340,6 +1450,45 @@ mod tests {
         );
         assert!(view.confirmation.is_none());
         assert!(view.confirmation_expired);
+    }
+
+    /// Two evonodes may share an alias, so a voter is always named with its
+    /// shortened ProTxHash too.
+    #[test]
+    fn a_voter_is_named_with_its_protxhash() {
+        let id = Identifier::new([0xAB; 32]);
+        let short = shorten_id(&id.to_string(Encoding::Hex));
+        assert_eq!(voter_label(id, Some("evo-1")), format!("evo-1 ({short})"));
+        assert_eq!(voter_label(id, Some("  ")), short);
+        assert_eq!(voter_label(id, None), short);
+    }
+
+    /// A read sent while the segment is hidden is marked so its failure stays
+    /// quiet, and is not repeated while it is fresh.
+    #[test]
+    fn a_background_read_is_quiet_and_not_repeated_while_fresh() {
+        let (mut view, _dir) = view();
+        let AppAction::BackendTaskWithContext { context, task } = view.background_read() else {
+            panic!("a first background read is due");
+        };
+        assert_eq!(
+            task,
+            BackendTask::EmergencySwitchTask(EmergencySwitchTask::ReadSwitches)
+        );
+        assert!(view.is_background_read(&context));
+        view.absorb_error(&context);
+        assert_eq!(
+            view.background_read(),
+            AppAction::None,
+            "fresh until a minute passes"
+        );
+        // Opening the segment after a failed background read reads again, and
+        // that read is reported.
+        view.arrive();
+        let AppAction::BackendTaskWithContext { context, .. } = view.next_read() else {
+            panic!("arrival reads again");
+        };
+        assert!(!view.is_background_read(&context));
     }
 
     /// A result or error another dispatch is waiting on is not this view's.

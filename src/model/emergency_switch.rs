@@ -125,7 +125,7 @@ fn known_switch_copy(
         ),
         EmergencySwitch::PlatformAddressSpends => (
             "Spending from P2PKH and P2SH Platform addresses",
-            "Stops everything that spends from a P2PKH or P2SH Platform address. These addresses can still receive. Spending from post-quantum addresses is stopped by the switch of each key type instead.",
+            "Stops everything that spends from a P2PKH or P2SH Platform address. Spending from post-quantum addresses is stopped by the switch of each key type instead.",
             None,
         ),
         EmergencySwitch::KeyTypeEcdsaSecp256k1 => (

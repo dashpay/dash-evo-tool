@@ -321,6 +321,9 @@ mod tests {
     use crate::model::emergency_switch::EmergencySwitchStatus;
     use dash_sdk::SdkBuilder;
     use dash_sdk::dpp::consensus::state::emergency_switch::emergency_switch_already_off_error::EmergencySwitchAlreadyOffError;
+    use dash_sdk::dpp::consensus::state::emergency_switch::emergency_switch_does_not_exist_error::EmergencySwitchDoesNotExistError;
+    use dash_sdk::dpp::consensus::state::emergency_switch::emergency_switch_flip_unchanged_error::EmergencySwitchFlipUnchangedError;
+    use dash_sdk::dpp::consensus::state::emergency_switch::emergency_switch_voter_not_evonode_error::EmergencySwitchVoterNotEvonodeError;
     use dash_sdk::dpp::consensus::state::emergency_switch::emergency_switch_flip_change_limit_reached_error::EmergencySwitchFlipChangeLimitReachedError;
     use dash_sdk::dpp::consensus::state::emergency_switch::emergency_switch_flip_withdrawal_while_paused_error::EmergencySwitchFlipWithdrawalWhilePausedError;
     use dash_sdk::dpp::version::PlatformVersion;
@@ -603,6 +606,46 @@ mod tests {
                 .to_string()
                 .contains(&local_date_time_from_unix_millis(NOW))
         );
+
+        let missing = vote_error(consensus(EmergencySwitchDoesNotExistError::new(
+            EmergencySwitch::ShieldedPools,
+        )));
+        assert!(matches!(
+            missing,
+            TaskError::EmergencySwitch(EmergencySwitchError::SwitchDoesNotExist { .. })
+        ));
+        let not_evonode = vote_error(consensus(EmergencySwitchVoterNotEvonodeError::new(
+            Identifier::new([1; 32]),
+        )));
+        assert!(matches!(
+            not_evonode,
+            TaskError::EmergencySwitch(EmergencySwitchError::VoterNotEvonode { .. })
+        ));
+        let unchanged = vote_error(consensus(EmergencySwitchFlipUnchangedError::new(
+            Identifier::new([1; 32]),
+            EmergencySwitch::ShieldedPools,
+            true,
+        )));
+        assert!(matches!(
+            unchanged,
+            TaskError::EmergencySwitch(EmergencySwitchError::VoteUnchanged { .. })
+        ));
+
+        // The same refusal delivered as a broadcast error keeps its meaning.
+        let broadcast = vote_error(
+            dash_sdk::error::StateTransitionBroadcastError {
+                code: 41406,
+                message: "already off".to_owned(),
+                cause: Some(
+                    EmergencySwitchAlreadyOffError::new(EmergencySwitch::ShieldedPools).into(),
+                ),
+            }
+            .into(),
+        );
+        assert!(matches!(
+            broadcast,
+            TaskError::EmergencySwitch(EmergencySwitchError::AlreadyOff { .. })
+        ));
 
         // Anything else keeps the usual mapping.
         let other = vote_error(dash_sdk::Error::Generic("connection reset".to_owned()));

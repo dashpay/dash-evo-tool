@@ -99,6 +99,13 @@ impl MasternodeLoadForm {
         self
     }
 
+    /// Start the form on `node_type`, for a caller that knows which kind of
+    /// node it needs (only an evonode votes on emergency switches).
+    pub fn with_node_type(mut self, node_type: IdentityType) -> Self {
+        self.node_type = node_type;
+        self
+    }
+
     pub fn new() -> Self {
         Self {
             node_type: IdentityType::Masternode,

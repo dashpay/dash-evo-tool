@@ -36,7 +36,7 @@ use crate::ui::dpns::dpns_contested_names_screen::DPNSScreen;
 use crate::ui::identity::picker::compute_column_count;
 use crate::ui::masternodes::card::{MasternodeCard, card_heading};
 use crate::ui::masternodes::detail_screen::{DetailOutcome, MasternodeDetailView};
-use crate::ui::masternodes::emergency_switches::EmergencySwitchesView;
+use crate::ui::masternodes::emergency_switches::{EmergencySwitchesView, NodeRequest};
 use crate::ui::masternodes::load_form::{LoadFormOutcome, MasternodeLoadForm};
 use crate::ui::state::global_nav::PageNavSpec;
 use crate::ui::state::masternodes_view::{masternodes_page_nav_spec, node_pill_item};
@@ -814,9 +814,28 @@ impl ScreenLike for MasternodesScreen {
         result: BackendTaskSuccessResult,
     ) {
         self.emergency_switches.absorb_result(context, &result);
+        // Emergency switch results change no local identity or contest.
+        if matches!(
+            &result,
+            BackendTaskSuccessResult::EmergencySwitchesRead(_)
+                | BackendTaskSuccessResult::EmergencySwitchOwnVote { .. }
+                | BackendTaskSuccessResult::EmergencySwitchVoted { .. }
+        ) {
+            return;
+        }
         self.votes
             .display_backend_task_result(context, result.clone());
         self.apply_node_result(result);
+    }
+
+    /// A read of the emergency switches sent while their segment was hidden
+    /// fails quietly: the segment reads again, and reports, when it is opened.
+    fn should_suppress_backend_task_error(
+        &self,
+        context: &crate::backend_task::BackendTaskContext,
+        _error: &crate::backend_task::error::TaskError,
+    ) -> bool {
+        self.emergency_switches.is_background_read(context)
     }
 
     /// Drop every secret the open view holds — the load form's keys and
@@ -935,11 +954,26 @@ impl ScreenLike for MasternodesScreen {
                     .request_repaint_after(std::time::Duration::from_secs(1));
             }
         }
-        if self.votes.take_load_node_request() | self.emergency_switches.take_load_node_request() {
+        if self.votes.take_load_node_request() {
             self.select_segment(MasternodesSegment::Nodes);
             if self.pending_load.is_none() {
                 self.view = MasternodesView::Load(self.new_load_form());
             }
+        }
+        match self.emergency_switches.take_node_request() {
+            Some(NodeRequest::LoadEvonode) => {
+                self.select_segment(MasternodesSegment::Nodes);
+                if self.pending_load.is_none() {
+                    let form = *self.new_load_form();
+                    self.view =
+                        MasternodesView::Load(Box::new(form.with_node_type(IdentityType::Evonode)));
+                }
+            }
+            Some(NodeRequest::AddVotingKey(node_id)) => {
+                self.select_segment(MasternodesSegment::Nodes);
+                self.open_detail(node_id);
+            }
+            None => {}
         }
         if action == AppAction::None
             && let Some(segment) = self.pending_segment_save.take()
@@ -949,6 +983,11 @@ impl ScreenLike for MasternodesScreen {
                     DpnsVotingPreference::MasternodesSegment(segment),
                 ),
             ));
+        }
+        // Keep the Emergency switches label counting while another segment
+        // shows, last so it never displaces anything above.
+        if action == AppAction::None && self.segment != MasternodesSegment::EmergencySwitches {
+            action = self.emergency_switches.background_read();
         }
 
         action

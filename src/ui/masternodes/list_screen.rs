@@ -544,9 +544,12 @@ impl MasternodesScreen {
     /// Open the detail view for `node_id`. Loads the node's full
     /// `QualifiedIdentity` from the local store; a lookup miss leaves the list
     /// view unchanged.
-    fn open_detail(&mut self, node_id: Identifier) {
+    ///
+    /// Returns whether the node opened: `false` when the store could not be
+    /// read or holds no such node, which leaves any open view as it was.
+    fn open_detail(&mut self, node_id: Identifier) -> bool {
         let Ok(identities) = self.app_context.load_local_masternode_identities() else {
-            return;
+            return false;
         };
         if let Some(identity) = identities
             .into_iter()
@@ -563,7 +566,9 @@ impl MasternodesScreen {
             let mut detail = Box::new(MasternodeDetailView::new(&self.app_context, identity));
             detail.adopt_pending_voter_key_load(pending_voter_key_load);
             self.view = MasternodesView::Detail(detail);
+            return true;
         }
+        false
     }
 
     /// Render the detail view; map its outcome to navigation / a reused screen.
@@ -962,30 +967,8 @@ impl ScreenLike for MasternodesScreen {
                 self.view = MasternodesView::Load(self.new_load_form());
             }
         }
-        match self.emergency_switches.take_node_request() {
-            Some(NodeRequest::LoadEvonode) => {
-                self.select_segment(MasternodesSegment::Nodes);
-                if self.pending_load.is_none() {
-                    let form = *self.new_load_form();
-                    self.view =
-                        MasternodesView::Load(Box::new(form.with_node_type(IdentityType::Evonode)));
-                }
-            }
-            Some(NodeRequest::AddVotingKey(node_id)) => {
-                // Move to Nodes only once the node is open there; otherwise say
-                // so and stay on Emergency switches.
-                self.open_detail(node_id);
-                if self.selected_node_id() == Some(node_id) {
-                    self.select_segment(MasternodesSegment::Nodes);
-                } else {
-                    MessageBanner::set_global(
-                        self.app_context.egui_ctx(),
-                        "Could not open this evonode. Try again, and restart Dash Evo Tool if this keeps happening.",
-                        MessageType::Error,
-                    );
-                }
-            }
-            None => {}
+        if let Some(request) = self.emergency_switches.take_node_request() {
+            self.apply_emergency_node_request(request);
         }
         if action == AppAction::None
             && let Some(segment) = self.pending_segment_save.take()
@@ -1002,6 +985,34 @@ impl ScreenLike for MasternodesScreen {
 }
 
 impl MasternodesScreen {
+    /// Act on what the Emergency switches segment asked of Nodes.
+    fn apply_emergency_node_request(&mut self, request: NodeRequest) {
+        match request {
+            NodeRequest::LoadEvonode => {
+                self.select_segment(MasternodesSegment::Nodes);
+                if self.pending_load.is_none() {
+                    let form = *self.new_load_form();
+                    self.view =
+                        MasternodesView::Load(Box::new(form.with_node_type(IdentityType::Evonode)));
+                }
+            }
+            NodeRequest::AddVotingKey(node_id) => {
+                // Move to Nodes only when this request opened the node there;
+                // otherwise say so and stay on Emergency switches. A detail
+                // view of the same node left open earlier does not count.
+                if self.open_detail(node_id) {
+                    self.select_segment(MasternodesSegment::Nodes);
+                } else {
+                    MessageBanner::set_global(
+                        self.app_context.egui_ctx(),
+                        "Could not open this evonode. Try again, and restart Dash Evo Tool if this keeps happening.",
+                        MessageType::Error,
+                    );
+                }
+            }
+        }
+    }
+
     /// Apply a task result to the node list and the open detail view.
     fn apply_node_result(&mut self, result: BackendTaskSuccessResult) {
         match result {
@@ -1505,6 +1516,36 @@ mod tests {
         // Leaving the detail view clears the pill's selection.
         screen.view = MasternodesView::List;
         assert_eq!(screen.selected_node_id(), None);
+
+        ctx.wallet_backend().expect("backend").shutdown().await;
+    }
+
+    /// "Add its current voting key" moves to Nodes only when it opened the
+    /// node: a detail view of that node left open earlier, with the node no
+    /// longer readable, keeps the operator on Emergency switches.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn adding_a_voting_key_moves_to_nodes_only_when_the_node_opens() {
+        let (ctx, _tmp) = offline_ctx().await;
+        seed_masternode(&ctx, 0x11, None);
+        seed_masternode(&ctx, 0x22, None);
+        let mut screen = MasternodesScreen::new(&ctx);
+        let gone = Identifier::from([0x22; 32]);
+        assert!(screen.open_detail(gone));
+        ctx.delete_local_qualified_identity(&gone)
+            .expect("remove the node");
+        screen.select_segment(MasternodesSegment::EmergencySwitches);
+
+        screen.apply_emergency_node_request(NodeRequest::AddVotingKey(gone));
+        assert_eq!(
+            screen.segment(),
+            MasternodesSegment::EmergencySwitches,
+            "a node that did not open keeps the operator where they were"
+        );
+
+        let present = Identifier::from([0x11; 32]);
+        screen.apply_emergency_node_request(NodeRequest::AddVotingKey(present));
+        assert_eq!(screen.segment(), MasternodesSegment::Nodes);
+        assert_eq!(screen.selected_node_id(), Some(present));
 
         ctx.wallet_backend().expect("backend").shutdown().await;
     }

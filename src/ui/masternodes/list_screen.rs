@@ -972,8 +972,18 @@ impl ScreenLike for MasternodesScreen {
                 }
             }
             Some(NodeRequest::AddVotingKey(node_id)) => {
-                self.select_segment(MasternodesSegment::Nodes);
+                // Move to Nodes only once the node is open there; otherwise say
+                // so and stay on Emergency switches.
                 self.open_detail(node_id);
+                if self.selected_node_id() == Some(node_id) {
+                    self.select_segment(MasternodesSegment::Nodes);
+                } else {
+                    MessageBanner::set_global(
+                        self.app_context.egui_ctx(),
+                        "Could not open this evonode. Try again, and restart Dash Evo Tool if this keeps happening.",
+                        MessageType::Error,
+                    );
+                }
             }
             None => {}
         }

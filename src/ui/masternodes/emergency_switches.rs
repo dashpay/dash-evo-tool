@@ -432,6 +432,15 @@ impl EmergencySwitchesView {
         self.supersede_own_vote_read();
     }
 
+    /// Whether the switches were read recently enough to vote from: the last
+    /// read answered less than two refreshes ago and no read failed since.
+    fn switch_read_usable(&self, now_ms: u64) -> bool {
+        !self.read_failed
+            && self.last_answer_ms.is_some_and(|answered| {
+                now_ms.saturating_sub(answered) < 2 * REFRESH_INTERVAL.as_millis() as u64
+            })
+    }
+
     /// Whether the "nothing was sent" notice belongs on `switch`: the vote that
     /// was not sent was this switch's, by the evonode now chosen.
     fn shows_expired_notice(&self, switch: EmergencySwitch) -> bool {
@@ -511,7 +520,10 @@ impl EmergencySwitchesView {
                 .own_vote_failed
                 .get(&key)
                 .is_some_and(|generation| *generation >= self.read_generation);
+            // Only once the switches read has settled, so the vote read is
+            // never older than the snapshot it is tagged with.
             if !open_is_off
+                && !self.read_request.is_pending()
                 && !current
                 && !failed_now
                 && !self.own_vote_request.is_pending()
@@ -839,6 +851,20 @@ impl EmergencySwitchesView {
         let key = (switch, voter);
         let limit = flip_change_limit(snapshot_platform_version(snapshot));
         ui.add_space(Spacing::XS);
+        // No vote is offered from switches that could not be read again: what
+        // the vote does is told from them.
+        if !self.switch_read_usable(crate::utils::time::now_ms()) {
+            let notice = InlineNotice::new(
+                MessageType::Warning,
+                "The switches could not be read again, so no vote is offered. Try again once they are read.",
+            )
+            .with_link("Try again")
+            .show(ui);
+            if notice.clicked == Some(0) {
+                self.read_due = true;
+            }
+            return;
+        }
         // No vote is offered before the evonode's own vote is read: the
         // offer is the opposite of it. The same test the confirmation makes
         // before it sends.
@@ -855,8 +881,10 @@ impl EmergencySwitchesView {
                 )
                 .with_link("Try again")
                 .show(ui);
+                // Retried with a fresh read of the switches; the failure
+                // stands until a read of this vote succeeds.
                 if notice.clicked == Some(0) {
-                    self.own_vote_failed.remove(&key);
+                    self.read_due = true;
                 }
                 return;
             }
@@ -923,13 +951,23 @@ impl EmergencySwitchesView {
         }
     }
 
+    /// The confirmation of `subject` from the latest read, when that read is
+    /// recent enough to vote from ([`Self::switch_read_usable`]) and offers
+    /// the vote ([`Self::offered_confirmation`]).
+    fn current_confirmation(&self, subject: VoteSubject) -> Option<VoteConfirmation> {
+        if !self.switch_read_usable(crate::utils::time::now_ms()) {
+            return None;
+        }
+        self.offered_confirmation(subject)
+    }
+
     /// The confirmation of `subject` from the latest read, or `None` when that
     /// read no longer offers this vote: the switch is gone or off, the
     /// evonode can no longer vote here, its vote is not known or its last read
     /// failed, or it now asks for the other vote. The same test as the vote
     /// section's, so a confirmation never sends what the section would not
     /// offer.
-    fn current_confirmation(&self, subject: VoteSubject) -> Option<VoteConfirmation> {
+    fn offered_confirmation(&self, subject: VoteSubject) -> Option<VoteConfirmation> {
         let Some(EmergencySwitchesRead::Active(snapshot)) = &self.read else {
             return None;
         };
@@ -1005,11 +1043,22 @@ impl EmergencySwitchesView {
             if let Some(warning) = copy.off_warning {
                 notes.push(warning.to_owned());
             }
+            // A switch the network has not counted may hold flips recorded in
+            // the last block and not counted yet, so what the vote does cannot
+            // be told from the counts alone.
+            let uncounted = status.total_evonodes() == 0;
+            if uncounted && counted.is_some() {
+                notes.push(
+                    "The network has not counted this switch yet, so flips recorded in the last block are not in the numbers above."
+                        .to_owned(),
+                );
+            }
             // A vote that turns the feature off, or that this tool cannot tell
             // does not, must be typed out.
             let typed_prompt = match consequence {
                 FlipConsequence::TurnsOff { .. } => Some(TURNS_OFF_PROMPT),
                 FlipConsequence::CountUnknown => Some(MAY_TURN_OFF_PROMPT),
+                _ if uncounted => Some(MAY_TURN_OFF_PROMPT),
                 _ => None,
             };
             let after = flip_consequence_sentence(consequence, title, block_time_ms);
@@ -1086,6 +1135,30 @@ impl EmergencySwitchesView {
         let reviewed = pending.reviewed.clone();
         self.confirmation = None;
         if status != ConfirmationStatus::Confirmed || self.vote_request.is_pending() {
+            return None;
+        }
+        // A vote is sent only from switches read recently and with no read
+        // out: otherwise the switches are read again and the confirmation is
+        // shown again, to be confirmed once the read has landed.
+        if self.read_request.is_pending() || !self.switch_read_usable(crate::utils::time::now_ms())
+        {
+            if !self.read_request.is_pending() {
+                self.read_due = true;
+            }
+            let Some(mut again) = self.offered_confirmation(subject) else {
+                self.confirmation_expired = Some(subject);
+                return None;
+            };
+            again.summary.notes.insert(
+                0,
+                "Nothing was sent yet: the switches are being read again. Confirm again once they have been read."
+                    .to_owned(),
+            );
+            self.confirmation = Some(PendingConfirmation {
+                subject,
+                reviewed: again.reviewed(),
+                dialog: again.into_dialog(),
+            });
             return None;
         }
         let Some(mut current) = self.current_confirmation(subject) else {
@@ -1374,7 +1447,7 @@ mod tests {
     /// tiny network, so it must be typed out; once another switch tells the
     /// count, a flip that changes nothing need not be.
     #[test]
-    fn an_uncounted_flip_is_typed_out_until_the_count_is_known() {
+    fn a_flip_on_an_uncounted_switch_is_typed_out() {
         let (view, _dir) = view();
         let uncounted = snapshot(vec![]);
         let confirmation =
@@ -1389,7 +1462,8 @@ mod tests {
         )]);
         let confirmation =
             view.vote_confirmation(&counted, entry(&counted), subject(true), None, 4);
-        assert_eq!(confirmation.typed, None);
+        // The borrowed count tells the numbers, but flips recorded in the last
+        // block may not be in them, so it is still typed out.
         assert!(
             confirmation
                 .consequence
@@ -1397,6 +1471,77 @@ mod tests {
             "{}",
             confirmation.consequence
         );
+        assert_eq!(
+            confirmation.typed,
+            Some((TURN_OFF_CONFIRMATION_TEXT, MAY_TURN_OFF_PROMPT))
+        );
+        assert!(
+            confirmation
+                .summary
+                .to_string()
+                .contains("flips recorded in the last block are not in the numbers above")
+        );
+        // A switch the network counts is told from its own count.
+        let own = snapshot(vec![(EmergencySwitch::ShieldedPools, advanced(3, 480))]);
+        let confirmation = view.vote_confirmation(&own, entry(&own), subject(true), None, 4);
+        assert_eq!(confirmation.typed, None);
+    }
+
+    /// Confirming while the switches are being read again sends nothing: the
+    /// confirmation is shown again, and goes once the read has landed.
+    #[test]
+    fn a_confirmation_waits_for_a_read_of_the_switches_in_flight() {
+        let (mut view, _dir) = view();
+        open_with_voter(&mut view);
+        let status = snapshot(vec![(EmergencySwitch::ShieldedPools, advanced(10, 100))]);
+        answer_read(&mut view, status.clone());
+        answer_own_vote(&mut view, None);
+        let confirmation = view.current_confirmation(subject(true)).expect("a flip");
+        view.confirmation = Some(PendingConfirmation {
+            subject: subject(true),
+            reviewed: confirmation.reviewed(),
+            dialog: confirmation.into_dialog(),
+        });
+        view.read_due = true;
+        let AppAction::BackendTaskWithContext { context, .. } = view.next_read() else {
+            panic!("a refresh goes out");
+        };
+
+        assert_eq!(
+            view.answer_confirmation(ConfirmationStatus::Confirmed),
+            None
+        );
+        assert!(view.confirmation.is_some(), "shown again, not dropped");
+        assert_eq!(view.confirmation_expired, None);
+
+        view.absorb_result(
+            &context,
+            &BackendTaskSuccessResult::EmergencySwitchesRead(EmergencySwitchesRead::Active(status)),
+        );
+        answer_own_vote(&mut view, None);
+        assert_eq!(
+            view.answer_confirmation(ConfirmationStatus::Confirmed),
+            Some(subject(true))
+        );
+    }
+
+    /// No vote is offered from switches whose last read failed.
+    #[test]
+    fn no_vote_is_offered_from_a_failed_read_of_the_switches() {
+        let (mut view, _dir) = view();
+        open_with_voter(&mut view);
+        answer_read(
+            &mut view,
+            snapshot(vec![(EmergencySwitch::ShieldedPools, advanced(10, 100))]),
+        );
+        answer_own_vote(&mut view, None);
+        assert!(view.current_confirmation(subject(true)).is_some());
+        view.read_due = true;
+        let AppAction::BackendTaskWithContext { context, .. } = view.next_read() else {
+            panic!("a refresh goes out");
+        };
+        view.absorb_error(&context);
+        assert!(view.current_confirmation(subject(true)).is_none());
     }
 
     /// Answer a dispatched read of the switches with `snapshot`.

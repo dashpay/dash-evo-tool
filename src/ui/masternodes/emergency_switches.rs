@@ -441,6 +441,15 @@ impl EmergencySwitchesView {
             })
     }
 
+    /// Whether a read of the switches is due and not yet sent: asked for, or a
+    /// refresh interval past the last one sent.
+    fn refresh_due(&self, now_ms: u64) -> bool {
+        self.read_due
+            || self.last_read_sent_ms.is_none_or(|sent| {
+                now_ms.saturating_sub(sent) >= REFRESH_INTERVAL.as_millis() as u64
+            })
+    }
+
     /// Whether the "nothing was sent" notice belongs on `switch`: the vote that
     /// was not sent was this switch's, by the evonode now chosen.
     fn shows_expired_notice(&self, switch: EmergencySwitch) -> bool {
@@ -1137,10 +1146,12 @@ impl EmergencySwitchesView {
         if status != ConfirmationStatus::Confirmed || self.vote_request.is_pending() {
             return None;
         }
-        // A vote is sent only from switches read recently and with no read
-        // out: otherwise the switches are read again and the confirmation is
-        // shown again, to be confirmed once the read has landed.
-        if self.read_request.is_pending() || !self.switch_read_usable(crate::utils::time::now_ms())
+        // A vote is sent only from switches read recently, with no read out
+        // and none due: otherwise the switches are read again and the
+        // confirmation is shown again, to be confirmed once the read has
+        // landed.
+        let now = crate::utils::time::now_ms();
+        if self.read_request.is_pending() || self.refresh_due(now) || !self.switch_read_usable(now)
         {
             if !self.read_request.is_pending() {
                 self.read_due = true;
@@ -1523,6 +1534,58 @@ mod tests {
             view.answer_confirmation(ConfirmationStatus::Confirmed),
             Some(subject(true))
         );
+    }
+
+    /// Confirming in the frame a refresh comes due, before it is sent, sends
+    /// nothing: the refresh goes out and the confirmation is shown again.
+    #[test]
+    fn a_confirmation_waits_for_a_refresh_that_is_due() {
+        for due_by in ["asked", "interval"] {
+            let (mut view, _dir) = view();
+            open_with_voter(&mut view);
+            let status = snapshot(vec![(EmergencySwitch::ShieldedPools, advanced(10, 100))]);
+            answer_read(&mut view, status.clone());
+            answer_own_vote(&mut view, None);
+            let confirmation = view.current_confirmation(subject(true)).expect("a flip");
+            view.confirmation = Some(PendingConfirmation {
+                subject: subject(true),
+                reviewed: confirmation.reviewed(),
+                dialog: confirmation.into_dialog(),
+            });
+            match due_by {
+                "asked" => view.read_due = true,
+                _ => {
+                    // The last read was sent a refresh ago, and answered since:
+                    // still usable, but due again.
+                    let sent = view.last_read_sent_ms.expect("sent");
+                    view.last_read_sent_ms =
+                        Some(sent.saturating_sub(REFRESH_INTERVAL.as_millis() as u64));
+                }
+            }
+            assert!(!view.read_request.is_pending(), "{due_by}: not sent yet");
+
+            assert_eq!(
+                view.answer_confirmation(ConfirmationStatus::Confirmed),
+                None,
+                "{due_by}: nothing is sent"
+            );
+            assert!(view.confirmation.is_some(), "{due_by}: shown again");
+            let AppAction::BackendTaskWithContext { context, .. } = view.next_read() else {
+                panic!("{due_by}: the due refresh goes out");
+            };
+            view.absorb_result(
+                &context,
+                &BackendTaskSuccessResult::EmergencySwitchesRead(EmergencySwitchesRead::Active(
+                    status,
+                )),
+            );
+            answer_own_vote(&mut view, None);
+            assert_eq!(
+                view.answer_confirmation(ConfirmationStatus::Confirmed),
+                Some(subject(true)),
+                "{due_by}: goes once the refresh has landed"
+            );
+        }
     }
 
     /// No vote is offered from switches whose last read failed.

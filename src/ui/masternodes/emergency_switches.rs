@@ -159,8 +159,11 @@ pub struct EmergencySwitchesView {
     /// Counts the reads of the switches sent, so an own vote read before the
     /// latest one is read again.
     read_generation: u64,
-    /// Own-vote reads that failed, until retried or the switches are read again.
-    own_vote_failed: std::collections::BTreeSet<(EmergencySwitch, Identifier)>,
+    /// Own-vote reads that failed, with the read of the switches they belonged
+    /// to. A failure stands until a read of that vote succeeds: a later read of
+    /// the switches retries it, but the vote read before the failure is not
+    /// offered meanwhile.
+    own_vote_failed: BTreeMap<(EmergencySwitch, Identifier), u64>,
     own_vote_request: PendingRequest<(EmergencySwitch, Identifier, u64)>,
     confirmation: Option<PendingConfirmation>,
     /// A confirmed vote was not sent because the switch or the evonode's vote
@@ -355,8 +358,9 @@ impl EmergencySwitchesView {
         if self.read_request.settle(context).is_some() {
             self.read_failed = true;
         }
-        if let Some((switch, evonode_id, _)) = self.own_vote_request.settle(context) {
-            self.own_vote_failed.insert((switch, evonode_id));
+        if let Some((switch, evonode_id, generation)) = self.own_vote_request.settle(context) {
+            self.own_vote_failed
+                .insert((switch, evonode_id), generation);
         }
         if let Some(subject) = self.vote_request.settle(context) {
             // Whatever the network did, the evonode's vote is read again.
@@ -421,11 +425,19 @@ impl EmergencySwitchesView {
 
     /// A read of the switches is being sent: the evonode's own vote is read
     /// again with it. An own-vote read still out was sent before this one, so
-    /// its answer or failure is dropped, and a failure before it is retried.
+    /// its answer or failure is dropped. A failure before it is retried, and
+    /// stands until that retry succeeds.
     fn start_read_generation(&mut self) {
         self.read_generation += 1;
         self.supersede_own_vote_read();
-        self.own_vote_failed.clear();
+    }
+
+    /// Whether the "nothing was sent" notice belongs on `switch`: the vote that
+    /// was not sent was this switch's, by the evonode now chosen.
+    fn shows_expired_notice(&self, switch: EmergencySwitch) -> bool {
+        self.confirmation_expired.is_some_and(|expired| {
+            expired.switch == switch && Some(expired.evonode_id) == self.voter
+        })
     }
 
     /// Stop waiting on the own-vote read still out, remembering it so its
@@ -457,7 +469,7 @@ impl EmergencySwitchesView {
         &self,
         key: (EmergencySwitch, Identifier),
     ) -> Option<Option<EmergencySwitchFlip>> {
-        if !self.nodes_loaded || self.nodes_read_failed || self.own_vote_failed.contains(&key) {
+        if !self.nodes_loaded || self.nodes_read_failed || self.own_vote_failed.contains_key(&key) {
             return None;
         }
         self.own_votes.get(&key).map(|(_, own)| *own)
@@ -493,9 +505,15 @@ impl EmergencySwitchesView {
                 .own_votes
                 .get(&key)
                 .is_some_and(|(generation, _)| *generation >= self.read_generation);
+            // A read that failed in this read of the switches waits for the
+            // operator's Try again or the next refresh.
+            let failed_now = self
+                .own_vote_failed
+                .get(&key)
+                .is_some_and(|generation| *generation >= self.read_generation);
             if !open_is_off
                 && !current
-                && !self.own_vote_failed.contains(&key)
+                && !failed_now
                 && !self.own_vote_request.is_pending()
                 && !self.vote_request.is_pending()
             {
@@ -798,10 +816,7 @@ impl EmergencySwitchesView {
                 .color(DashColors::text_primary(dark_mode)),
         );
         ui.add_space(Spacing::XS);
-        if self
-            .confirmation_expired
-            .is_some_and(|expired| expired.switch == entry.switch())
-        {
+        if self.shows_expired_notice(entry.switch()) {
             InlineNotice::new(
                 MessageType::Warning,
                 "Nothing was sent: the switch or your evonode's vote changed while the confirmation was open. Review it and vote again.",
@@ -825,11 +840,15 @@ impl EmergencySwitchesView {
         let limit = flip_change_limit(snapshot_platform_version(snapshot));
         ui.add_space(Spacing::XS);
         // No vote is offered before the evonode's own vote is read: the
-        // offer is the opposite of it.
-        // A failed read is reported even over a vote read before it, which
-        // may be out of date.
-        let own = match self.own_votes.get(&key) {
-            _ if self.own_vote_failed.contains(&key) => {
+        // offer is the opposite of it. The same test the confirmation makes
+        // before it sends.
+        let retrying = self
+            .own_vote_request
+            .subject()
+            .is_some_and(|(switch, evonode_id, _)| (*switch, *evonode_id) == key);
+        let own = match self.actionable_own_vote(key) {
+            Some(own) => own,
+            None if self.own_vote_failed.contains_key(&key) && !retrying => {
                 let notice = InlineNotice::new(
                     MessageType::Warning,
                     "Could not read this evonode's vote on this switch, so no vote is offered yet.",
@@ -841,7 +860,6 @@ impl EmergencySwitchesView {
                 }
                 return;
             }
-            Some((_, own)) => *own,
             None => {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -1477,7 +1495,7 @@ mod tests {
             if fails {
                 view.absorb_error(&old);
                 assert!(
-                    !view.own_vote_failed.contains(&key),
+                    !view.own_vote_failed.contains_key(&key),
                     "a late failure must not block the new read"
                 );
             } else {
@@ -1531,12 +1549,33 @@ mod tests {
             panic!("the evonode's vote is read again");
         };
         view.absorb_error(&context);
+        // The next refresh retries the read; until it succeeds, the vote read
+        // before the failure is still not offered.
+        view.read_due = true;
+        answer_read(
+            &mut view,
+            snapshot(vec![(EmergencySwitch::ShieldedPools, advanced(10, 100))]),
+        );
+        let AppAction::BackendTaskWithContext { .. } = view.next_read() else {
+            panic!("the next refresh reads the evonode's vote again");
+        };
+        let key = (subject(true).switch, subject(true).evonode_id);
+        assert_eq!(view.actionable_own_vote(key), None);
 
         assert_eq!(
             view.answer_confirmation(ConfirmationStatus::Confirmed),
             None
         );
         assert_eq!(view.confirmation_expired, Some(subject(true)));
+
+        // Its notice shows on that switch for that evonode only.
+        assert!(view.shows_expired_notice(EmergencySwitch::ShieldedPools));
+        assert!(!view.shows_expired_notice(EmergencySwitch::StopTransfersToCore));
+        view.voter = Some(Identifier::new([6; 32]));
+        assert!(
+            !view.shows_expired_notice(EmergencySwitch::ShieldedPools),
+            "another evonode on that switch is not told of it"
+        );
     }
 
     /// An own-vote read a refresh replaced fails without a banner; the read

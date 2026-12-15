@@ -222,13 +222,14 @@ impl MasternodesScreen {
             } else {
                 "Votes".to_owned()
             };
-            // Features paused or off, from a fresh read only.
+            // Features paused or off, from a fresh read only; no count when
+            // there is none, so a fresh zero reads differently from unknown.
             let switches_label = match self
                 .emergency_switches
                 .incident_count(crate::utils::time::now_ms())
             {
-                Some(stopped) if stopped > 0 => format!("Emergency switches ({stopped})"),
-                _ => "Emergency switches".to_owned(),
+                Some(stopped) => format!("Emergency switches ({stopped})"),
+                None => "Emergency switches".to_owned(),
             };
             for (segment, label) in [
                 (MasternodesSegment::Votes, votes_label),

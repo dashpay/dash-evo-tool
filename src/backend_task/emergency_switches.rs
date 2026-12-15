@@ -306,6 +306,7 @@ impl AppContext {
             .await
             .map_err(vote_error)?;
         Ok(BackendTaskSuccessResult::EmergencySwitchVoted {
+            network: self.network,
             switch,
             evonode_id,
             flip,

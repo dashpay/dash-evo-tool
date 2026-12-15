@@ -1656,9 +1656,10 @@ pub enum BackendTaskSuccessResult {
         own: Option<crate::model::emergency_switch::EmergencySwitchFlip>,
     },
 
-    /// An evonode's vote on an emergency switch was accepted: it flipped the
-    /// switch (`flip` true) or withdrew its flip.
+    /// An evonode's vote on an emergency switch was accepted on `network`: it
+    /// flipped the switch (`flip` true) or withdrew its flip.
     EmergencySwitchVoted {
+        network: Network,
         switch: crate::model::emergency_switch::EmergencySwitch,
         evonode_id: Identifier,
         flip: bool,

@@ -23,10 +23,10 @@ use crate::model::datetime::local_date_time_from_unix_millis;
 use crate::model::emergency_switch::{
     EmergencySwitch, EmergencySwitchEffect, EmergencySwitchFlip, EmergencySwitchSnapshot,
     EmergencySwitchSnapshotEntry, EmergencySwitchesRead, FlipConsequence, Incidents, StepOutcome,
-    SwitchStep, VoteOffer, effect_badge, effect_sentence, entries_incidents_first,
-    flip_change_limit, flip_consequence, flip_consequence_sentence, own_vote_sentence, share_label,
-    snapshot_platform_version, switch_copy, switch_steps, tally_sentence, technical_name,
-    vote_offer, withdraw_consequence_sentence,
+    SwitchStep, VoteOffer, counted_evonodes, effect_badge, effect_sentence,
+    entries_incidents_first, flip_change_limit, flip_consequence, flip_consequence_sentence,
+    own_vote_sentence, share_label, snapshot_platform_version, switch_copy, switch_steps,
+    tally_sentence, technical_name, vote_offer, withdraw_consequence_sentence,
 };
 use crate::model::identity_name::masternode_label;
 use crate::model::qualified_identity::IdentityType;
@@ -43,8 +43,11 @@ use crate::ui::theme::{ComponentStyles, DashColors, ResponseExt, Spacing};
 /// How long a read stays fresh while the segment is in view.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
-/// The text the operator types to confirm a vote that turns a feature off.
+/// The text the operator types to confirm a vote that turns a feature off, or
+/// that this tool cannot rule out turns it off.
 const TURN_OFF_CONFIRMATION_TEXT: &str = "OFF";
+const TURNS_OFF_PROMPT: &str = "Your vote turns this feature off for good. Type OFF to confirm.";
+const MAY_TURN_OFF_PROMPT: &str = "This tool cannot rule out that your vote turns this feature off for good. Type OFF to confirm.";
 
 /// A loaded masternode or evonode, as the vote section lists it.
 #[derive(Debug, Clone, PartialEq)]
@@ -69,6 +72,8 @@ struct VoteSubject {
 struct VoteConfirmation {
     title: &'static str,
     message: String,
+    /// What the vote changes, as the summary's "After your vote" row says it.
+    consequence: String,
     summary: ConfirmationSummary,
     confirm: &'static str,
     /// A flip is shown as a destructive action.
@@ -79,6 +84,12 @@ struct VoteConfirmation {
 }
 
 impl VoteConfirmation {
+    /// What the operator reviewed: the vote's consequence and whether it must
+    /// be typed out. A confirmation whose review changed is shown again.
+    fn reviewed(&self) -> (String, Option<(&'static str, &'static str)>) {
+        (self.consequence.clone(), self.typed)
+    }
+
     fn into_dialog(self) -> ConfirmationDialog {
         let dialog = ConfirmationDialog::new(self.title, self.message)
             .with_summary(self.summary)
@@ -96,6 +107,8 @@ impl VoteConfirmation {
 struct PendingConfirmation {
     subject: VoteSubject,
     dialog: ConfirmationDialog,
+    /// What the dialog shows, compared with the latest read on confirm.
+    reviewed: (String, Option<(&'static str, &'static str)>),
 }
 
 /// The Emergency switches segment of the Masternodes page.
@@ -114,12 +127,19 @@ pub struct EmergencySwitchesView {
     nodes: Vec<LoadedNode>,
     /// The evonode that votes.
     voter: Option<Identifier>,
-    /// Each evonode's own vote per switch, as last read.
-    own_votes: BTreeMap<(EmergencySwitch, Identifier), Option<EmergencySwitchFlip>>,
-    /// Own-vote reads that failed, until retried.
+    /// Each evonode's own vote per switch, as last read, with the read of the
+    /// switches it belongs to: an older one is read again, and shown meanwhile.
+    own_votes: BTreeMap<(EmergencySwitch, Identifier), (u64, Option<EmergencySwitchFlip>)>,
+    /// Counts the reads of the switches sent, so an own vote read before the
+    /// latest one is read again.
+    read_generation: u64,
+    /// Own-vote reads that failed, until retried or the switches are read again.
     own_vote_failed: std::collections::BTreeSet<(EmergencySwitch, Identifier)>,
-    own_vote_request: PendingRequest<(EmergencySwitch, Identifier)>,
+    own_vote_request: PendingRequest<(EmergencySwitch, Identifier, u64)>,
     confirmation: Option<PendingConfirmation>,
+    /// A confirmed vote was not sent because the switch or the evonode's vote
+    /// no longer allowed it.
+    confirmation_expired: bool,
     vote_request: PendingRequest<VoteSubject>,
     /// A read is due on the next frame that sends nothing else.
     read_due: bool,
@@ -140,9 +160,11 @@ impl EmergencySwitchesView {
             nodes: Vec::new(),
             voter: None,
             own_votes: BTreeMap::new(),
+            read_generation: 0,
             own_vote_failed: Default::default(),
             own_vote_request: PendingRequest::default(),
             confirmation: None,
+            confirmation_expired: false,
             vote_request: PendingRequest::default(),
             read_due: false,
             load_node_requested: false,
@@ -239,9 +261,12 @@ impl EmergencySwitchesView {
                 switch,
                 evonode_id,
                 own,
-            } if self.own_vote_request.settle(context).is_some() => {
-                self.own_vote_failed.remove(&(*switch, *evonode_id));
-                self.own_votes.insert((*switch, *evonode_id), *own);
+            } => {
+                if let Some((_, _, generation)) = self.own_vote_request.settle(context) {
+                    self.own_vote_failed.remove(&(*switch, *evonode_id));
+                    self.own_votes
+                        .insert((*switch, *evonode_id), (generation, *own));
+                }
             }
             BackendTaskSuccessResult::EmergencySwitchVoted { .. } => {
                 if let Some(subject) = self.vote_request.settle(context) {
@@ -261,8 +286,8 @@ impl EmergencySwitchesView {
         if self.read_request.settle(context).is_some() {
             self.read_failed = true;
         }
-        if let Some(key) = self.own_vote_request.settle(context) {
-            self.own_vote_failed.insert(key);
+        if let Some((switch, evonode_id, _)) = self.own_vote_request.settle(context) {
+            self.own_vote_failed.insert((switch, evonode_id));
         }
         if let Some(subject) = self.vote_request.settle(context) {
             // Whatever the network did, the evonode's vote is read again.
@@ -270,8 +295,10 @@ impl EmergencySwitchesView {
         }
     }
 
-    /// Render the segment.
-    pub fn ui(&mut self, ui: &mut Ui) -> AppAction {
+    /// Render the segment. `background_allowed` is false when the page already
+    /// has an action this frame, such as navigation, which an automatic read
+    /// must not replace.
+    pub fn ui(&mut self, ui: &mut Ui, background_allowed: bool) -> AppAction {
         let mut action = AppAction::None;
         let network_accent =
             DashColors::network_accent(self.app_context.network, ui.visuals().dark_mode);
@@ -298,6 +325,7 @@ impl EmergencySwitchesView {
             });
 
         if let Some(confirmed) = self.show_confirmation(ui) {
+            self.confirmation_expired = false;
             // A read of the evonode's vote sent before this vote would answer
             // with the vote this one replaces.
             self.own_vote_request.clear();
@@ -312,7 +340,7 @@ impl EmergencySwitchesView {
             );
         }
 
-        if action == AppAction::None {
+        if action == AppAction::None && background_allowed {
             action = self.next_read();
         }
         ui.ctx().request_repaint_after(Duration::from_secs(5));
@@ -328,6 +356,9 @@ impl EmergencySwitchesView {
         if !self.read_request.is_pending() && (self.read_due || stale) {
             self.read_due = false;
             self.last_read_sent_ms = Some(now);
+            // The evonode's own vote is read again with the switches.
+            self.read_generation += 1;
+            self.own_vote_failed.clear();
             return self.read_request.dispatch_on_with(
                 BackendTask::EmergencySwitchTask(EmergencySwitchTask::ReadSwitches),
                 self.app_context.network,
@@ -344,8 +375,12 @@ impl EmergencySwitchesView {
                 entry.switch() == switch
                     && matches!(entry.effect(), EmergencySwitchEffect::Off { .. })
             });
+            let current = self
+                .own_votes
+                .get(&key)
+                .is_some_and(|(generation, _)| *generation >= self.read_generation);
             if !open_is_off
-                && !self.own_votes.contains_key(&key)
+                && !current
                 && !self.own_vote_failed.contains(&key)
                 && !self.own_vote_request.is_pending()
                 && !self.vote_request.is_pending()
@@ -356,7 +391,7 @@ impl EmergencySwitchesView {
                         evonode_id: voter,
                     }),
                     self.app_context.network,
-                    key,
+                    (switch, voter, self.read_generation),
                 );
             }
         }
@@ -574,7 +609,12 @@ impl EmergencySwitchesView {
         ui.add_space(Spacing::SM);
 
         let platform_version = snapshot_platform_version(snapshot);
-        match switch_steps(entry.status(), snapshot.block_time_ms(), platform_version) {
+        match switch_steps(
+            entry.status(),
+            counted_evonodes(snapshot),
+            snapshot.block_time_ms(),
+            platform_version,
+        ) {
             Ok(steps) => show_steps(ui, &steps),
             Err(error) => {
                 tracing::debug!(?error, "Could not list the steps of an emergency switch");
@@ -611,37 +651,44 @@ impl EmergencySwitchesView {
         };
         let switch = entry.switch();
         let key = (switch, voter);
-        let platform_version = snapshot_platform_version(snapshot);
-        let limit = flip_change_limit(platform_version);
-        let own = self.own_votes.get(&key).copied();
+        let limit = flip_change_limit(snapshot_platform_version(snapshot));
         ui.add_space(Spacing::XS);
-        match own {
-            Some(own) => {
-                ui.label(own_vote_sentence(own, limit));
-            }
+        if self.confirmation_expired {
+            InlineNotice::new(
+                MessageType::Warning,
+                "Nothing was sent: the switch or your evonode's vote changed while the confirmation was open. Review it and vote again.",
+            )
+            .show(ui);
+            ui.add_space(Spacing::XS);
+        }
+        // No vote is offered before the evonode's own vote is read: the
+        // offer is the opposite of it.
+        let own = match self.own_votes.get(&key) {
+            Some((_, own)) => *own,
             None if self.own_vote_failed.contains(&key) => {
                 let notice = InlineNotice::new(
                     MessageType::Warning,
-                    "Could not read this evonode's vote on this switch.",
+                    "Could not read this evonode's vote on this switch, so no vote is offered yet.",
                 )
                 .with_link("Try again")
                 .show(ui);
                 if notice.clicked == Some(0) {
                     self.own_vote_failed.remove(&key);
                 }
+                return;
             }
             None => {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label("Reading this evonode's vote…");
                 });
+                return;
             }
-        }
+        };
+        ui.label(own_vote_sentence(own, limit));
 
         let offer = vote_offer(effect, own);
-        if matches!(effect, EmergencySwitchEffect::Paused { .. })
-            && matches!(offer, VoteOffer::Withdraw | VoteOffer::Either)
-        {
+        if matches!(effect, EmergencySwitchEffect::Paused { .. }) && offer == VoteOffer::Withdraw {
             ui.label(
                 RichText::new(
                     "While the feature is paused, the network does not accept withdrawing a flip.",
@@ -675,16 +722,6 @@ impl EmergencySwitchesView {
                     chosen = Some(false);
                 }
             }
-            VoteOffer::Either => {
-                if ComponentStyles::add_danger_button(ui, "Flip this switch…").clicked() {
-                    chosen = Some(true);
-                }
-                if ComponentStyles::add_secondary_button(ui, "Withdraw my flip…", dark_mode)
-                    .clicked()
-                {
-                    chosen = Some(false);
-                }
-            }
         });
         if let Some(flip) = chosen {
             let subject = VoteSubject {
@@ -692,11 +729,39 @@ impl EmergencySwitchesView {
                 evonode_id: voter,
                 flip,
             };
-            let dialog = self
-                .vote_confirmation(snapshot, entry, subject, own, limit)
-                .into_dialog();
-            self.confirmation = Some(PendingConfirmation { subject, dialog });
+            self.confirmation_expired = false;
+            if let Some(confirmation) = self.current_confirmation(subject) {
+                self.confirmation = Some(PendingConfirmation {
+                    subject,
+                    reviewed: confirmation.reviewed(),
+                    dialog: confirmation.into_dialog(),
+                });
+            }
         }
+    }
+
+    /// The confirmation of `subject` from the latest read, or `None` when that
+    /// read no longer offers this vote: the switch is gone or off, the
+    /// evonode's vote is not known, or it now asks for the other vote.
+    fn current_confirmation(&self, subject: VoteSubject) -> Option<VoteConfirmation> {
+        let Some(EmergencySwitchesRead::Active(snapshot)) = &self.read else {
+            return None;
+        };
+        let entry = snapshot
+            .switches()
+            .iter()
+            .find(|entry| entry.switch() == subject.switch)?;
+        let (_, own) = self.own_votes.get(&(subject.switch, subject.evonode_id))?;
+        let offered = match vote_offer(entry.effect(), *own) {
+            VoteOffer::Flip => true,
+            VoteOffer::Withdraw => false,
+            VoteOffer::NoVote => return None,
+        };
+        if offered != subject.flip {
+            return None;
+        }
+        let limit = flip_change_limit(snapshot_platform_version(snapshot));
+        Some(self.vote_confirmation(snapshot, entry, subject, *own, limit))
     }
 
     /// The confirmation of `subject`: what the vote does to the network, and at
@@ -706,7 +771,7 @@ impl EmergencySwitchesView {
         snapshot: &EmergencySwitchSnapshot,
         entry: &EmergencySwitchSnapshotEntry,
         subject: VoteSubject,
-        own: Option<Option<EmergencySwitchFlip>>,
+        own: Option<EmergencySwitchFlip>,
         limit: u16,
     ) -> VoteConfirmation {
         let copy = switch_copy(subject.switch);
@@ -720,12 +785,13 @@ impl EmergencySwitchesView {
         );
         let platform_version = snapshot_platform_version(snapshot);
         let block_time_ms = snapshot.block_time_ms();
+        let counted = counted_evonodes(snapshot);
         let switch_label = format!("{title} ({name})", name = technical_name(subject.switch));
-        let steps = switch_steps(status, block_time_ms, platform_version)
+        let steps = switch_steps(status, counted, block_time_ms, platform_version)
             .map(|steps| steps_sentence(&steps))
             .unwrap_or_default();
         let changes_note = match own {
-            Some(Some(flip)) => format!(
+            Some(flip) => format!(
                 "An evonode can change its vote on a switch at most {limit} times, its first flip included. This evonode has used {used} of them.",
                 used = flip.changes()
             ),
@@ -736,7 +802,7 @@ impl EmergencySwitchesView {
         let free_note = "The vote is free. The network counts it at the start of the next block, and only while your evonode is not banned.".to_owned();
 
         if subject.flip {
-            let consequence = flip_consequence(status, block_time_ms, platform_version)
+            let consequence = flip_consequence(status, counted, block_time_ms, platform_version)
                 .unwrap_or(FlipConsequence::CountUnknown);
             let mut notes = vec![
                 free_note,
@@ -747,7 +813,14 @@ impl EmergencySwitchesView {
             if let Some(warning) = copy.off_warning {
                 notes.push(warning.to_owned());
             }
-            let turns_off = matches!(consequence, FlipConsequence::TurnsOff { .. });
+            // A vote that turns the feature off, or that this tool cannot tell
+            // does not, must be typed out.
+            let typed_prompt = match consequence {
+                FlipConsequence::TurnsOff { .. } => Some(TURNS_OFF_PROMPT),
+                FlipConsequence::CountUnknown => Some(MAY_TURN_OFF_PROMPT),
+                _ => None,
+            };
+            let after = flip_consequence_sentence(consequence, title, block_time_ms);
             // The dialog shows its summary in place of its message, so the
             // message is also the summary's first row.
             let message = format!(
@@ -756,26 +829,21 @@ impl EmergencySwitchesView {
             VoteConfirmation {
                 title: "Flip this emergency switch?",
                 message: message.clone(),
+                consequence: after.clone(),
                 summary: ConfirmationSummary {
                     rows: vec![
                         ("Your vote", message),
                         ("Switch", switch_label),
                         ("What it stops", copy.stops.clone().into_owned()),
                         ("Now", now),
-                        (
-                            "After your vote",
-                            flip_consequence_sentence(consequence, title, block_time_ms),
-                        ),
+                        ("After your vote", after),
                         ("Steps", steps),
                     ],
                     notes,
                 },
                 confirm: "Flip switch",
                 danger: true,
-                typed: turns_off.then_some((
-                    TURN_OFF_CONFIRMATION_TEXT,
-                    "Your vote turns this feature off for good. Type OFF to confirm.",
-                )),
+                typed: typed_prompt.map(|prompt| (TURN_OFF_CONFIRMATION_TEXT, prompt)),
             }
         } else {
             let mut notes = vec![free_note, changes_note];
@@ -787,15 +855,17 @@ impl EmergencySwitchesView {
             }
             let message =
                 format!("Your evonode {node} withdraws its flip of this switch: {title}.");
+            let after = withdraw_consequence_sentence(status, entry.effect());
             VoteConfirmation {
                 title: "Withdraw your flip?",
                 message: message.clone(),
+                consequence: after.clone(),
                 summary: ConfirmationSummary {
                     rows: vec![
                         ("Your vote", message),
                         ("Switch", switch_label),
                         ("Now", now),
-                        ("After your vote", withdraw_consequence_sentence(status)),
+                        ("After your vote", after),
                         ("Steps", steps),
                     ],
                     notes,
@@ -807,14 +877,43 @@ impl EmergencySwitchesView {
         }
     }
 
-    /// The open confirmation. Returns the vote once the operator confirms it.
+    /// The open confirmation. Returns the vote once the operator confirms it
+    /// and the latest read still says what they reviewed. When a read since
+    /// changed the vote's consequence, the updated confirmation is shown
+    /// instead; when it no longer offers the vote, nothing is sent.
     fn show_confirmation(&mut self, ui: &mut Ui) -> Option<VoteSubject> {
         let pending = self.confirmation.as_mut()?;
         let status = pending.dialog.show(ui).inner.dialog_response?;
+        self.answer_confirmation(status)
+    }
+
+    /// Settle the open confirmation with the operator's `status`.
+    fn answer_confirmation(&mut self, status: ConfirmationStatus) -> Option<VoteSubject> {
+        let pending = self.confirmation.as_ref()?;
         let subject = pending.subject;
+        let reviewed = pending.reviewed.clone();
         self.confirmation = None;
-        (status == ConfirmationStatus::Confirmed && !self.vote_request.is_pending())
-            .then_some(subject)
+        if status != ConfirmationStatus::Confirmed || self.vote_request.is_pending() {
+            return None;
+        }
+        let Some(mut current) = self.current_confirmation(subject) else {
+            self.confirmation_expired = true;
+            return None;
+        };
+        if current.reviewed() == reviewed {
+            return Some(subject);
+        }
+        current.summary.notes.insert(
+            0,
+            "The switch changed while this was open. Check what your vote does now, then confirm again."
+                .to_owned(),
+        );
+        self.confirmation = Some(PendingConfirmation {
+            subject,
+            reviewed: current.reviewed(),
+            dialog: current.into_dialog(),
+        });
+        None
     }
 }
 
@@ -895,7 +994,7 @@ fn show_steps(ui: &mut Ui, steps: &[SwitchStep]) {
                 match step.evonodes_needed {
                     Some(needed) => ui.label(needed.to_string()),
                     None => ui.label("Not counted yet").info_tooltip(
-                        "The network counts the evonodes for a switch once one of them has voted on it.",
+                        "The network has not counted the evonodes for any switch yet. It counts a switch from the block after its first flip.",
                     ),
                 };
                 ui.label(step.outcome.label());
@@ -1011,7 +1110,7 @@ mod tests {
         let (view, _dir) = view();
         let snapshot = snapshot(vec![(EmergencySwitch::ShieldedPools, advanced(10, 100))]);
         let confirmation =
-            view.vote_confirmation(&snapshot, entry(&snapshot), subject(true), Some(None), 4);
+            view.vote_confirmation(&snapshot, entry(&snapshot), subject(true), None, 4);
         assert!(
             confirmation
                 .message
@@ -1037,10 +1136,10 @@ mod tests {
         let (view, _dir) = view();
         let snapshot = snapshot(vec![(EmergencySwitch::ShieldedPools, advanced(74, 100))]);
         let confirmation =
-            view.vote_confirmation(&snapshot, entry(&snapshot), subject(true), Some(None), 4);
+            view.vote_confirmation(&snapshot, entry(&snapshot), subject(true), None, 4);
         assert_eq!(
-            confirmation.typed.map(|(expected, _)| expected),
-            Some(TURN_OFF_CONFIRMATION_TEXT)
+            confirmation.typed,
+            Some((TURN_OFF_CONFIRMATION_TEXT, TURNS_OFF_PROMPT))
         );
         assert!(
             confirmation
@@ -1058,13 +1157,13 @@ mod tests {
             &snapshot,
             entry(&snapshot),
             subject(false),
-            Some(Some(EmergencySwitchFlip::new(true, 1))),
+            Some(EmergencySwitchFlip::new(true, 1)),
             4,
         );
         assert!(!confirmation.danger);
         let summary = confirmation.summary.to_string();
         assert!(
-            summary.contains("24 of 100 evonodes will have flipped it"),
+            summary.contains("so the count stays at 25 of 100 evonodes until the pause ends"),
             "{summary}"
         );
         assert!(
@@ -1075,6 +1174,172 @@ mod tests {
             summary.contains("This evonode has used 1 of them."),
             "{summary}"
         );
+    }
+
+    /// With no switch counted anywhere, a flip may turn the feature off on a
+    /// tiny network, so it must be typed out; once another switch tells the
+    /// count, a flip that changes nothing need not be.
+    #[test]
+    fn an_uncounted_flip_is_typed_out_until_the_count_is_known() {
+        let (view, _dir) = view();
+        let uncounted = snapshot(vec![]);
+        let confirmation =
+            view.vote_confirmation(&uncounted, entry(&uncounted), subject(true), None, 4);
+        assert_eq!(
+            confirmation.typed,
+            Some((TURN_OFF_CONFIRMATION_TEXT, MAY_TURN_OFF_PROMPT))
+        );
+        let counted = snapshot(vec![(
+            EmergencySwitch::StopTransfersToCore,
+            advanced(3, 480),
+        )]);
+        let confirmation =
+            view.vote_confirmation(&counted, entry(&counted), subject(true), None, 4);
+        assert_eq!(confirmation.typed, None);
+        assert!(
+            confirmation
+                .consequence
+                .starts_with("1 of 480 evonodes will have flipped it."),
+            "{}",
+            confirmation.consequence
+        );
+    }
+
+    /// Answer a dispatched read of the switches with `snapshot`.
+    fn answer_read(view: &mut EmergencySwitchesView, snapshot: EmergencySwitchSnapshot) {
+        let AppAction::BackendTaskWithContext { context, task } = view.next_read() else {
+            panic!("a read of the switches is due");
+        };
+        assert_eq!(
+            task,
+            BackendTask::EmergencySwitchTask(EmergencySwitchTask::ReadSwitches)
+        );
+        view.absorb_result(
+            &context,
+            &BackendTaskSuccessResult::EmergencySwitchesRead(EmergencySwitchesRead::Active(
+                snapshot,
+            )),
+        );
+    }
+
+    /// Answer the dispatched read of the evonode's own vote with `own`.
+    fn answer_own_vote(view: &mut EmergencySwitchesView, own: Option<EmergencySwitchFlip>) {
+        let AppAction::BackendTaskWithContext { context, .. } = view.next_read() else {
+            panic!("a read of the evonode's vote is due");
+        };
+        let subject = subject(true);
+        view.absorb_result(
+            &context,
+            &BackendTaskSuccessResult::EmergencySwitchOwnVote {
+                switch: subject.switch,
+                evonode_id: subject.evonode_id,
+                own,
+            },
+        );
+    }
+
+    fn open_with_voter(view: &mut EmergencySwitchesView) {
+        view.open = Some(EmergencySwitch::ShieldedPools);
+        view.voter = Some(subject(true).evonode_id);
+    }
+
+    /// Every read of the switches reads the evonode's vote again, so a vote
+    /// cast elsewhere shows up; the last one read stays offered meanwhile.
+    #[test]
+    fn a_refresh_reads_the_evonodes_vote_again() {
+        let (mut view, _dir) = view();
+        open_with_voter(&mut view);
+        let status = snapshot(vec![(EmergencySwitch::ShieldedPools, advanced(10, 100))]);
+        answer_read(&mut view, status.clone());
+        answer_own_vote(&mut view, None);
+        assert_eq!(view.next_read(), AppAction::None, "nothing more is due");
+
+        view.read_due = true;
+        answer_read(&mut view, status);
+        let key = (subject(true).switch, subject(true).evonode_id);
+        assert_eq!(
+            view.own_votes.get(&key).map(|(_, own)| *own),
+            Some(None),
+            "the last vote read stays shown while it is read again"
+        );
+        answer_own_vote(&mut view, Some(EmergencySwitchFlip::new(true, 1)));
+        assert_eq!(
+            view.own_votes.get(&key).map(|(_, own)| *own),
+            Some(Some(EmergencySwitchFlip::new(true, 1)))
+        );
+    }
+
+    /// A read that changes what a vote does, while its confirmation is open,
+    /// shows the new confirmation instead of sending the vote.
+    #[test]
+    fn a_confirmation_is_shown_again_when_the_vote_now_does_something_else() {
+        let (mut view, _dir) = view();
+        open_with_voter(&mut view);
+        answer_read(
+            &mut view,
+            snapshot(vec![(EmergencySwitch::ShieldedPools, advanced(73, 100))]),
+        );
+        answer_own_vote(&mut view, None);
+        let confirmation = view.current_confirmation(subject(true)).expect("a flip");
+        assert_eq!(
+            confirmation.typed, None,
+            "74 of 100 pauses, it does not turn off"
+        );
+        view.confirmation = Some(PendingConfirmation {
+            subject: subject(true),
+            reviewed: confirmation.reviewed(),
+            dialog: confirmation.into_dialog(),
+        });
+
+        // A later read: one more evonode flipped, so this flip turns it off.
+        view.read = Some(EmergencySwitchesRead::Active(snapshot(vec![(
+            EmergencySwitch::ShieldedPools,
+            advanced(74, 100),
+        )])));
+        assert_eq!(
+            view.answer_confirmation(ConfirmationStatus::Confirmed),
+            None
+        );
+        let reshown = view.confirmation.as_ref().expect("shown again");
+        assert_eq!(
+            reshown.reviewed.1,
+            Some((TURN_OFF_CONFIRMATION_TEXT, TURNS_OFF_PROMPT))
+        );
+
+        // Confirmed again with nothing changed, the vote goes.
+        assert_eq!(
+            view.answer_confirmation(ConfirmationStatus::Confirmed),
+            Some(subject(true))
+        );
+        assert!(view.confirmation.is_none());
+    }
+
+    /// When the latest read no longer offers the vote, nothing is sent.
+    #[test]
+    fn a_confirmation_the_read_no_longer_offers_sends_nothing() {
+        let (mut view, _dir) = view();
+        open_with_voter(&mut view);
+        answer_read(
+            &mut view,
+            snapshot(vec![(EmergencySwitch::ShieldedPools, advanced(10, 100))]),
+        );
+        answer_own_vote(&mut view, None);
+        let confirmation = view.current_confirmation(subject(true)).expect("a flip");
+        view.confirmation = Some(PendingConfirmation {
+            subject: subject(true),
+            reviewed: confirmation.reviewed(),
+            dialog: confirmation.into_dialog(),
+        });
+        view.read = Some(EmergencySwitchesRead::Active(snapshot(vec![(
+            EmergencySwitch::ShieldedPools,
+            advanced(75, 100),
+        )])));
+        assert_eq!(
+            view.answer_confirmation(ConfirmationStatus::Confirmed),
+            None
+        );
+        assert!(view.confirmation.is_none());
+        assert!(view.confirmation_expired);
     }
 
     /// A result or error another dispatch is waiting on is not this view's.

@@ -512,11 +512,16 @@ impl MasternodesScreen {
     }
 
     /// Consume the global-nav effect this page is bound to: a node picked from
-    /// the node pill opens its detail view. Every other effect (segment-1
-    /// navigation, a wallet switch) is already applied by the shared applier.
+    /// the node pill opens its detail view, in Nodes, whichever segment was
+    /// showing. Every other effect (segment-1 navigation, a wallet switch) is
+    /// already applied by the shared applier.
     fn apply_nav_effect(&mut self, effect: GlobalNavEffect) {
         if let GlobalNavEffect::SelectPageObject(node_id) = effect {
             self.open_detail(node_id);
+            if self.selected_node_id() == Some(node_id) && self.segment != MasternodesSegment::Nodes
+            {
+                self.select_segment(MasternodesSegment::Nodes);
+            }
         }
     }
 
@@ -875,6 +880,9 @@ impl ScreenLike for MasternodesScreen {
 
         let network_accent =
             DashColors::network_accent(self.app_context.network, ui.style().visuals.dark_mode);
+        // A click in the top or left panel this frame, such as navigation,
+        // must not be replaced by an automatic read of the switches.
+        let no_panel_action = action == AppAction::None;
 
         action |= island_central_panel(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -883,7 +891,7 @@ impl ScreenLike for MasternodesScreen {
                 return self.votes.ui(ui);
             }
             if self.segment == MasternodesSegment::EmergencySwitches {
-                return self.emergency_switches.ui(ui);
+                return self.emergency_switches.ui(ui, no_panel_action);
             }
             let mut action = AppAction::None;
             match self.view {
@@ -1428,13 +1436,20 @@ mod tests {
             "the node in view must show on the pill",
         );
 
-        // Pill → grid: picking the other node opens that node's detail view.
+        // Pill → grid: picking the other node opens that node's detail view,
+        // in Nodes even while another segment is showing.
+        screen.select_segment(MasternodesSegment::EmergencySwitches);
         let other = Identifier::from([0x11; 32]);
         screen.apply_nav_effect(GlobalNavEffect::SelectPageObject(other));
         let MasternodesView::Detail(detail) = &screen.view else {
             panic!("picking a node from the pill must open its detail view");
         };
         assert_eq!(detail.node_id(), other);
+        assert_eq!(
+            screen.segment(),
+            MasternodesSegment::Nodes,
+            "the picked node's detail view must be the one in view"
+        );
 
         // A wallet switch is the shared applier's business — it must not move
         // the page off the node in view.

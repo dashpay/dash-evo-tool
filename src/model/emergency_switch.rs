@@ -233,13 +233,16 @@ pub fn effect_sentence(effect: EmergencySwitchEffect) -> String {
 
 /// How many evonodes have flipped a switch, as one sentence.
 ///
-/// The network keeps no count for a switch nobody has voted on. The count of a
-/// switch that is off is the one from the block that turned it off.
+/// The network keeps no count for a switch until the block after its first
+/// flip: a block counts the switches before it applies its own votes. So a
+/// switch with no count may already have a flip; the sentence says only that
+/// none is counted. The count of a switch that is off is the one from the
+/// block that turned it off.
 pub fn tally_sentence(status: &EmergencySwitchStatus) -> String {
     let flipped = status.flipped_evonodes();
     let total = status.total_evonodes();
     if total == 0 {
-        return "No evonode has flipped this switch.".to_owned();
+        return "No flip of this switch has been counted. The network counts a switch from the block after its first flip.".to_owned();
     }
     let percent = percent_label(flipped, total);
     if status.is_off() {
@@ -316,6 +319,40 @@ impl StepOutcome {
     }
 }
 
+/// How many evonodes the network counts a switch's flips against, from the
+/// snapshot: every block advances each switch that has a status and is not
+/// off against the same count of evonodes that are not banned
+/// (`evaluate_emergency_switches_v0` in Drive), so any such switch tells it.
+/// `None` when the network has counted no switch yet; the SDK does not report
+/// the count otherwise (dashpay/platform#7045).
+pub fn counted_evonodes(snapshot: &EmergencySwitchSnapshot) -> Option<u32> {
+    snapshot
+        .switches()
+        .iter()
+        .map(EmergencySwitchSnapshotEntry::status)
+        .filter(|status| !status.is_off())
+        .map(EmergencySwitchStatus::total_evonodes)
+        .filter(|total| *total > 0)
+        .max()
+}
+
+/// The status a switch is counted from: its own when the network has counted
+/// it; otherwise, when `counted_evonodes` is known, the status `advance` gives
+/// a switch nobody has flipped among that many evonodes.
+fn counting_status(
+    status: &EmergencySwitchStatus,
+    counted_evonodes: Option<u32>,
+    block_time_ms: u64,
+    platform_version: &PlatformVersion,
+) -> Result<EmergencySwitchStatus, Box<ProtocolError>> {
+    match counted_evonodes {
+        Some(total) if status.total_evonodes() == 0 && !status.is_off() => {
+            Ok(status.advance(0, total, block_time_ms, platform_version)?)
+        }
+        _ => Ok(status.clone()),
+    }
+}
+
 /// One step of a switch: a share of the evonodes and what reaching it does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SwitchStep {
@@ -329,7 +366,7 @@ pub struct SwitchStep {
     /// most, ever.
     pub taken: bool,
     /// The fewest flipped evonodes that reach the step, out of the evonodes the
-    /// network counted last for this switch. `None` while it has counted none.
+    /// network counts. `None` while it has counted none.
     pub evonodes_needed: Option<u32>,
 }
 
@@ -339,17 +376,21 @@ pub struct SwitchStep {
 /// Whether a step is taken is read from the status. How many flips reach a
 /// step is found by asking [`EmergencySwitchStatus::advance`] which counts
 /// reach it, so the shares are compared only where the protocol compares them.
+/// A switch the network has not counted is measured against
+/// `counted_evonodes` ([`counted_evonodes`]) when known.
 ///
 /// # Errors
 ///
 /// A [`ProtocolError`] when `platform_version` has no emergency switches.
 pub fn switch_steps(
     status: &EmergencySwitchStatus,
+    counted_evonodes: Option<u32>,
     block_time_ms: u64,
     platform_version: &PlatformVersion,
 ) -> Result<Vec<SwitchStep>, Box<ProtocolError>> {
     let limits = &platform_version.system_limits;
-    let total = status.total_evonodes();
+    let total = counting_status(status, counted_evonodes, block_time_ms, platform_version)?
+        .total_evonodes();
     let mut steps = Vec::with_capacity(limits.emergency_switch_pause_tiers.len() + 1);
     for (index, tier) in limits.emergency_switch_pause_tiers.iter().enumerate() {
         steps.push(SwitchStep {
@@ -439,8 +480,9 @@ pub struct NextStep {
 pub enum FlipConsequence {
     /// The feature is already off for good; no vote changes it.
     AlreadyOff,
-    /// The network keeps no count for a switch nobody has voted on, so this
-    /// read cannot say how many evonodes a first flip is measured against.
+    /// The network has counted no switch yet, so this read cannot say how
+    /// many evonodes the flip is measured against. On a network of very few
+    /// evonodes one flip can pause the feature or turn it off.
     CountUnknown,
     /// The flip reaches no new step.
     NoNewStep {
@@ -464,19 +506,23 @@ pub enum FlipConsequence {
 }
 
 /// What one more flip of a switch in `status` would do, asked of
-/// [`EmergencySwitchStatus::advance`] at the answering block's time.
+/// [`EmergencySwitchStatus::advance`] at the answering block's time. A switch
+/// the network has not counted is measured against `counted_evonodes`
+/// ([`counted_evonodes`]) when known.
 ///
 /// # Errors
 ///
 /// A [`ProtocolError`] when `platform_version` has no emergency switches.
 pub fn flip_consequence(
     status: &EmergencySwitchStatus,
+    counted_evonodes: Option<u32>,
     block_time_ms: u64,
     platform_version: &PlatformVersion,
 ) -> Result<FlipConsequence, Box<ProtocolError>> {
     if status.is_off() {
         return Ok(FlipConsequence::AlreadyOff);
     }
+    let status = &counting_status(status, counted_evonodes, block_time_ms, platform_version)?;
     let total = status.total_evonodes();
     if total == 0 {
         return Ok(FlipConsequence::CountUnknown);
@@ -495,7 +541,7 @@ pub fn flip_consequence(
             until_ms,
         });
     }
-    let next = switch_steps(&after, block_time_ms, platform_version)?
+    let next = switch_steps(&after, None, block_time_ms, platform_version)?
         .into_iter()
         .find(|step| !step.taken)
         .and_then(|step| {
@@ -523,7 +569,7 @@ pub fn flip_consequence_sentence(
         FlipConsequence::AlreadyOff => {
             format!("{title} is already off for good. No vote changes it.")
         }
-        FlipConsequence::CountUnknown => "Yours is the first flip of this switch. The network has not counted the evonodes for this switch yet, so this tool cannot tell whether one flip reaches a step. On a network with many evonodes it does not.".to_owned(),
+        FlipConsequence::CountUnknown => "The network has not counted the evonodes for any switch yet, so this tool cannot tell what your vote changes. On a network with many evonodes one flip changes nothing, but on a very small one it can pause the feature or turn it off for good.".to_owned(),
         FlipConsequence::NoNewStep {
             flipped,
             total,
@@ -556,9 +602,19 @@ pub fn flip_consequence_sentence(
 }
 
 /// What withdrawing one flip would leave, as the sentence a confirmation
-/// shows. Steps already taken are never undone.
-pub fn withdraw_consequence_sentence(status: &EmergencySwitchStatus) -> String {
+/// shows. Steps already taken are never undone. While the feature is paused
+/// the network refuses a withdrawal, so the count is said to stay.
+pub fn withdraw_consequence_sentence(
+    status: &EmergencySwitchStatus,
+    effect: EmergencySwitchEffect,
+) -> String {
     let total = status.total_evonodes();
+    if matches!(effect, EmergencySwitchEffect::Paused { .. }) {
+        let flipped = status.flipped_evonodes();
+        return format!(
+            "While the feature is paused, the network refuses to withdraw a flip, so the count stays at {flipped} of {total} evonodes until the pause ends."
+        );
+    }
     if total == 0 {
         return "Your flip is withdrawn. Steps already taken are not undone, and each pause happens at most once.".to_owned();
     }
@@ -577,25 +633,18 @@ pub enum VoteOffer {
     Flip,
     /// The evonode has the switch flipped: offer to withdraw it.
     Withdraw,
-    /// The evonode's own vote has not been read: offer both, and let the
-    /// network refuse the one that changes nothing.
-    Either,
 }
 
-/// What to offer an evonode whose own vote on a switch is `own`, read from the
-/// network (`None` while it has not been read; `Some(None)` when it never
-/// voted), on a switch whose feature is in `effect`.
-pub fn vote_offer(
-    effect: EmergencySwitchEffect,
-    own: Option<Option<EmergencySwitchFlip>>,
-) -> VoteOffer {
+/// What to offer an evonode whose own vote on a switch, as read from the
+/// network, is `own` (`None` when it never voted), on a switch whose feature
+/// is in `effect`. Nothing is offered before the evonode's vote is read.
+pub fn vote_offer(effect: EmergencySwitchEffect, own: Option<EmergencySwitchFlip>) -> VoteOffer {
     if matches!(effect, EmergencySwitchEffect::Off { .. }) {
         return VoteOffer::NoVote;
     }
     match own {
-        None => VoteOffer::Either,
-        Some(Some(flip)) if flip.flipped() => VoteOffer::Withdraw,
-        Some(_) => VoteOffer::Flip,
+        Some(flip) if flip.flipped() => VoteOffer::Withdraw,
+        _ => VoteOffer::Flip,
     }
 }
 
@@ -798,7 +847,8 @@ mod tests {
     #[test]
     fn the_steps_follow_the_protocol_versions_limits() {
         let limits = &latest().system_limits;
-        let steps = switch_steps(&EmergencySwitchStatus::default(), NOW, latest()).expect("steps");
+        let steps =
+            switch_steps(&EmergencySwitchStatus::default(), None, NOW, latest()).expect("steps");
         assert_eq!(steps.len(), limits.emergency_switch_pause_tiers.len() + 1);
         for (step, tier) in steps.iter().zip(&limits.emergency_switch_pause_tiers) {
             assert_eq!(
@@ -831,7 +881,7 @@ mod tests {
     fn the_evonodes_a_step_needs_are_the_fewest_advance_accepts() {
         for total in [1, 2, 3, 4, 7, 100, 101, 487, 1000] {
             let status = advanced(0, total);
-            let steps = switch_steps(&status, NOW, latest()).expect("steps");
+            let steps = switch_steps(&status, None, NOW, latest()).expect("steps");
             for (index, step) in steps.iter().enumerate() {
                 let needed = step.evonodes_needed.expect("a counted network");
                 let reaches = |flipped: u32| {
@@ -850,7 +900,7 @@ mod tests {
             }
         }
         // The shares of protocol version 16 on 100 evonodes.
-        let needed: Vec<_> = switch_steps(&advanced(0, 100), NOW, latest())
+        let needed: Vec<_> = switch_steps(&advanced(0, 100), None, NOW, latest())
             .expect("steps")
             .iter()
             .map(|step| step.evonodes_needed)
@@ -861,7 +911,7 @@ mod tests {
     #[test]
     fn taken_steps_are_read_from_the_status() {
         let half = advanced(50, 100);
-        let taken: Vec<_> = switch_steps(&half, NOW, latest())
+        let taken: Vec<_> = switch_steps(&half, None, NOW, latest())
             .expect("steps")
             .iter()
             .map(|step| step.taken)
@@ -869,7 +919,7 @@ mod tests {
         assert_eq!(taken, vec![true, true, false, false]);
         let off = advanced(75, 100);
         assert!(
-            switch_steps(&off, NOW, latest())
+            switch_steps(&off, None, NOW, latest())
                 .expect("steps")
                 .iter()
                 .all(|step| step.taken)
@@ -877,16 +927,89 @@ mod tests {
     }
 
     #[test]
-    fn a_first_flip_has_no_count_to_measure_against() {
+    fn a_flip_with_no_count_anywhere_has_nothing_to_measure_against() {
+        let consequence =
+            flip_consequence(&EmergencySwitchStatus::default(), None, NOW, latest()).expect("asks");
+        assert_eq!(consequence, FlipConsequence::CountUnknown);
+        let sentence = flip_consequence_sentence(consequence, "Shielded pools", NOW);
+        assert!(
+            !sentence.contains("first"),
+            "a flip may already be recorded but not counted: {sentence}"
+        );
+        assert!(sentence.contains("turn it off for good"), "{sentence}");
+    }
+
+    /// Every switch that has a status and is not off is counted against the
+    /// same evonodes; a switch that is off keeps the count of its last block.
+    #[test]
+    fn the_counted_evonodes_come_from_a_switch_the_network_counts() {
+        let none = snapshot_with(vec![], latest().protocol_version);
+        assert_eq!(counted_evonodes(&none), None);
+        let off_only = snapshot_with(
+            vec![(EmergencySwitch::ShieldedPools, advanced(75, 100))],
+            latest().protocol_version,
+        );
+        assert_eq!(counted_evonodes(&off_only), None, "an off count is frozen");
+        let counted = snapshot_with(
+            vec![
+                (EmergencySwitch::ShieldedPools, advanced(75, 100)),
+                (EmergencySwitch::StopTransfersToCore, advanced(3, 480)),
+            ],
+            latest().protocol_version,
+        );
+        assert_eq!(counted_evonodes(&counted), Some(480));
+    }
+
+    /// A switch nobody's flip has been counted on is measured against the
+    /// evonodes another switch is counted against: on one evonode a single
+    /// flip turns the feature off, on four it pauses it.
+    #[test]
+    fn an_uncounted_switch_is_measured_against_the_counted_evonodes() {
+        let default = EmergencySwitchStatus::default();
         assert_eq!(
-            flip_consequence(&EmergencySwitchStatus::default(), NOW, latest()).expect("asks"),
-            FlipConsequence::CountUnknown
+            flip_consequence(&default, Some(1), NOW, latest()).expect("asks"),
+            FlipConsequence::TurnsOff {
+                flipped: 1,
+                total: 1
+            }
+        );
+        assert_eq!(
+            flip_consequence(&default, Some(4), NOW, latest()).expect("asks"),
+            FlipConsequence::Pauses {
+                flipped: 1,
+                total: 4,
+                until_ms: NOW + HOUR_MS
+            }
+        );
+        let needed: Vec<_> = switch_steps(&default, Some(100), NOW, latest())
+            .expect("steps")
+            .iter()
+            .map(|step| step.evonodes_needed)
+            .collect();
+        assert_eq!(needed, vec![Some(25), Some(50), Some(67), Some(75)]);
+        // A switch the network counts keeps its own count.
+        let own = switch_steps(&advanced(0, 8), Some(100), NOW, latest()).expect("steps");
+        assert_eq!(own[0].evonodes_needed, Some(2));
+    }
+
+    #[test]
+    fn a_withdrawal_while_paused_leaves_the_count() {
+        let paused = advanced(25, 100);
+        let effect = paused.effect_at(NOW);
+        assert_eq!(
+            withdraw_consequence_sentence(&paused, effect),
+            "While the feature is paused, the network refuses to withdraw a flip, so the count stays at 25 of 100 evonodes until the pause ends."
+        );
+        let running = advanced(10, 100);
+        assert!(
+            withdraw_consequence_sentence(&running, running.effect_at(NOW))
+                .starts_with("9 of 100 evonodes will have flipped it.")
         );
     }
 
     #[test]
     fn a_flip_below_the_next_share_says_how_many_more_are_needed() {
-        let consequence = flip_consequence(&advanced(10, 100), NOW, latest()).expect("asks");
+        let consequence = flip_consequence(&advanced(10, 100), None, NOW, latest()).expect("asks");
         let FlipConsequence::NoNewStep {
             flipped: 11,
             total: 100,
@@ -911,7 +1034,7 @@ mod tests {
 
     #[test]
     fn a_flip_that_reaches_a_pause_says_for_how_long() {
-        let consequence = flip_consequence(&advanced(24, 100), NOW, latest()).expect("asks");
+        let consequence = flip_consequence(&advanced(24, 100), None, NOW, latest()).expect("asks");
         assert_eq!(
             consequence,
             FlipConsequence::Pauses {
@@ -934,7 +1057,7 @@ mod tests {
         let EmergencySwitchEffect::Paused { until_ms } = ten_days.effect_at(NOW) else {
             panic!("two thirds pauses the feature");
         };
-        let consequence = flip_consequence(&ten_days, NOW, latest()).expect("asks");
+        let consequence = flip_consequence(&ten_days, None, NOW, latest()).expect("asks");
         assert!(
             matches!(consequence, FlipConsequence::NoNewStep { flipped: 68, .. }),
             "{consequence:?}"
@@ -944,7 +1067,7 @@ mod tests {
 
     #[test]
     fn a_flip_that_reaches_three_quarters_turns_the_feature_off() {
-        let consequence = flip_consequence(&advanced(74, 100), NOW, latest()).expect("asks");
+        let consequence = flip_consequence(&advanced(74, 100), None, NOW, latest()).expect("asks");
         assert_eq!(
             consequence,
             FlipConsequence::TurnsOff {
@@ -957,7 +1080,7 @@ mod tests {
                 .contains("turns off for good")
         );
         assert_eq!(
-            flip_consequence(&advanced(75, 100), NOW, latest()).expect("asks"),
+            flip_consequence(&advanced(75, 100), None, NOW, latest()).expect("asks"),
             FlipConsequence::AlreadyOff
         );
     }
@@ -980,7 +1103,7 @@ mod tests {
             .expect("listed");
         assert!(matches!(entry.effect(), EmergencySwitchEffect::Off { .. }));
         let unflipped = EmergencySwitchFlip::new(false, 1);
-        for own in [None, Some(None), Some(Some(unflipped))] {
+        for own in [None, Some(unflipped)] {
             assert_eq!(vote_offer(entry.effect(), own), VoteOffer::NoVote);
         }
     }
@@ -988,21 +1111,20 @@ mod tests {
     #[test]
     fn the_offer_follows_the_evonodes_own_vote() {
         let running = EmergencySwitchEffect::Allowed;
-        assert_eq!(vote_offer(running, None), VoteOffer::Either);
-        assert_eq!(vote_offer(running, Some(None)), VoteOffer::Flip);
+        assert_eq!(vote_offer(running, None), VoteOffer::Flip);
         assert_eq!(
-            vote_offer(running, Some(Some(EmergencySwitchFlip::new(true, 1)))),
+            vote_offer(running, Some(EmergencySwitchFlip::new(true, 1))),
             VoteOffer::Withdraw
         );
         assert_eq!(
-            vote_offer(running, Some(Some(EmergencySwitchFlip::new(false, 2)))),
+            vote_offer(running, Some(EmergencySwitchFlip::new(false, 2))),
             VoteOffer::Flip
         );
         // A paused feature still offers the withdrawal: the network, not this
         // tool, decides whether it accepts one.
         let paused = EmergencySwitchEffect::Paused { until_ms: NOW };
         assert_eq!(
-            vote_offer(paused, Some(Some(EmergencySwitchFlip::new(true, 1)))),
+            vote_offer(paused, Some(EmergencySwitchFlip::new(true, 1))),
             VoteOffer::Withdraw
         );
     }
@@ -1011,7 +1133,7 @@ mod tests {
     fn the_tally_names_the_count_and_its_share() {
         assert_eq!(
             tally_sentence(&EmergencySwitchStatus::default()),
-            "No evonode has flipped this switch."
+            "No flip of this switch has been counted. The network counts a switch from the block after its first flip."
         );
         assert_eq!(
             tally_sentence(&advanced(12, 500)),

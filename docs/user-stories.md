@@ -2126,3 +2126,14 @@ As a masternode operator, I want the same page-scoped switcher on the Masternode
 - The Masternodes header renders the page-aware breadcrumb with an interactive wallet pill (the funding source for Top Up), which two-way binds with the page's wallet context.
 - The third segment is a page-scoped node pill listing every loaded masternode/evonode, two-way bound with the page: opening a card names that node on the pill, and picking a node from the pill opens its detail view. It reads `(no masternode yet)` when none is loaded and `(choose a masternode)` while the grid is open.
 - Picking a node there never changes the identity shown on the everyday-user pages (see MN-005's Identity Hub filter) — the node selection is page-scoped, never the app-global identity.
+
+### MN-013: See and vote on Platform's emergency switches [Implemented]
+**Persona:** Priya
+
+As an evonode operator, I want to see where each of Platform's emergency switches stands and cast my evonode's vote on one, so that in an emergency I can help pause or turn off a broken feature, or withdraw my flip, without leaving Dash Evo Tool.
+
+- Masternodes has an Emergency switches segment. It lists every switch the network has, taken from the SDK, with stopped features first and a summary of what is paused or off; the segment label counts them.
+- Each switch shows whether its feature is running, paused until when, or off for good, and how many of the evonodes have flipped it. Its detail view shows each step (the share of evonodes, how many evonodes that is, and what it does) and whether the switch has taken it.
+- A loaded evonode with its voting key can flip a switch or withdraw its flip. The page reads the evonode's own vote first and offers the opposite one; a feature that is off offers no vote.
+- Before a vote is sent, a confirmation says what the vote does to the network now and at which share it takes effect. A vote that would turn a feature off for good must be typed out.
+- On a network below protocol version 16 the page says emergency switches are not active there and sends nothing.

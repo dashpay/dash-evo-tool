@@ -15,12 +15,18 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-/// Which half of the Masternodes page is showing.
+/// Which segment of the Masternodes page is showing.
+///
+/// Stored as the last-used segment. A version without a segment reads the
+/// stored name as unknown and opens on its default, so a segment may be
+/// added; renaming one would forget it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum MasternodesSegment {
     Votes,
     #[default]
     Nodes,
+    /// Platform's emergency switches and the evonodes' votes on them.
+    EmergencySwitches,
 }
 
 /// The segment Masternodes opens on: Votes while anything needs the operator,

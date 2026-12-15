@@ -36,6 +36,7 @@ use crate::ui::dpns::dpns_contested_names_screen::DPNSScreen;
 use crate::ui::identity::picker::compute_column_count;
 use crate::ui::masternodes::card::{MasternodeCard, card_heading};
 use crate::ui::masternodes::detail_screen::{DetailOutcome, MasternodeDetailView};
+use crate::ui::masternodes::emergency_switches::EmergencySwitchesView;
 use crate::ui::masternodes::load_form::{LoadFormOutcome, MasternodeLoadForm};
 use crate::ui::state::global_nav::PageNavSpec;
 use crate::ui::state::masternodes_view::{masternodes_page_nav_spec, node_pill_item};
@@ -113,11 +114,14 @@ pub struct MasternodesScreen {
     pending_load: Option<PendingLoad>,
     /// Identity removals dispatched by this screen whose results have not arrived.
     pending_removals: BTreeSet<Identifier>,
-    /// The visible half of the page: Votes or Nodes.
+    /// The visible segment of the page: Votes, Nodes or Emergency switches.
     segment: MasternodesSegment,
     /// The single voting workspace (Masternodes ▸ Votes). Receives every vote
     /// result whether or not its segment is showing.
     votes: DPNSScreen,
+    /// Masternodes ▸ Emergency switches. Receives its own results whether or
+    /// not its segment is showing.
+    emergency_switches: EmergencySwitchesView,
     /// Arrival arms a contest refresh on the next idle frame.
     contests_arrival_refresh: bool,
     /// The segment to persist through the backend once no user action is out.
@@ -159,6 +163,7 @@ impl MasternodesScreen {
                 app_context.masternodes_last_segment().unwrap_or_default(),
             ),
             votes: DPNSScreen::new(app_context, VotesView::ToDecide),
+            emergency_switches: EmergencySwitchesView::new(app_context),
             contests_arrival_refresh: false,
             pending_segment_save: None,
         };
@@ -181,6 +186,9 @@ impl MasternodesScreen {
         if segment == MasternodesSegment::Votes && self.segment != segment {
             self.votes.refresh_on_arrival();
             self.contests_arrival_refresh = true;
+        }
+        if segment == MasternodesSegment::EmergencySwitches && self.segment != segment {
+            self.emergency_switches.arrive();
         }
         if segment != self.segment {
             if self.segment == MasternodesSegment::Nodes
@@ -214,9 +222,17 @@ impl MasternodesScreen {
             } else {
                 "Votes".to_owned()
             };
+            // Counted from the last read: features paused or off right now.
+            let stopped = self.emergency_switches.incident_count();
+            let switches_label = if stopped > 0 {
+                format!("Emergency switches ({stopped})")
+            } else {
+                "Emergency switches".to_owned()
+            };
             for (segment, label) in [
                 (MasternodesSegment::Votes, votes_label),
                 (MasternodesSegment::Nodes, "Nodes".to_owned()),
+                (MasternodesSegment::EmergencySwitches, switches_label),
             ] {
                 if ui
                     .selectable_label(self.segment == segment, label)
@@ -334,6 +350,8 @@ impl MasternodesScreen {
         self.pending_removals.clear();
         self.votes.app_context = self.app_context.clone();
         self.votes.reset_for_network_switch();
+        self.emergency_switches
+            .reset_for_network_change(&self.app_context);
         self.segment = opening_masternodes_segment(
             0,
             self.app_context
@@ -719,6 +737,7 @@ impl ScreenLike for MasternodesScreen {
         }
         if matches!(update.domain, CacheDomain::Identities | CacheDomain::All) {
             self.reload();
+            self.emergency_switches.reload_nodes();
         } else if update.domain == CacheDomain::Dpns {
             self.refresh_contest_summaries();
         }
@@ -762,6 +781,9 @@ impl ScreenLike for MasternodesScreen {
             detail.refresh_on_arrival();
         }
         self.votes.refresh_on_arrival();
+        if self.segment == MasternodesSegment::EmergencySwitches {
+            self.emergency_switches.arrive();
+        }
     }
 
     fn reset_to_root_view(&mut self) {
@@ -786,6 +808,7 @@ impl ScreenLike for MasternodesScreen {
         context: &crate::backend_task::BackendTaskContext,
         result: BackendTaskSuccessResult,
     ) {
+        self.emergency_switches.absorb_result(context, &result);
         self.votes
             .display_backend_task_result(context, result.clone());
         self.apply_node_result(result);
@@ -836,6 +859,7 @@ impl ScreenLike for MasternodesScreen {
         context: &crate::backend_task::BackendTaskContext,
         error: &crate::backend_task::error::TaskError,
     ) {
+        self.emergency_switches.absorb_error(context);
         self.votes.display_backend_task_error(context, error);
         if let MasternodesView::Detail(detail) = &mut self.view {
             detail.absorb_recovery_error(context);
@@ -857,6 +881,9 @@ impl ScreenLike for MasternodesScreen {
             self.render_segment_header(ui);
             if self.segment == MasternodesSegment::Votes {
                 return self.votes.ui(ui);
+            }
+            if self.segment == MasternodesSegment::EmergencySwitches {
+                return self.emergency_switches.ui(ui);
             }
             let mut action = AppAction::None;
             match self.view {
@@ -900,7 +927,7 @@ impl ScreenLike for MasternodesScreen {
                     .request_repaint_after(std::time::Duration::from_secs(1));
             }
         }
-        if self.votes.take_load_node_request() {
+        if self.votes.take_load_node_request() | self.emergency_switches.take_load_node_request() {
             self.select_segment(MasternodesSegment::Nodes);
             if self.pending_load.is_none() {
                 self.view = MasternodesView::Load(self.new_load_form());

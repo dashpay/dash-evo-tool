@@ -2102,6 +2102,10 @@ pub enum TaskError {
     #[error(transparent)]
     DashPay(#[from] crate::backend_task::dashpay::errors::DashPayError),
 
+    /// Emergency switch reads and votes.
+    #[error(transparent)]
+    EmergencySwitch(#[from] crate::backend_task::emergency_switches::EmergencySwitchError),
+
     /// Configuration errors.
     #[error(transparent)]
     Config(#[from] crate::config::ConfigError),

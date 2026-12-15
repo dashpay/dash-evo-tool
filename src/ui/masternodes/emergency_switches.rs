@@ -254,7 +254,7 @@ impl EmergencySwitchesView {
             return AppAction::None;
         }
         self.last_read_sent_ms = Some(now);
-        self.read_generation += 1;
+        self.start_read_generation();
         self.read_request.dispatch_on_with(
             BackendTask::EmergencySwitchTask(EmergencySwitchTask::ReadSwitches),
             self.app_context.network,
@@ -418,6 +418,15 @@ impl EmergencySwitchesView {
         action
     }
 
+    /// A read of the switches is being sent: the evonode's own vote is read
+    /// again with it. An own-vote read still out was sent before this one, so
+    /// its answer or failure is dropped, and a failure before it is retried.
+    fn start_read_generation(&mut self) {
+        self.read_generation += 1;
+        self.own_vote_request.clear();
+        self.own_vote_failed.clear();
+    }
+
     /// The read to send this frame, if one is due and none is out.
     fn next_read(&mut self) -> AppAction {
         let now = crate::utils::time::now_ms();
@@ -427,9 +436,7 @@ impl EmergencySwitchesView {
         if !self.read_request.is_pending() && (self.read_due || stale) {
             self.read_due = false;
             self.last_read_sent_ms = Some(now);
-            // The evonode's own vote is read again with the switches.
-            self.read_generation += 1;
-            self.own_vote_failed.clear();
+            self.start_read_generation();
             return self.read_request.dispatch_on_with(
                 BackendTask::EmergencySwitchTask(EmergencySwitchTask::ReadSwitches),
                 self.app_context.network,
@@ -773,9 +780,10 @@ impl EmergencySwitchesView {
         }
         // No vote is offered before the evonode's own vote is read: the
         // offer is the opposite of it.
+        // A failed read is reported even over a vote read before it, which
+        // may be out of date.
         let own = match self.own_votes.get(&key) {
-            Some((_, own)) => *own,
-            None if self.own_vote_failed.contains(&key) => {
+            _ if self.own_vote_failed.contains(&key) => {
                 let notice = InlineNotice::new(
                     MessageType::Warning,
                     "Could not read this evonode's vote on this switch, so no vote is offered yet.",
@@ -787,6 +795,7 @@ impl EmergencySwitchesView {
                 }
                 return;
             }
+            Some((_, own)) => *own,
             None => {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -1377,6 +1386,62 @@ mod tests {
             view.own_votes.get(&key).map(|(_, own)| *own),
             Some(Some(EmergencySwitchFlip::new(true, 1)))
         );
+    }
+
+    /// An own-vote read sent before a refresh is dropped with it: neither its
+    /// late answer nor its late failure is kept, and the vote is read again.
+    #[test]
+    fn an_own_vote_read_from_before_a_refresh_is_dropped() {
+        let key = (subject(true).switch, subject(true).evonode_id);
+        let status = snapshot(vec![(EmergencySwitch::ShieldedPools, advanced(10, 100))]);
+        for fails in [false, true] {
+            let (mut view, _dir) = view();
+            open_with_voter(&mut view);
+            answer_read(&mut view, status.clone());
+            let AppAction::BackendTaskWithContext { context: old, .. } = view.next_read() else {
+                panic!("the evonode's vote is read");
+            };
+            // A refresh goes out while that read is still out.
+            view.read_due = true;
+            let AppAction::BackendTaskWithContext {
+                context: refresh, ..
+            } = view.next_read()
+            else {
+                panic!("the refresh is sent");
+            };
+            if fails {
+                view.absorb_error(&old);
+                assert!(
+                    !view.own_vote_failed.contains(&key),
+                    "a late failure must not block the new read"
+                );
+            } else {
+                view.absorb_result(
+                    &old,
+                    &BackendTaskSuccessResult::EmergencySwitchOwnVote {
+                        switch: key.0,
+                        evonode_id: key.1,
+                        own: None,
+                    },
+                );
+                assert!(
+                    !view.own_votes.contains_key(&key),
+                    "a late answer is dropped"
+                );
+            }
+            view.absorb_result(
+                &refresh,
+                &BackendTaskSuccessResult::EmergencySwitchesRead(EmergencySwitchesRead::Active(
+                    status.clone(),
+                )),
+            );
+            answer_own_vote(&mut view, Some(EmergencySwitchFlip::new(true, 1)));
+            assert_eq!(
+                view.own_votes.get(&key).map(|(_, own)| *own),
+                Some(Some(EmergencySwitchFlip::new(true, 1))),
+                "the vote read after the refresh is the one kept"
+            );
+        }
     }
 
     /// A read that changes what a vote does, while its confirmation is open,

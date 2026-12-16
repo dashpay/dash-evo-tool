@@ -47,6 +47,8 @@ pub struct CreatorWorkspace {
     pub recovery: Option<crate::model::token_creator::registration::RegistrationRecord>,
     pub outcome: Option<crate::model::token_creator::registration::RegistrationOutcome>,
     pub recovery_loaded: bool,
+    /// Suppress repeated warnings while Review retries the same failed read.
+    pub(crate) recovery_read_logged: bool,
     pub dismissed_receipt: Option<[u8; 32]>,
     pub acknowledged: bool,
     /// The creation dialog is open: choose the owner, check, confirm and pay.

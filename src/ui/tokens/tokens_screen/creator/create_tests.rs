@@ -634,10 +634,18 @@ fn create_waits_for_a_readable_registration_record() {
     screen.creator_workspace.recovery_loaded = false;
     kv.fail_all_reads(true);
     assert!(context.token_registration_record().is_err());
+    let log = crate::test_support::CapturedLog::start();
+    let warnings = || {
+        log.text()
+            .matches("Could not read the token creation record")
+            .count()
+    };
     let mut creator = creator(dir, screen, egui::vec2(1260.0, 780.0));
     let harness = &mut creator.harness;
     assert!(!enabled(harness, "Create"));
-    harness.get_by_label("The app could not read the token creation record. Close other app windows and return to Review.");
+    harness.get_by_label(
+        "The app could not read the token creation record. Return to Review later to try again.",
+    );
     harness.get_by_label(
         "Creation is unavailable until the record can be read. Try opening Review again.",
     );
@@ -645,6 +653,18 @@ fn create_waits_for_a_readable_registration_record() {
     assert!(harness.query_by_label(TITLE).is_none());
     assert!(tasks(&creator.actions).is_empty());
 
+    assert_eq!(warnings(), 1);
+    assert!(log.text().contains("TokenCreatorJournal"));
+    kv.fail_all_reads(false);
+    harness.run_steps(SETTLE);
+    assert!(enabled(harness, "Create"));
+
+    // A later failure after a successful load gets its own warning.
+    harness.state_mut().creator_workspace.recovery_loaded = false;
+    kv.fail_all_reads(true);
+    harness.run_steps(SETTLE);
+    assert_eq!(warnings(), 2);
+    assert!(!enabled(harness, "Create"));
     kv.fail_all_reads(false);
     harness.run_steps(SETTLE);
     assert!(enabled(harness, "Create"));

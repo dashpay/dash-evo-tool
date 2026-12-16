@@ -25,11 +25,16 @@ impl TokensScreen {
                                     != self.creator_workspace.dismissed_receipt)
                     });
                     self.creator_workspace.recovery_loaded = true;
+                    self.creator_workspace.recovery_read_logged = false;
                 }
-                Err(_) => {
+                Err(error) => {
+                    if !self.creator_workspace.recovery_read_logged {
+                        tracing::warn!(?error, "Could not read the token creation record");
+                        self.creator_workspace.recovery_read_logged = true;
+                    }
                     ui.colored_label(
                         ui.visuals().error_fg_color,
-                        "The app could not read the token creation record. Close other app windows and return to Review.",
+                        "The app could not read the token creation record. Return to Review later to try again.",
                     );
                     return action;
                 }

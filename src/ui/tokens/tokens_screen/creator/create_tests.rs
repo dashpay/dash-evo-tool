@@ -558,11 +558,14 @@ fn escape_during_dispatch_keeps_the_request_dialog_open() {
 #[test]
 fn create_waits_for_a_readable_registration_record() {
     use crate::wallet_backend::{DetKv, kv_test_support::FailingKv};
-    let (dir, context) = context();
+    let dir = tempfile::tempdir().unwrap();
+    let kv = Arc::new(FailingKv::default());
+    let context = crate::context::test_support::test_app_context_with_kv(
+        dir.path(),
+        Arc::new(DetKv::from_store(kv.clone())),
+    );
     let mut screen = with_owner(&context);
     screen.creator_workspace.recovery_loaded = false;
-    let kv = Arc::new(FailingKv::default());
-    context.set_det_kv_override_for_test(DetKv::from_store(kv.clone()));
     kv.fail_all_reads(true);
     assert!(context.token_registration_record().is_err());
     let mut creator = creator(dir, screen, egui::vec2(1260.0, 780.0));

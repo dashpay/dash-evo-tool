@@ -2411,6 +2411,13 @@ pub enum TaskError {
         source_error: Box<SdkError>,
     },
 
+    /// The client timed out waiting for a DAPI response.
+    #[error("A Dash network server took too long to respond. Please retry.")]
+    DapiResponseTimeout {
+        #[source]
+        source_error: Box<SdkError>,
+    },
+
     /// Could not reach DAPI server because the connection failed.
     #[error("Could not reach a Dash network server. Please retry.")]
     DapiConnectionRefused {
@@ -6144,6 +6151,15 @@ impl From<SdkError> for TaskError {
                             source_error: boxed,
                         },
                     },
+                    // Tonic reports a local response timeout as Cancelled with a typed source.
+                    Code::Cancelled
+                        if dapi_transport_sources(status)
+                            .any(|source| source.is::<TimeoutExpired>()) =>
+                    {
+                        TaskError::DapiResponseTimeout {
+                            source_error: boxed,
+                        }
+                    }
                     Code::Internal => TaskError::DapiInternalError {
                         source_error: boxed,
                     },
@@ -6298,18 +6314,22 @@ enum DapiUnavailableCause {
     Unspecified,
 }
 
-fn dapi_unavailable_cause(status: &Status) -> DapiUnavailableCause {
-    let sources = std::iter::successors(status.source(), |&source| {
+fn dapi_transport_sources(
+    status: &Status,
+) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
+    std::iter::successors(status.source(), |&source| {
         // An I/O error's source() can skip the error it contains.
         source
             .downcast_ref::<io::Error>()
             .and_then(io::Error::get_ref)
             .map(|inner| inner as &(dyn std::error::Error + 'static))
             .or_else(|| source.source())
-    });
+    })
+}
 
+fn dapi_unavailable_cause(status: &Status) -> DapiUnavailableCause {
     let mut cause = DapiUnavailableCause::Unspecified;
-    for source in sources {
+    for source in dapi_transport_sources(status) {
         if matches!(
             source.downcast_ref::<rustls::Error>(),
             Some(rustls::Error::InvalidCertificate(_))
@@ -6318,7 +6338,7 @@ fn dapi_unavailable_cause(status: &Status) -> DapiUnavailableCause {
         }
 
         let io_kind = source.downcast_ref::<io::Error>().map(io::Error::kind);
-        if io_kind == Some(io::ErrorKind::TimedOut) || source.is::<TimeoutExpired>() {
+        if io_kind == Some(io::ErrorKind::TimedOut) {
             cause = DapiUnavailableCause::Timeout;
         } else if cause == DapiUnavailableCause::Unspecified
             && (io_kind == Some(io::ErrorKind::ConnectionRefused) || source.is::<ConnectError>())
@@ -8020,6 +8040,41 @@ mod tests {
             msg.contains("Please retry"),
             "Expected retry hint, got: {msg}"
         );
+    }
+
+    #[test]
+    fn dapi_grpc_response_timeout_offers_retry_guidance() {
+        let status = Status::from_error(Box::new(TimeoutExpired(())));
+        assert_eq!(status.code(), Code::Cancelled);
+        let sdk_error = SdkError::from(DapiClientError::Transport(TransportError::Grpc(status)));
+        let error = TaskError::from(sdk_error);
+        let message = error.to_string();
+        assert!(message.contains("took too long"), "{message}");
+        assert!(message.contains("Please retry"), "{message}");
+        assert!(!error.contains_dapi_reachability_failure());
+        let Some(SdkError::DapiClientError(DapiClientError::Transport(TransportError::Grpc(
+            status,
+        )))) = error
+            .source()
+            .and_then(|source| source.downcast_ref::<Box<SdkError>>())
+            .map(Box::as_ref)
+        else {
+            panic!("expected the original SDK transport error: {error:?}");
+        };
+        assert!(
+            status
+                .source()
+                .is_some_and(|source| source.is::<TimeoutExpired>())
+        );
+    }
+
+    #[test]
+    fn dapi_grpc_cancellation_without_a_typed_timeout_keeps_the_fallback() {
+        let status = Status::cancelled(TimeoutExpired(()).to_string());
+        let sdk_error = SdkError::from(DapiClientError::Transport(TransportError::Grpc(status)));
+        let error = TaskError::from(sdk_error);
+        assert!(matches!(error, TaskError::SdkError { .. }), "{error:?}");
+        assert!(!error.contains_dapi_reachability_failure());
     }
 
     #[test]

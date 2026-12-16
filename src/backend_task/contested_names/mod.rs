@@ -1343,8 +1343,12 @@ mod tests {
         use dash_sdk::Error as SdkError;
         use dash_sdk::dapi_client::DapiClientError;
         use dash_sdk::dapi_client::transport::TransportError;
+        use dash_sdk::dapi_grpc::tonic::{ConnectError, Status};
+        use std::io;
 
-        let status = dash_sdk::dapi_grpc::tonic::Status::unavailable("tcp connect error");
+        let status = Status::from_error(Box::new(ConnectError(Box::new(io::Error::from(
+            io::ErrorKind::ConnectionRefused,
+        )))));
         TaskError::from(SdkError::DapiClientError(DapiClientError::Transport(
             TransportError::Grpc(status),
         )))
@@ -2888,6 +2892,10 @@ mod tests {
             panic!("preflight diagnostics must retain the typed envelope");
         };
         assert!(Arc::ptr_eq(&source, retained));
+        assert!(matches!(
+            retained.as_ref(),
+            TaskError::DapiConnectionRefused { .. }
+        ));
         assert!(diagnostics[0].contains_dapi_reachability_failure());
     }
 

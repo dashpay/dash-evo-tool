@@ -2,9 +2,9 @@
 
 **Verifies:** Cycling the SPV connection state between `Syncing` and `Synced`
 repeatedly does not exhaust the app's shared DAPI request budget, and does not
-cause an unrelated Platform action (identity top-up) to fail with a generic
-"servers are temporarily unreachable" banner. (Risk area: #950, building on
-#936/#938.)
+cause an unrelated Platform action (identity top-up) to fail with a banner
+beginning "All Dash network servers are unreachable". (Risk area: #950,
+building on #936/#938.)
 
 **Tier justification:** The failure this scenario targets is a real,
 live-network request-budget exhaustion that only manifests after several
@@ -98,8 +98,8 @@ rule:
 
 - **BLOCKING** only if HEAD is worse than baseline in the happy flow — e.g.
   the identity top-up in step 3 succeeds on baseline after repeated resync
-  cycling but fails with a generic "servers are temporarily unreachable"
-  banner on HEAD, or `DapiAllAddressesExhausted` (or equivalent) appears in
+  cycling but fails on HEAD with a banner beginning "All Dash network servers
+  are unreachable", or `DapiAllAddressesExhausted` (or equivalent) appears in
   HEAD's logs where it did not on baseline — or a **data-loss** outcome on
   either build.
 - **NOT blocking**: the reverse direction — the baseline build's top-up

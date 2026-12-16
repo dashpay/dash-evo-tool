@@ -26,7 +26,9 @@ impl TokensScreen {
             return Some(WAIT);
         }
         if !self.creator_workspace.recovery_loaded {
-            return Some("Wait for the app to check the previous creation before trying again.");
+            return Some(
+                "Creation is unavailable until the record can be read. Try opening Review again.",
+            );
         }
         let record = self.creator_workspace.recovery.as_ref()?;
         Some(match record.status {
@@ -160,11 +162,6 @@ impl TokensScreen {
             ui.set_width(640.0_f32.min(area.width() - 60.0));
             ui.heading("Create your token");
             ui.add_space(8.0);
-            let reviewed = self
-                .creator_workspace
-                .prepared
-                .clone()
-                .zip(self.creator_workspace.reviewed_draft.clone());
             // The buttons stay below the scrolled content in a short window.
             let content_height = (area.height() - 220.0).max(120.0);
             let mut unlocked = false;
@@ -172,6 +169,10 @@ impl TokensScreen {
                 .id_salt("creator_create_content")
                 .max_height(content_height)
                 .show(ui, |ui| {
+                    // A change of signing wallet can invalidate the confirmation.
+                    if self.creator_workspace.prepared.is_some() {
+                        self.update_selected_wallet();
+                    }
                     self.invalidate_creator_review();
                     if self
                         .creator_workspace
@@ -186,17 +187,24 @@ impl TokensScreen {
                         self.creator_workspace.prepared = None;
                         self.creator_workspace.acknowledged = false;
                     }
-                    self.update_selected_wallet();
-                    unlocked = self.ensure_wallet_unlocked(ui);
                     if let Some(notice) = &self.creator_workspace.notice {
                         ui.colored_label(ui.visuals().error_fg_color, notice);
                     }
+                    let reviewed = self
+                        .creator_workspace
+                        .prepared
+                        .clone()
+                        .zip(self.creator_workspace.reviewed_draft.clone());
                     match &reviewed {
-                        None => action |= self.create_owner(ui, pending),
+                        None => {
+                            action |= self.create_owner(ui, pending);
+                            self.update_selected_wallet();
+                        }
                         Some((prepared, draft)) => {
                             action |= self.create_confirmation(ui, prepared, draft, pending)
                         }
                     }
+                    unlocked = self.ensure_wallet_unlocked(ui);
                 });
             ui.separator();
             // The confirmation stays next to the payment, however long the review.
@@ -233,7 +241,10 @@ impl TokensScreen {
             });
         });
         // Continue or Pay may have started a request in the same frame as Escape.
-        if (cancel || modal.should_close()) && self.creator_workspace.pending.is_none() {
+        if !self.wallet_unlock_popup.is_open()
+            && (cancel || modal.should_close())
+            && self.creator_workspace.pending.is_none()
+        {
             self.close_create_dialog();
         }
         action

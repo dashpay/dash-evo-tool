@@ -26,8 +26,11 @@ impl TokensScreen {
                     });
                     self.creator_workspace.recovery_loaded = true;
                 }
-                Err(error) => {
-                    ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+                Err(_) => {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        "The app could not read the token creation record. Close other app windows and return to Review.",
+                    );
                     return action;
                 }
             }

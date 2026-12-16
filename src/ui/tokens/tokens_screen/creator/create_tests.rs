@@ -518,6 +518,72 @@ fn a_low_balance_blocks_paying_and_offers_credits() {
 }
 
 #[test]
+fn an_invalidated_review_shows_the_owner_step_immediately() {
+    let (dir, context) = context();
+    let mut creator = creator(dir, checked(&context), egui::vec2(1260.0, 900.0));
+    let harness = &mut creator.harness;
+    let workspace = &mut harness.state_mut().creator_workspace;
+    workspace.acknowledged = true;
+    workspace.prepared.as_mut().unwrap().protocol_version = 0;
+    harness.step();
+    assert!(harness.query_by_label("Back to owner").is_none());
+    harness.get_by_value(&crate::ui::helpers::format_key_label(
+        harness.state().selected_key.as_ref().unwrap(),
+    ));
+    assert!(enabled(harness, "Continue"));
+    assert!(!harness.state().creator_workspace.acknowledged);
+    assert!(tasks(&creator.actions).is_empty());
+}
+
+#[test]
+fn choosing_a_locked_signing_wallet_blocks_continue_immediately() {
+    use crate::context::test_support::{identity_across_two_wallets, lock_with_password};
+    use crate::ui::helpers::format_key_label;
+    let (dir, context) = context();
+    let mut screen = screen(&context);
+    let (identity, _, locked) = identity_across_two_wallets();
+    lock_with_password(&locked);
+    let first = identity.identity.public_keys()[&1].clone();
+    let second = identity.identity.public_keys()[&2].clone();
+    screen
+        .identities
+        .insert(identity.identity.id(), identity.clone());
+    screen.selected_identity = Some(identity);
+    screen.selected_key = Some(first.clone());
+    screen.creator_workspace.creating = true;
+    let mut creator = creator(dir, screen, egui::vec2(1260.0, 900.0));
+    let harness = &mut creator.harness;
+    assert!(enabled(harness, "Continue"));
+    harness.get_by_value(&format_key_label(&first)).click();
+    harness.run_steps(SETTLE);
+    harness.get_by_label(&format_key_label(&second)).click();
+    harness.step();
+    assert_eq!(harness.state().selected_key.as_ref(), Some(&second));
+    assert!(!enabled(harness, "Continue"));
+    button(harness, "Unlock Wallet");
+    assert!(tasks(&creator.actions).is_empty());
+}
+
+#[test]
+fn idle_escape_closes_the_dialog_and_withdraws_confirmation() {
+    let (dir, context) = context();
+    let mut screen = checked(&context);
+    screen.creator_workspace.acknowledged = true;
+    let mut creator = creator(dir, screen, egui::vec2(1260.0, 900.0));
+    let harness = &mut creator.harness;
+    assert!(enabled(harness, PAY));
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(SETTLE);
+    assert!(!harness.state().creator_workspace.creating);
+    assert!(!harness.state().creator_workspace.acknowledged);
+    assert!(harness.query_by_label(TITLE).is_none());
+    click(harness, "Create");
+    assert!(!enabled(harness, PAY));
+    harness.get_by_label(CONFIRM);
+    assert!(creator.actions.borrow().is_empty());
+}
+
+#[test]
 fn escape_during_dispatch_keeps_the_request_dialog_open() {
     for label in ["Continue", PAY] {
         let (dir, context) = context();
@@ -571,7 +637,10 @@ fn create_waits_for_a_readable_registration_record() {
     let mut creator = creator(dir, screen, egui::vec2(1260.0, 780.0));
     let harness = &mut creator.harness;
     assert!(!enabled(harness, "Create"));
-    harness.get_by_label("Wait for the app to check the previous creation before trying again.");
+    harness.get_by_label("The app could not read the token creation record. Close other app windows and return to Review.");
+    harness.get_by_label(
+        "Creation is unavailable until the record can be read. Try opening Review again.",
+    );
     click(harness, "Create");
     assert!(harness.query_by_label(TITLE).is_none());
     assert!(tasks(&creator.actions).is_empty());

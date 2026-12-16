@@ -307,6 +307,25 @@ fn owner_rows_are_checked_against_the_owner_continue_checked() {
             source: Box::new(duplicate),
         },
     );
+    creator.harness.run_steps(SETTLE);
+    let banners = global_banner_texts(&creator.harness.ctx);
+    assert!(!banners.is_empty());
+    creator.harness.state_mut().creator_workspace.section = Section::Review;
+    creator.harness.run_steps(SETTLE);
+    click(&mut creator.harness, "Create");
+    creator.harness.get_by_label(TITLE);
+    assert!(enabled(&creator.harness, "Continue"));
+    assert_eq!(global_banner_texts(&creator.harness.ctx), banners);
+    assert_eq!(shown(&creator.harness).as_deref(), Some(expected.as_str()));
+    assert!(
+        creator
+            .harness
+            .state()
+            .creator_workspace
+            .problems
+            .marks(Section::Distribution)
+    );
+    click(&mut creator.harness, "Cancel");
     creator
         .harness
         .state_mut()
@@ -319,6 +338,21 @@ fn owner_rows_are_checked_against_the_owner_continue_checked() {
         Some(expected),
         "the owner Continue checked keeps its problem"
     );
+    click(&mut creator.harness, "Create");
+    assert_eq!(global_banner_texts(&creator.harness.ctx), banners);
+    let other = Identifier::from([18; 32]);
+    let identity =
+        crate::context::test_support::user_identity_with_signing_key(other, context.network, true);
+    let screen = creator.harness.state_mut();
+    screen.identities.insert(other, identity.clone());
+    screen.selected_key = Some(identity.identity.public_keys()[&1].clone());
+    screen.selected_identity = Some(identity);
+    creator.harness.run_steps(SETTLE);
+    assert_eq!(shown(&creator.harness), None);
+    assert!(global_banner_texts(&creator.harness.ctx).is_empty());
+    click(&mut creator.harness, "Continue");
+    assert!(matches!(tasks(&creator.actions).last(),
+        Some(TokenTask::PrepareTokenCreation { owner, .. }) if *owner == other));
 }
 
 /// The creator after Continue reported an unavailable group member for
@@ -481,6 +515,69 @@ fn a_low_balance_blocks_paying_and_offers_credits() {
     assert!(!enabled(&creator.harness, PAY));
     creator.harness.get_by_label(LOW_BALANCE);
     button(&creator.harness, "Add identity credits");
+}
+
+#[test]
+fn escape_during_dispatch_keeps_the_request_dialog_open() {
+    for label in ["Continue", PAY] {
+        let (dir, context) = context();
+        let mut screen = if label == PAY {
+            checked(&context)
+        } else {
+            with_owner(&context)
+        };
+        screen.creator_workspace.creating = true;
+        screen.creator_workspace.acknowledged = label == PAY;
+        let mut creator = creator(dir, screen, egui::vec2(1260.0, 900.0));
+        let harness = &mut creator.harness;
+        let pos = button(harness, label).rect().center();
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        harness
+            .input_mut()
+            .events
+            .extend([egui::Event::PointerMoved(pos), pointer(true)]);
+        harness.step();
+        // The raw release and the next queued key event share one frame.
+        harness.input_mut().events.push(pointer(false));
+        harness.key_down(egui::Key::Escape);
+        harness.run_steps(SETTLE);
+        assert_eq!(tasks(&creator.actions).len(), 1, "{label}");
+        assert!(harness.state().creator_workspace.pending.is_some());
+        assert!(harness.state().creator_workspace.creating, "{label}");
+        assert_eq!(harness.state().creator_workspace.acknowledged, label == PAY);
+        assert!(!enabled(harness, "Cancel"));
+        assert!(!enabled(harness, label));
+    }
+}
+
+#[test]
+fn create_waits_for_a_readable_registration_record() {
+    use crate::wallet_backend::{DetKv, kv_test_support::FailingKv};
+    let (dir, context) = context();
+    let mut screen = with_owner(&context);
+    screen.creator_workspace.recovery_loaded = false;
+    let kv = Arc::new(FailingKv::default());
+    context.set_det_kv_override_for_test(DetKv::from_store(kv.clone()));
+    kv.fail_all_reads(true);
+    assert!(context.token_registration_record().is_err());
+    let mut creator = creator(dir, screen, egui::vec2(1260.0, 780.0));
+    let harness = &mut creator.harness;
+    assert!(!enabled(harness, "Create"));
+    harness.get_by_label("Wait for the app to check the previous creation before trying again.");
+    click(harness, "Create");
+    assert!(harness.query_by_label(TITLE).is_none());
+    assert!(tasks(&creator.actions).is_empty());
+
+    kv.fail_all_reads(false);
+    harness.run_steps(SETTLE);
+    assert!(enabled(harness, "Create"));
+    click(harness, "Create");
+    harness.get_by_label(TITLE);
 }
 
 #[test]

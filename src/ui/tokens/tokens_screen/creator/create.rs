@@ -25,6 +25,9 @@ impl TokensScreen {
         if self.creator_workspace.pending.is_some() {
             return Some(WAIT);
         }
+        if !self.creator_workspace.recovery_loaded {
+            return Some("Wait for the app to check the previous creation before trying again.");
+        }
         let record = self.creator_workspace.recovery.as_ref()?;
         Some(match record.status {
             RegistrationStatus::Confirmed if self.receipt_saved(record) => {
@@ -85,10 +88,10 @@ impl TokensScreen {
         match workspace.draft.validate(None, network, version, now_ms) {
             Ok(()) => {
                 let draft = &workspace.draft;
+                // Recheck existing problems against the last chosen owner without
+                // preventing the user from choosing a different one in the dialog.
                 workspace.problems.passed_offline(draft, |field| {
-                    draft
-                        .check_field(field, None, network, version, now_ms)
-                        .is_some()
+                    draft.check_field(field, owner, network, version, now_ms)
                 });
                 workspace.creating = true;
             }
@@ -146,11 +149,11 @@ impl TokensScreen {
         if !self.creator_workspace.creating || self.wallet_unlock_popup.is_open() {
             return action;
         }
-        if self.creator_workspace.recovery.is_some() {
+        let pending = self.creator_workspace.pending.is_some();
+        if !pending && self.create_blocked().is_some() {
             self.close_create_dialog();
             return action;
         }
-        let pending = self.creator_workspace.pending.is_some();
         let mut cancel = false;
         let area = context.content_rect();
         let modal = egui::Modal::new(egui::Id::unique(DIALOG)).show(context, |ui| {
@@ -229,7 +232,8 @@ impl TokensScreen {
                 });
             });
         });
-        if (cancel || modal.should_close()) && !pending {
+        // Continue or Pay may have started a request in the same frame as Escape.
+        if (cancel || modal.should_close()) && self.creator_workspace.pending.is_none() {
             self.close_create_dialog();
         }
         action

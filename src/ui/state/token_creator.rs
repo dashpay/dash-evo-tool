@@ -114,12 +114,18 @@ impl DraftProblems {
         }
     }
 
-    /// Clears the problems after the offline check of `draft` passed. A
-    /// problem at a field that check does not judge (see `judges`) stays
-    /// while its draft is unchanged: only the check before payment clears it.
-    pub fn passed_offline(&mut self, draft: &TokenDraft, judges: impl Fn(DraftField) -> bool) {
+    /// Keep problems that still fail for the chosen owner. A problem only the
+    /// network can check stays while the reported draft is unchanged.
+    pub fn passed_offline(
+        &mut self,
+        draft: &TokenDraft,
+        check: impl Fn(DraftField) -> Option<Result<(), DraftError>>,
+    ) {
         let unchanged = self.reported.as_ref() == Some(draft);
-        self.shown.retain(|field, _| unchanged && !judges(*field));
+        self.shown.retain(|field, _| match check(*field) {
+            Some(result) => result.is_err(),
+            None => unchanged,
+        });
         self.arrive = None;
         self.raise = None;
         if let Some((_, banner)) = self

@@ -93,15 +93,16 @@ prototype to make the native application pass.
    parameter. Verify examples and consequences. Press Tab twice, then Escape;
    focus returns to the opener. Check accessible names for text fields, selectors
    and help buttons. **Video tutorial** points to the approved tutorial folder.
-9. Open **Review** without an identity. The draft overview remains readable.
-   With the invalid document definition from step 7 as the remaining draft
-   error, selecting **Create** in the footer validates the draft offline and
-   returns to **Search & documents** without opening the dialog. Verify that
-   correction path, then clear the definition or restore valid JSON and resolve
-   any other draft errors. Return to **Review** and select **Create**: the
-   **Create your token** dialog opens, **Continue** stays unavailable and the
-   dialog explains how to choose an owner. Close it with **Cancel**. Nothing in
-   this procedure spends credits or produces a success receipt.
+9. Open **Review** without an identity. Keep the invalid document definition
+   from step 7 as the only draft error. Check that the overview is readable.
+   If the footer offers **Create**, select it and check that it returns to
+   **Search & documents** without opening a dialog. Otherwise, record whether
+   **Check settings** is disabled and open **Search & documents** manually.
+   Clear the definition or restore valid JSON and return to **Review**.
+   If **Create** is available, open **Create your token**, check why **Continue**
+   is disabled and select **Cancel**. For an inline owner chooser, check why
+   **Check settings** is disabled. Neither route should spend credits or
+   produce a success receipt.
 10. Repeat the important layouts in light and dark themes, at a normal desktop
     width and a narrower window. The selected section stays visible in the
     horizontal row; summary and navigation remain reachable. Inspect all seven
@@ -121,16 +122,23 @@ one registration and a maximum spend first. Account for the registration charge
 plus additional processing/storage charges; the app does not promise an exact
 settled total. An equivalent fixture is required for each build in an A/B run.
 
-1. Load and unlock the fixture owner. On **Review**, select **Create**, choose
-   the owner and an eligible signing key in the dialog and select
-   **Continue**. Inspect owner, network, amounts, powers, distribution,
-   group positions, history, documents and the full JSON. Compare the displayed
-   registration charge and owner balance in DASH and credits.
-2. Edit one setting after the check. Creation must require **Continue** again
-   and another review. If another client changes the owner's state before creation, the app
-   must return to review before broadcasting a changed payload.
+1. Load and unlock the fixture owner. On **Review**, use the available route.
+   If the footer offers **Create**, open it, choose the owner and an eligible
+   signing key and select **Continue**. With an inline chooser, select the same
+   fixture's owner and key on **Review** and select **Check settings**.
+   Inspect owner, network, amounts, powers, distribution, group positions,
+   history, documents and the full JSON. Compare the displayed registration
+   charge and owner balance in DASH and credits.
+2. If the confirmation is in a dialog, select **Cancel**. Edit one setting
+   in the workspace. Verify that the old review no longer permits payment.
+   Repeat the check from step 1 and review the updated settings and charge.
+   If another client changes the owner's state before creation, the app must
+   return to review before broadcasting a changed payload.
 3. Acknowledge the reviewed settings and select **Create token and pay fees**
-   once. Navigate away and back during the request. No second paid submission
+   once. While the request runs, verify that payment is disabled. If a dialog
+   is open, check that **Cancel** and **Back to owner** are disabled and
+   Escape leaves it open. Wait for the request to finish and close any
+   remaining dialog before navigating away and back. No second paid submission
    may become available while the outcome is unresolved.
 4. On confirmed acceptance, compare the receipt's contract and token IDs with
    the accepted contract and **My Tokens**. Check copy/open actions. A failed

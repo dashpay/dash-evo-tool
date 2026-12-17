@@ -100,8 +100,11 @@ GUI starts or after it is closed, never against a running GUI.
    capture the full screen: crop around it or omit the shot. Inspect every
    image before sharing it. Credits top-ups and similar setup can use
    `det identity-credits-topup` between GUI runs instead of the GUI.
-5. Scan `det.log` in the data directory and the launch log for panics, as for
-   any GUI test (rule 7).
+5. After every GUI session closes, before any relaunch, scan all
+   `gui-test-launch-*.log` and `det*.log` files in the data directory for
+   panics, as for any GUI test (rule 7). Each launch writes its own log and a
+   relaunch rotates `det.log`, so earlier sessions stay readable. Do the same
+   after the refund session in step 6.
 6. **Return the funds.** Withdraw any Platform address balance to Core in the
    GUI first (Send screen, `WalletTask::WithdrawFromPlatformAddress`): no
    `det-cli` tool does this, and `platform-withdrawals-get` only queries. Then
@@ -481,13 +484,13 @@ test -x "$BIN"
 
 Prepare isolated state first, then launch the binary as a detached process.
 The app redirects some diagnostics into its data directory, so inspect both
-the launch log and `det.log` (older builds also `det-stderr.log`) after a crash
-or panic. Every function below returns 1 on failure: stop at the first error.
+each session's launch log and `det*.log` (older builds also `det-stderr.log`)
+after a crash or panic. Every function below returns 1 on failure: stop at the first error.
 
 ```bash
 prepare_profile() {
   DATADIR=$(mktemp -d) && cp .env.example "$DATADIR/.env" \
-    && LOG="$DATADIR/gui-test-launch.log" && return 0
+    && return 0
   DATADIR=; echo "data directory setup failed" >&2; return 1
 }
 prepare_profile
@@ -501,17 +504,20 @@ whose app is still running must not be reused.
 
 ```bash
 stop_gui() {  # Alt+F4 once the window exists, one 70 s deadline; never kill
-  { [ -n "${APP_PID:-}" ] && kill -0 "$APP_PID" 2>/dev/null; } || return 0
-  local end=$((SECONDS + 70)) sent=
-  while kill -0 "$APP_PID" 2>/dev/null && [ "$SECONDS" -lt "$end" ]; do
+  [ -n "${APP_PID:-}" ] || return 0
+  local end=$((SECONDS + 70)) sent= pid=$APP_PID rc=0
+  while kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$end" ]; do
     if [ -z "$sent" ]; then  # a late window is found here too
-      WID=$(xdotool search --onlyvisible --pid "$APP_PID" | head -1)
+      WID=$(xdotool search --onlyvisible --pid "$pid" | head -1)
       [ -z "$WID" ] || { xdotool windowactivate --sync "$WID" key --clearmodifiers alt+F4; sent=1; }
     fi
     sleep 1
   done
-  kill -0 "$APP_PID" 2>/dev/null || return 0
-  echo "app $APP_PID is still running: do not reuse $DATADIR; close it by hand" >&2; return 1
+  if kill -0 "$pid" 2>/dev/null; then
+    echo "app $pid is still running: do not reuse $DATADIR; close it by hand" >&2; return 1
+  fi
+  APP_PID=; wait "$pid" || rc=$?
+  [ "$rc" -eq 0 ] || { echo "app exited with status $rc; read $LOG and $DATADIR/det.log" >&2; return 1; }
 }
 launch_gui() {
   [ -f "${DATADIR:-}/.env" ] || { echo "no prepared data directory" >&2; return 1; }
@@ -521,6 +527,7 @@ launch_gui() {
       || { echo "active network is not $EXPECT_NET" >&2; return 1; }
   fi
   pgrep -af dash-evo-tool  # informational
+  LOG="$DATADIR/gui-test-launch-$(date +%s).log"
   DASH_EVO_DATA_DIR="$DATADIR" RUST_LOG=info,wgpu_hal=warn nohup "$BIN" >"$LOG" 2>&1 &
   APP_PID=$!
   WID=

@@ -439,7 +439,7 @@ same file as `XAUTHORITY` for every client.
 ```bash
 (
 set -euo pipefail
-HOME=$(mktemp -d); export HOME GSETTINGS_BACKEND=memory
+HOME=$(mktemp -d); export HOME GSETTINGS_BACKEND=memory BROWSER=/bin/true
 unset WAYLAND_DISPLAY WAYLAND_SOCKET AT_SPI_BUS_ADDRESS AT_SPI_DISPLAY SESSION_MANAGER DBUS_SESSION_BUS_ADDRESS
 Xvfb -displayfd 3 -screen 0 1280x800x24 -nolisten tcp 3>"$HOME/display" & XVFB=$!
 trap 'kill "$XVFB" 2>/dev/null || true' EXIT
@@ -500,10 +500,17 @@ launch fails after the app started, `stop_gui` closes it gracefully; a profile
 whose app is still running must not be reused.
 
 ```bash
-stop_gui() {  # graceful close (Alt+F4), bounded wait; never kill
+stop_gui() {  # Alt+F4 once the window exists, one 70 s deadline; never kill
   { [ -n "${APP_PID:-}" ] && kill -0 "$APP_PID" 2>/dev/null; } || return 0
-  [ -z "${WID:-}" ] || xdotool windowactivate --sync "$WID" key --clearmodifiers alt+F4
-  for _ in $(seq 70); do kill -0 "$APP_PID" 2>/dev/null && sleep 1 || return 0; done
+  local end=$((SECONDS + 70)) sent=
+  while kill -0 "$APP_PID" 2>/dev/null && [ "$SECONDS" -lt "$end" ]; do
+    if [ -z "$sent" ]; then  # a late window is found here too
+      WID=$(xdotool search --onlyvisible --pid "$APP_PID" | head -1)
+      [ -z "$WID" ] || { xdotool windowactivate --sync "$WID" key --clearmodifiers alt+F4; sent=1; }
+    fi
+    sleep 1
+  done
+  kill -0 "$APP_PID" 2>/dev/null || return 0
   echo "app $APP_PID is still running: do not reuse $DATADIR; close it by hand" >&2; return 1
 }
 launch_gui() {

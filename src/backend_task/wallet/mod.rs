@@ -318,6 +318,12 @@ pub enum WalletTask {
         snapshot_generation: u64,
         request_id: u64,
     },
+    /// Quote the Core fee for an exact asset-lock credit output.
+    GetAssetLockFee {
+        seed_hash: WalletSeedHash,
+        lock_amount_duffs: u64,
+        request_id: u64,
+    },
     /// Quote the largest amount the upstream builder for `kind` accepts from
     /// this wallet right now — the amount behind that operation's "Max".
     GetSpendLimit {

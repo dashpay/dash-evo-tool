@@ -210,7 +210,9 @@ impl WalletSendScreen {
                                         &destination,
                                     )
                                 };
-                                max = max.map(|amount| amount.saturating_sub(estimated_fee));
+                                if on_top {
+                                    max = max.map(|amount| amount.saturating_sub(estimated_fee));
+                                }
                                 let fee = format_credits_as_dash(estimated_fee);
                                 let minimum = format_duffs_as_dash(
                                     fee_estimator.address_funding_min_amount_duffs(!on_top),
@@ -221,26 +223,24 @@ impl WalletSendScreen {
                                     )
                                 } else {
                                     format!(
-                                        "A Platform fee of approximately {fee} is reserved from your balance and deducted from the amount, so the amount must be at least {minimum}."
+                                        "A Platform fee of approximately {fee} is deducted from the amount, so the amount must be at least {minimum}."
                                     )
                                 })
                             }
                             None => None,
                         }
                     }
-                    Some(AddressKind::Shielded) => match self.shield_from_core_fees_duffs() {
-                        Some((platform_fee_duffs, l1_tx_fee_duffs)) => {
+                    Some(AddressKind::Shielded) => match self.shield_from_core_platform_fee_duffs()
+                    {
+                        Some(platform_fee_duffs) => {
                             let platform_fee_credits =
                                 platform_fee_duffs.saturating_mul(CREDITS_PER_DUFF);
-                            let total_fee_credits = platform_fee_duffs
-                                .saturating_add(l1_tx_fee_duffs)
-                                .saturating_mul(CREDITS_PER_DUFF);
                             max = max.map(|amount| {
                                 asset_lock_user_max_amount(amount, platform_fee_credits)
                             });
-                            let fee = format_credits_as_dash(total_fee_credits);
+                            let fee = format_credits_as_dash(platform_fee_credits);
                             Some(format!(
-                                "Shielding fees of approximately {fee} are reserved from your balance."
+                                "A Platform shielding fee of approximately {fee} is paid on top of the amount."
                             ))
                         }
                         None => {
@@ -1101,6 +1101,10 @@ impl WalletSendScreen {
         }
         let destination = self.destination_kind();
         let mut tasks = Vec::new();
+        tasks.extend(
+            self.asset_lock_fee
+                .ensure_requested(self.asset_lock_fee_key()),
+        );
         for source in self.route.quote_sources.clone() {
             tasks.extend(self.request_asset_lock_max_amount_for(&source, destination));
             tasks.extend(self.request_spend_limit_for(&source, destination));

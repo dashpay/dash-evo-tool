@@ -7,7 +7,8 @@ DIR must hold only screenshots you have inspected (regular `NN-name.png` files,
 NN = two or more digits, optional letter) and a sanitized `index.md`: nothing
 is shared that is not checked first. Symlinks and directories are ignored.
 
-Captions come from the Markdown tables of index.md (outer pipes optional, cells
+Captions come from the Markdown tables of index.md (outside fenced code blocks;
+a header such as `# | Step | Screens` is a table, not a heading; outer pipes optional, cells
 split on unescaped pipes, empty cells kept, `\\|` is a literal pipe, only paired `*`/`**`/backtick
 markers are removed). A table ties its rows to
 screenshots only if its header row has a column named `#`, `Screen(s)`,
@@ -40,6 +41,8 @@ ONE = re.compile(rf"(\d{{2,}})([a-z]?)(?:\s*{DASH}\s*(\d{{2,}})([a-z]?))?")
 STEM = re.compile(r"(\d+)([a-z]?)(?=[-_.])")
 SEPARATOR = re.compile(r"[\s|:-]+")
 PIPE = re.compile(r"(?<!\\)\|")
+HEADING = re.compile(r"#{1,6}\s")
+FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
 HEADERS = {"#", "screen", "screens", "screenshot", "screenshots", "shot", "shots"}
 NEUTRAL = "No step in index.md references this screenshot."
 
@@ -131,18 +134,29 @@ def parse_rows(text):
     """Return (section, references, caption) for each row of a table with a screenshot column."""
     rows, section, columns = [], "", set()
     lines = text.splitlines()
-    is_row = lambda l: bool(PIPE.search(l)) and not l.startswith("#")
+    is_row = lambda l: bool(PIPE.search(l))
     is_sep = lambda l: is_row(l) and "-" in l and SEPARATOR.fullmatch(l) is not None
+    fence = ""
     for n, line in enumerate(lines):
-        if line.startswith("#"):
-            section = line.lstrip("#").strip()
+        marker = FENCE.match(line)
+        if fence:  # inside a fenced code block: nothing here is a table
+            if marker and marker.group(1)[0] == fence[0] and len(marker.group(1)) >= len(fence) and line.strip() == marker.group(1):
+                fence = ""
+            continue
+        if marker:
+            fence, columns = marker.group(1), set()
+            continue
+        following = lines[n + 1] if n + 1 < len(lines) else ""
+        header = is_row(line) and is_sep(following)  # `# | Step | Screens` is a table, not a heading
+        if HEADING.match(line) and not header:
+            section, columns = line.lstrip("#").strip(), set()
+            continue
         if not is_row(line):
             columns = set()
             continue
         if is_sep(line):
             continue
-        following = lines[n + 1] if n + 1 < len(lines) else ""
-        if is_sep(following):
+        if header:
             columns = {i for i, c in enumerate(cells(line)) if c.lower() in HEADERS}
             continue
         row = cells(line)

@@ -693,6 +693,29 @@ class EvidenceGallery(Case):
             "03-c.png": [], "04-d.png": [], "05-e.png": [],
         })
 
+    def test_a_hash_column_header_is_a_table_not_a_heading(self):
+        index = (
+            "## Setup\n# | Step | Result\n--- | --- | ---\n01 | Launch | ok\n\n"
+            "## Flow\n| # | Step |\n|---|---|\n| 02 | Click |\n\n"
+            "## Plain heading | with a pipe\n| Step | Screens |\n|---|---|\n| X | 03 |\n"
+        )
+        self.build(index, ["01-a.png", "02-b.png", "03-c.png"])
+        self.assertEqual(self.items(), {
+            "01-a.png": ["[Setup] Launch — ok"],
+            "02-b.png": ["[Flow] Click"],
+            "03-c.png": ["[Plain heading | with a pipe] X"],
+        })
+
+    def test_tables_inside_fenced_code_blocks_are_examples(self):
+        index = (
+            "## S\n```\n| Step | Screens | Result |\n|---|---|---|\n| T | 01 | PASS |\n```\n"
+            "~~~md\n| Step | Screens |\n|---|---|\n| U | 01 |\n~~~\n"
+            "````\n```\n| Step | Screens |\n|---|---|\n| V | 01 |\n````\n"
+            "| Step | Screens | Result |\n|---|---|---|\n| T | 01 | FAIL |\n"
+        )
+        self.build(index, ["01-a.png"])
+        self.assertEqual(self.items()["01-a.png"], ["[S] T — FAIL"])
+
     def test_hostile_text_is_never_markup(self):
         index = (
             "## <img src=x onerror=alert(1)>\n| Step | Screens |\n|---|---|\n"

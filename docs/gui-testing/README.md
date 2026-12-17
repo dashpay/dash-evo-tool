@@ -422,16 +422,19 @@ so confirm `command -v xdpyinfo` prints a path before you start.
 
 To leave every desktop alone, run in a private session, as release QA does.
 Requirements: its own display (Xvfb 1280x800x24, `-displayfd` so the number is
-allocated atomically, `-nolisten tcp`; no xauth cookie, so other local users
-are kept out only by the server's default access control), window manager and
-session bus; a throwaway `HOME` and `GSETTINGS_BACKEND=memory` (the AT-SPI
+allocated atomically, `-nolisten tcp`), window manager and session bus; a throwaway `HOME` and `GSETTINGS_BACKEND=memory` (the AT-SPI
 setup writes settings into the user's dconf); none of the desktop's Wayland,
 bus, AT-SPI or session-manager variables (winit prefers Wayland, so an
 inherited `WAYLAND_DISPLAY` would open the app on the real desktop); readiness
 checked inside the session; any failure aborts. Build and `export BIN DET_CLI`
 first (see below: the session's `HOME` hides your toolchain). This opens a shell
-in such a session; run every later command there and `exit` to stop it all.
-Skip the desktop `DISPLAY` check above: it would query the desktop.
+in such a session; run every later command there, `stop_gui` (below) and then
+`exit` to stop it all. The shell has `pipefail` but no `errexit`: check each
+step's status. Skip the desktop `DISPLAY` check above: it would query the
+desktop. This recipe is for trusted single-user hosts: Xvfb has no access
+cookie, so any local user can connect to it. On a shared host create a private
+MIT-MAGIC-COOKIE file (`xauth`), start Xvfb with `-auth FILE`, and export the
+same file as `XAUTHORITY` for every client.
 
 ```bash
 (
@@ -447,7 +450,7 @@ dbus-run-session -- bash --noprofile --norc -euo pipefail -c '
 openbox --sm-disable & WM=$!
 for _ in $(seq 50); do xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id" && break; sleep 0.1; done
 kill -0 "$WM"; xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id"
-exec bash --noprofile --norc'
+exec bash --noprofile --norc -o pipefail'
 )
 ```
 
@@ -479,23 +482,38 @@ test -x "$BIN"
 Prepare isolated state first, then launch the binary as a detached process.
 The app redirects some diagnostics into its data directory, so inspect both
 the launch log and `det.log` (older builds also `det-stderr.log`) after a crash
-or panic. Any failure stops the setup; do not go on after an error.
+or panic. Every function below returns 1 on failure: stop at the first error.
 
 ```bash
-DATADIR=$(mktemp -d) && cp .env.example "$DATADIR/.env" \
-  && LOG="$DATADIR/gui-test-launch.log" || { unset DATADIR; echo "data directory setup failed: stop" >&2; }
+prepare_profile() {
+  DATADIR=$(mktemp -d) && cp .env.example "$DATADIR/.env" \
+    && LOG="$DATADIR/gui-test-launch.log" && return 0
+  DATADIR=; echo "data directory setup failed" >&2; return 1
+}
+prepare_profile
 ```
 
 Do the network and wallet setup in the gate's steps 2 and 3 now if this run
 needs them. For a gate run set `EXPECT_NET=testnet` first: the launch then
-re-checks `det network-info` immediately before starting the app.
+re-checks `det network-info` immediately before starting the app. If the
+launch fails after the app started, `stop_gui` closes it gracefully; a profile
+whose app is still running must not be reused.
 
 ```bash
+stop_gui() {  # graceful close (Alt+F4), bounded wait; never kill
+  { [ -n "${APP_PID:-}" ] && kill -0 "$APP_PID" 2>/dev/null; } || return 0
+  [ -z "${WID:-}" ] || xdotool windowactivate --sync "$WID" key --clearmodifiers alt+F4
+  for _ in $(seq 70); do kill -0 "$APP_PID" 2>/dev/null && sleep 1 || return 0; done
+  echo "app $APP_PID is still running: do not reuse $DATADIR; close it by hand" >&2; return 1
+}
 launch_gui() {
   [ -f "${DATADIR:-}/.env" ] || { echo "no prepared data directory" >&2; return 1; }
-  [ -z "${EXPECT_NET:-}" ] || det network-info | grep -Eq "\"active\"[[:space:]]*:[[:space:]]*\"$EXPECT_NET\"" \
-    || { echo "active network is not $EXPECT_NET" >&2; return 1; }
-  pgrep -af dash-evo-tool
+  if [ -n "${EXPECT_NET:-}" ]; then
+    info=$(det network-info) || { echo "det network-info failed" >&2; return 1; }
+    printf '%s' "$info" | python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["active"] != sys.argv[1])' "$EXPECT_NET" \
+      || { echo "active network is not $EXPECT_NET" >&2; return 1; }
+  fi
+  pgrep -af dash-evo-tool  # informational
   DASH_EVO_DATA_DIR="$DATADIR" RUST_LOG=info,wgpu_hal=warn nohup "$BIN" >"$LOG" 2>&1 &
   APP_PID=$!
   WID=
@@ -505,18 +523,17 @@ launch_gui() {
     [ -n "$WID" ] && break
     sleep 1
   done
-  [ -n "$WID" ] || { echo "no GUI window; read $LOG" >&2; return 1; }
-  xdotool windowsize "$WID" 1260 780 windowmove "$WID" 10 0 windowactivate --sync "$WID" \
-    && xdotool getwindowgeometry "$WID"
+  [ -n "$WID" ] || { echo "no GUI window; read $LOG" >&2; stop_gui; return 1; }
+  { xdotool windowsize "$WID" 1260 780 windowmove "$WID" 10 0 windowactivate --sync "$WID" \
+    && xdotool getwindowgeometry "$WID"; } || { echo "could not place the window" >&2; stop_gui; return 1; }
 }
+trap stop_gui EXIT
 launch_gui
 ```
 
 Run `xdotool windowactivate --sync "$WID"` again before each click or key. Close
-the app with its window button or `xdotool windowactivate --sync "$WID" key
-alt+F4`, wait until `APP_PID` has exited (up to about a minute), and only then
-run `det-cli` on the same data directory. Never kill it: a SIGKILL can corrupt
-the throwaway profile.
+the app with `stop_gui` (or its window button), and only then run `det-cli` on
+the same data directory. A SIGKILL can corrupt the throwaway profile.
 
 ### Accessibility tree
 

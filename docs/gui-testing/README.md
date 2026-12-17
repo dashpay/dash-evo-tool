@@ -104,10 +104,16 @@ GUI starts or after it is closed, never against a running GUI.
    amount-credits=<credits> network=testnet` (amounts in credits). Wait until
    `core-balances-get wallet-id=gate network=testnet` shows the expected
    incoming funds as confirmed; the balance is only a display snapshot and does
-   not prove they are spendable. Then `core-funds-send wallet-id=gate
-   address=<faucet depositAddress> amount-duffs=<duffs> network=testnet` for the
-   Core balance less the network fee (amount in duffs; 1 DASH = 100,000,000).
-   If the send fails to build, the funds are not spendable yet: wait and retry.
+   not prove they are spendable. Sweep the Core balance to the faucet's
+   `depositAddress` from the GUI (relaunch it on the data directory): Send
+   screen, Core, that destination, **Max**. Max is the backend's quote for that
+   destination; never compute "balance less fee" by hand. `det-cli` has no
+   equivalent, so `core-funds-send wallet-id=gate address=<depositAddress>
+   amount-duffs=<duffs> network=testnet` (1 DASH = 100,000,000 duffs) is only a
+   fallback for a fixed amount you already know builds. Wait and retry only
+   while funds are unconfirmed or still pending. If the send fails to build
+   (insufficient funds, too many inputs), waiting will not help: lower the
+   amount, consolidate the inputs with a smaller send, or use the GUI Max.
    This full return of a disposable testnet wallet is the one exception to the
    fund-movement cap in the safety rules below. Verify the transactions on
    Insight and record the faucet payout and every return transaction ID, plus

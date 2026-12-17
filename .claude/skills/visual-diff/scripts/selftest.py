@@ -674,6 +674,25 @@ class EvidenceGallery(Case):
             "29-d.png": ["[S] 2 * 3 * 4 — lone stars"],
         })
 
+    def test_code_spans_keep_their_contents(self):
+        index = "## S\n| Step | Screens |\n|---|---|\n| Run `2*3*4` then *go* | 26 |\n"
+        self.build(index, ["26-a.png"])
+        self.assertEqual(self.items()["26-a.png"], ["[S] Run 2*3*4 then go"])
+
+    def test_tables_without_outer_pipes_are_read(self):
+        index = (
+            "## S\nStep | Screens | Result\n--- | --- | ---\nDone | 01 | ok\n"
+            "A \\| B | 02 | pipe\n\n"
+            "## T\n| Only |\n|---|\n| 03 |\n\n"
+            "## U\nStep | Result\n--- | ---\nplain | 04\n\nprose | with a pipe 05\n"
+        )
+        self.build(index, ["01-a.png", "02-b.png", "03-c.png", "04-d.png", "05-e.png"])
+        self.assertEqual(self.items(), {
+            "01-a.png": ["[S] Done — ok"],
+            "02-b.png": ["[S] A | B — pipe"],
+            "03-c.png": [], "04-d.png": [], "05-e.png": [],
+        })
+
     def test_hostile_text_is_never_markup(self):
         index = (
             "## <img src=x onerror=alert(1)>\n| Step | Screens |\n|---|---|\n"

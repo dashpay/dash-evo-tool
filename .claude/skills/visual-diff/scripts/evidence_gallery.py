@@ -7,8 +7,8 @@ DIR must hold only screenshots you have inspected (regular `NN-name.png` files,
 NN = two or more digits, optional letter) and a sanitized `index.md`: nothing
 is shared that is not checked first. Symlinks and directories are ignored.
 
-Captions come from the Markdown tables of index.md (cells split on unescaped
-pipes, empty cells kept, `\\|` is a literal pipe, only paired `*`/`**`/backtick
+Captions come from the Markdown tables of index.md (outer pipes optional, cells
+split on unescaped pipes, empty cells kept, `\\|` is a literal pipe, only paired `*`/`**`/backtick
 markers are removed). A table ties its rows to
 screenshots only if its header row has a column named `#`, `Screen(s)`,
 `Screenshot(s)` or `Shot(s)` (any case). In such a column, a cell made only of
@@ -39,6 +39,7 @@ REFS = re.compile(rf"{ITEM}(?:\s*,\s*{ITEM})*")
 ONE = re.compile(rf"(\d{{2,}})([a-z]?)(?:\s*{DASH}\s*(\d{{2,}})([a-z]?))?")
 STEM = re.compile(r"(\d+)([a-z]?)(?=[-_.])")
 SEPARATOR = re.compile(r"[\s|:-]+")
+PIPE = re.compile(r"(?<!\\)\|")
 HEADERS = {"#", "screen", "screens", "screenshot", "screenshots", "shot", "shots"}
 NEUTRAL = "No step in index.md references this screenshot."
 
@@ -91,16 +92,16 @@ def die(message):
     sys.exit(2)
 
 
-EMPHASIS = [
-    re.compile(p) for p in (r"`(?=\S)(.+?)(?<=\S)`", r"\*\*(?=\S)(.+?)(?<=\S)\*\*", r"\*(?=\S)(.+?)(?<=\S)\*")
-]
+CODE = re.compile(r"`([^`]+)`")
+EMPHASIS = [re.compile(p) for p in (r"\*\*(?=\S)(.+?)(?<=\S)\*\*", r"\*(?=\S)(.+?)(?<=\S)\*")]
 
 
 def clean(cell):
-    """Drop paired code/emphasis markers; a lone `*` or backtick stays."""
+    """Drop paired code/emphasis markers; code contents are kept verbatim."""
+    parts = CODE.split(cell)  # odd items are code spans
     for pattern in EMPHASIS:
-        cell = pattern.sub(r"\1", cell)
-    return cell.strip()
+        parts[::2] = [pattern.sub(r"\1", part) for part in parts[::2]]
+    return "".join(parts).strip()
 
 
 def cells(line):
@@ -130,16 +131,18 @@ def parse_rows(text):
     """Return (section, references, caption) for each row of a table with a screenshot column."""
     rows, section, columns = [], "", set()
     lines = text.splitlines()
+    is_row = lambda l: bool(PIPE.search(l)) and not l.startswith("#")
+    is_sep = lambda l: is_row(l) and "-" in l and SEPARATOR.fullmatch(l) is not None
     for n, line in enumerate(lines):
         if line.startswith("#"):
             section = line.lstrip("#").strip()
-        if not line.startswith("|"):
+        if not is_row(line):
             columns = set()
             continue
-        if SEPARATOR.fullmatch(line):
+        if is_sep(line):
             continue
         following = lines[n + 1] if n + 1 < len(lines) else ""
-        if following.startswith("|") and SEPARATOR.fullmatch(following):
+        if is_sep(following):
             columns = {i for i, c in enumerate(cells(line)) if c.lower() in HEADERS}
             continue
         row = cells(line)

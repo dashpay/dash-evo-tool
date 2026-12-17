@@ -147,7 +147,7 @@ impl TokensScreen {
     /// and the charge. Only this dialog prepares and submits the creation.
     pub(super) fn show_create_dialog(&mut self, context: &Context) -> AppAction {
         let mut action = AppAction::None;
-        // The wallet unlock prompt is a step of this dialog; it shows alone.
+        // The owner-stage wallet unlock prompt shows alone; the payment's password prompt opens above the dialog.
         if !self.creator_workspace.creating || self.wallet_unlock_popup.is_open() {
             return action;
         }

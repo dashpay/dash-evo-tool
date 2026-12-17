@@ -2505,7 +2505,11 @@ mod tests {
         use dash_sdk::dapi_client::DapiClientError;
         use dash_sdk::dapi_client::transport::TransportError;
 
-        let status = dash_sdk::dapi_grpc::tonic::Status::unavailable("tcp connect error");
+        let status = dash_sdk::dapi_grpc::tonic::Status::from_error(Box::new(
+            dash_sdk::dapi_grpc::tonic::ConnectError(Box::new(std::io::Error::from(
+                std::io::ErrorKind::ConnectionRefused,
+            ))),
+        ));
         TaskError::from(SdkError::DapiClientError(DapiClientError::Transport(
             TransportError::Grpc(status),
         )))

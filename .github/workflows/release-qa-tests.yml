@@ -28,7 +28,7 @@ jobs:
   release-qa-tests:
     name: Release QA scripts
     if: github.event.pull_request.draft != true
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout code
         uses: actions/checkout@v4

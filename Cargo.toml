@@ -101,6 +101,7 @@ resvg = "0.50.0"
 reqwest = { version = "0.13.5", features = ["json", "stream"] }
 bitflags = "2.13.2"
 rust-embed = "8.14.0"
+rustls = { version = "0.23.46", default-features = false }
 zeroize = "1.9.0"
 zxcvbn = "3.1.1"
 # Unicode data for alias cleaning and grapheme-safe input truncation.

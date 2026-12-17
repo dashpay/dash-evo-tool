@@ -177,17 +177,19 @@ jobs:
           restore-keys: |
             flatpak-builder-${{ matrix.arch }}-
 
-      # The aarch64 build is killed with SIGTERM in the final fat-LTO compile of
-      # the app crate, on a 16 GB runner (the x86_64 one has the same size and
-      # passes). Swap adds headroom without touching the release profile; the
-      # sampler records memory so the next failure is explainable.
+      # The aarch64 build dies late in the app crate's compile (fat LTO) on a
+      # 16 GB runner; the x86_64 one has the same size and passes. Memory
+      # pressure is the hypothesis and the sender of the SIGTERM is unverified.
+      # Swap is a best-effort headroom that leaves the release profile alone;
+      # the sampler and the report step record what happens.
       - name: Add swap and sample memory (aarch64)
         if: matrix.arch == 'aarch64'
         run: |
-          sudo fallocate -l 16G /swapfile-build
-          sudo chmod 600 /swapfile-build
-          sudo mkswap /swapfile-build
-          sudo swapon /swapfile-build
+          df -hT /
+          if ! { sudo fallocate -l 16G /swapfile-build && sudo chmod 600 /swapfile-build \
+                 && sudo mkswap /swapfile-build && sudo swapon /swapfile-build; }; then
+            echo "::warning::Swap setup failed; building without swap"
+          fi
           free -m
           # shellcheck disable=SC2016
           setsid nohup bash -c 'while :; do echo "$(date -u +%T) $(free -m | awk "/^Mem:/{u=\$3;a=\$7} /^Swap:/{s=\$3} END{print u,a,s}")"; sleep 30; done' \
@@ -203,6 +205,9 @@ jobs:
           echo "=== samples: time used_MB avail_MB swap_used_MB (last 5, then peak used) ==="
           tail -n 5 "$RUNNER_TEMP/mem.log" || true
           sort -k2 -n "$RUNNER_TEMP/mem.log" | tail -n 1 || true
+          echo "=== memory pressure and cgroup events ==="
+          cat /proc/pressure/memory || true
+          cat "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.events" || true
           echo "=== kernel and userspace OOM records ==="
           sudo dmesg 2>&1 | grep -iE 'out of memory|oom|killed process' | tail -n 20 || true
           sudo journalctl --no-pager -n 20 -u systemd-oomd -u earlyoom 2>&1 || true

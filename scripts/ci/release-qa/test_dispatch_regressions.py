@@ -99,6 +99,10 @@ class DispatchRegressionTests(unittest.TestCase):
             patch.object(prepare, "select_baseline", return_value=("v0.9.0", OLD_SHA)),
         ):
             prepare.main()
+        self.assertEqual(
+            {item.name for item in (self.root / "context").iterdir()},
+            {"changes.diff", "commits.txt", "pull-requests.json", "inputs.json"},
+        )
         return json.loads((self.root / "context/inputs.json").read_text())
 
     def initialize(self, version):

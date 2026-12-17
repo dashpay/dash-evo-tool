@@ -7,6 +7,7 @@
 
 use crate::support::{mount_app, with_isolated_data_dir};
 use dash_evo_tool::app::{AppState, TaskResult};
+use dash_evo_tool::backend_task::contract::ContractTask;
 use dash_evo_tool::backend_task::dashpay::DashPayTask;
 use dash_evo_tool::backend_task::error::TaskError;
 use dash_evo_tool::backend_task::{BackendTask, BackendTaskContext, BackendTaskSuccessResult};
@@ -929,13 +930,34 @@ fn contract_breadcrumb_returns_to_the_same_token_receipt() {
         let BackendTaskSuccessResult::TokenCreationOutcome(outcome) = outcome.as_ref() else {
             unreachable!()
         };
-        let receipt_id = format!("Contract ID: {}", outcome.record.contract_id);
+        let contract_id = outcome.record.contract_id;
+        let receipt_id = format!("Contract ID: {contract_id}");
         deliver(&mut h, result);
         h.get_by_label(&receipt_id);
 
+        // The opened screen's contract fetch must not reach the network.
+        h.state_mut().test_capture_dispatches();
         h.get_by_label("Open contract").click();
         h.run_steps(3);
         assert_eq!(h.state().screen_stack.len(), 1);
+        let fetched = h
+            .state()
+            .test_captured_dispatches()
+            .iter()
+            .filter_map(|(task, _)| match task {
+                BackendTask::ContractTask(task) => match task.as_ref() {
+                    ContractTask::FetchContracts(ids)
+                    | ContractTask::FetchContractsWithDescriptions(ids) => Some(ids.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            fetched,
+            vec![vec![contract_id]],
+            "opening the contract fetches exactly the receipt's contract"
+        );
         // Select the button in the same row as the contract breadcrumb, even
         // when the sidebar also offers a Token Creator destination.
         let prefix = receipt_id

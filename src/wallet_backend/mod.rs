@@ -523,10 +523,11 @@ struct Inner {
     token_sync_admission: TokenSyncAdmission,
     /// `WalletSeedHash` → upstream `WalletId`. See [`WalletId`].
     id_map: std::sync::RwLock<std::collections::BTreeMap<WalletSeedHash, WalletId>>,
-    /// Wallet unlocks, bootstraps, shielded binds and payments hold shared access.
+    /// Wallet unlocks, bootstraps, shielded binds, payments and lazy legacy
+    /// secret re-wraps (shared with [`SecretAccess`]) hold shared access.
     /// Clear Database holds exclusive access from before the shielded reset
     /// until it finishes deleting keys and wallets.
-    shielded_lifecycle: tokio::sync::RwLock<()>,
+    shielded_lifecycle: Arc<tokio::sync::RwLock<()>>,
     #[cfg(test)]
     shielded_bind_test_barrier: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
@@ -539,6 +540,8 @@ struct Inner {
     registration_test_pause: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
     clear_test_pause: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    #[cfg(test)]
+    unlock_test_pause: std::sync::Mutex<Option<Arc<std::sync::Barrier>>>,
     #[cfg(test)]
     shielded_admission_requests: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -878,11 +881,13 @@ impl WalletBackend {
         // headless). Wave C migrates consumers onto it; constructed now so
         // the prompt round-trips and the seam is live.
         let wallet_context = ctx.wallet_context().clone();
+        let shielded_lifecycle = Arc::new(tokio::sync::RwLock::new(()));
         let secret_access = SecretAccess::with_wallet_context(
             Arc::clone(&secret_store),
             prompt,
             network,
             Arc::clone(&wallet_context),
+            Arc::clone(&shielded_lifecycle),
         );
 
         let backend = Self {
@@ -893,7 +898,7 @@ impl WalletBackend {
                 token_balances: Arc::new(TokenBalanceStore::new()),
                 token_sync_admission: TokenSyncAdmission::default(),
                 id_map: std::sync::RwLock::new(std::collections::BTreeMap::new()),
-                shielded_lifecycle: tokio::sync::RwLock::new(()),
+                shielded_lifecycle,
                 #[cfg(test)]
                 shielded_bind_test_barrier: std::sync::Mutex::new(None),
                 #[cfg(test)]
@@ -906,6 +911,8 @@ impl WalletBackend {
                 registration_test_pause: std::sync::Mutex::new(None),
                 #[cfg(test)]
                 clear_test_pause: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                unlock_test_pause: std::sync::Mutex::new(None),
                 #[cfg(test)]
                 shielded_admission_requests: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
@@ -1612,7 +1619,8 @@ impl WalletBackend {
     }
 
     /// Admit Clear Database only when no wallet unlock, bootstrap, shielded
-    /// bind or payment holds shared access. The clear never queues.
+    /// bind, payment or lazy legacy secret re-wrap holds shared access. The
+    /// clear never queues.
     pub(crate) fn try_exclude_shielded_operations(
         &self,
     ) -> Result<tokio::sync::RwLockWriteGuard<'_, ()>, TaskError> {
@@ -1620,6 +1628,33 @@ impl WalletBackend {
             .shielded_lifecycle
             .try_write()
             .map_err(|_| TaskError::WalletDataClearShieldedBusy { source: None })
+    }
+
+    /// Pause the next password unlock twice on a two-party barrier, once it
+    /// holds its admission and before it verifies and saves the seed.
+    #[cfg(test)]
+    pub(crate) fn set_unlock_test_pause(&self) -> Arc<std::sync::Barrier> {
+        let pause = Arc::new(std::sync::Barrier::new(2));
+        *self
+            .inner
+            .unlock_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&pause));
+        pause
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unlock_test_pause_point(&self) {
+        let pause = self
+            .inner
+            .unlock_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(pause) = pause {
+            pause.wait();
+            pause.wait();
+        }
     }
 
     /// Wallet ids the upstream manager holds, including loaded wallets no DET

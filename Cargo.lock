@@ -2217,6 +2217,7 @@ dependencies = [
  "rs-sdk-trusted-context-provider",
  "rusqlite",
  "rust-embed",
+ "rustls",
  "secp256k1 0.33.1",
  "serde",
  "serde_json",

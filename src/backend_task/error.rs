@@ -11,7 +11,7 @@ use crate::wallet_backend::platform_compatibility::StorageFailure;
 use dash_sdk::Error as SdkError;
 use dash_sdk::dapi_client::DapiClientError;
 use dash_sdk::dapi_client::transport::TransportError;
-use dash_sdk::dapi_grpc::tonic::Code;
+use dash_sdk::dapi_grpc::tonic::{Code, ConnectError, Status, TimeoutExpired};
 use dash_sdk::dashcore_rpc;
 use dash_sdk::dpp::ProtocolError;
 use dash_sdk::dpp::consensus::ConsensusError;
@@ -25,8 +25,12 @@ use dash_sdk::dpp::identity::KeyID;
 use dash_sdk::dpp::platform_value::string_encoding::Encoding;
 use dash_sdk::platform::Identifier;
 use platform_wallet::wallet::asset_lock::tracked::TrackedAssetLock;
-use std::fmt;
+use std::{error::Error as _, fmt, io};
 use thiserror::Error;
+
+const DAPI_ENDPOINTS_EXHAUSTED_MESSAGE: &str = "All Dash network servers are unreachable. Wait a minute and retry. \
+     If this keeps happening, open Settings and choose \"Refresh DAPI endpoints\" on Mainnet or Testnet. \
+     For other networks, check your saved server addresses.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DapiAddressAvailability {
@@ -415,7 +419,7 @@ pub enum TaskError {
     },
     #[error("The token creation check took too long. Check the connection and try checking again.")]
     TokenCreatorReadTimeout { #[source] source: tokio::time::error::Elapsed },
-    #[error("The token draft needs a correction. Return to the indicated section and prepare it again.")]
+    #[error("The {section} step needs a correction. {field}: {issue}", section = .source.section.label(), field = .source.field, issue = .source.issue)]
     InvalidTokenDraft { #[source] source: Box<crate::model::token_creator::DraftError> },
     #[error("The creation details have changed. Prepare and review the token again before creating it.")]
     TokenCreatorChanged,
@@ -467,12 +471,12 @@ pub enum TaskError {
     WalletUnlockDuringClear,
 
     /// Clearing saved wallet data was refused before anything was deleted: a
-    /// wallet unlock, bootstrap, shielded bind, payment or sync was still
-    /// running. `source` is upstream's refusal, absent
+    /// wallet unlock, bootstrap, shielded bind, payment, signing that re-wraps
+    /// a legacy secret, or sync was still running. `source` is upstream's refusal, absent
     /// when DET's own operation gate refused. Clearing again once it has
     /// finished deletes everything.
     #[error(
-        "A wallet setup, unlock, shielded transaction or shielded balance update is still running, so nothing was cleared. Wait for it to finish, then clear your data again."
+        "Another wallet task is still running, so nothing was cleared. Wait for it to finish, then clear your data again."
     )]
     WalletDataClearShieldedBusy {
         #[source]
@@ -1689,9 +1693,7 @@ pub enum TaskError {
     },
 
     /// Every configured DAPI address was exhausted while casting a scheduled vote.
-    #[error(
-        "All Dash network servers are temporarily unreachable. Please wait a minute and retry."
-    )]
+    #[error("{DAPI_ENDPOINTS_EXHAUSTED_MESSAGE}")]
     ScheduledVoteAllAddressesExhausted {
         #[source]
         source: std::sync::Arc<TaskError>,
@@ -1711,9 +1713,7 @@ pub enum TaskError {
     },
 
     /// Every configured DAPI address was exhausted during a scheduled-vote sweep.
-    #[error(
-        "All Dash network servers are temporarily unreachable. Please wait a minute and retry."
-    )]
+    #[error("{DAPI_ENDPOINTS_EXHAUSTED_MESSAGE}")]
     ScheduledVoteSweepAllAddressesExhausted {
         network: Network,
         #[source]
@@ -2394,20 +2394,42 @@ pub enum TaskError {
     InternalSendError,
 
     /// DAPI server is temporarily unavailable (gRPC Unavailable).
-    #[error("A Dash network server is temporarily unavailable. Please retry.")]
+    #[error(
+        "A Dash network server is temporarily unavailable. Please retry. \
+         If this keeps happening, open Settings and choose \"Refresh DAPI endpoints\" on Mainnet or Testnet. \
+         For other networks, check your saved server addresses."
+    )]
     DapiUnavailable {
         #[source]
         source_error: Box<SdkError>,
     },
 
-    /// Connection to DAPI server timed out (gRPC Unavailable with timeout message).
+    /// The DAPI server certificate could not be verified.
+    #[error(
+        "The app could not make a secure connection to a Dash network server. \
+         On Mainnet or Testnet, open Settings and choose \"Refresh DAPI endpoints\", then try again. \
+         For other networks, check your saved server addresses."
+    )]
+    DapiInvalidCertificate {
+        #[source]
+        source_error: Box<SdkError>,
+    },
+
+    /// Connection to DAPI server timed out.
     #[error("Connection to a Dash network server timed out. Please retry.")]
     DapiTimeout {
         #[source]
         source_error: Box<SdkError>,
     },
 
-    /// Could not reach DAPI server (gRPC Unavailable with connection refused).
+    /// The client timed out waiting for a DAPI response.
+    #[error("A Dash network server took too long to respond. Please retry.")]
+    DapiResponseTimeout {
+        #[source]
+        source_error: Box<SdkError>,
+    },
+
+    /// Could not reach DAPI server because the connection failed.
     #[error("Could not reach a Dash network server. Please retry.")]
     DapiConnectionRefused {
         #[source]
@@ -2450,9 +2472,7 @@ pub enum TaskError {
     },
 
     /// Every configured DAPI address is exhausted or currently unreachable.
-    #[error(
-        "All Dash network servers are temporarily unreachable. Please wait a minute and retry."
-    )]
+    #[error("{DAPI_ENDPOINTS_EXHAUSTED_MESSAGE}")]
     DapiAllAddressesExhausted {
         #[source]
         source: std::sync::Arc<TaskError>,
@@ -3587,6 +3607,30 @@ pub enum TaskError {
         token_position: u16,
         #[source]
         source_error: Box<SdkError>,
+    },
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // indexOnly documents (protocol version 14)
+    // ──────────────────────────────────────────────────────────────────────────
+    /// The network does not accept the delete of an indexOnly entry yet.
+    #[error(
+        "This network does not support deleting entries of this document type yet. Try again after the network upgrades."
+    )]
+    IndexOnlyDeleteNotSupported,
+
+    /// An action other than a delete by values was asked of an indexOnly
+    /// entry: such entries are rebuilt from the network's indexes and can
+    /// only be deleted, by the values they were created with.
+    #[error(
+        "Entries of this document type are read-only: they cannot be edited, replaced, transferred or sold. Use Delete Document if this type and network support deletion by values."
+    )]
+    IndexOnlyDocumentReadOnly,
+
+    /// The values an indexOnly delete was asked with would be refused.
+    #[error(transparent)]
+    IndexOnlyDeleteRefused {
+        #[from]
+        source: crate::model::index_only_document::IndexOnlyDeleteError,
     },
 
     // ──────────────────────────────────────────────────────────────────────────
@@ -4842,6 +4886,7 @@ impl TaskError {
                 && matches!(
                     task_error,
                     Self::DapiUnavailable { .. }
+                        | Self::DapiInvalidCertificate { .. }
                         | Self::DapiTimeout { .. }
                         | Self::DapiConnectionRefused { .. }
                         | Self::DapiNoAddresses { .. }
@@ -6101,22 +6146,29 @@ impl From<SdkError> for TaskError {
             // gRPC transport errors
             SdkError::DapiClientError(DapiClientError::Transport(TransportError::Grpc(status))) => {
                 match status.code() {
-                    Code::Unavailable => {
-                        let msg = status.message().to_lowercase();
-                        if msg.contains("timed out") || msg.contains("timeout") {
-                            TaskError::DapiTimeout {
+                    Code::Unavailable => match dapi_unavailable_cause(status) {
+                        DapiUnavailableCause::InvalidCertificate => {
+                            TaskError::DapiInvalidCertificate {
                                 source_error: boxed,
                             }
-                        } else if msg.contains("connect error")
-                            || msg.contains("connection refused")
-                        {
-                            TaskError::DapiConnectionRefused {
-                                source_error: boxed,
-                            }
-                        } else {
-                            TaskError::DapiUnavailable {
-                                source_error: boxed,
-                            }
+                        }
+                        DapiUnavailableCause::Timeout => TaskError::DapiTimeout {
+                            source_error: boxed,
+                        },
+                        DapiUnavailableCause::Connection => TaskError::DapiConnectionRefused {
+                            source_error: boxed,
+                        },
+                        DapiUnavailableCause::Unspecified => TaskError::DapiUnavailable {
+                            source_error: boxed,
+                        },
+                    },
+                    // Tonic reports a local response timeout as Cancelled with a typed source.
+                    Code::Cancelled
+                        if dapi_transport_sources(status)
+                            .any(|source| source.is::<TimeoutExpired>()) =>
+                    {
+                        TaskError::DapiResponseTimeout {
+                            source_error: boxed,
                         }
                     }
                     Code::Internal => TaskError::DapiInternalError {
@@ -6263,6 +6315,49 @@ fn sdk_error_is_masternode_list_not_ready(error: &SdkError) -> bool {
         dash_sdk::error::ContextProviderError::Config(detail)
             if detail == crate::context_provider::MASTERNODE_LIST_NOT_READY_DETAIL
     )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DapiUnavailableCause {
+    InvalidCertificate,
+    Timeout,
+    Connection,
+    Unspecified,
+}
+
+fn dapi_transport_sources(
+    status: &Status,
+) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
+    std::iter::successors(status.source(), |&source| {
+        // An I/O error's source() can skip the error it contains.
+        source
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .map(|inner| inner as &(dyn std::error::Error + 'static))
+            .or_else(|| source.source())
+    })
+}
+
+fn dapi_unavailable_cause(status: &Status) -> DapiUnavailableCause {
+    let mut cause = DapiUnavailableCause::Unspecified;
+    for source in dapi_transport_sources(status) {
+        if matches!(
+            source.downcast_ref::<rustls::Error>(),
+            Some(rustls::Error::InvalidCertificate(_))
+        ) {
+            return DapiUnavailableCause::InvalidCertificate;
+        }
+
+        let io_kind = source.downcast_ref::<io::Error>().map(io::Error::kind);
+        if io_kind == Some(io::ErrorKind::TimedOut) {
+            cause = DapiUnavailableCause::Timeout;
+        } else if cause == DapiUnavailableCause::Unspecified
+            && (io_kind == Some(io::ErrorKind::ConnectionRefused) || source.is::<ConnectError>())
+        {
+            cause = DapiUnavailableCause::Connection;
+        }
+    }
+    cause
 }
 
 fn sdk_error_is_dapi_reachability_failure(error: &SdkError) -> bool {
@@ -6592,8 +6687,9 @@ mod tests {
     use dash_sdk::dpp::identity::Purpose;
     use dash_sdk::platform::Identifier;
 
-    const DAPI_EXHAUSTED_MESSAGE: &str =
-        "All Dash network servers are temporarily unreachable. Please wait a minute and retry.";
+    const DAPI_EXHAUSTED_MESSAGE: &str = "All Dash network servers are unreachable. Wait a minute and retry. \
+         If this keeps happening, open Settings and choose \"Refresh DAPI endpoints\" on Mainnet or Testnet. \
+         For other networks, check your saved server addresses.";
 
     /// A joined task's panic message can embed any value. `TaskError`'s
     /// `Debug` reaches the banner's details panel and the log, so neither it
@@ -7893,10 +7989,52 @@ mod tests {
     }
 
     #[test]
-    fn dapi_grpc_unavailable_timeout_classifies_as_dapi_timeout() {
+    fn dapi_tls_certificate_failure_points_to_endpoint_refresh() {
+        use dash_sdk::dapi_grpc::tonic::{ConnectError, Status};
+        use std::io::{Error, ErrorKind};
+
+        for reason in [
+            rustls::CertificateError::Expired,
+            rustls::CertificateError::UnknownIssuer,
+        ] {
+            let tls_error = rustls::Error::InvalidCertificate(reason);
+            let connect_error =
+                ConnectError(Box::new(Error::new(ErrorKind::InvalidData, tls_error)));
+            let status = Status::from_error(Box::new(connect_error));
+            assert_eq!(status.code(), Code::Unavailable);
+
+            let sdk_error =
+                SdkError::from(DapiClientError::Transport(TransportError::Grpc(status)));
+            let error = TaskError::from(sdk_error);
+            assert!(error.contains_dapi_reachability_failure());
+            let message = error.to_string();
+            assert!(message.contains("secure connection"), "{message}");
+            assert!(message.contains("Settings"), "{message}");
+            assert!(message.contains("Refresh DAPI endpoints"), "{message}");
+        }
+    }
+
+    #[test]
+    fn dapi_unavailable_without_a_source_offers_retry_and_endpoint_refresh() {
         let status = dash_sdk::dapi_grpc::tonic::Status::unavailable(
-            "tcp connect error: Connection timed out",
+            "connect error: connection timed out; invalid peer certificate",
         );
+        let sdk_error = SdkError::from(DapiClientError::Transport(TransportError::Grpc(status)));
+        let error = TaskError::from(sdk_error);
+        assert!(
+            matches!(error, TaskError::DapiUnavailable { .. }),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("Please retry"), "{message}");
+        assert!(message.contains("Refresh DAPI endpoints"), "{message}");
+    }
+
+    #[test]
+    fn dapi_grpc_unavailable_timeout_classifies_as_dapi_timeout() {
+        let status = Status::from_error(Box::new(ConnectError(Box::new(io::Error::from(
+            io::ErrorKind::TimedOut,
+        )))));
         let dapi_err = DapiClientError::Transport(TransportError::Grpc(status));
         let sdk_err = SdkError::DapiClientError(dapi_err);
         let err = TaskError::from(sdk_err);
@@ -7913,6 +8051,41 @@ mod tests {
             msg.contains("Please retry"),
             "Expected retry hint, got: {msg}"
         );
+    }
+
+    #[test]
+    fn dapi_grpc_response_timeout_offers_retry_guidance() {
+        let status = Status::from_error(Box::new(TimeoutExpired(())));
+        assert_eq!(status.code(), Code::Cancelled);
+        let sdk_error = SdkError::from(DapiClientError::Transport(TransportError::Grpc(status)));
+        let error = TaskError::from(sdk_error);
+        let message = error.to_string();
+        assert!(message.contains("took too long"), "{message}");
+        assert!(message.contains("Please retry"), "{message}");
+        assert!(!error.contains_dapi_reachability_failure());
+        let Some(SdkError::DapiClientError(DapiClientError::Transport(TransportError::Grpc(
+            status,
+        )))) = error
+            .source()
+            .and_then(|source| source.downcast_ref::<Box<SdkError>>())
+            .map(Box::as_ref)
+        else {
+            panic!("expected the original SDK transport error: {error:?}");
+        };
+        assert!(
+            status
+                .source()
+                .is_some_and(|source| source.is::<TimeoutExpired>())
+        );
+    }
+
+    #[test]
+    fn dapi_grpc_cancellation_without_a_typed_timeout_keeps_the_fallback() {
+        let status = Status::cancelled(TimeoutExpired(()).to_string());
+        let sdk_error = SdkError::from(DapiClientError::Transport(TransportError::Grpc(status)));
+        let error = TaskError::from(sdk_error);
+        assert!(matches!(error, TaskError::SdkError { .. }), "{error:?}");
+        assert!(!error.contains_dapi_reachability_failure());
     }
 
     #[test]
@@ -8690,7 +8863,7 @@ mod tests {
 
     // ─── QA-added tests (edge cases not covered by the 5 new tests) ───────────
 
-    /// Requirement: Unavailable without timeout keywords → DapiUnavailable variant.
+    /// Requirement: Unavailable without a typed transport cause → DapiUnavailable variant.
     #[test]
     fn qa_dapi_grpc_unavailable_non_timeout_classifies_as_dapi_unavailable() {
         let status = dash_sdk::dapi_grpc::tonic::Status::unavailable("service is down");
@@ -8769,6 +8942,8 @@ mod tests {
             msg.contains("retry") || msg.contains("wait"),
             "Expected retry hint, got: {msg}"
         );
+        assert!(msg.contains("Settings"), "{msg}");
+        assert!(msg.contains("Refresh DAPI endpoints"), "{msg}");
     }
 
     /// Requirement: gRPC Internal with "already exists" → DapiInternalError variant.
@@ -8812,12 +8987,12 @@ mod tests {
         );
     }
 
-    /// Requirement: "connect error" with connection-refused → DapiConnectionRefused variant.
+    /// Requirement: a typed connection-refused error maps to the connection failure message.
     #[test]
     fn qa_dapi_grpc_unavailable_connect_error_classifies_as_dapi_connection_refused() {
-        let status = dash_sdk::dapi_grpc::tonic::Status::unavailable(
-            "tcp connect error: connection refused",
-        );
+        let status = Status::from_error(Box::new(ConnectError(Box::new(io::Error::from(
+            io::ErrorKind::ConnectionRefused,
+        )))));
         let dapi_err = DapiClientError::Transport(TransportError::Grpc(status));
         let sdk_err = SdkError::DapiClientError(dapi_err);
         let err = TaskError::from(sdk_err);

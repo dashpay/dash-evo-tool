@@ -407,6 +407,9 @@ impl BackendTask {
                 DocumentTask::BroadcastDocument {
                     qualified_identity, ..
                 }
+                | DocumentTask::DeleteIndexOnlyDocument {
+                    qualified_identity, ..
+                }
                 | DocumentTask::DeleteDocument {
                     qualified_identity, ..
                 }
@@ -2502,7 +2505,11 @@ mod tests {
         use dash_sdk::dapi_client::DapiClientError;
         use dash_sdk::dapi_client::transport::TransportError;
 
-        let status = dash_sdk::dapi_grpc::tonic::Status::unavailable("tcp connect error");
+        let status = dash_sdk::dapi_grpc::tonic::Status::from_error(Box::new(
+            dash_sdk::dapi_grpc::tonic::ConnectError(Box::new(std::io::Error::from(
+                std::io::ErrorKind::ConnectionRefused,
+            ))),
+        ));
         TaskError::from(SdkError::DapiClientError(DapiClientError::Transport(
             TransportError::Grpc(status),
         )))
@@ -3329,6 +3336,17 @@ mod tests {
             }),
             document_task(DocumentTask::DeleteDocument {
                 document_id: other,
+                action_fee_agreement: None,
+                document_type: document_type.clone(),
+                data_contract: contract.clone(),
+                qualified_identity: payer.clone(),
+                identity_key: key.clone(),
+                token_payment_info: None,
+            }),
+            document_task(DocumentTask::DeleteIndexOnlyDocument {
+                entry_owner_id: payer_id,
+                document_id: other,
+                values: Default::default(),
                 action_fee_agreement: None,
                 document_type: document_type.clone(),
                 data_contract: contract.clone(),

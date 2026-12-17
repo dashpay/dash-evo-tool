@@ -58,6 +58,7 @@ jobs:
     name: Build and Release Dash Evo Tool
     strategy:
       matrix: ${{ fromJSON(inputs.qa_ref != '' && '{"include":[{"name":"linux-x86_64","runs-on":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","platform":"linux-x86_64"}]}' || '{"include":[{"name":"linux-x86_64","runs-on":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","platform":"linux-x86_64"},{"name":"linux-arm64","runs-on":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu","platform":"linux-arm64"},{"name":"Windows","runs-on":"ubuntu-26.04","target":"x86_64-pc-windows-gnu","platform":"windows","ext":".exe"}]}') }}
+      # Linux builds stay on 22.04 to keep the glibc 2.35 floor until GitHub retires that image (2027-04).
       # Windows uses 26.04 for the SQLite MinGW API requirements.
       # Original release matrix is retained when qa_ref is empty.
     runs-on: ${{ matrix.runs-on }}

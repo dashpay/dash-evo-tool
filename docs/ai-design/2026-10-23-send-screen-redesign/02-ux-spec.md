@@ -276,7 +276,7 @@ The form scrolls in the existing `ScrollArea`. The status lines wrap and are nev
 | Pasted own address of another account | Allowed; Auto skips the same-account candidate |
 | User picks an explicit source, then a destination it can't reach | The destination stays; there is an inline reason under the To field; Send is disabled |
 | Amount typed before a destination | Auto previews the larger balance and resolves for real once a destination exists |
-| Balance changes mid-form (incoming tx) | Auto re-resolves; Max (intent) follows the new maximum |
+| Balance changes mid-form (incoming tx) | Auto re-resolves; Max (intent) follows the new maximum. Another payment from the private balance instead clears a private Max and its amount (#1197) |
 | Identity dropdown: the app-selected identity is not in the From wallet | Default to the highest-balance identity of that wallet |
 | Top up: source wallet holds the target identity | The target is excluded from Pay from › Identity (today's rule) |
 | More than the protocol's input limit (`max_platform_inputs`) of Platform addresses needed | Auto treats Platform's max as the top-N sum (today's rule). The Summary note reads "Limited to the {max} largest Platform addresses. Send the rest in another payment." |

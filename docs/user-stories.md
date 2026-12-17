@@ -571,7 +571,7 @@ As a user, I want a single summary of the route, fee and total before I press Se
 - One Summary card shows: which balance pays and to whom, the amount, the estimated fee, the total taken from the named balance, and what the recipient gets when the fee comes out of the amount.
 - Route-specific notes (withdrawals take a while; moving to Platform first) appear at most once, in the Summary.
 - The Send button always says "Send". A disabled Send has a line saying the next step needed.
-- "Max" means "everything available" and stays that way until the amount is edited. With Auto, Max uses the balance that can send the most.
+- "Max" means "everything available" and stays that way until the amount is edited. A Max from the private balance is also cleared, with its amount, when another payment from that balance runs (see SND-023). With Auto, Max uses the balance that can send the most.
 - A locked wallet does not hide the form; Send asks for the password, then shows the confirmation.
 
 ### SND-022: Choose exactly which addresses pay, or pay several recipients [Implemented]
@@ -584,6 +584,17 @@ As a power user, I want to pick the addresses a payment spends from, or pay seve
 - When Platform is involved, a collapsed "Fee options" row in the Summary offers the same four fee strategies as today (deduct from first/last input, reduce first/last output), with the same default.
 - "+ Add another recipient" under the recipient field turns it into address-and-amount rows. All recipients in one payment are the same kind.
 - Replaces the separate "Advanced Options" form; everything it could do stays available.
+
+### SND-023: Send the most the private balance can pay [Implemented]
+**Persona:** Jordan
+
+As a developer, I want "Max" on a payment from my private balance to fill in the largest amount the network accepts, so that I can empty the balance without the payment being refused for its fee, size or minimum.
+
+- "Max" is the wallet's quote for the payment after its fee. A private transfer, an unshield to a Platform address and a withdrawal to a Core address each pay their own fee. Nothing is offered until the quote arrives, and an amount above the private balance is refused at once.
+- One payment spends at most the notes one transaction can carry (six up to Platform protocol 15, sixteen from protocol 16), so with more notes Max sends what the largest of them pay.
+- A withdrawal Max stays within the network's withdrawal minimum and maximum, and the form asks for the same minimum. When the balance cannot cover the minimum payment and the fee, no Max is offered and a calm message says so, also when Pay from is Auto.
+- Max pressed before the recipient is known waits for the recipient.
+- While another payment from the private balance runs, no Max is offered. A Max already chosen is cleared with its amount when another payment from the private balance runs, so the user chooses Max again.
 
 ---
 

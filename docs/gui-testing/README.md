@@ -25,69 +25,80 @@ network timing, or a flow `kittest` can't simulate.
 
 ## GUI test gate for GUI-changing PRs
 
-Applies to a PR that changes what a user sees or does in the app window:
-`src/ui/**`, theme, user-facing strings, screen flows. Backend-only, docs, CI and
-test-only PRs are exempt.
+Applies to a PR that changes anything a user can see or operate in the app
+window, whatever files it touches: widgets, layout, theme, user-facing text
+(including error messages produced by backend code), screen flows. It applies
+even when a `kittest` covers the change. A PR with no visible effect (docs, CI,
+tests, internal refactors) is exempt.
 
 Gates, in this order:
 
-1. **Bot review rounds have settled:** no bot review is running on the current
-   head, and its findings are fixed or answered.
-2. **Real GUI test of the PR head** in the running app on **Testnet**
+1. **Bot review rounds have settled:** every expected bot review of the current
+   head, including queued reruns, has finished, and each finding is fixed or
+   answered with a reason.
+2. **Real GUI test of the current head** in the running app on **Testnet**
    (procedure below).
 3. **The PR body links screenshots from that run** (hosting below).
 4. Only then is the PR handed to human review.
 
-A later push that changes the UI repeats the affected steps and refreshes the
-links. The evidence names the tested head SHA.
+After any push that changes the head, settle the bot rounds again, test the new
+head and replace the evidence before human review.
 
 ### Procedure
 
 1. Build the exact PR head in a separate worktree. Record the commit SHA and
-   `sha256sum "$BIN"` of the binary under test.
-2. Launch it as in [How to run a scenario](#how-to-run-a-scenario) with a fresh
-   data directory. A fresh profile starts on **Mainnet** and begins syncing at
-   once: stop that, choose **Testnet** in Settings → Network, and only then
-   connect. Never use mainnet for this gate.
-3. Create a fresh wallet in the app (or import one with
-   `.claude/skills/visual-diff/scripts/provision-wallet.sh`). Screens that show
-   a recovery phrase or password never go into the evidence; delete such
-   captures.
-4. Fund the wallet by hand from the testnet faucet with the `claudash:dash-faucet`
-   skill: ask once for what the flow needs (soft proof-of-work requests are
-   limited per hour and per amount; read `/api/status`). There is no automation
+   `sha256sum "$BIN"` of the binary under test (see
+   [How to run a scenario](#how-to-run-a-scenario) for `BIN`).
+2. Launch it as described there with a fresh data directory. The default
+   network is **Mainnet**. Before creating a wallet, select **Testnet** in
+   Settings → Network and check that the app shows Testnet; if a Mainnet sync
+   has already started, stop it first. Never use mainnet for this gate.
+3. Create a new, empty wallet in the app, only for this run. Never use a shared
+   test (E2E) wallet or any wallet that holds other funds: step 7 returns the
+   whole balance.
+4. Fund it by hand from the testnet faucet with the `claudash:dash-faucet`
+   skill. Check the faucet's Testnet `depositAddress` in `/api/status` first,
+   ask once for what the flow needs (limits are in `/api/status`), and never
+   rotate addresses or faucets to get around a limit. There is no automation
    for local runs: `scripts/ci/release-qa/wallet.py` is tied to the release-QA
-   state, `det-cli` and a 1 tDASH cap, and is not meant for local use. Never
-   rotate addresses or faucets to get around a limit; if the faucet is down,
-   say so in the PR instead of claiming a test.
+   state, `det-cli` and a 1 tDASH cap, and is not meant for local use.
 5. Exercise the whole flow the PR touches, including creating every object it
    needs (identity, credits, contracts), the happy path and the edge cases the
    PR description promises. Compare each result with the description. Take a
    screenshot at every meaningful step: before and after, success states, errors,
    and disabled controls with their stated reason (`scrot`, or
-   `.claude/skills/visual-diff/scripts/cap.sh`).
+   `.claude/skills/visual-diff/scripts/cap.sh`). While any secret is visible or
+   being typed (recovery phrase, password, private key or WIF, token), do not
+   capture the full screen: crop around it or omit the shot. Inspect every
+   image before sharing it.
 6. Check `det.log` in the data directory for panics, as for any GUI test.
-7. **Return the funds:** move identity credits back to the wallet (Identity →
-   Move to wallet), then send the remaining Core balance to the faucet's
-   `depositAddress` from `/api/status`. This full return of a disposable
-   testnet wallet is the one exception to the fund-movement cap in the safety
-   rules below. Amounts smaller than the withdrawal fee stay behind. Verify the
-   transactions on Insight.
+7. **Return the funds.** Withdraw whatever is recoverable from identities,
+   Platform addresses and the shielded pool to Core (for an identity: Identity
+   → Move to wallet), wait until it shows as spendable in Core, then send the
+   Core remainder to the faucet's `depositAddress`. This full return of a
+   disposable testnet wallet is the one exception to the fund-movement cap in
+   the safety rules below. Verify the transactions on Insight and record the
+   faucet payout and every return transaction ID, plus any residual balance and
+   why it stays (for example, smaller than a withdrawal fee).
+
+If the faucet is down or the run cannot be completed or refunded, say so in the
+PR, mark the untested parts NOT TESTED, and keep the PR out of human review
+until the run and refund are done.
 
 ### Evidence and hosting
 
-- Put the PNGs and an `index.md` together. The index lists the PR head SHA, the
-  binary hash, each step with its expectation, result (PASS, FAIL or NOT TESTED)
-  and screenshot, any observations, and the faucet payout and return
-  transaction IDs.
-- Host them as a claude.ai Artifact when the session has the Claude Code
-  Artifact tool. Otherwise save them under `/data/artifacts/dash-evo-tool/<YYYY-MM-DD>/pr<N>-gui/`
-  on the maintainer's agent host, served at
+- Keep the PNGs and an `index.md` together. The index lists the PR head SHA,
+  the binary hash, each step with its expectation, result (PASS, FAIL or NOT
+  TESTED) and screenshot, observations, and the transaction IDs.
+- With the Claude Code Artifact tool, publish the gallery and index as a
+  claude.ai Artifact and link it. Otherwise save the PNGs under
+  `/data/artifacts/dash-evo-tool/<YYYY-MM-DD>/pr<N>-gui/` on the maintainer's
+  agent host, served at
   `https://agentic.manago.cloud/artifacts/dash-evo-tool/<YYYY-MM-DD>/pr<N>-gui/`.
-  That host is approved for screenshot links only.
-- The PR body links the index and the key screenshots. **Never commit images to
-  the repository.**
-- For annotated galleries of what changed, use the `visual-diff` skill in
+  That host is approved for screenshot links only, so put the step table and
+  transaction IDs in the PR body and link only the PNGs there.
+- **Never commit images to the repository.**
+- For annotated before/after galleries, use the `visual-diff` skill in
   `.claude/skills/visual-diff/`.
 
 ## Release GUI QA in GitHub Actions

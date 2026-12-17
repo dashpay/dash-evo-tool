@@ -42,7 +42,7 @@ Gates, in this order:
    answered with a reason.
 2. **Real GUI test of the current head** in the running app on **Testnet**
    (procedure below).
-3. **The PR body links screenshots from that run** (hosting below).
+3. **The PR body links the screenshot gallery from that run** (evidence below).
 4. Only then is the PR handed to human review.
 
 After any push that changes the head, settle the bot rounds again, test the new
@@ -91,17 +91,28 @@ until the run and refund are done.
 
 ### Evidence and hosting
 
-- Keep the PNGs and an `index.md` together. The index lists the PR head SHA,
-  the binary hash, each step with its expectation, result (PASS, FAIL or NOT
-  TESTED) and screenshot, observations, and the transaction IDs.
-- With the Claude Code Artifact tool, publish the gallery and index as a
-  claude.ai Artifact and link it. Otherwise publish the PNGs on the maintainer's
+The standard evidence is a **screenshot gallery**: one self-contained
+`gallery.html` with arrow-key navigation, a thumbnail strip, a caption per
+screenshot and a link to `index.md`.
+
+- Keep the PNGs (`NN-name.png`) and an `index.md` together. The index lists the
+  PR head SHA, the binary hash, each step with its expectation, result (PASS,
+  FAIL or NOT TESTED) and the screenshot numbers, observations, and the
+  transaction IDs.
+- Build the gallery next to them:
+  `python3 .claude/skills/visual-diff/scripts/evidence_gallery.py <evidence dir>`.
+  It takes each caption from the `index.md` table rows that reference the
+  screenshot number.
+- With the Claude Code Artifact tool, publish the directory (gallery, PNGs and
+  index) as a claude.ai Artifact. Otherwise publish it on the maintainer's
   artifact host at
-  `https://agentic.manago.cloud/artifacts/dash-evo-tool/<YYYY-MM-DD>/pr<N>-gui/`.
-  That host is approved for screenshot links only, so put the step table and
-  transaction IDs in the PR body and link only the PNGs there.
+  `https://agentic.manago.cloud/artifacts/dash-evo-tool/<YYYY-MM-DD>/pr<N>-gui/`
+  (approved for screenshot evidence only).
+- The PR body links the gallery, not single PNGs, and carries the step table
+  and transaction IDs.
 - **Never commit images to the repository.**
-- For an annotated gallery of the tested build, use the `visual-diff` skill.
+- For annotated before/after galleries of what changed, use the `visual-diff`
+  skill.
 
 ## Release GUI QA in GitHub Actions
 

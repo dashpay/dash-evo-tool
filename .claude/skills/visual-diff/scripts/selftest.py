@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression tests for render.py, diff.py and gallery.py on synthetic images,
+"""Regression tests for render.py, diff.py, gallery.py and evidence_gallery.py on synthetic images,
 and for env-value.awk on throwaway env files.
 
 usage: selftest.py
@@ -533,6 +533,119 @@ class Gallery(Case):
         code, out = self.gallery(meta, self.BOTH, defects={})
         self.assertNotEqual(code, 0, out)
         self.assertIn("not listed", out)
+
+
+class EvidenceGallery(Case):
+    INDEX = """# Run
+
+## Setup
+| # | Step | Result |
+|---|---|---|
+| 00\u201301b | First launch | OK |
+| T1 | Footer | 26 | PASS |
+
+## Flow
+| Step | Expectation | Screens | Result |
+|---|---|---|---|
+| T2 | Problem leads to the field | 30, 31 | PASS |
+| T3 | Small window | 59\u201362 | PASS |
+| T4 | Fee 0.30 DASH | 40 | PASS |
+"""
+
+    def build(self, index=INDEX, names=(), *args):
+        os.makedirs(self.root, exist_ok=True)
+        for name in names:
+            image(self.path(name))
+        if index is not None:
+            Path(self.path("index.md")).write_text(index, encoding="utf-8")
+        return run("evidence_gallery.py", self.root, *args)
+
+    def items(self):
+        page = Path(self.path("gallery.html")).read_text(encoding="utf-8")
+        found = re.search(r'id="items">(.*?)</script>', page, re.S)
+        return {i["src"]: i["cap"] for i in json.loads(found.group(1))}
+
+    NAMES = [
+        "00-a.png", "01-b.png", "01b-c.png", "02-d.png", "26-e.png", "30-f.png",
+        "31-g.png", "59-h.png", "60-i.png", "62-j.png", "63-k.png", "40-l.png",
+    ]
+
+    def test_reference_forms_caption_the_screenshots_they_name(self):
+        code, out = self.build(names=self.NAMES)
+        self.assertEqual(code, 0, out)
+        caps = self.items()
+        self.assertEqual(caps["26-e.png"], ["[Setup] T1 \u2014 Footer \u2014 PASS"])
+        for name in ("00-a.png", "01-b.png", "01b-c.png"):
+            self.assertEqual(caps[name], ["[Setup] First launch \u2014 OK"], name)
+        for name in ("30-f.png", "31-g.png"):
+            self.assertEqual(len(caps[name]), 1, name)
+        for name in ("59-h.png", "60-i.png", "62-j.png"):
+            self.assertEqual(caps[name], ["[Flow] T3 \u2014 Small window \u2014 PASS"], name)
+        self.assertEqual(caps["02-d.png"], [])
+        self.assertEqual(caps["63-k.png"], [])
+
+    def test_a_lettered_reference_names_only_that_screenshot(self):
+        index = "## S\n| Step | Screens |\n|---|---|\n| X | 01b |\n| Y | 02 |\n"
+        self.build(index, ["01-a.png", "01b-b.png", "02-c.png", "02b-d.png"])
+        caps = self.items()
+        self.assertEqual(caps["01-a.png"], [])
+        self.assertEqual(len(caps["01b-b.png"]), 1)
+        self.assertEqual((len(caps["02-c.png"]), len(caps["02b-d.png"])), (1, 1))
+
+    def test_numbers_inside_other_text_are_not_references(self):
+        self.build(names=self.NAMES)
+        self.assertEqual(self.items()["40-l.png"], ["[Flow] T4 \u2014 Fee 0.30 DASH \u2014 PASS"])
+        self.assertNotIn("30", "".join(self.items()["02-d.png"]))
+
+    def test_the_neutral_caption_for_an_unreferenced_screenshot(self):
+        self.build(names=self.NAMES)
+        page = Path(self.path("gallery.html")).read_text(encoding="utf-8")
+        self.assertIn("No step in index.md references this screenshot.", page)
+
+    def test_hostile_text_is_never_markup(self):
+        index = (
+            "## <img src=x onerror=alert(1)>\n| Step | Screens |\n|---|---|\n"
+            "| </script><script>alert(2)</script> | 01 |\n"
+        )
+        code, _ = self.build(index, ["01-a<b>.png"], "--title", '"><script>alert(3)</script>')
+        self.assertEqual(code, 0)
+        page = Path(self.path("gallery.html")).read_text(encoding="utf-8")
+        for raw in ("<script>alert", "<img src=x", '"><script', "</script><script"):
+            self.assertNotIn(raw, page)
+        self.assertIn("&lt;script&gt;alert(3)", page)
+        self.assertIn("alert(2)", "".join(self.items()["01-a<b>.png"]))
+
+    def test_navigation_deep_link_and_links_are_present(self):
+        Path(self.path("tooling.md")).write_text("x")
+        self.build(names=self.NAMES)
+        page = Path(self.path("gallery.html")).read_text(encoding="utf-8")
+        for marker in ("ArrowLeft", "ArrowRight", '"Home"', '"End"', 'id="strip"',
+                       "location.hash", 'href="index.md"', 'href="tooling.md"'):
+            self.assertIn(marker, page, marker)
+
+    def test_the_page_needs_no_network(self):
+        self.build(names=self.NAMES)
+        page = Path(self.path("gallery.html")).read_text(encoding="utf-8")
+        self.assertNotRegex(page, r"(?i)(https?:)?//[a-z0-9.-]+\.[a-z]{2,}")
+        self.assertNotRegex(page, r"(?i)<(link|script)[^>]+\bsrc=")
+
+    def test_missing_index_and_missing_screenshots_fail_clearly(self):
+        code, out = self.build(None, self.NAMES)
+        self.assertEqual(code, 2)
+        self.assertIn("index.md not found", out)
+        empty = self.path("empty")
+        os.makedirs(empty)
+        Path(empty, "index.md").write_text(self.INDEX)
+        code, out = run("evidence_gallery.py", empty)
+        self.assertEqual(code, 2)
+        self.assertIn("no *.png", out)
+        self.assertFalse(os.path.exists(os.path.join(empty, "gallery.html")))
+
+    def test_output_is_deterministic(self):
+        self.build(names=self.NAMES)
+        first = Path(self.path("gallery.html")).read_bytes()
+        self.build(names=self.NAMES)
+        self.assertEqual(first, Path(self.path("gallery.html")).read_bytes())
 
 
 class EnvValue(unittest.TestCase):

@@ -42,7 +42,7 @@ Test locations:
 
 Driving the actual compiled binary through a real display — for flows that need real navigation, real async/network timing, or visual verification beyond what `kittest` (no display) or `backend-e2e` (no UI) can cover. Read `docs/gui-testing/README.md` before running this kind of test — it has the safety rules (isolated data dir, credential handling, fund-movement caps) and the reusable scenario library under `docs/gui-testing/scenarios/`.
 
-**GUI-changing PRs** (any change a user can see or operate in the app window, whatever the file) need a real-app test before human review: follow the [GUI test gate](docs/gui-testing/README.md#gui-test-gate-for-gui-changing-prs). Bot rounds settled, then the current head tested in the running app on testnet, then screenshots from that run linked in the PR body. Never commit screenshots.
+**GUI-changing PRs** (any change a user can see or operate in the app window, whatever the file) need a real-app test before human review: follow the [GUI test gate](docs/gui-testing/README.md#gui-test-gate-for-gui-changing-prs). Bot rounds settled, then the current head tested in the running app on testnet, then a screenshot gallery from that run linked in the PR body. Never commit screenshots.
 
 Always run `cargo fmt --all` when finalizing your work — this honors the `rust-toolchain.toml` pin (1.99), matching what `clippy.yml`'s `cargo fmt --all -- --check` actually validates. For `cargo clippy`, see the scope guidance below.
 

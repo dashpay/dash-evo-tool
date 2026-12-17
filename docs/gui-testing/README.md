@@ -98,8 +98,7 @@ until the run and refund are done.
   That host is approved for screenshot links only, so put the step table and
   transaction IDs in the PR body and link only the PNGs there.
 - **Never commit images to the repository.**
-- For annotated before/after galleries, use the `visual-diff` skill in
-  `.claude/skills/visual-diff/`.
+- For an annotated gallery of the tested build, use the `visual-diff` skill.
 
 ## Release GUI QA in GitHub Actions
 

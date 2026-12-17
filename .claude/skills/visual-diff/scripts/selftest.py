@@ -538,7 +538,6 @@ class Gallery(Case):
 HARNESS = r"""
 const fs = require("fs");
 const page = fs.readFileSync(process.argv[2], "utf8");
-const hash = process.argv[3] || "";
 const json = page.match(/id="items">([\s\S]*?)<\/script>/)[1];
 const js = page.match(/<script>([\s\S]*?)<\/script>/)[1];
 const els = {};
@@ -548,16 +547,21 @@ const make = () => ({children: [], classList: {toggle() {}}, style: {}, _t: "",
   appendChild(c) { this.append(c); return c; }, scrollIntoView() {}});
 const document = {createElement: make,
   getElementById: id => id === "items" ? {textContent: json} : (els[id] = els[id] || make())};
+const location = {hash: process.argv[3] ? "#" + process.argv[3] : ""};
+const history = {replaceState(a, b, h) { location.hash = h; }};
 const handlers = {};
-let shown = null;
-const history = {replaceState(a, b, h) { shown = h; }};
 new Function("document", "location", "history", "addEventListener", js)(
-  document, {hash: hash && "#" + hash}, history, (type, fn) => { handlers[type] = fn; });
-const state = () => ({name: els.name.textContent, hash: shown, caption: els.cap.children.map(c => c.textContent)});
+  document, location, history, (type, fn) => { handlers[type] = fn; });
+const state = () => ({name: els.name.textContent, img: els.img.src, hash: location.hash,
+  caption: els.cap.children.map(c => c.textContent)});
 const states = [state()];
-for (const key of JSON.parse(process.argv[4] || "[]")) {
+for (const act of JSON.parse(process.argv[4] || "[]")) {
   let prevented = 0;
-  handlers.keydown(Object.assign({preventDefault() { prevented++; }}, key));
+  if (act.key) (handlers.keydown || (() => {}))(Object.assign({preventDefault() { prevented++; }}, act));
+  else if (act.hash !== undefined) { location.hash = act.hash && "#" + act.hash; (handlers.hashchange || (() => {}))({}); }
+  else if (act.click === "prev") els.prev.onclick();
+  else if (act.click === "next") els.next.onclick();
+  else els.strip.children[act.thumb].onclick();
   states.push(Object.assign(state(), {prevented}));
 }
 console.log(JSON.stringify({states, strip: els.strip.children.map(d => d.firstChild.src)}));
@@ -654,6 +658,22 @@ class EvidenceGallery(Case):
         self.assertIn("no index.md row names: 02-d.png, 63-k.png", out)
         self.assertIn("No step in index.md references this screenshot.", self.page())
 
+    def test_table_cells_keep_empty_cells_escaped_pipes_and_literal_stars(self):
+        index = (
+            "## S\n| Step | Screens | Result |\n|---|---|---|\n"
+            "|| 26 | empty first cell |\n"
+            "| A \\| B | 27 | escaped pipe |\n"
+            "| Enter **2 * 3** and `x` | 28 | literal star |\n"
+            "| 2 * 3 * 4 | 29 | lone stars |\n"
+        )
+        self.build(index, ["26-a.png", "27-b.png", "28-c.png", "29-d.png"])
+        self.assertEqual(self.items(), {
+            "26-a.png": ["[S] empty first cell"],
+            "27-b.png": ["[S] A | B — escaped pipe"],
+            "28-c.png": ["[S] Enter 2 * 3 and x — literal star"],
+            "29-d.png": ["[S] 2 * 3 * 4 — lone stars"],
+        })
+
     def test_hostile_text_is_never_markup(self):
         index = (
             "## <img src=x onerror=alert(1)>\n| Step | Screens |\n|---|---|\n"
@@ -704,20 +724,34 @@ class EvidenceGallery(Case):
         self.assertEqual(code, 2)
         self.assertIn("index.md not found", out)
 
+    def test_an_existing_output_symlink_is_refused(self):
+        self.build(names=["01-a.png"])
+        os.unlink(self.path("gallery.html"))
+        target = self.path("elsewhere.txt")
+        Path(target).write_text("keep")
+        os.symlink(target, self.path("gallery.html"))
+        code, out = run("evidence_gallery.py", self.root)
+        self.assertEqual(code, 2)
+        self.assertIn("symlink", out)
+        self.assertEqual(Path(target).read_text(), "keep")
+        os.unlink(self.path("gallery.html"))
+        os.makedirs(self.path("gallery.html"))
+        self.assertEqual(run("evidence_gallery.py", self.root)[0], 2)
+
     def test_output_is_deterministic(self):
         self.build(names=self.NAMES)
         first = Path(self.path("gallery.html")).read_bytes()
         self.build(names=self.NAMES)
         self.assertEqual(first, Path(self.path("gallery.html")).read_bytes())
 
-    def dom(self, hash="", keys=()):
+    def dom(self, hash="", actions=()):
         node = shutil.which("node")
         if node is None:
             self.skipTest("node is not installed")
         harness = self.path("harness.js")
         Path(harness).write_text(HARNESS)
         r = subprocess.run(
-            [node, harness, self.path("gallery.html"), hash, json.dumps(list(keys))],
+            [node, harness, self.path("gallery.html"), hash, json.dumps(list(actions))],
             capture_output=True, text=True,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -727,16 +761,28 @@ class EvidenceGallery(Case):
         index = "## S\n| Step | Screens |\n|---|---|\n| A | 01 |\n"
         self.build(index, ["01-a.png", "02-a b#c.png", "03-c.png"])
         key = lambda k, **kw: dict(key=k, **kw)
-        out = self.dom(keys=[key("ArrowLeft"), key("ArrowRight"), key("End"), key("ArrowRight"),
-                             key("Home"), key("x"), key("ArrowRight", ctrlKey=True)])
-        names = [s["name"] for s in out["states"]]
-        self.assertEqual(names, ["01-a.png", "03-c.png", "01-a.png", "03-c.png", "01-a.png",
-                                 "01-a.png", "01-a.png", "01-a.png"])
-        self.assertEqual([s["prevented"] for s in out["states"][1:]], [1, 1, 1, 1, 1, 0, 0])
-        self.assertEqual(out["states"][0]["caption"], ["[S] A"])
-        self.assertEqual(out["states"][1]["caption"], ["No step in index.md references this screenshot."])
-        self.assertEqual(out["strip"], ["01-a.png", "02-a%20b%23c.png", "03-c.png"])
-        self.assertEqual(out["states"][1]["hash"], "#03-c.png")
+        out = self.dom(actions=[
+            key("ArrowLeft"), key("ArrowRight"), key("End"), key("ArrowRight"),
+            key("Home"), key("x"), key("ArrowRight", ctrlKey=True),
+            dict(click="next"), dict(click="next"), dict(click="prev"), dict(thumb=2), dict(thumb=0),
+            dict(hash="02-a%20b%23c.png"), dict(hash="%E0%A4%A"), dict(hash="03-c.png"), dict(hash="gone.png"),
+        ])
+        got = [(s["name"], s["hash"]) for s in out["states"]]
+        enc = ["01-a.png", "02-a%20b%23c.png", "03-c.png"]
+        shown = lambda n: ("02-a b#c.png" if n == 1 else enc[n], "#" + enc[n])
+        self.assertEqual(got, [shown(n) for n in (
+            0,                          # start
+            2, 0, 2, 0, 0, 0, 0,        # Left (wrap), Right (wrap), End, Right (wrap), Home, two ignored keys
+            1, 2, 1, 2, 0,              # next, next, prev, thumbnails 2 and 0
+            1, 0, 2, 0,                 # hashchange: deep link, bad escape, plain, unknown name
+        )])
+        self.assertEqual([s["prevented"] for s in out["states"][1:]], [1, 1, 1, 1, 1, 0, 0] + [0] * 9)
+        self.assertEqual([s["img"] for s in out["states"]], [enc[n] for n in (
+            0, 2, 0, 2, 0, 0, 0, 0, 1, 2, 1, 2, 0, 1, 0, 2, 0)])
+        caps = [s["caption"] for s in out["states"]]
+        self.assertEqual(caps[0], ["[S] A"])
+        self.assertEqual(caps[1], ["No step in index.md references this screenshot."])
+        self.assertEqual(out["strip"], enc)
 
     def test_a_deep_link_opens_that_screenshot_and_a_bad_hash_falls_back(self):
         self.build("## S\n| Step | Screens |\n|---|---|\n", ["01-a.png", "02-a b#c.png"])

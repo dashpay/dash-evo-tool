@@ -7,7 +7,9 @@ DIR must hold only screenshots you have inspected (regular `NN-name.png` files,
 NN = two or more digits, optional letter) and a sanitized `index.md`: nothing
 is shared that is not checked first. Symlinks and directories are ignored.
 
-Captions come from the Markdown tables of index.md. A table ties its rows to
+Captions come from the Markdown tables of index.md (cells split on unescaped
+pipes, empty cells kept, `\\|` is a literal pipe, only paired `*`/`**`/backtick
+markers are removed). A table ties its rows to
 screenshots only if its header row has a column named `#`, `Screen(s)`,
 `Screenshot(s)` or `Shot(s)` (any case). In such a column, a cell made only of
 references ("26", "30, 31", "59-62", "00-01b"; hyphen, en or em dash) names
@@ -18,7 +20,8 @@ ends ("00-01b" covers 00, 01 and 01b, not 01c). Screenshots that no row names
 get a neutral caption and are listed on stderr.
 
 gallery.html references the files by relative name: keep it beside the PNGs and
-index.md (the only link it adds). Arrow keys, Home/End and the thumbnail strip
+index.md (the only link it adds). An existing symlink or non-file at that path
+is refused. Arrow keys, Home/End and the thumbnail strip
 navigate; `gallery.html#NN-name.png` opens one screenshot. No external
 resources, no timestamps: the same input gives the same bytes.
 """
@@ -88,12 +91,24 @@ def die(message):
     sys.exit(2)
 
 
+EMPHASIS = [
+    re.compile(p) for p in (r"`(?=\S)(.+?)(?<=\S)`", r"\*\*(?=\S)(.+?)(?<=\S)\*\*", r"\*(?=\S)(.+?)(?<=\S)\*")
+]
+
+
 def clean(cell):
-    return re.sub(r"[`*]", "", cell).strip()
+    """Drop paired code/emphasis markers; a lone `*` or backtick stays."""
+    for pattern in EMPHASIS:
+        cell = pattern.sub(r"\1", cell)
+    return cell.strip()
 
 
 def cells(line):
-    return [clean(c) for c in line.strip().strip("|").split("|")]
+    """Split a table row on unescaped pipes; empty cells stay, `\\|` is a literal pipe."""
+    line = line.strip()
+    line = line[1:] if line.startswith("|") else line
+    line = line[:-1] if line.endswith("|") and not line.endswith("\\|") else line
+    return [clean(c.replace("\\|", "|")) for c in re.split(r"(?<!\\)\|", line)]
 
 
 def matches(refs, number, letter):
@@ -158,7 +173,7 @@ def main():
         if m:
             for section, refs, text in rows:
                 if matches(refs, *m.groups()):
-                    caps.append(f"[{section}] {text}" if section else text)
+                    caps.append(f"[{section}] {text}".rstrip() if section else text)
         items.append({"src": name, "cap": caps})
     data = (
         json.dumps(items, ensure_ascii=False)
@@ -174,7 +189,10 @@ def main():
         "__ITEMS__": data,
     }
     page = re.sub("|".join(fill), lambda m: fill[m.group()], PAGE)
-    (d / "gallery.html").write_text(page, encoding="utf-8")
+    out = d / "gallery.html"
+    if out.is_symlink() or (out.exists() and not out.is_file()):
+        die(f"{out} is a symlink or not a regular file; remove it first")
+    out.write_text(page, encoding="utf-8")
     unnamed = [x["src"] for x in items if not x["cap"]]
     if unnamed:
         print("note: no index.md row names: " + ", ".join(unnamed), file=sys.stderr)

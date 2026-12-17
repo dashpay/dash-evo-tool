@@ -58,7 +58,7 @@ GUI starts or after it is closed, never against a running GUI.
 1. Build the exact PR head in a separate worktree: the GUI and
    `cargo build --bin det-cli --features cli`. Record the commit SHA and
    `sha256sum "$BIN"` of the GUI binary (see
-   [How to run a scenario](#how-to-run-a-scenario) for `BIN`).
+   [How to run a scenario](#how-to-run-a-scenario) for `BIN` and `DET_CLI`).
 2. Prepare a fresh data directory as described there, then, before the first GUI
    launch, select testnet and create an empty wallet used only for this run
    (the default network is **Mainnet**, so never launch the GUI first):
@@ -68,7 +68,7 @@ GUI starts or after it is closed, never against a running GUI.
    det network-switch network=testnet
    python3 -c 'from mnemonic import Mnemonic; print(Mnemonic("english").generate(strength=256))' \
      | det core-wallet-import --mnemonic-stdin network=testnet alias=gate
-   det core-address-create network=testnet wallet-id=<id returned by the import>
+   det core-address-create network=testnet wallet-id=gate
    ```
 
    The phrase stays in the pipe: never in a file, argument, log or screenshot.
@@ -80,7 +80,8 @@ GUI starts or after it is closed, never against a running GUI.
    `/api/status`), and never rotate addresses or faucets to get around a limit.
    There is no automation for local runs: `scripts/ci/release-qa/wallet.py` is
    tied to the release-QA state, `det-cli` and a 1 tDASH cap, and is not meant
-   for local use. Check the balance with `det core-balances-get`.
+   for local use. Check the balance with
+   `det core-balances-get wallet-id=gate network=testnet`.
 4. Launch the GUI on the same data directory and check that it shows Testnet.
    Exercise the whole flow the PR touches, including creating every object it
    needs (identity, credits, contracts), the happy path and the edge cases the
@@ -93,12 +94,21 @@ GUI starts or after it is closed, never against a running GUI.
    image before sharing it. Credits top-ups and similar setup can use
    `det identity-credits-topup` between GUI runs instead of the GUI.
 5. Check `det.log` in the data directory for panics, as for any GUI test.
-6. **Return the funds.** Close the GUI. With `det`, withdraw whatever is
-   recoverable from identities, Platform addresses and the shielded pool to Core
-   (`identity-credits-withdraw` and the matching commands), wait until
-   `core-balances-get` shows it spendable, then `core-funds-send` the Core
-   balance less the network fee to the faucet's `depositAddress`. This full
-   return of a disposable testnet wallet is the one exception to the
+6. **Return the funds.** Withdraw any Platform address balance to Core in the
+   GUI first (Send screen, `WalletTask::WithdrawFromPlatformAddress`): no
+   `det-cli` tool does this, and `platform-withdrawals-get` only queries. Then
+   close the GUI. With `det`, withdraw identity and shielded credits to a Core
+   address of the wallet: `identity-credits-withdraw wallet-id=gate
+   identity-id=<id> to-address=<address> amount-credits=<credits>
+   network=testnet`, and `shielded-withdraw wallet-id=gate to-address=<address>
+   amount-credits=<credits> network=testnet` (amounts in credits). Wait until
+   `core-balances-get wallet-id=gate network=testnet` shows the expected
+   incoming funds as confirmed; the balance is only a display snapshot and does
+   not prove they are spendable. Then `core-funds-send wallet-id=gate
+   address=<faucet depositAddress> amount-duffs=<duffs> network=testnet` for the
+   Core balance less the network fee (amount in duffs; 1 DASH = 100,000,000).
+   If the send fails to build, the funds are not spendable yet: wait and retry.
+   This full return of a disposable testnet wallet is the one exception to the
    fund-movement cap in the safety rules below. Verify the transactions on
    Insight and record the faucet payout and every return transaction ID, plus
    any residual balance and why it stays (for example, smaller than a
@@ -412,6 +422,7 @@ cargo build
 TARGET_DIR=$(cargo metadata --format-version 1 --no-deps | \
   python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
 BIN="$TARGET_DIR/debug/dash-evo-tool"
+DET_CLI="$TARGET_DIR/debug/det-cli"  # built by `cargo build --bin det-cli --features cli`
 test -x "$BIN"
 ```
 

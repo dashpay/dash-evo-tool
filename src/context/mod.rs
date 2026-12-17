@@ -1241,6 +1241,9 @@ impl AppContext {
                 // per transition: `backend_task::document` adds it after these
                 // options, from the contract the user was shown.
                 action_fee_agreement: None,
+                // DET signs every document action as the document's owner;
+                // acting for another owner needs protocol 16 permissions.
+                signer_identity_id: None,
             })
         } else {
             None
@@ -2079,14 +2082,15 @@ mod tests {
 
     fn seed_app_database_with_pending_migration(data_dir: &Path) {
         drop(AppContext::open_app_kv(data_dir).expect("create the app database"));
-        // Rewind the additive Platform V025 migration to leave a valid V024 schema.
+        // Rewind the additive Platform V027 migration to leave a valid V026 schema.
         rusqlite::Connection::open(app_database_path(data_dir))
             .expect("open the app database")
             .execute_batch(
-                "DROP TABLE platform_p2pqkh_addresses;
-                 DELETE FROM refinery_schema_history WHERE version = 25;",
+                "DROP TRIGGER asset_locks_identity_recipient_immutable;
+                 ALTER TABLE asset_locks DROP COLUMN identity_recipient;
+                 DELETE FROM refinery_schema_history WHERE version = 27;",
             )
-            .expect("rewind migration V025");
+            .expect("rewind migration V027");
     }
 
     fn seed_current_network_store(store: &Path) {
@@ -2129,12 +2133,12 @@ mod tests {
         let version: i64 = rusqlite::Connection::open(app_database_path(dir.path()))
             .expect("open the migrated database")
             .query_row(
-                "SELECT version FROM refinery_schema_history WHERE version = 25",
+                "SELECT version FROM refinery_schema_history WHERE version = 27",
                 [],
                 |row| row.get(0),
             )
-            .expect("migration V025 was applied");
-        assert_eq!(version, 25);
+            .expect("migration V027 was applied");
+        assert_eq!(version, 27);
     }
 
     #[test]

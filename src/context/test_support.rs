@@ -330,6 +330,7 @@ pub(crate) fn dpns_name_document(owner: Identifier, label: &str, identity: Value
     Document::V0(DocumentV0 {
         moderated_at: None,
         moderated_by: None,
+        editor_id: None,
         id: Identifier::from([0x5D; 32]),
         owner_id: owner,
         creator_id: None,

@@ -178,6 +178,7 @@ mod tests {
         let document = Document::V0(dash_sdk::dpp::document::DocumentV0 {
             moderated_at: None,
             moderated_by: None,
+            editor_id: None,
             id: owner,
             owner_id: owner,
             creator_id: None,

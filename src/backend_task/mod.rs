@@ -60,6 +60,7 @@ pub mod core;
 pub mod dapi_discovery;
 pub mod dashpay;
 pub mod document;
+pub mod emergency_switches;
 pub mod error;
 pub mod grovestark;
 pub mod identity;
@@ -316,6 +317,8 @@ pub enum BackendTask {
     SystemTask(SystemTask),
     PlatformInfo(PlatformInfoTaskRequestType),
     GroveSTARKTask(GroveSTARKTask),
+    /// Read Platform's emergency switches, or cast an evonode's vote on one.
+    EmergencySwitchTask(emergency_switches::EmergencySwitchTask),
     WalletTask(WalletTask),
     ShieldedTask(ShieldedTask),
     /// Cold-start data-migration orchestrator. Drains legacy `data.db`
@@ -460,6 +463,7 @@ impl BackendTask {
             | Self::SystemTask(_)
             | Self::PlatformInfo(_)
             | Self::GroveSTARKTask(_)
+            | Self::EmergencySwitchTask(_)
             | Self::WalletTask(_)
             | Self::ShieldedTask(_)
             | Self::MigrationTask(_)
@@ -1640,6 +1644,26 @@ pub enum BackendTaskSuccessResult {
     IdentitiesLoaded {
         count: u32,
     },
+
+    /// Where Platform's emergency switches stand.
+    EmergencySwitchesRead(crate::model::emergency_switch::EmergencySwitchesRead),
+
+    /// One evonode's own vote on one emergency switch; `own` is `None` when it
+    /// never voted on it.
+    EmergencySwitchOwnVote {
+        switch: crate::model::emergency_switch::EmergencySwitch,
+        evonode_id: Identifier,
+        own: Option<crate::model::emergency_switch::EmergencySwitchFlip>,
+    },
+
+    /// An evonode's vote on an emergency switch was accepted on `network`: it
+    /// flipped the switch (`flip` true) or withdrew its flip.
+    EmergencySwitchVoted {
+        network: Network,
+        switch: crate::model::emergency_switch::EmergencySwitch,
+        evonode_id: Identifier,
+        flip: bool,
+    },
 }
 
 impl BackendTaskSuccessResult {
@@ -1895,6 +1919,9 @@ impl AppContext {
             }
             BackendTask::GroveSTARKTask(grovestark_task) => {
                 Ok(grovestark::run_grovestark_task(grovestark_task, sdk).await?)
+            }
+            BackendTask::EmergencySwitchTask(task) => {
+                self.run_emergency_switch_task(task, sdk).await
             }
             BackendTask::WalletTask(wallet_task) => Ok(self.run_wallet_task(wallet_task).await?),
             BackendTask::ShieldedTask(shielded_task) => {

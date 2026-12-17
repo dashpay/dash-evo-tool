@@ -36,6 +36,7 @@ use crate::ui::dpns::dpns_contested_names_screen::DPNSScreen;
 use crate::ui::identity::picker::compute_column_count;
 use crate::ui::masternodes::card::{MasternodeCard, card_heading};
 use crate::ui::masternodes::detail_screen::{DetailOutcome, MasternodeDetailView};
+use crate::ui::masternodes::emergency_switches::{EmergencySwitchesView, NodeRequest};
 use crate::ui::masternodes::load_form::{LoadFormOutcome, MasternodeLoadForm};
 use crate::ui::state::global_nav::PageNavSpec;
 use crate::ui::state::masternodes_view::{masternodes_page_nav_spec, node_pill_item};
@@ -113,11 +114,14 @@ pub struct MasternodesScreen {
     pending_load: Option<PendingLoad>,
     /// Identity removals dispatched by this screen whose results have not arrived.
     pending_removals: BTreeSet<Identifier>,
-    /// The visible half of the page: Votes or Nodes.
+    /// The visible segment of the page: Votes, Nodes or Emergency switches.
     segment: MasternodesSegment,
     /// The single voting workspace (Masternodes ▸ Votes). Receives every vote
     /// result whether or not its segment is showing.
     votes: DPNSScreen,
+    /// Masternodes ▸ Emergency switches. Receives its own results whether or
+    /// not its segment is showing.
+    emergency_switches: EmergencySwitchesView,
     /// Arrival arms a contest refresh on the next idle frame.
     contests_arrival_refresh: bool,
     /// The segment to persist through the backend once no user action is out.
@@ -159,6 +163,7 @@ impl MasternodesScreen {
                 app_context.masternodes_last_segment().unwrap_or_default(),
             ),
             votes: DPNSScreen::new(app_context, VotesView::ToDecide),
+            emergency_switches: EmergencySwitchesView::new(app_context),
             contests_arrival_refresh: false,
             pending_segment_save: None,
         };
@@ -181,6 +186,9 @@ impl MasternodesScreen {
         if segment == MasternodesSegment::Votes && self.segment != segment {
             self.votes.refresh_on_arrival();
             self.contests_arrival_refresh = true;
+        }
+        if segment == MasternodesSegment::EmergencySwitches && self.segment != segment {
+            self.emergency_switches.arrive();
         }
         if segment != self.segment {
             if self.segment == MasternodesSegment::Nodes
@@ -214,9 +222,19 @@ impl MasternodesScreen {
             } else {
                 "Votes".to_owned()
             };
+            // Features paused or off, from a fresh read only; no count when
+            // there is none, so a fresh zero reads differently from unknown.
+            let switches_label = match self
+                .emergency_switches
+                .incident_count(crate::utils::time::now_ms())
+            {
+                Some(stopped) => format!("Emergency switches ({stopped})"),
+                None => "Emergency switches".to_owned(),
+            };
             for (segment, label) in [
                 (MasternodesSegment::Votes, votes_label),
                 (MasternodesSegment::Nodes, "Nodes".to_owned()),
+                (MasternodesSegment::EmergencySwitches, switches_label),
             ] {
                 if ui
                     .selectable_label(self.segment == segment, label)
@@ -334,6 +352,8 @@ impl MasternodesScreen {
         self.pending_removals.clear();
         self.votes.app_context = self.app_context.clone();
         self.votes.reset_for_network_switch();
+        self.emergency_switches
+            .reset_for_network_change(&self.app_context);
         self.segment = opening_masternodes_segment(
             0,
             self.app_context
@@ -494,11 +514,16 @@ impl MasternodesScreen {
     }
 
     /// Consume the global-nav effect this page is bound to: a node picked from
-    /// the node pill opens its detail view. Every other effect (segment-1
-    /// navigation, a wallet switch) is already applied by the shared applier.
+    /// the node pill opens its detail view, in Nodes, whichever segment was
+    /// showing. Every other effect (segment-1 navigation, a wallet switch) is
+    /// already applied by the shared applier.
     fn apply_nav_effect(&mut self, effect: GlobalNavEffect) {
         if let GlobalNavEffect::SelectPageObject(node_id) = effect {
             self.open_detail(node_id);
+            if self.selected_node_id() == Some(node_id) && self.segment != MasternodesSegment::Nodes
+            {
+                self.select_segment(MasternodesSegment::Nodes);
+            }
         }
     }
 
@@ -519,9 +544,12 @@ impl MasternodesScreen {
     /// Open the detail view for `node_id`. Loads the node's full
     /// `QualifiedIdentity` from the local store; a lookup miss leaves the list
     /// view unchanged.
-    fn open_detail(&mut self, node_id: Identifier) {
+    ///
+    /// Returns whether the node opened: `false` when the store could not be
+    /// read or holds no such node, which leaves any open view as it was.
+    fn open_detail(&mut self, node_id: Identifier) -> bool {
         let Ok(identities) = self.app_context.load_local_masternode_identities() else {
-            return;
+            return false;
         };
         if let Some(identity) = identities
             .into_iter()
@@ -538,7 +566,9 @@ impl MasternodesScreen {
             let mut detail = Box::new(MasternodeDetailView::new(&self.app_context, identity));
             detail.adopt_pending_voter_key_load(pending_voter_key_load);
             self.view = MasternodesView::Detail(detail);
+            return true;
         }
+        false
     }
 
     /// Render the detail view; map its outcome to navigation / a reused screen.
@@ -719,6 +749,7 @@ impl ScreenLike for MasternodesScreen {
         }
         if matches!(update.domain, CacheDomain::Identities | CacheDomain::All) {
             self.reload();
+            self.emergency_switches.reload_nodes();
         } else if update.domain == CacheDomain::Dpns {
             self.refresh_contest_summaries();
         }
@@ -762,6 +793,9 @@ impl ScreenLike for MasternodesScreen {
             detail.refresh_on_arrival();
         }
         self.votes.refresh_on_arrival();
+        if self.segment == MasternodesSegment::EmergencySwitches {
+            self.emergency_switches.arrive();
+        }
     }
 
     fn reset_to_root_view(&mut self) {
@@ -786,9 +820,29 @@ impl ScreenLike for MasternodesScreen {
         context: &crate::backend_task::BackendTaskContext,
         result: BackendTaskSuccessResult,
     ) {
+        self.emergency_switches.absorb_result(context, &result);
+        // Emergency switch results change no local identity or contest.
+        if matches!(
+            &result,
+            BackendTaskSuccessResult::EmergencySwitchesRead(_)
+                | BackendTaskSuccessResult::EmergencySwitchOwnVote { .. }
+                | BackendTaskSuccessResult::EmergencySwitchVoted { .. }
+        ) {
+            return;
+        }
         self.votes
             .display_backend_task_result(context, result.clone());
         self.apply_node_result(result);
+    }
+
+    /// A read of an evonode's own vote that a refresh or a vote replaced fails
+    /// quietly: the read that replaced it reports.
+    fn should_suppress_backend_task_error(
+        &self,
+        context: &crate::backend_task::BackendTaskContext,
+        _error: &crate::backend_task::error::TaskError,
+    ) -> bool {
+        self.emergency_switches.is_superseded(context)
     }
 
     /// Drop every secret the open view holds — the load form's keys and
@@ -836,6 +890,7 @@ impl ScreenLike for MasternodesScreen {
         context: &crate::backend_task::BackendTaskContext,
         error: &crate::backend_task::error::TaskError,
     ) {
+        self.emergency_switches.absorb_error(context);
         self.votes.display_backend_task_error(context, error);
         if let MasternodesView::Detail(detail) = &mut self.view {
             detail.absorb_recovery_error(context);
@@ -851,12 +906,18 @@ impl ScreenLike for MasternodesScreen {
 
         let network_accent =
             DashColors::network_accent(self.app_context.network, ui.style().visuals.dark_mode);
+        // A click in the top or left panel this frame, such as navigation,
+        // must not be replaced by an automatic read of the switches.
+        let no_panel_action = action == AppAction::None;
 
         action |= island_central_panel(ui, |ui| {
             ui.set_min_width(ui.available_width());
             self.render_segment_header(ui);
             if self.segment == MasternodesSegment::Votes {
                 return self.votes.ui(ui);
+            }
+            if self.segment == MasternodesSegment::EmergencySwitches {
+                return self.emergency_switches.ui(ui, no_panel_action);
             }
             let mut action = AppAction::None;
             match self.view {
@@ -906,6 +967,9 @@ impl ScreenLike for MasternodesScreen {
                 self.view = MasternodesView::Load(self.new_load_form());
             }
         }
+        if let Some(request) = self.emergency_switches.take_node_request() {
+            self.apply_emergency_node_request(request);
+        }
         if action == AppAction::None
             && let Some(segment) = self.pending_segment_save.take()
         {
@@ -921,6 +985,34 @@ impl ScreenLike for MasternodesScreen {
 }
 
 impl MasternodesScreen {
+    /// Act on what the Emergency switches segment asked of Nodes.
+    fn apply_emergency_node_request(&mut self, request: NodeRequest) {
+        match request {
+            NodeRequest::LoadEvonode => {
+                self.select_segment(MasternodesSegment::Nodes);
+                if self.pending_load.is_none() {
+                    let form = *self.new_load_form();
+                    self.view =
+                        MasternodesView::Load(Box::new(form.with_node_type(IdentityType::Evonode)));
+                }
+            }
+            NodeRequest::AddVotingKey(node_id) => {
+                // Move to Nodes only when this request opened the node there;
+                // otherwise say so and stay on Emergency switches. A detail
+                // view of the same node left open earlier does not count.
+                if self.open_detail(node_id) {
+                    self.select_segment(MasternodesSegment::Nodes);
+                } else {
+                    MessageBanner::set_global(
+                        self.app_context.egui_ctx(),
+                        "Could not open this evonode. Try again, and restart Dash Evo Tool if this keeps happening.",
+                        MessageType::Error,
+                    );
+                }
+            }
+        }
+    }
+
     /// Apply a task result to the node list and the open detail view.
     fn apply_node_result(&mut self, result: BackendTaskSuccessResult) {
         match result {
@@ -1401,13 +1493,20 @@ mod tests {
             "the node in view must show on the pill",
         );
 
-        // Pill → grid: picking the other node opens that node's detail view.
+        // Pill → grid: picking the other node opens that node's detail view,
+        // in Nodes even while another segment is showing.
+        screen.select_segment(MasternodesSegment::EmergencySwitches);
         let other = Identifier::from([0x11; 32]);
         screen.apply_nav_effect(GlobalNavEffect::SelectPageObject(other));
         let MasternodesView::Detail(detail) = &screen.view else {
             panic!("picking a node from the pill must open its detail view");
         };
         assert_eq!(detail.node_id(), other);
+        assert_eq!(
+            screen.segment(),
+            MasternodesSegment::Nodes,
+            "the picked node's detail view must be the one in view"
+        );
 
         // A wallet switch is the shared applier's business — it must not move
         // the page off the node in view.
@@ -1417,6 +1516,36 @@ mod tests {
         // Leaving the detail view clears the pill's selection.
         screen.view = MasternodesView::List;
         assert_eq!(screen.selected_node_id(), None);
+
+        ctx.wallet_backend().expect("backend").shutdown().await;
+    }
+
+    /// "Add its current voting key" moves to Nodes only when it opened the
+    /// node: a detail view of that node left open earlier, with the node no
+    /// longer readable, keeps the operator on Emergency switches.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn adding_a_voting_key_moves_to_nodes_only_when_the_node_opens() {
+        let (ctx, _tmp) = offline_ctx().await;
+        seed_masternode(&ctx, 0x11, None);
+        seed_masternode(&ctx, 0x22, None);
+        let mut screen = MasternodesScreen::new(&ctx);
+        let gone = Identifier::from([0x22; 32]);
+        assert!(screen.open_detail(gone));
+        ctx.delete_local_qualified_identity(&gone)
+            .expect("remove the node");
+        screen.select_segment(MasternodesSegment::EmergencySwitches);
+
+        screen.apply_emergency_node_request(NodeRequest::AddVotingKey(gone));
+        assert_eq!(
+            screen.segment(),
+            MasternodesSegment::EmergencySwitches,
+            "a node that did not open keeps the operator where they were"
+        );
+
+        let present = Identifier::from([0x11; 32]);
+        screen.apply_emergency_node_request(NodeRequest::AddVotingKey(present));
+        assert_eq!(screen.segment(), MasternodesSegment::Nodes);
+        assert_eq!(screen.selected_node_id(), Some(present));
 
         ctx.wallet_backend().expect("backend").shutdown().await;
     }

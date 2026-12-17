@@ -91,9 +91,8 @@ until the run and refund are done.
   the binary hash, each step with its expectation, result (PASS, FAIL or NOT
   TESTED) and screenshot, observations, and the transaction IDs.
 - With the Claude Code Artifact tool, publish the gallery and index as a
-  claude.ai Artifact and link it. Otherwise save the PNGs under
-  `/data/artifacts/dash-evo-tool/<YYYY-MM-DD>/pr<N>-gui/` on the maintainer's
-  agent host, served at
+  claude.ai Artifact and link it. Otherwise publish the PNGs on the maintainer's
+  artifact host at
   `https://agentic.manago.cloud/artifacts/dash-evo-tool/<YYYY-MM-DD>/pr<N>-gui/`.
   That host is approved for screenshot links only, so put the step table and
   transaction IDs in the PR body and link only the PNGs there.

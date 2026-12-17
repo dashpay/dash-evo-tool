@@ -73,8 +73,10 @@ GUI starts or after it is closed, never against a running GUI.
 
    The phrase stays in the pipe: never in a file, argument, log or screenshot.
    Never use a shared test (E2E) wallet or any wallet that holds other funds:
-   step 6 returns the whole balance. Switching the network inside the running
-   GUI works but resets in-flight work: prefer `det network-switch` before launch.
+   step 6 returns the whole balance. Prefer `det network-switch` before launch:
+   switching inside the running GUI clears banners, overlays and detail
+   screens, but operations already submitted (a top-up, say) keep running, so
+   check their outcome before retrying.
 3. Fund that address by hand from the testnet faucet with the
    `claudash:dash-faucet` skill. Check the faucet's Testnet `depositAddress` in
    `/api/status` first, ask once for what the flow needs (limits are in
@@ -83,8 +85,10 @@ GUI starts or after it is closed, never against a running GUI.
    tied to the release-QA state, `det-cli` and a 1 tDASH cap, and is not meant
    for local use. Check the balance with
    `det core-balances-get wallet-id=gate network=testnet`.
-4. Run `det network-info` and stop unless `active` is `testnet`; the GUI keeps
-   the data directory's network. Then launch the GUI on that directory.
+4. Run `det network-info` and stop unless `active` is `testnet`, then launch the
+   GUI on that directory. After every launch, confirm Testnet on screen before
+   any step that moves funds: if the saved network fails to start, the app
+   falls back to another one (Mainnet first).
    Exercise the whole flow the PR touches, including creating every object it
    needs (identity, credits, contracts), the happy path and the edge cases the
    PR description promises. Compare each result with the description. Take a
@@ -415,14 +419,23 @@ The check needs `xdpyinfo` (package `x11-utils` on Debian and Ubuntu). Without
 it a working display reads as unreachable and every scenario skips its launch,
 so confirm `command -v xdpyinfo` prints a path before you start.
 
-To leave every desktop alone, use a private display, as release QA does
-(Xvfb 1280x800x24, openbox, its own session bus):
+To leave every desktop alone, run in a private session, as release QA does: its
+own display (Xvfb 1280x800x24, authenticated, started only once ready), window
+manager and session bus, with the desktop's Wayland, bus and AT-SPI variables
+removed (winit prefers Wayland, so an inherited `WAYLAND_DISPLAY` would open the
+app on the real desktop). This starts a shell inside such a session; run every
+later command there and `exit` to stop it all:
 
 ```bash
-Xvfb :99 -screen 0 1280x800x24 -nolisten tcp &  # pick a free display number
-export DISPLAY=:99
-openbox &
-export DBUS_SESSION_BUS_ADDRESS=$(dbus-daemon --session --fork --print-address=1)
+env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u AT_SPI_BUS_ADDRESS -u DBUS_SESSION_BUS_ADDRESS \
+  xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp" \
+  dbus-run-session -- bash --noprofile --norc
+```
+
+In that shell, start the window manager and check it is alive:
+
+```bash
+openbox & WM=$!; sleep 1; kill -0 "$WM" || echo "openbox did not start" >&2
 ```
 
 On a minimal Ubuntu host, egui/eframe also needs an X keyboard library and a
@@ -450,29 +463,39 @@ DET_CLI="$TARGET_DIR/debug/det-cli"  # built by `cargo build --bin det-cli --fea
 test -x "$BIN"
 ```
 
-Prepare isolated state and launch the binary as a detached process. The app
-redirects some diagnostics into its data directory, so inspect both the launch
-log and `det.log` (older builds also `det-stderr.log`) after a crash or panic.
+Prepare isolated state first, then launch the binary as a detached process.
+The app redirects some diagnostics into its data directory, so inspect both
+the launch log and `det.log` (older builds also `det-stderr.log`) after a crash
+or panic.
 
 ```bash
 DATADIR=$(mktemp -d)
 cp .env.example "$DATADIR/.env"
 LOG="$DATADIR/gui-test-launch.log"
+```
 
+Do the network and wallet setup in the gate's steps 2 and 3 now if this run
+needs them, then launch:
+
+```bash
+test -d "$DATADIR" || echo "no data directory prepared" >&2
 pgrep -af dash-evo-tool
 DASH_EVO_DATA_DIR="$DATADIR" RUST_LOG=info,wgpu_hal=warn nohup "$BIN" >"$LOG" 2>&1 &
 APP_PID=$!
 
-pgrep -af "$BIN"
 WID=
 for _ in $(seq 120); do  # a cold start can take up to two minutes
+  kill -0 "$APP_PID" 2>/dev/null || { echo "app exited early; see $LOG" >&2; break; }
   WID=$(xdotool search --onlyvisible --pid "$APP_PID" | head -1)
   [ -n "$WID" ] && break
   sleep 1
 done
-test -n "$WID"
-xdotool windowsize "$WID" 1260 780 windowmove "$WID" 10 0 windowactivate --sync "$WID"
-xdotool getwindowgeometry "$WID"
+if [ -n "$WID" ]; then
+  xdotool windowsize "$WID" 1260 780 windowmove "$WID" 10 0 windowactivate --sync "$WID"
+  xdotool getwindowgeometry "$WID"
+else
+  echo "no GUI window: stop here and read $LOG" >&2
+fi
 ```
 
 Run `xdotool windowactivate --sync "$WID"` again before each click or key. Close
@@ -489,10 +512,13 @@ bindings:
 
 ```bash
 sudo apt-get install -y at-spi2-core python3-pyatspi
-# Real desktop session: its user bus. On a private display keep the bus
-# address exported above instead; the app, gdbus and the AT-SPI client must share it.
-export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
+```
 
+Run everything below in the private session above, so the app, `gdbus` and the
+AT-SPI client share its bus. Do not point them at a real desktop's user bus: the
+calls change that session's accessibility settings.
+
+```bash
 dbus-send --session --print-reply \
   --dest=org.a11y.Bus /org/a11y/bus org.a11y.Bus.GetAddress
 gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
@@ -669,18 +695,19 @@ one scenario silently invalidating another:
 
 - **Window size varies and can clip controls** (sidebar items, settings
   sections below the fold). A fresh profile starts maximized; a profile with an
-  `app.ron` restores its last size and position. Always set the size
-  explicitly after the window appears (1260×780 at 10,0 on a 1280×800 display,
+  `app.ron` restores its saved size, and the position can still be re-centered
+  at start-up. Always set the size explicitly after the window appears (1260×780 at 10,0 on a 1280×800 display,
   as the launch block does). Some settings sections are collapsible
   *and* below the fold even after resizing: expect to expand a section, then
   scroll, before a control becomes visible — don't conclude a control doesn't
   exist from the first screenshot after expanding.
-- **Banners, scroll and overlays.** Banners and toasts insert a strip at the
-  top, persist across screens until dismissed and move every control below:
-  re-capture (or re-read the tree) before each click. A screen keeps its scroll
-  offset when you leave and return, and the last screen/tab is restored after
-  relaunch: scroll to the top before judging a layout. A start-up or sync
-  overlay blocks input until it clears: wait for it, do not click through it.
+- **Banners, scroll and overlays.** While a banner shows (usually 5 s for
+  info/success, 9 s for warning/error) it inserts a strip at the top and moves
+  every control below: inspect the current layout (screenshot or tree) before
+  each click. A screen can keep its scroll offset when you leave and return, so
+  scroll to the top before judging a layout. After a relaunch the app restores
+  the last root screen, not detail screens, and some tabs (Identity Hub) reset.
+  A start-up or sync overlay blocks input until it clears: wait for it.
 - **Confirmation dialogs can self-dismiss on a very fast synthetic click.**
   Several dialogs share a common "click outside closes the dialog" helper
   (`clicked_outside_window()` in `src/ui/helpers.rs`). A scripted click (e.g.

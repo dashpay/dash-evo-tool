@@ -294,6 +294,7 @@ list; keep this table in sync when adding or removing a module.
 | `identity_cold_boot` | Identity funding on a cold-booted watch-only wallet (scenarios C/D) |
 | `spv_reconnect` | SPV reconnect regression (`stop_spv` + `ensure_wallet_backend_and_start_spv`) |
 | `core_tasks` | `CoreTask` variants (TC-001 to TC-012) |
+| `dashpay_contact_info` | Contact details publish with default `ECDSA_HASH160` identity keys (TC-084) |
 | `cross_wallet_topup` | Cross-wallet identity top-up, including spent-lock reuse rejection (#954/#956) |
 | `event_bridge_live` | Live `EventBridge` wiring: SPV sync -> `ConnectionStatus` -> frame-loop repaint |
 | `identity_in_vault_sign` | TS-SIGN-E2E-01 -- state transition signed by a migrated `InVault` identity key |

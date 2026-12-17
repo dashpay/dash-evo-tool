@@ -587,6 +587,19 @@
 - **Shared fixture dependency**: SHARED_DASHPAY_PAIR
 - **Estimated runtime**: 5s
 
+### TC-084: UpdateContactInfo publishes with default HASH160 keys (`dashpay_contact_info.rs`)
+- **BackendTask variant**: `BackendTask::DashPayTask(Box::new(DashPayTask::UpdateContactInfo { identity, contact_id, update }))`
+- **Group**: DashPayTask
+- **Preconditions**: Three fresh identities registered with the default key specs; the owner's HIGH and CRITICAL authentication keys are all `ECDSA_HASH160`
+- **Steps**:
+  1. Setup: each of the two peers sends the owner a contact request by identity id, and the owner accepts both
+  2. Execute: `UpdateContactInfo` for the first peer with a nickname and a note
+  3. Assert: result matches `DashPayContactInfoUpdated { published: true, .. }`
+  4. Assert: `LoadContactDetails` returns the saved note
+- **Expected outcome**: the details are published as a DIP-15 `contactInfo` document
+- **Shared fixture dependency**: none (three funded test wallets)
+- **Estimated runtime**: 3-5 min
+
 ---
 
 ## 5. TokenTask Tests (`token_tasks.rs`)

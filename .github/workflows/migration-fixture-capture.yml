@@ -78,7 +78,7 @@ jobs:
   capture:
     name: Capture fixture
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     permissions:
       contents: read
@@ -182,7 +182,7 @@ jobs:
   attest:
     name: Attest fixture
     needs: capture
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     permissions:
       id-token: write
       attestations: write
@@ -204,7 +204,7 @@ jobs:
     name: Attach fixture to the release
     needs: [capture, attest]
     if: inputs.attach
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     permissions:
       contents: write
     steps:

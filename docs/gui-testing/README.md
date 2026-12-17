@@ -112,7 +112,11 @@ GUI starts or after it is closed, never against a running GUI.
    address of the wallet: `identity-credits-withdraw wallet-id=gate
    identity-id=<id> to-address=<address> amount-credits=<credits>
    network=testnet`, and `shielded-withdraw wallet-id=gate to-address=<address>
-   amount-credits=<credits> network=testnet` (amounts in credits). Wait until
+   amount-credits=<credits> network=testnet` (amounts in credits). `det` cannot
+   sign for a password-protected wallet: withdraw its identity credits in the GUI
+   (Identities, Move to wallet) and sweep from the GUI. A withdrawal needs the
+   balance to cover the amount plus an estimated fee of about 0.004 DASH, so a
+   few thousandths of a DASH can stay on the identity; record that residual. Wait until
    `core-balances-get wallet-id=gate network=testnet` shows the expected
    incoming funds as confirmed; the balance is only a display snapshot and does
    not prove they are spendable. Sweep the Core balance to the faucet's

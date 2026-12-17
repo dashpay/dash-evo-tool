@@ -679,6 +679,19 @@ class EvidenceGallery(Case):
         self.build(index, ["26-a.png"])
         self.assertEqual(self.items()["26-a.png"], ["[S] Run 2*3*4 then go"])
 
+    def test_emphasis_around_a_code_span_is_removed(self):
+        index = "## S\n| Step | Screens |\n|---|---|\n| A | **`26`** |\n| B | *`27`* |\n"
+        self.build(index, ["26-a.png", "27-b.png"])
+        self.assertEqual(self.items(), {"26-a.png": ["[S] A"], "27-b.png": ["[S] B"]})
+
+    def test_screenshots_are_ordered_by_number_not_text(self):
+        names = ["100-c", "98-a", "01b-e", "101-d", "99-b", "01-f", "notes", "02-g", "01a-h"]
+        self.build(names=[n + ".png" for n in names])
+        self.assertEqual(
+            list(self.items()),
+            [n + ".png" for n in ("01-f", "01a-h", "01b-e", "02-g", "98-a", "99-b", "100-c", "101-d", "notes")],
+        )
+
     def test_tables_without_outer_pipes_are_read(self):
         index = (
             "## S\nStep | Screens | Result\n--- | --- | ---\nDone | 01 | ok\n"

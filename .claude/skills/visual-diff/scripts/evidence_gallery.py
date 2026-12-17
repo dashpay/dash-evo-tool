@@ -101,10 +101,16 @@ EMPHASIS = [re.compile(p) for p in (r"\*\*(?=\S)(.+?)(?<=\S)\*\*", r"\*(?=\S)(.+
 
 def clean(cell):
     """Drop paired code/emphasis markers; code contents are kept verbatim."""
-    parts = CODE.split(cell)  # odd items are code spans
+    spans = []
+
+    def mask(match):  # code spans are set aside, so emphasis around them is still removed
+        spans.append(match.group(1))
+        return f"\0{len(spans) - 1}\0"
+
+    cell = CODE.sub(mask, cell)
     for pattern in EMPHASIS:
-        parts[::2] = [pattern.sub(r"\1", part) for part in parts[::2]]
-    return "".join(parts).strip()
+        cell = pattern.sub(r"\1", cell)
+    return re.sub(r"\0(\d+)\0", lambda m: spans[int(m.group(1))], cell).strip()
 
 
 def cells(line):
@@ -167,6 +173,12 @@ def parse_rows(text):
     return rows
 
 
+def sort_key(name):
+    """Numbered screenshots by number, then letter, then name; the rest by name after them."""
+    m = STEM.match(name)
+    return (0, int(m.group(1)), m.group(2), name) if m else (1, 0, "", name)
+
+
 def regular(path):
     return path.is_file() and not path.is_symlink()
 
@@ -179,7 +191,7 @@ def main():
     d = Path(args.directory)
     if not regular(d / "index.md"):
         die(f"{d}/index.md not found")
-    pngs = sorted(p.name for p in d.glob("*.png") if regular(p))
+    pngs = sorted((p.name for p in d.glob("*.png") if regular(p)), key=sort_key)
     if not pngs:
         die(f"no *.png in {d}")
     rows = parse_rows((d / "index.md").read_text(encoding="utf-8"))

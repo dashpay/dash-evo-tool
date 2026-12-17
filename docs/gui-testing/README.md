@@ -23,6 +23,73 @@ instead — it's faster, deterministic, and runs in CI on every PR. Reach for
 this tier only when the thing under test genuinely needs a real display, real
 network timing, or a flow `kittest` can't simulate.
 
+## GUI test gate for GUI-changing PRs
+
+Applies to a PR that changes what a user sees or does in the app window:
+`src/ui/**`, theme, user-facing strings, screen flows. Backend-only, docs, CI and
+test-only PRs are exempt.
+
+Gates, in this order:
+
+1. **Bot review rounds have settled:** no bot review is running on the current
+   head, and its findings are fixed or answered.
+2. **Real GUI test of the PR head** in the running app on **Testnet**
+   (procedure below).
+3. **The PR body links screenshots from that run** (hosting below).
+4. Only then is the PR handed to human review.
+
+A later push that changes the UI repeats the affected steps and refreshes the
+links. The evidence names the tested head SHA.
+
+### Procedure
+
+1. Build the exact PR head in a separate worktree. Record the commit SHA and
+   `sha256sum "$BIN"` of the binary under test.
+2. Launch it as in [How to run a scenario](#how-to-run-a-scenario) with a fresh
+   data directory. A fresh profile starts on **Mainnet** and begins syncing at
+   once: stop that, choose **Testnet** in Settings → Network, and only then
+   connect. Never use mainnet for this gate.
+3. Create a fresh wallet in the app (or import one with
+   `.claude/skills/visual-diff/scripts/provision-wallet.sh`). Screens that show
+   a recovery phrase or password never go into the evidence; delete such
+   captures.
+4. Fund the wallet by hand from the testnet faucet with the `claudash:dash-faucet`
+   skill: ask once for what the flow needs (soft proof-of-work requests are
+   limited per hour and per amount; read `/api/status`). There is no automation
+   for local runs: `scripts/ci/release-qa/wallet.py` is tied to the release-QA
+   state, `det-cli` and a 1 tDASH cap, and is not meant for local use. Never
+   rotate addresses or faucets to get around a limit; if the faucet is down,
+   say so in the PR instead of claiming a test.
+5. Exercise the whole flow the PR touches, including creating every object it
+   needs (identity, credits, contracts), the happy path and the edge cases the
+   PR description promises. Compare each result with the description. Take a
+   screenshot at every meaningful step: before and after, success states, errors,
+   and disabled controls with their stated reason (`scrot`, or
+   `.claude/skills/visual-diff/scripts/cap.sh`).
+6. Check `det.log` in the data directory for panics, as for any GUI test.
+7. **Return the funds:** move identity credits back to the wallet (Identity →
+   Move to wallet), then send the remaining Core balance to the faucet's
+   `depositAddress` from `/api/status`. This full return of a disposable
+   testnet wallet is the one exception to the fund-movement cap in the safety
+   rules below. Amounts smaller than the withdrawal fee stay behind. Verify the
+   transactions on Insight.
+
+### Evidence and hosting
+
+- Put the PNGs and an `index.md` together. The index lists the PR head SHA, the
+  binary hash, each step with its expectation, result (PASS, FAIL or NOT TESTED)
+  and screenshot, any observations, and the faucet payout and return
+  transaction IDs.
+- Host them as a claude.ai Artifact when the session has the Claude Code
+  Artifact tool. Otherwise save them under `/data/artifacts/dash-evo-tool/<YYYY-MM-DD>/pr<N>-gui/`
+  on the maintainer's agent host, served at
+  `https://agentic.manago.cloud/artifacts/dash-evo-tool/<YYYY-MM-DD>/pr<N>-gui/`.
+  That host is approved for screenshot links only.
+- The PR body links the index and the key screenshots. **Never commit images to
+  the repository.**
+- For annotated galleries of what changed, use the `visual-diff` skill in
+  `.claude/skills/visual-diff/`.
+
 ## Release GUI QA in GitHub Actions
 
 `release-qa.yml` runs on GitHub-hosted `ubuntu-26.04`, called after the weekly
@@ -394,7 +461,9 @@ skill may still provide convenient screenshot and input tooling.
    irreversible and get explicit confirmation before broadcasting.
 5. **Cap fund movement.** When a scenario broadcasts a real transaction
    (withdrawal, send, etc.), move the smallest amount that still proves the
-   behavior (e.g. ≤10% of an available balance), never "whatever's available."
+   behavior (e.g. ≤10% of an available balance), never "whatever's available." Returning a disposable testnet
+   wallet's remainder to the faucet at the end of a GUI test gate is the one
+   exception.
 6. **Prefer destination paths that can't misfire.** Where the app offers a
    consensus-enforced or otherwise fixed destination (e.g. a masternode
    owner-key withdrawal forcing the registered payout address), use that path

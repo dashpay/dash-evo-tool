@@ -535,22 +535,55 @@ class Gallery(Case):
         self.assertIn("not listed", out)
 
 
+HARNESS = r"""
+const fs = require("fs");
+const page = fs.readFileSync(process.argv[2], "utf8");
+const hash = process.argv[3] || "";
+const json = page.match(/id="items">([\s\S]*?)<\/script>/)[1];
+const js = page.match(/<script>([\s\S]*?)<\/script>/)[1];
+const els = {};
+const make = () => ({children: [], classList: {toggle() {}}, style: {}, _t: "",
+  get textContent() { return this._t; }, set textContent(v) { this._t = v; this.children = []; },
+  append(...a) { this.children.push(...a); this.firstChild = this.children[0]; },
+  appendChild(c) { this.append(c); return c; }, scrollIntoView() {}});
+const document = {createElement: make,
+  getElementById: id => id === "items" ? {textContent: json} : (els[id] = els[id] || make())};
+const handlers = {};
+let shown = null;
+const history = {replaceState(a, b, h) { shown = h; }};
+new Function("document", "location", "history", "addEventListener", js)(
+  document, {hash: hash && "#" + hash}, history, (type, fn) => { handlers[type] = fn; });
+const state = () => ({name: els.name.textContent, hash: shown, caption: els.cap.children.map(c => c.textContent)});
+const states = [state()];
+for (const key of JSON.parse(process.argv[4] || "[]")) {
+  let prevented = 0;
+  handlers.keydown(Object.assign({preventDefault() { prevented++; }}, key));
+  states.push(Object.assign(state(), {prevented}));
+}
+console.log(JSON.stringify({states, strip: els.strip.children.map(d => d.firstChild.src)}));
+"""
+
+
 class EvidenceGallery(Case):
     INDEX = """# Run
 
 ## Setup
 | # | Step | Result |
 |---|---|---|
-| 00\u201301b | First launch | OK |
-| T1 | Footer | 26 | PASS |
+| 00–01b | First launch | OK |
 
 ## Flow
 | Step | Expectation | Screens | Result |
 |---|---|---|---|
+| T1 | Footer | 26 | PASS |
 | T2 | Problem leads to the field | 30, 31 | PASS |
-| T3 | Small window | 59\u201362 | PASS |
+| T3 | Small window | 59–62 | PASS |
 | T4 | Fee 0.30 DASH | 40 | PASS |
 """
+    NAMES = [
+        "00-a.png", "01-b.png", "01b-c.png", "02-d.png", "26-e.png", "30-f.png",
+        "31-g.png", "59-h.png", "60-i.png", "62-j.png", "63-k.png", "40-l.png",
+    ]
 
     def build(self, index=INDEX, names=(), *args):
         os.makedirs(self.root, exist_ok=True)
@@ -560,47 +593,66 @@ class EvidenceGallery(Case):
             Path(self.path("index.md")).write_text(index, encoding="utf-8")
         return run("evidence_gallery.py", self.root, *args)
 
-    def items(self):
-        page = Path(self.path("gallery.html")).read_text(encoding="utf-8")
-        found = re.search(r'id="items">(.*?)</script>', page, re.S)
-        return {i["src"]: i["cap"] for i in json.loads(found.group(1))}
+    def page(self):
+        return Path(self.path("gallery.html")).read_text(encoding="utf-8")
 
-    NAMES = [
-        "00-a.png", "01-b.png", "01b-c.png", "02-d.png", "26-e.png", "30-f.png",
-        "31-g.png", "59-h.png", "60-i.png", "62-j.png", "63-k.png", "40-l.png",
-    ]
+    def items(self):
+        found = re.search(r'id="items">(.*?)</script>', self.page(), re.S)
+        return {i["src"]: i["cap"] for i in json.loads(found.group(1))}
 
     def test_reference_forms_caption_the_screenshots_they_name(self):
         code, out = self.build(names=self.NAMES)
         self.assertEqual(code, 0, out)
         caps = self.items()
-        self.assertEqual(caps["26-e.png"], ["[Setup] T1 \u2014 Footer \u2014 PASS"])
         for name in ("00-a.png", "01-b.png", "01b-c.png"):
-            self.assertEqual(caps[name], ["[Setup] First launch \u2014 OK"], name)
+            self.assertEqual(caps[name], ["[Setup] First launch — OK"], name)
+        self.assertEqual(caps["26-e.png"], ["[Flow] T1 — Footer — PASS"])
         for name in ("30-f.png", "31-g.png"):
-            self.assertEqual(len(caps[name]), 1, name)
+            self.assertEqual(caps[name], ["[Flow] T2 — Problem leads to the field — PASS"], name)
         for name in ("59-h.png", "60-i.png", "62-j.png"):
-            self.assertEqual(caps[name], ["[Flow] T3 \u2014 Small window \u2014 PASS"], name)
-        self.assertEqual(caps["02-d.png"], [])
-        self.assertEqual(caps["63-k.png"], [])
+            self.assertEqual(caps[name], ["[Flow] T3 — Small window — PASS"], name)
+        self.assertEqual(caps["40-l.png"], ["[Flow] T4 — Fee 0.30 DASH — PASS"])
+        self.assertEqual((caps["02-d.png"], caps["63-k.png"]), ([], []))
 
-    def test_a_lettered_reference_names_only_that_screenshot(self):
-        index = "## S\n| Step | Screens |\n|---|---|\n| X | 01b |\n| Y | 02 |\n"
-        self.build(index, ["01-a.png", "01b-b.png", "02-c.png", "02b-d.png"])
+    def test_numeric_step_ids_and_measurements_stay_caption_text(self):
+        index = "## S\n| Step | Width | Screens |\n|---|---|---|\n| 12 | 100 | 26 |\n"
+        self.build(index, ["12-a.png", "100-b.png", "26-c.png"])
         caps = self.items()
-        self.assertEqual(caps["01-a.png"], [])
-        self.assertEqual(len(caps["01b-b.png"]), 1)
-        self.assertEqual((len(caps["02-c.png"]), len(caps["02b-d.png"])), (1, 1))
+        self.assertEqual(caps["26-c.png"], ["[S] 12 — 100"])
+        self.assertEqual((caps["12-a.png"], caps["100-b.png"]), ([], []))
 
-    def test_numbers_inside_other_text_are_not_references(self):
-        self.build(names=self.NAMES)
-        self.assertEqual(self.items()["40-l.png"], ["[Flow] T4 \u2014 Fee 0.30 DASH \u2014 PASS"])
-        self.assertNotIn("30", "".join(self.items()["02-d.png"]))
+    def test_only_a_screenshot_column_names_screenshots(self):
+        index = (
+            "## A\n| Step | Result |\n|---|---|\n| T | 26 |\n\n"
+            "## B\n| Step | SHOTS |\n|---|---|\n| T | 27 |\n\n"
+            "## C\n| Step | Screenshot |\n|---|---|\n| T | 28 |\n| broken row\n| T |\n"
+        )
+        self.build(index, ["26-a.png", "27-b.png", "28-c.png"])
+        caps = self.items()
+        self.assertEqual(caps["26-a.png"], [])
+        self.assertEqual((caps["27-b.png"], caps["28-c.png"]), (["[B] T"], ["[C] T"]))
 
-    def test_the_neutral_caption_for_an_unreferenced_screenshot(self):
-        self.build(names=self.NAMES)
-        page = Path(self.path("gallery.html")).read_text(encoding="utf-8")
-        self.assertIn("No step in index.md references this screenshot.", page)
+    def test_ranges_compare_numbers_and_letters_in_order(self):
+        index = (
+            "## R\n| Step | Screens |\n|---|---|\n"
+            "| low | 00–01b |\n| high | 01b-03 |\n| one | 26 |\n| exact | 27b |\n"
+        )
+        names = ["00-a", "01-a", "01b-a", "01c-a", "02-a", "03-a", "03x-a", "04-a",
+                 "26-a", "26b-a", "27-a", "27b-a", "27c-a"]
+        self.build(index, [n + ".png" for n in names])
+        caps = self.items()
+        got = {n: "".join(c.split("] ")[1] for c in caps[n + ".png"]) for n in names}
+        self.assertEqual(
+            got,
+            {"00-a": "low", "01-a": "low", "01b-a": "lowhigh", "01c-a": "high",
+             "02-a": "high", "03-a": "high", "03x-a": "high", "04-a": "",
+             "26-a": "one", "26b-a": "one", "27-a": "", "27b-a": "exact", "27c-a": ""},
+        )
+
+    def test_unreferenced_screenshots_are_reported_and_get_a_neutral_caption(self):
+        code, out = self.build(names=self.NAMES)
+        self.assertIn("no index.md row names: 02-d.png, 63-k.png", out)
+        self.assertIn("No step in index.md references this screenshot.", self.page())
 
     def test_hostile_text_is_never_markup(self):
         index = (
@@ -609,23 +661,20 @@ class EvidenceGallery(Case):
         )
         code, _ = self.build(index, ["01-a<b>.png"], "--title", '"><script>alert(3)</script>')
         self.assertEqual(code, 0)
-        page = Path(self.path("gallery.html")).read_text(encoding="utf-8")
+        page = self.page()
         for raw in ("<script>alert", "<img src=x", '"><script', "</script><script"):
             self.assertNotIn(raw, page)
         self.assertIn("&lt;script&gt;alert(3)", page)
         self.assertIn("alert(2)", "".join(self.items()["01-a<b>.png"]))
 
-    def test_navigation_deep_link_and_links_are_present(self):
+    def test_only_index_md_is_linked_and_the_page_needs_no_network(self):
         Path(self.path("tooling.md")).write_text("x")
+        Path(self.path("a b#c.md")).write_text("x")
         self.build(names=self.NAMES)
-        page = Path(self.path("gallery.html")).read_text(encoding="utf-8")
-        for marker in ("ArrowLeft", "ArrowRight", '"Home"', '"End"', 'id="strip"',
-                       "location.hash", 'href="index.md"', 'href="tooling.md"'):
+        page = self.page()
+        self.assertEqual(re.findall(r'href="([^"]*)"', page), ["index.md"])
+        for marker in ("ArrowLeft", "ArrowRight", "Home", "End", 'id="strip"', "location.hash"):
             self.assertIn(marker, page, marker)
-
-    def test_the_page_needs_no_network(self):
-        self.build(names=self.NAMES)
-        page = Path(self.path("gallery.html")).read_text(encoding="utf-8")
         self.assertNotRegex(page, r"(?i)(https?:)?//[a-z0-9.-]+\.[a-z]{2,}")
         self.assertNotRegex(page, r"(?i)<(link|script)[^>]+\bsrc=")
 
@@ -634,18 +683,66 @@ class EvidenceGallery(Case):
         self.assertEqual(code, 2)
         self.assertIn("index.md not found", out)
         empty = self.path("empty")
-        os.makedirs(empty)
+        os.makedirs(os.path.join(empty, "00-empty.png"))
         Path(empty, "index.md").write_text(self.INDEX)
         code, out = run("evidence_gallery.py", empty)
         self.assertEqual(code, 2)
         self.assertIn("no *.png", out)
         self.assertFalse(os.path.exists(os.path.join(empty, "gallery.html")))
 
+    def test_symlinks_and_directories_are_not_evidence(self):
+        self.build(names=["01-a.png"])
+        os.makedirs(self.path("02-dir.png"))
+        os.symlink(self.path("01-a.png"), self.path("03-link.png"))
+        self.assertEqual(run("evidence_gallery.py", self.root)[0], 0)
+        self.assertEqual(list(self.items()), ["01-a.png"])
+        other = self.path("linked")
+        os.makedirs(other)
+        image(os.path.join(other, "01-a.png"))
+        os.symlink(self.path("index.md"), os.path.join(other, "index.md"))
+        code, out = run("evidence_gallery.py", other)
+        self.assertEqual(code, 2)
+        self.assertIn("index.md not found", out)
+
     def test_output_is_deterministic(self):
         self.build(names=self.NAMES)
         first = Path(self.path("gallery.html")).read_bytes()
         self.build(names=self.NAMES)
         self.assertEqual(first, Path(self.path("gallery.html")).read_bytes())
+
+    def dom(self, hash="", keys=()):
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is not installed")
+        harness = self.path("harness.js")
+        Path(harness).write_text(HARNESS)
+        r = subprocess.run(
+            [node, harness, self.path("gallery.html"), hash, json.dumps(list(keys))],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_navigation_handlers_in_the_generated_page(self):
+        index = "## S\n| Step | Screens |\n|---|---|\n| A | 01 |\n"
+        self.build(index, ["01-a.png", "02-a b#c.png", "03-c.png"])
+        key = lambda k, **kw: dict(key=k, **kw)
+        out = self.dom(keys=[key("ArrowLeft"), key("ArrowRight"), key("End"), key("ArrowRight"),
+                             key("Home"), key("x"), key("ArrowRight", ctrlKey=True)])
+        names = [s["name"] for s in out["states"]]
+        self.assertEqual(names, ["01-a.png", "03-c.png", "01-a.png", "03-c.png", "01-a.png",
+                                 "01-a.png", "01-a.png", "01-a.png"])
+        self.assertEqual([s["prevented"] for s in out["states"][1:]], [1, 1, 1, 1, 1, 0, 0])
+        self.assertEqual(out["states"][0]["caption"], ["[S] A"])
+        self.assertEqual(out["states"][1]["caption"], ["No step in index.md references this screenshot."])
+        self.assertEqual(out["strip"], ["01-a.png", "02-a%20b%23c.png", "03-c.png"])
+        self.assertEqual(out["states"][1]["hash"], "#03-c.png")
+
+    def test_a_deep_link_opens_that_screenshot_and_a_bad_hash_falls_back(self):
+        self.build("## S\n| Step | Screens |\n|---|---|\n", ["01-a.png", "02-a b#c.png"])
+        self.assertEqual(self.dom("02-a%20b%23c.png")["states"][0]["name"], "02-a b#c.png")
+        for bad in ("%E0%A4%A", "missing.png", ""):
+            self.assertEqual(self.dom(bad)["states"][0]["name"], "01-a.png", bad)
 
 
 class EnvValue(unittest.TestCase):

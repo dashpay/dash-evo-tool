@@ -3,16 +3,23 @@
 
 usage: evidence_gallery.py DIR [--title TITLE]
 
-DIR holds NN-name.png screenshots (NN = two or more digits, optional letter) and
-an index.md whose tables list steps. A table cell that holds only screenshot
-numbers ("26", "30, 31", "59-62", "00-01b") ties that row to those screenshots;
-the row's other cells, under its `##` heading, become their caption. "26" also
-matches 26b; "01b" matches only 01b; a range matches every number inside it.
-Unreferenced screenshots get a neutral caption.
+DIR must hold only screenshots you have inspected (regular `NN-name.png` files,
+NN = two or more digits, optional letter) and a sanitized `index.md`: nothing
+is shared that is not checked first. Symlinks and directories are ignored.
+
+Captions come from the Markdown tables of index.md. A table ties its rows to
+screenshots only if its header row has a column named `#`, `Screen(s)`,
+`Screenshot(s)` or `Shot(s)` (any case). In such a column, a cell made only of
+references ("26", "30, 31", "59-62", "00-01b"; hyphen, en or em dash) names
+screenshots; every other cell stays in the caption, numbers included. Tables
+without such a column are ignored. A reference "26" matches 26 and 26b, "01b"
+only 01b, and a range matches the ordered (number, letter) pairs between its
+ends ("00-01b" covers 00, 01 and 01b, not 01c). Screenshots that no row names
+get a neutral caption and are listed on stderr.
 
 gallery.html references the files by relative name: keep it beside the PNGs and
-index.md (every *.md in DIR is linked). Arrow keys, Home/End and the thumbnail
-strip navigate; `gallery.html#NN-name.png` opens one screenshot. No external
+index.md (the only link it adds). Arrow keys, Home/End and the thumbnail strip
+navigate; `gallery.html#NN-name.png` opens one screenshot. No external
 resources, no timestamps: the same input gives the same bytes.
 """
 
@@ -23,11 +30,13 @@ import re
 import sys
 from pathlib import Path
 
-ITEM = r"\d{2,}[a-z]?(?:\s*[–—-]\s*\d{2,}[a-z]?)?"
+DASH = "[\u2013\u2014-]"
+ITEM = rf"\d{{2,}}[a-z]?(?:\s*{DASH}\s*\d{{2,}}[a-z]?)?"
 REFS = re.compile(rf"{ITEM}(?:\s*,\s*{ITEM})*")
-ONE = re.compile(r"(\d{2,})([a-z]?)(?:\s*[–—-]\s*(\d{2,})[a-z]?)?")
+ONE = re.compile(rf"(\d{{2,}})([a-z]?)(?:\s*{DASH}\s*(\d{{2,}})([a-z]?))?")
 STEM = re.compile(r"(\d+)([a-z]?)(?=[-_.])")
 SEPARATOR = re.compile(r"[\s|:-]+")
+HEADERS = {"#", "screen", "screens", "screenshot", "screenshots", "shot", "shots"}
 NEUTRAL = "No step in index.md references this screenshot."
 
 PAGE = """<!doctype html><html><head><meta charset="utf-8">
@@ -50,7 +59,7 @@ a{color:var(--acc)}
 @media (max-width:700px){#main{flex-direction:column}#strip{width:auto;height:90px;display:flex;overflow-x:auto;border-left:0;border-top:1px solid var(--bd)}#strip div{width:110px;flex:none;margin-right:4px}}
 </style></head><body>
 <header><button id="prev" aria-label="Previous">&larr;</button><b id="name"></b><span id="pos"></span><button id="next" aria-label="Next">&rarr;</button>
-__LINKS__<span class="mut">keys: &larr; &rarr; Home End</span></header>
+<a href="index.md">index.md</a><span class="mut">keys: &larr; &rarr; Home End</span></header>
 <div id="main"><div id="view"><img id="img" alt=""><div id="cap"></div></div><div id="strip"></div></div>
 <script type="application/json" id="items">__ITEMS__</script>
 <script>
@@ -65,9 +74,10 @@ function show(k){i=(k+items.length)%items.length;const it=items[i];$("img").src=
  [...strip.children].forEach((d,n)=>d.firstChild.classList.toggle("on",n===i));strip.children[i].scrollIntoView({block:"nearest",inline:"nearest"});
  history.replaceState(null,"","#"+url(it.src))}
 $("prev").onclick=()=>show(i-1);$("next").onclick=()=>show(i+1);
-addEventListener("keydown",e=>{if(e.altKey||e.ctrlKey||e.metaKey)return;
- if(e.key==="ArrowLeft")show(i-1);else if(e.key==="ArrowRight")show(i+1);else if(e.key==="Home")show(0);else if(e.key==="End")show(items.length-1)});
-const start=()=>show(Math.max(0,items.findIndex(x=>x.src===decodeURIComponent(location.hash.slice(1)))));
+const keys={ArrowLeft:()=>show(i-1),ArrowRight:()=>show(i+1),Home:()=>show(0),End:()=>show(items.length-1)};
+addEventListener("keydown",e=>{if(e.altKey||e.ctrlKey||e.metaKey||!keys[e.key])return;e.preventDefault();keys[e.key]()});
+const hashName=()=>{try{return decodeURIComponent(location.hash.slice(1))}catch(e){return""}};
+const start=()=>show(Math.max(0,items.findIndex(x=>x.src===hashName())));
 addEventListener("hashchange",start);start();
 </script></body></html>
 """
@@ -82,38 +92,51 @@ def clean(cell):
     return re.sub(r"[`*]", "", cell).strip()
 
 
+def cells(line):
+    return [clean(c) for c in line.strip().strip("|").split("|")]
+
+
 def matches(refs, number, letter):
     """True when the reference list REFS names the screenshot (NUMBER, LETTER)."""
-    for first, first_letter, last in ONE.findall(refs):
+    key = (int(number), letter)
+    for first, first_letter, last, last_letter in ONE.findall(refs):
         if last:
-            if int(first) <= int(number) <= int(last):
-                return True
-        elif int(first) == int(number) and first_letter in ("", letter):
+            low, high = (int(first), first_letter), (int(last), last_letter or "\uffff")
+        elif first_letter:
+            low = high = (int(first), first_letter)
+        else:
+            low, high = (int(first), ""), (int(first), "\uffff")
+        if low <= key <= high:
             return True
     return False
 
 
 def parse_rows(text):
-    """Yield (section, reference cell, caption text) for every table row with one."""
-    section, header, rows = "", None, []
+    """Return (section, references, caption) for each row of a table with a screenshot column."""
+    rows, section, columns = [], "", set()
     lines = text.splitlines()
     for n, line in enumerate(lines):
         if line.startswith("#"):
             section = line.lstrip("#").strip()
-        if not line.startswith("|") or SEPARATOR.fullmatch(line):
+        if not line.startswith("|"):
+            columns = set()
             continue
-        nxt = lines[n + 1] if n + 1 < len(lines) else ""
-        if nxt.startswith("|") and SEPARATOR.fullmatch(nxt):
-            continue  # a header row
-        cells = [clean(c) for c in line.strip().strip("|").split("|")]
-        refs = [c for c in cells if REFS.fullmatch(c)]
-        if not refs:
+        if SEPARATOR.fullmatch(line):
             continue
-        # The first reference cell may be the row id itself ("30" / "T1"): keep it
-        # in the caption only when it is not the cell that names the screenshots.
-        rest = [c for c in cells if c and c not in refs]
-        rows.append((section, ", ".join(refs), " — ".join(rest)))
+        following = lines[n + 1] if n + 1 < len(lines) else ""
+        if following.startswith("|") and SEPARATOR.fullmatch(following):
+            columns = {i for i, c in enumerate(cells(line)) if c.lower() in HEADERS}
+            continue
+        row = cells(line)
+        named = [i for i in sorted(columns) if i < len(row) and REFS.fullmatch(row[i])]
+        if named:
+            caption = " \u2014 ".join(c for i, c in enumerate(row) if c and i not in named)
+            rows.append((section, ", ".join(row[i] for i in named), caption))
     return rows
+
+
+def regular(path):
+    return path.is_file() and not path.is_symlink()
 
 
 def main():
@@ -122,9 +145,9 @@ def main():
     ap.add_argument("--title", default="Screenshot gallery")
     args = ap.parse_args()
     d = Path(args.directory)
-    if not (d / "index.md").is_file():
+    if not regular(d / "index.md"):
         die(f"{d}/index.md not found")
-    pngs = sorted(p.name for p in d.glob("*.png"))
+    pngs = sorted(p.name for p in d.glob("*.png") if regular(p))
     if not pngs:
         die(f"no *.png in {d}")
     rows = parse_rows((d / "index.md").read_text(encoding="utf-8"))
@@ -142,22 +165,20 @@ def main():
         .replace("<", "\\u003c")
         .replace(">", "\\u003e")
         .replace("&", "\\u0026")
-        .replace(" ", "\\u2028")
-        .replace(" ", "\\u2029")
-    )
-    links = "".join(
-        f'<a href="{html.escape(p.name, quote=True)}">{html.escape(p.name)}</a>'
-        for p in sorted(d.glob("*.md"))
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
     )
     fill = {
         "__TITLE__": html.escape(args.title),
-        "__LINKS__": links,
         "__NEUTRAL__": json.dumps(NEUTRAL),
         "__ITEMS__": data,
     }
     page = re.sub("|".join(fill), lambda m: fill[m.group()], PAGE)
     (d / "gallery.html").write_text(page, encoding="utf-8")
-    print(f"{d}/gallery.html: {len(items)} screenshots, {sum(1 for x in items if x['cap'])} captioned")
+    unnamed = [x["src"] for x in items if not x["cap"]]
+    if unnamed:
+        print("note: no index.md row names: " + ", ".join(unnamed), file=sys.stderr)
+    print(f"{d}/gallery.html: {len(items)} screenshots, {len(items) - len(unnamed)} captioned")
 
 
 if __name__ == "__main__":

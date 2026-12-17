@@ -20,7 +20,7 @@ doesn't cover.
 
 For routine development testing: if a scenario can be expressed as a `kittest`
 test, write a `kittest` test instead — it's faster, deterministic, and runs in
-CI on every PR. Reach for this tier only when the thing under test genuinely
+CI on eligible PRs. Reach for this tier only when the thing under test genuinely
 needs a real display, real network timing, or a flow `kittest` can't simulate.
 
 This guidance does not replace the
@@ -50,40 +50,59 @@ head and replace the evidence before human review.
 
 ### Procedure
 
-1. Build the exact PR head in a separate worktree. Record the commit SHA and
-   `sha256sum "$BIN"` of the binary under test (see
+Do the setup with `det-cli` from the same build as the GUI; drive the GUI only
+for steps `det-cli` lacks (identity registration) and for the screens the PR
+changes. One process at a time uses a data directory: run `det-cli` before the
+GUI starts or after it is closed, never against a running GUI.
+
+1. Build the exact PR head in a separate worktree: the GUI and
+   `cargo build --bin det-cli --features cli`. Record the commit SHA and
+   `sha256sum "$BIN"` of the GUI binary (see
    [How to run a scenario](#how-to-run-a-scenario) for `BIN`).
-2. Launch it as described there with a fresh data directory. The default
-   network is **Mainnet**. Before creating a wallet, select **Testnet** in
-   Settings → Network and check that the app shows Testnet; if a Mainnet sync
-   has already started, stop it first. Never use mainnet for this gate.
-3. Create a new, empty wallet in the app, only for this run. Never use a shared
-   test (E2E) wallet or any wallet that holds other funds: step 7 returns the
-   whole balance.
-4. Fund it by hand from the testnet faucet with the `claudash:dash-faucet`
-   skill. Check the faucet's Testnet `depositAddress` in `/api/status` first,
-   ask once for what the flow needs (limits are in `/api/status`), and never
-   rotate addresses or faucets to get around a limit. There is no automation
-   for local runs: `scripts/ci/release-qa/wallet.py` is tied to the release-QA
-   state, `det-cli` and a 1 tDASH cap, and is not meant for local use.
-5. Exercise the whole flow the PR touches, including creating every object it
+2. Prepare a fresh data directory as described there, then, before the first GUI
+   launch, select testnet and create an empty wallet used only for this run
+   (the default network is **Mainnet**, so never launch the GUI first):
+
+   ```bash
+   det() { env -u MCP_API_KEY DASH_EVO_DATA_DIR="$DATADIR" RUST_LOG=off "$DET_CLI" --standalone "$@"; }
+   det network-switch network=testnet
+   python3 -c 'from mnemonic import Mnemonic; print(Mnemonic("english").generate(strength=256))' \
+     | det core-wallet-import --mnemonic-stdin network=testnet alias=gate
+   det core-address-create network=testnet wallet-id=<id returned by the import>
+   ```
+
+   The phrase stays in the pipe: never in a file, argument, log or screenshot.
+   Never use a shared test (E2E) wallet or any wallet that holds other funds:
+   step 6 returns the whole balance.
+3. Fund that address by hand from the testnet faucet with the
+   `claudash:dash-faucet` skill. Check the faucet's Testnet `depositAddress` in
+   `/api/status` first, ask once for what the flow needs (limits are in
+   `/api/status`), and never rotate addresses or faucets to get around a limit.
+   There is no automation for local runs: `scripts/ci/release-qa/wallet.py` is
+   tied to the release-QA state, `det-cli` and a 1 tDASH cap, and is not meant
+   for local use. Check the balance with `det core-balances-get`.
+4. Launch the GUI on the same data directory and check that it shows Testnet.
+   Exercise the whole flow the PR touches, including creating every object it
    needs (identity, credits, contracts), the happy path and the edge cases the
    PR description promises. Compare each result with the description. Take a
-   screenshot at every meaningful step: before and after, success states, errors,
-   and disabled controls with their stated reason (`scrot`, or
+   screenshot at every meaningful step: before and after, success states,
+   errors, and disabled controls with their stated reason (`scrot`, or
    `.claude/skills/visual-diff/scripts/cap.sh`). While any secret is visible or
    being typed (recovery phrase, password, private key or WIF, token), do not
    capture the full screen: crop around it or omit the shot. Inspect every
-   image before sharing it.
-6. Check `det.log` in the data directory for panics, as for any GUI test.
-7. **Return the funds.** Withdraw whatever is recoverable from identities,
-   Platform addresses and the shielded pool to Core (for an identity: Identity
-   → Move to wallet), wait until it shows as spendable in Core, then send the
-   Core remainder to the faucet's `depositAddress`. This full return of a
-   disposable testnet wallet is the one exception to the fund-movement cap in
-   the safety rules below. Verify the transactions on Insight and record the
-   faucet payout and every return transaction ID, plus any residual balance and
-   why it stays (for example, smaller than a withdrawal fee).
+   image before sharing it. Credits top-ups and similar setup can use
+   `det identity-credits-topup` between GUI runs instead of the GUI.
+5. Check `det.log` in the data directory for panics, as for any GUI test.
+6. **Return the funds.** Close the GUI. With `det`, withdraw whatever is
+   recoverable from identities, Platform addresses and the shielded pool to Core
+   (`identity-credits-withdraw` and the matching commands), wait until
+   `core-balances-get` shows it spendable, then `core-funds-send` the Core
+   balance less the network fee to the faucet's `depositAddress`. This full
+   return of a disposable testnet wallet is the one exception to the
+   fund-movement cap in the safety rules below. Verify the transactions on
+   Insight and record the faucet payout and every return transaction ID, plus
+   any residual balance and why it stays (for example, smaller than a
+   withdrawal fee).
 
 If the faucet is down or the run cannot be completed or refunded, say so in the
 PR, mark the untested parts NOT TESTED, and keep the PR out of human review
@@ -91,11 +110,15 @@ until the run and refund are done.
 
 ### Evidence and hosting
 
-The standard evidence is a **screenshot gallery**: one self-contained
-`gallery.html` with arrow-key navigation, a thumbnail strip, a caption per
-screenshot and a link to `index.md`.
+The standard evidence is a **screenshot gallery**: one offline `gallery.html`
+(inline CSS and JavaScript) kept beside its PNGs and `index.md`, with arrow-key
+navigation, a thumbnail strip, a caption per screenshot and a link to
+`index.md`.
 
-- Keep the PNGs (`NN-name.png`) and an `index.md` together. The index lists the
+- Keep the PNGs (`NN-name.png`) and an `index.md` together in a clean
+  directory that holds only inspected screenshots (no uncropped originals), a
+  sanitized `index.md` and the generated gallery. Read the captions and file
+  names before publishing: they come from your own text. The index lists the
   PR head SHA, the binary hash, each step with its expectation, result (PASS,
   FAIL or NOT TESTED) and the screenshot numbers, observations, and the
   transaction IDs.

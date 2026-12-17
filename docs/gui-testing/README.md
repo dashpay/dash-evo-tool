@@ -18,10 +18,14 @@ doesn't cover.
 | `tests/backend-e2e/` | `BackendTask`s directly, no UI | Live testnet | Backend correctness (SDK calls, signing, persistence) without UI concerns |
 | **`docs/gui-testing/`** (this dir) | The actual compiled binary, real display | Live testnet (usually) | End-to-end flows a user would actually experience — navigation, real async timing, visual verification |
 
-If a scenario can be expressed as a `kittest` test, write a `kittest` test
-instead — it's faster, deterministic, and runs in CI on every PR. Reach for
-this tier only when the thing under test genuinely needs a real display, real
-network timing, or a flow `kittest` can't simulate.
+For routine development testing: if a scenario can be expressed as a `kittest`
+test, write a `kittest` test instead — it's faster, deterministic, and runs in
+CI on every PR. Reach for this tier only when the thing under test genuinely
+needs a real display, real network timing, or a flow `kittest` can't simulate.
+
+This guidance does not replace the
+[GUI test gate](#gui-test-gate-for-gui-changing-prs): a GUI-changing PR needs
+the real-app run before human review even when a `kittest` covers the change.
 
 ## GUI test gate for GUI-changing PRs
 

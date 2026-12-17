@@ -527,7 +527,8 @@ launch_gui() {
       || { echo "active network is not $EXPECT_NET" >&2; return 1; }
   fi
   pgrep -af dash-evo-tool  # informational
-  LOG="$DATADIR/gui-test-launch-$(date +%s).log"
+  [ -z "${APP_PID:-}" ] || { echo "run stop_gui for the previous session first" >&2; return 1; }
+  LOG=$(mktemp "$DATADIR/gui-test-launch-XXXXXX.log") || return 1
   DASH_EVO_DATA_DIR="$DATADIR" RUST_LOG=info,wgpu_hal=warn nohup "$BIN" >"$LOG" 2>&1 &
   APP_PID=$!
   WID=
@@ -546,7 +547,8 @@ launch_gui
 ```
 
 Run `xdotool windowactivate --sync "$WID"` again before each click or key. Close
-the app with `stop_gui` (or its window button), and only then run `det-cli` on
+the app with `stop_gui`; after closing the window by hand, still run `stop_gui`
+to collect the exit status before any relaunch. Only then run `det-cli` on
 the same data directory. A SIGKILL can corrupt the throwaway profile.
 
 ### Accessibility tree
@@ -635,9 +637,9 @@ skill may still provide convenient screenshot and input tooling.
    owner-key withdrawal forcing the registered payout address), use that path
    over one where you type an arbitrary address by hand.
 7. **Check the logs, not just the screen.** A crash or panic doesn't always
-   show a UI error — check `det.log` (older builds also `det-stderr.log`) in the test's data
-   directory (or the default location if unset) and the launch log for
-   `panicked at`, `location=...rs:N` or `FATAL: SIG...` even when the UI
+   show a UI error — after every session check `det*.log` (older builds also
+   `det-stderr.log`) in the test's data directory (or the default location if
+   unset) and every `gui-test-launch-*.log` for `panicked at`, `location=...rs:N` or `FATAL: SIG...` even when the UI
    appeared to work.
 
 For annotated screenshots that show what changed in the UI between two builds (slides, release review), see the `visual-diff` skill in `.claude/skills/visual-diff/`.

@@ -1582,6 +1582,11 @@ fn shield_fee_reserve(platform_version: &PlatformVersion) -> u64 {
     platform_wallet::shield_fee_reserve_credits(platform_version).unwrap_or(0)
 }
 
+/// Approximate net amount when resuming a lock, using its quoted Platform fee.
+pub(crate) fn pending_shield_net_duffs(locked: u64, fee: u64) -> u64 {
+    locked.saturating_sub(fee)
+}
+
 /// The protocol's registration charge for the exact reviewed contract.
 /// Processing and storage charges are additional; this is not a settled total fee.
 pub fn token_creator_registration_charge(

@@ -260,7 +260,16 @@ impl TaskManager {
     /// ordinary-task and tracked-join waits reach a bounded outcome. This does
     /// **not** block the calling thread, so the UI can keep repainting.
     pub fn shutdown_async(&self) -> tokio::sync::oneshot::Receiver<TaskShutdownOutcome> {
+        self.shutdown_async_with_cancel(|| {})
+    }
+
+    /// Close admission and cancel domain waits before starting tracked joins.
+    pub(crate) fn shutdown_async_with_cancel(
+        &self,
+        cancel: impl FnOnce(),
+    ) -> tokio::sync::oneshot::Receiver<TaskShutdownOutcome> {
         let tasks = self.begin_shutdown();
+        cancel();
         let active_names = self.active_names.clone();
 
         let (tx, rx) = tokio::sync::oneshot::channel::<TaskShutdownOutcome>();
@@ -468,6 +477,46 @@ impl Default for TaskManager {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn shield_shutdown_cancels_wait_before_join_and_wallet_shutdown() {
+        use futures::FutureExt;
+        let manager = TaskManager::new();
+        let finality = tokio_util::sync::CancellationToken::new();
+        assert!(
+            finality.cancelled().now_or_never().is_none(),
+            "normal use keeps waiting"
+        );
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let waiter_token = finality.clone();
+        let waiter_events = events.clone();
+        assert!(
+            manager
+                .spawn_tracked_sync(
+                    "shield finality",
+                    async move {
+                        waiter_token.cancelled().await;
+                        waiter_events.lock().unwrap().push("request finished");
+                    },
+                    |_| async {}
+                )
+                .is_ok()
+        );
+        let shutdown = manager.shutdown_async_with_cancel(|| {
+            events.lock().unwrap().push("cancel");
+            finality.cancel();
+        });
+        assert!(
+            finality.is_cancelled(),
+            "finality must be cancelled before joins begin"
+        );
+        assert_eq!(shutdown.await.unwrap(), TaskShutdownOutcome::Complete);
+        events.lock().unwrap().push("wallet shutdown");
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["cancel", "request finished", "wallet shutdown"]
+        );
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 

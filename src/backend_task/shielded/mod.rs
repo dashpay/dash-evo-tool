@@ -23,6 +23,11 @@ use std::sync::Arc;
 /// the coordinator store, not through a task.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ShieldedTask {
+    /// Finish the interrupted Type 18 transfer selected by the user.
+    ResumeAssetLock {
+        seed_hash: WalletSeedHash,
+        out_point: dash_sdk::dpp::dashcore::OutPoint,
+    },
     /// Shield core DASH directly into the shielded pool via asset lock (Type 18).
     ShieldFromAssetLock {
         seed_hash: WalletSeedHash,
@@ -107,6 +112,17 @@ impl AppContext {
         backend: &crate::wallet_backend::WalletBackend,
     ) -> Result<BackendTaskSuccessResult, TaskError> {
         match task {
+            ShieldedTask::ResumeAssetLock {
+                seed_hash,
+                out_point,
+            } => {
+                backend.resume_pending_shield(seed_hash, out_point).await?;
+                self.refresh_shielded_balance_snapshot(&seed_hash).await;
+                Ok(BackendTaskSuccessResult::ShieldedFromAssetLock {
+                    seed_hash,
+                    amount: None,
+                })
+            }
             ShieldedTask::ShieldFromAssetLock {
                 seed_hash,
                 amount_duffs,

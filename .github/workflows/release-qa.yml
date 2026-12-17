@@ -57,7 +57,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       startsWith(github.workflow_ref, format('{0}/.github/workflows/release-qa.yml@', github.repository))
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     outputs:
@@ -196,7 +196,7 @@ jobs:
       !cancelled() && inputs.tag == '' && github.event_name != 'pull_request' &&
       (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/v1.0-dev') &&
       !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read

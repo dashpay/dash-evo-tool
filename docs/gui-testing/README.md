@@ -86,7 +86,8 @@ GUI starts or after it is closed, never against a running GUI.
    for local use. Check the balance with
    `det core-balances-get wallet-id=gate network=testnet`.
 4. Run `det network-info` and stop unless `active` is `testnet`, then launch the
-   GUI on that directory. After every launch, confirm Testnet on screen before
+   GUI on that directory with `EXPECT_NET=testnet` (see the launch function
+   below). After every launch, confirm Testnet on screen before
    any step that moves funds: if the saved network fails to start, the app
    falls back to another one (Mainnet first).
    Exercise the whole flow the PR touches, including creating every object it
@@ -419,23 +420,35 @@ The check needs `xdpyinfo` (package `x11-utils` on Debian and Ubuntu). Without
 it a working display reads as unreachable and every scenario skips its launch,
 so confirm `command -v xdpyinfo` prints a path before you start.
 
-To leave every desktop alone, run in a private session, as release QA does: its
-own display (Xvfb 1280x800x24, authenticated, started only once ready), window
-manager and session bus, with the desktop's Wayland, bus and AT-SPI variables
-removed (winit prefers Wayland, so an inherited `WAYLAND_DISPLAY` would open the
-app on the real desktop). This starts a shell inside such a session; run every
-later command there and `exit` to stop it all:
+To leave every desktop alone, run in a private session, as release QA does.
+Requirements: its own display (Xvfb 1280x800x24, `-displayfd` so the number is
+allocated atomically, `-nolisten tcp`; no xauth cookie, so other local users
+are kept out only by the server's default access control), window manager and
+session bus; a throwaway `HOME` and `GSETTINGS_BACKEND=memory` (the AT-SPI
+setup writes settings into the user's dconf); none of the desktop's Wayland,
+bus, AT-SPI or session-manager variables (winit prefers Wayland, so an
+inherited `WAYLAND_DISPLAY` would open the app on the real desktop); readiness
+checked inside the session; any failure aborts. Build and `export BIN DET_CLI`
+first (see below: the session's `HOME` hides your toolchain). This opens a shell
+in such a session; run every later command there and `exit` to stop it all.
+Skip the desktop `DISPLAY` check above: it would query the desktop.
 
 ```bash
-env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u AT_SPI_BUS_ADDRESS -u DBUS_SESSION_BUS_ADDRESS \
-  xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp" \
-  dbus-run-session -- bash --noprofile --norc
-```
-
-In that shell, start the window manager and check it is alive:
-
-```bash
-openbox & WM=$!; sleep 1; kill -0 "$WM" || echo "openbox did not start" >&2
+(
+set -euo pipefail
+HOME=$(mktemp -d); export HOME GSETTINGS_BACKEND=memory
+unset WAYLAND_DISPLAY WAYLAND_SOCKET AT_SPI_BUS_ADDRESS AT_SPI_DISPLAY SESSION_MANAGER DBUS_SESSION_BUS_ADDRESS
+Xvfb -displayfd 3 -screen 0 1280x800x24 -nolisten tcp 3>"$HOME/display" & XVFB=$!
+trap 'kill "$XVFB" 2>/dev/null || true' EXIT
+for _ in $(seq 50); do [ -s "$HOME/display" ] && break; sleep 0.1; done
+DISPLAY=:$(cat "$HOME/display"); export DISPLAY
+xdpyinfo >/dev/null  # this session's own display
+dbus-run-session -- bash --noprofile --norc -euo pipefail -c '
+openbox --sm-disable & WM=$!
+for _ in $(seq 50); do xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id" && break; sleep 0.1; done
+kill -0 "$WM"; xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id"
+exec bash --noprofile --norc'
+)
 ```
 
 On a minimal Ubuntu host, egui/eframe also needs an X keyboard library and a
@@ -466,36 +479,37 @@ test -x "$BIN"
 Prepare isolated state first, then launch the binary as a detached process.
 The app redirects some diagnostics into its data directory, so inspect both
 the launch log and `det.log` (older builds also `det-stderr.log`) after a crash
-or panic.
+or panic. Any failure stops the setup; do not go on after an error.
 
 ```bash
-DATADIR=$(mktemp -d)
-cp .env.example "$DATADIR/.env"
-LOG="$DATADIR/gui-test-launch.log"
+DATADIR=$(mktemp -d) && cp .env.example "$DATADIR/.env" \
+  && LOG="$DATADIR/gui-test-launch.log" || { unset DATADIR; echo "data directory setup failed: stop" >&2; }
 ```
 
 Do the network and wallet setup in the gate's steps 2 and 3 now if this run
-needs them, then launch:
+needs them. For a gate run set `EXPECT_NET=testnet` first: the launch then
+re-checks `det network-info` immediately before starting the app.
 
 ```bash
-test -d "$DATADIR" || echo "no data directory prepared" >&2
-pgrep -af dash-evo-tool
-DASH_EVO_DATA_DIR="$DATADIR" RUST_LOG=info,wgpu_hal=warn nohup "$BIN" >"$LOG" 2>&1 &
-APP_PID=$!
-
-WID=
-for _ in $(seq 120); do  # a cold start can take up to two minutes
-  kill -0 "$APP_PID" 2>/dev/null || { echo "app exited early; see $LOG" >&2; break; }
-  WID=$(xdotool search --onlyvisible --pid "$APP_PID" | head -1)
-  [ -n "$WID" ] && break
-  sleep 1
-done
-if [ -n "$WID" ]; then
-  xdotool windowsize "$WID" 1260 780 windowmove "$WID" 10 0 windowactivate --sync "$WID"
-  xdotool getwindowgeometry "$WID"
-else
-  echo "no GUI window: stop here and read $LOG" >&2
-fi
+launch_gui() {
+  [ -f "${DATADIR:-}/.env" ] || { echo "no prepared data directory" >&2; return 1; }
+  [ -z "${EXPECT_NET:-}" ] || det network-info | grep -Eq "\"active\"[[:space:]]*:[[:space:]]*\"$EXPECT_NET\"" \
+    || { echo "active network is not $EXPECT_NET" >&2; return 1; }
+  pgrep -af dash-evo-tool
+  DASH_EVO_DATA_DIR="$DATADIR" RUST_LOG=info,wgpu_hal=warn nohup "$BIN" >"$LOG" 2>&1 &
+  APP_PID=$!
+  WID=
+  for _ in $(seq 120); do  # a cold start can take up to two minutes
+    kill -0 "$APP_PID" 2>/dev/null || { echo "app exited early; see $LOG" >&2; return 1; }
+    WID=$(xdotool search --onlyvisible --pid "$APP_PID" | head -1)
+    [ -n "$WID" ] && break
+    sleep 1
+  done
+  [ -n "$WID" ] || { echo "no GUI window; read $LOG" >&2; return 1; }
+  xdotool windowsize "$WID" 1260 780 windowmove "$WID" 10 0 windowactivate --sync "$WID" \
+    && xdotool getwindowgeometry "$WID"
+}
+launch_gui
 ```
 
 Run `xdotool windowactivate --sync "$WID"` again before each click or key. Close
@@ -511,7 +525,7 @@ enabled. A headless Ubuntu session needs the accessibility bus and Python
 bindings:
 
 ```bash
-sudo apt-get install -y at-spi2-core python3-pyatspi
+sudo apt-get install -y at-spi2-core python3-pyatspi libglib2.0-bin  # gdbus
 ```
 
 Run everything below in the private session above, so the app, `gdbus` and the

@@ -73,7 +73,8 @@ GUI starts or after it is closed, never against a running GUI.
 
    The phrase stays in the pipe: never in a file, argument, log or screenshot.
    Never use a shared test (E2E) wallet or any wallet that holds other funds:
-   step 6 returns the whole balance.
+   step 6 returns the whole balance. Switching the network inside the running
+   GUI works but resets in-flight work: prefer `det network-switch` before launch.
 3. Fund that address by hand from the testnet faucet with the
    `claudash:dash-faucet` skill. Check the faucet's Testnet `depositAddress` in
    `/api/status` first, ask once for what the flow needs (limits are in
@@ -82,7 +83,8 @@ GUI starts or after it is closed, never against a running GUI.
    tied to the release-QA state, `det-cli` and a 1 tDASH cap, and is not meant
    for local use. Check the balance with
    `det core-balances-get wallet-id=gate network=testnet`.
-4. Launch the GUI on the same data directory and check that it shows Testnet.
+4. Run `det network-info` and stop unless `active` is `testnet`; the GUI keeps
+   the data directory's network. Then launch the GUI on that directory.
    Exercise the whole flow the PR touches, including creating every object it
    needs (identity, credits, contracts), the happy path and the edge cases the
    PR description promises. Compare each result with the description. Take a
@@ -93,11 +95,12 @@ GUI starts or after it is closed, never against a running GUI.
    capture the full screen: crop around it or omit the shot. Inspect every
    image before sharing it. Credits top-ups and similar setup can use
    `det identity-credits-topup` between GUI runs instead of the GUI.
-5. Check `det.log` in the data directory for panics, as for any GUI test.
+5. Scan `det.log` in the data directory and the launch log for panics, as for
+   any GUI test (rule 7).
 6. **Return the funds.** Withdraw any Platform address balance to Core in the
    GUI first (Send screen, `WalletTask::WithdrawFromPlatformAddress`): no
    `det-cli` tool does this, and `platform-withdrawals-get` only queries. Then
-   close the GUI. With `det`, withdraw identity and shielded credits to a Core
+   close the GUI gracefully and wait for it to exit (see below). With `det`, withdraw identity and shielded credits to a Core
    address of the wallet: `identity-credits-withdraw wallet-id=gate
    identity-id=<id> to-address=<address> amount-credits=<credits>
    network=testnet`, and `shielded-withdraw wallet-id=gate to-address=<address>
@@ -324,7 +327,8 @@ repository startup instructions. Do not add `--bare`: it disables explicit hooks
 and OAuth ([Claude automation documentation](https://code.claude.com/docs/en/headless)). The release reviewer may delegate public source chunks to read-only
 `release-change-reviewer` agents. A complete read records a controller receipt for
 that chunk. General shell access, WebFetch and MCP servers remain disabled.
-Xvfb/lavapipe follow the render-spike setup; the helper provides xdotool/scrot
+Xvfb 1280x800x24, openbox and lavapipe (`mesa-vulkan-drivers`) provide the display
+(packages in `scripts/ci/release-qa/setup.sh`); the helper provides xdotool/scrot
 and AT-SPI labels/rectangles. Its fixed `insight addr ADDRESS` / `insight tx TXID`
 commands allow read-only UI cross-checks against testnet Insight (GET only, no
 redirects, five seconds, 1 MB); response text is untrusted data. Any well-formed
@@ -411,12 +415,26 @@ The check needs `xdpyinfo` (package `x11-utils` on Debian and Ubuntu). Without
 it a working display reads as unreachable and every scenario skips its launch,
 so confirm `command -v xdpyinfo` prints a path before you start.
 
-On a minimal Ubuntu host, egui/eframe also needs an X keyboard library and a
-wgpu backend. Install missing packages only after the launch log identifies
-the corresponding failure:
+To leave every desktop alone, use a private display, as release QA does
+(Xvfb 1280x800x24, openbox, its own session bus):
 
 ```bash
-sudo apt-get install -y libxkbcommon-x11-0 mesa-vulkan-drivers xdotool
+Xvfb :99 -screen 0 1280x800x24 -nolisten tcp &  # pick a free display number
+export DISPLAY=:99
+openbox &
+export DBUS_SESSION_BUS_ADDRESS=$(dbus-daemon --session --fork --print-address=1)
+```
+
+On a minimal Ubuntu host, egui/eframe also needs an X keyboard library and a
+wgpu backend. Install missing packages only after the launch log identifies
+the corresponding failure. The full set `scripts/ci/release-qa/setup.sh`
+installs for a private display (minus its image-analysis libraries):
+
+```bash
+sudo apt-get install -y --no-install-recommends xvfb openbox x11-utils xdotool \
+  scrot mesa-vulkan-drivers libvulkan1 libegl1 libgl1 libxkbcommon-x11-0 \
+  libxcursor1 libxrandr2 libxi6 libx11-xcb1 at-spi2-core python3-pyatspi \
+  python3-mnemonic fonts-dejavu-core dbus-x11
 ```
 
 Build in the checkout under test, then ask Cargo for the effective target
@@ -442,15 +460,26 @@ cp .env.example "$DATADIR/.env"
 LOG="$DATADIR/gui-test-launch.log"
 
 pgrep -af dash-evo-tool
-DASH_EVO_DATA_DIR="$DATADIR" nohup "$BIN" >"$LOG" 2>&1 &
+DASH_EVO_DATA_DIR="$DATADIR" RUST_LOG=info,wgpu_hal=warn nohup "$BIN" >"$LOG" 2>&1 &
 APP_PID=$!
 
 pgrep -af "$BIN"
-WID=$(xdotool search --pid "$APP_PID" | head -1)
+WID=
+for _ in $(seq 120); do  # a cold start can take up to two minutes
+  WID=$(xdotool search --onlyvisible --pid "$APP_PID" | head -1)
+  [ -n "$WID" ] && break
+  sleep 1
+done
+test -n "$WID"
+xdotool windowsize "$WID" 1260 780 windowmove "$WID" 10 0 windowactivate --sync "$WID"
 xdotool getwindowgeometry "$WID"
-xdotool windowsize "$WID" 1260 780
-xdotool windowactivate "$WID"
 ```
+
+Run `xdotool windowactivate --sync "$WID"` again before each click or key. Close
+the app with its window button or `xdotool windowactivate --sync "$WID" key
+alt+F4`, wait until `APP_PID` has exited (up to about a minute), and only then
+run `det-cli` on the same data directory. Never kill it: a SIGKILL can corrupt
+the throwaway profile.
 
 ### Accessibility tree
 
@@ -460,6 +489,8 @@ bindings:
 
 ```bash
 sudo apt-get install -y at-spi2-core python3-pyatspi
+# Real desktop session: its user bus. On a private display keep the bus
+# address exported above instead; the app, gdbus and the AT-SPI client must share it.
 export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
 
 dbus-send --session --print-reply \
@@ -534,8 +565,9 @@ skill may still provide convenient screenshot and input tooling.
    over one where you type an arbitrary address by hand.
 7. **Check the logs, not just the screen.** A crash or panic doesn't always
    show a UI error — check `det.log` (older builds also `det-stderr.log`) in the test's data
-   directory (or the default location if unset) for a Rust panic
-   (`location=...` line) even when the UI appeared to work.
+   directory (or the default location if unset) and the launch log for
+   `panicked at`, `location=...rs:N` or `FATAL: SIG...` even when the UI
+   appeared to work.
 
 For annotated screenshots that show what changed in the UI between two builds (slides, release review), see the `visual-diff` skill in `.claude/skills/visual-diff/`.
 
@@ -635,12 +667,20 @@ one scenario silently invalidating another:
 
 ## Known UI/environment quirks
 
-- **Default window is small (800×600) and clips controls** (sidebar items,
-  settings sections below the fold). Resize immediately after launch with the
-  `xdotool windowsize` command above. Some settings sections are collapsible
+- **Window size varies and can clip controls** (sidebar items, settings
+  sections below the fold). A fresh profile starts maximized; a profile with an
+  `app.ron` restores its last size and position. Always set the size
+  explicitly after the window appears (1260×780 at 10,0 on a 1280×800 display,
+  as the launch block does). Some settings sections are collapsible
   *and* below the fold even after resizing: expect to expand a section, then
   scroll, before a control becomes visible — don't conclude a control doesn't
   exist from the first screenshot after expanding.
+- **Banners, scroll and overlays.** Banners and toasts insert a strip at the
+  top, persist across screens until dismissed and move every control below:
+  re-capture (or re-read the tree) before each click. A screen keeps its scroll
+  offset when you leave and return, and the last screen/tab is restored after
+  relaunch: scroll to the top before judging a layout. A start-up or sync
+  overlay blocks input until it clears: wait for it, do not click through it.
 - **Confirmation dialogs can self-dismiss on a very fast synthetic click.**
   Several dialogs share a common "click outside closes the dialog" helper
   (`clicked_outside_window()` in `src/ui/helpers.rs`). A scripted click (e.g.

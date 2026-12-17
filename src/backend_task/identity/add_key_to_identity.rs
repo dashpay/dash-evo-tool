@@ -921,7 +921,7 @@ mod tests {
     /// returning `network` as the identity's published record.
     async fn mock_network(network: Identity) -> Sdk {
         use dash_sdk::query_types::IdentityNonceFetcher;
-        let mut sdk = Sdk::new_mock();
+        let mut sdk = crate::context::test_support::mock_sdk_at_minimum();
         let id = network.id();
         sdk.mock()
             .expect_fetch::<IdentityNonceFetcher, _>(id, Some(IdentityNonceFetcher(1)))
@@ -2143,7 +2143,7 @@ mod tests {
         let mut sdk = if nonce_mocked {
             mock_network(stage.identity.identity.clone()).await
         } else {
-            Sdk::new_mock()
+            crate::context::test_support::mock_sdk_at_minimum()
         };
         if let Some(present) = contract_present {
             sdk.mock()

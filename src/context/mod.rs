@@ -2703,7 +2703,7 @@ mod tests {
 
     /// Every network starts at DET's minimum, without claiming it was verified.
     #[test]
-    fn minimum_protocol_14_seeds_every_network() {
+    fn minimum_protocol_15_seeds_every_network() {
         use crate::context::test_support::test_app_context_for_network;
         for network in [
             Network::Mainnet,
@@ -2713,7 +2713,7 @@ mod tests {
         ] {
             let tmp = tempfile::tempdir().expect("tempdir");
             let ctx = test_app_context_for_network(tmp.path(), network);
-            assert_eq!(ctx.platform_version().protocol_version, 14, "{network:?}");
+            assert_eq!(ctx.platform_version().protocol_version, 15, "{network:?}");
             assert_eq!(ctx.protocol_version_info().verified_version, None);
         }
     }
@@ -2770,9 +2770,9 @@ mod tests {
         let ctx = test_app_context(temp_dir.path());
         assert_eq!(ctx.protocol_version_info().verified_version, None, "boot");
 
-        prove_protocol_version(&ctx, 14);
+        prove_protocol_version(&ctx, 15);
         let info = ctx.protocol_version_info();
-        assert_eq!(info.verified_version, Some(14));
+        assert_eq!(info.verified_version, Some(15));
         assert!(!info.newer_protocol_available);
 
         ctx.sdk.store(Arc::new(dash_sdk::Sdk::new_mock()));

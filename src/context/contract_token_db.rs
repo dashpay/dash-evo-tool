@@ -1327,7 +1327,7 @@ mod tests {
             None,
             &BTreeMap::new(),
             &config,
-            true,
+            dash_sdk::dpp::data_contract::full_validation_is_built_in(platform_version),
             &mut Vec::new(),
             platform_version,
         )
@@ -1466,7 +1466,7 @@ mod tests {
             Some(&schema_defs),
             &tokens,
             &config,
-            true,
+            dash_sdk::dpp::data_contract::full_validation_is_built_in(platform_version),
             &mut Vec::new(),
             platform_version,
         )
@@ -1502,8 +1502,13 @@ mod tests {
             platform_version,
         )
         .expect("serialization format");
-        DataContract::try_from_platform_versioned(format, true, &mut Vec::new(), platform_version)
-            .expect("rich user contract")
+        DataContract::try_from_platform_versioned(
+            format,
+            dash_sdk::dpp::data_contract::full_validation_is_built_in(platform_version),
+            &mut Vec::new(),
+            platform_version,
+        )
+        .expect("rich user contract")
     }
 
     /// The contracts a user may hold locally, encoded as DET encodes them at

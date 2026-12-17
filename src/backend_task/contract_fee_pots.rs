@@ -221,7 +221,7 @@ mod tests {
         current.set_version(saved.version() + 1);
         let config: DataContractConfig = current.config().clone();
         current.set_config(config.with_moderation(Some(team([a, c]))));
-        let mut sdk = Sdk::new_mock();
+        let mut sdk = crate::context::test_support::mock_sdk_at_minimum();
         sdk.mock()
             .expect_fetch(saved.id(), Some(current))
             .await

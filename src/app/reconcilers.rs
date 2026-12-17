@@ -2563,7 +2563,7 @@ mod tests {
     async fn startup_protocol_refresh_failure_is_quiet() {
         let tmp = tempfile::tempdir().unwrap();
         let app_context = test_app_context(tmp.path());
-        crate::context::test_support::set_sdk_protocol_version(&app_context, 14);
+        crate::context::test_support::set_sdk_protocol_version(&app_context, 15);
         let ctx = egui::Context::default();
         let mut banner = ConnectionBanner::new();
         app_context
@@ -2576,7 +2576,7 @@ mod tests {
 
     #[test]
     fn startup_protocol_refresh_only_warns_below_minimum() {
-        for version in [13, 14, 15, dash_sdk::dpp::version::LATEST_VERSION + 1] {
+        for version in [13, 14, 15, 16, dash_sdk::dpp::version::LATEST_VERSION + 1] {
             let tmp = tempfile::tempdir().unwrap();
             let app_context = test_app_context(tmp.path());
             crate::context::test_support::prove_protocol_version(&app_context, version);
@@ -2585,14 +2585,14 @@ mod tests {
             banner.update(&ctx, &app_context, false, true);
             assert_eq!(
                 banner.protocol_error.is_some(),
-                version < 14,
+                version < 15,
                 "version {version}"
             );
         }
     }
 
     #[test]
-    fn minimum_protocol_14_banner_tracks_upgrade_and_connection_reset() {
+    fn minimum_protocol_15_banner_tracks_upgrade_and_connection_reset() {
         use crate::context::test_support::prove_protocol_version;
         let tmp = tempfile::tempdir().unwrap();
         let app_context = test_app_context(tmp.path());
@@ -2620,11 +2620,11 @@ mod tests {
         assert!(old_handle.was_evicted());
         banner.update(&ctx, &app_context, false, true);
         assert!(banner.protocol_error.as_ref().unwrap().is_live());
-        prove_protocol_version(&app_context, 14);
+        prove_protocol_version(&app_context, 15);
         banner.update(&ctx, &app_context, false, true);
         assert!(banner.protocol_error.is_none());
         assert!(!old_handle.is_live());
-        crate::context::test_support::set_sdk_protocol_version(&app_context, 14);
+        crate::context::test_support::set_sdk_protocol_version(&app_context, 15);
         prove_protocol_version(&app_context, 13);
         banner.update(&ctx, &app_context, false, true);
         let reset_handle = banner.protocol_error.clone().unwrap();

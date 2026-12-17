@@ -272,6 +272,16 @@ pub(crate) fn prove_protocol_version(ctx: &AppContext, protocol_version: u32) {
         .prove(ctx.sdk.load_full(), protocol_version);
 }
 
+/// A mock SDK at DET's minimum protocol, as the app's own SDK starts. Unlike
+/// `Sdk::new_mock()`, which starts at protocol 14, it decodes the system
+/// contracts the app serves.
+pub(crate) fn mock_sdk_at_minimum() -> Sdk {
+    dash_sdk::SdkBuilder::new_mock()
+        .with_initial_version(crate::sdk_wrapper::MIN_PLATFORM_VERSION)
+        .build()
+        .expect("mock sdk")
+}
+
 /// A mock SDK that reads data contracts through `ctx`, as the app's own SDK does.
 pub(crate) fn mock_sdk_for(ctx: &AppContext) -> Sdk {
     let sdk = dash_sdk::SdkBuilder::new_mock()
@@ -291,6 +301,7 @@ pub(crate) fn mock_sdk_for(ctx: &AppContext) -> Sdk {
 /// [`mock_sdk_for`] on `ctx`'s network, for paths that derive keys for it.
 pub(crate) fn mock_network_sdk_for(ctx: &AppContext) -> Sdk {
     let sdk = dash_sdk::SdkBuilder::new_mock()
+        .with_initial_version(crate::sdk_wrapper::MIN_PLATFORM_VERSION)
         .with_network(ctx.network)
         .build()
         .expect("mock sdk");

@@ -345,7 +345,7 @@ pub(crate) mod test_fixtures {
                 }
             }
         });
-        DataContract::from_json(json, true, PlatformVersion::get(14).expect("protocol 14"))
+        DataContract::from_json(json, true, PlatformVersion::get(15).expect("protocol 15"))
             .expect("the indexOnly fixture contract parses")
     }
 }

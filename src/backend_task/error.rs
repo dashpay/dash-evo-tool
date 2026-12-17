@@ -760,6 +760,52 @@ pub enum TaskError {
         source: Option<Box<platform_wallet::error::PlatformWalletError>>,
     },
 
+    /// A Core payment could only be funded together with coins that are
+    /// neither confirmed nor InstantSend locked yet, which the wallet does not
+    /// spend. `waiting` is their total value in duffs. Nothing was reserved,
+    /// signed or sent, and the same payment works once those coins confirm.
+    #[error(
+        "This payment would use {waiting_dash} of your funds that are still waiting to be confirmed. Wait a few minutes for the confirmation, then try again.",
+        waiting_dash = format_duffs_as_dash(*.waiting)
+    )]
+    CoreFundsAwaitingConfirmation {
+        waiting: u64,
+        #[source]
+        source: Box<platform_wallet::error::PlatformWalletError>,
+    },
+
+    /// The wallet built a funding transaction but could not save it before
+    /// sending, so it removed it again. Nothing was sent and no funds left
+    /// the wallet.
+    #[error(
+        "Your wallet could not save this funding transaction, so nothing was sent and your funds are unchanged. Wait a moment, then try again; if it keeps failing, restart the app."
+    )]
+    AssetLockNotSent {
+        #[source]
+        source: Box<platform_wallet::error::PlatformWalletError>,
+    },
+
+    /// A saved funding transaction records no identity it was meant to top
+    /// up (it was recovered from the chain), so no top-up uses it. Nothing was
+    /// sent.
+    #[error(
+        "This saved funding transaction does not say which identity it was meant for, so it was not used. Fund the top-up from your wallet balance instead."
+    )]
+    AssetLockWithoutIdentity {
+        #[source]
+        source: Box<platform_wallet::error::PlatformWalletError>,
+    },
+
+    /// A saved funding transaction was prepared to top up another identity
+    /// than the one chosen. Nothing was sent.
+    #[error(
+        "This saved funding transaction was prepared for a different identity, so it was not used. Choose a different one, or fund the top-up from your wallet balance instead."
+    )]
+    AssetLockForAnotherIdentity {
+        #[source]
+        source: Box<platform_wallet::error::PlatformWalletError>,
+    },
+
     /// The wallet's available amount is not quoted while another operation
     /// that moves the funds it is quoted from is in progress: one that can
     /// take or release its Core inputs (until it reserves them, no quote can

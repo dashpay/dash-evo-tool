@@ -1646,15 +1646,21 @@ fn map_core_finalize_error(
             available,
             required: required.unwrap_or(requested),
         },
+        platform_wallet::error::PlatformWalletError::CoreFundsAwaitingFinality { waiting } => {
+            TaskError::CoreFundsAwaitingConfirmation {
+                waiting,
+                source: Box::new(source),
+            }
+        }
         other => TaskError::WalletBackend {
             source: Arc::new(other),
         },
     }
 }
 
-/// Classify the wallet's refusals to build an asset lock without losing their
-/// source, handing every other error to `other`. Every flow that builds a lock
-/// maps these two refusals here.
+/// Classify the wallet's refusals to build or resume an asset lock without
+/// losing their source, handing every other error to `other`. Every flow that
+/// builds a lock maps these refusals here.
 pub(super) fn map_asset_lock_refusal_or(
     source: platform_wallet::error::PlatformWalletError,
     other: impl FnOnce(platform_wallet::error::PlatformWalletError) -> TaskError,
@@ -1690,6 +1696,19 @@ pub(super) fn map_asset_lock_refusal_or(
                 source: Some(Box::new(source)),
             }
         }
+        // The lock's row could not be saved before the broadcast, so the wallet
+        // removed it: nothing was sent and a new call cannot pay twice.
+        P::AssetLockAbandonedBeforeSend { .. } => TaskError::AssetLockNotSent {
+            source: Box::new(source),
+        },
+        // An existing top-up lock that names no identity, or another one than
+        // the identity being topped up, is not spent.
+        P::AssetLockRecipientUnknown(_) => TaskError::AssetLockWithoutIdentity {
+            source: Box::new(source),
+        },
+        P::AssetLockIdentityRecipientMismatch { .. } => TaskError::AssetLockForAnotherIdentity {
+            source: Box::new(source),
+        },
         unrefused => other(unrefused),
     }
 }
@@ -3291,6 +3310,34 @@ mod tests {
                 })
             ),
             "{refused:?}"
+        );
+    }
+
+    /// The build of a Core payment that only unconfirmed coins could fund is
+    /// refused by the wallet; the user is told how much is waiting and to wait,
+    /// not to retry at once.
+    #[test]
+    fn a_payment_only_unconfirmed_coins_could_fund_says_to_wait() {
+        const WAITING_DUFFS: u64 = 1_000_000;
+        let refused = map_core_finalize_error(
+            platform_wallet::error::PlatformWalletError::CoreFundsAwaitingFinality {
+                waiting: WAITING_DUFFS,
+            },
+            WAITING_DUFFS / 2,
+        );
+        assert!(
+            matches!(
+                refused,
+                TaskError::CoreFundsAwaitingConfirmation {
+                    waiting: WAITING_DUFFS,
+                    source: _,
+                }
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(
+            refused.to_string(),
+            "This payment would use 0.01 DASH of your funds that are still waiting to be confirmed. Wait a few minutes for the confirmation, then try again."
         );
     }
 

@@ -2320,6 +2320,9 @@ async fn clear_network_database_wipes_wallet_meta_and_seed_envelope() {
     let seed_hash = wallet.seed_hash();
     ctx.register_wallet(wallet, &seed, WalletOrigin::Fresh)
         .expect("register wallet");
+    // Wait for the background upstream-registration subtask to release its
+    // Clear Database admission before clearing.
+    let _ = ctx.subtasks.shutdown_async().await;
 
     // Preconditions: both the meta sidecar and the seed envelope exist.
     assert!(
@@ -2401,6 +2404,9 @@ async fn clear_network_database_removes_an_auth_pubkey_cache_rewritten_mid_clear
     let seed_hash = wallet.seed_hash();
     ctx.register_wallet(wallet, &seed, WalletOrigin::Fresh)
         .expect("register wallet");
+    // Wait for the background upstream-registration subtask to release its
+    // Clear Database admission before clearing.
+    let _ = ctx.subtasks.shutdown_async().await;
 
     let backend = ctx.wallet_backend().expect("backend wired");
     let late_writer = Arc::clone(&backend);
@@ -2661,6 +2667,9 @@ async fn clear_network_database_deletes_nothing_when_upstream_refuses_the_shield
     let seed_hash = wallet.seed_hash();
     ctx.register_wallet(wallet, &seed, WalletOrigin::Fresh)
         .expect("register wallet");
+    // Wait for the background upstream-registration subtask to release its
+    // Clear Database admission so Clear reaches upstream's shielded refusal.
+    let _ = ctx.subtasks.shutdown_async().await;
     let backend = ctx.wallet_backend().expect("backend wired");
     backend.set_clear_shielded_test_refusal(true);
 
@@ -3126,6 +3135,672 @@ async fn clear_database_is_refused_while_wallet_unlock_saves_the_seed() {
         !view.contains(&seed_hash).expect("vault read"),
         "Clear leaves no copy of the seed"
     );
+    backend.shutdown().await;
+}
+
+/// Seed a no-password wallet on disk using only the legacy `envelope.v1` and
+/// `WalletMeta` (no `seed.raw.v1`), so hydration will attempt eager re-store.
+fn seed_legacy_no_password_wallet_on_disk(ctx: &Arc<AppContext>) -> (WalletSeedHash, [u8; 64]) {
+    let seed = crate::test_support::keys::seed();
+    let wallet = Wallet::new_from_seed(seed, Network::Testnet, None, None)
+        .expect("build no-password wallet");
+    let seed_hash = wallet.seed_hash();
+    let xpub_encoded = wallet
+        .master_bip44_ecdsa_extended_public_key
+        .encode()
+        .to_vec();
+    let store = ctx.secret_store();
+    let view = WalletSeedView::new(&store);
+    view.set(
+        &seed_hash,
+        &StoredSeedEnvelope {
+            encrypted_seed: zeroize::Zeroizing::new(seed.to_vec()),
+            salt: Vec::new(),
+            nonce: Vec::new(),
+            password_hint: None,
+            uses_password: false,
+            xpub_encoded: xpub_encoded.clone(),
+        },
+    )
+    .expect("write legacy no-password envelope");
+    WalletMetaView::new(&ctx.app_kv())
+        .set(
+            Network::Testnet,
+            &seed_hash,
+            &WalletMeta {
+                alias: "Legacy hydration wallet".to_string(),
+                is_main: false,
+                core_wallet_name: None,
+                xpub_encoded,
+                uses_password: false,
+                password_hint: None,
+            },
+        )
+        .expect("write wallet meta");
+    assert_eq!(
+        view.scheme(&seed_hash).expect("vault scheme"),
+        crate::wallet_backend::secret_seam::SecretScheme::Absent,
+        "precondition: only the legacy envelope holds the seed"
+    );
+    (seed_hash, seed)
+}
+
+/// Run Clear Database while a writer is paused at `pause` (which may hold
+/// `wallet_context.writer`), then release `pause`. When Clear is refused
+/// immediately it returns before `pause` is released; if Clear instead runs
+/// into `wallet_context().clear()` and blocks on the paused writer, the
+/// timeout releases `pause` so the test fails cleanly rather than hanging.
+async fn clear_while_paused_and_release(
+    ctx: &Arc<AppContext>,
+    pause: &Arc<std::sync::Barrier>,
+) -> Result<(), TaskError> {
+    let mut clear = {
+        let ctx = Arc::clone(ctx);
+        tokio::spawn(async move { ctx.clear_network_database().await })
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(3), &mut clear).await {
+        Ok(result) => {
+            pass_test_pause(pause).await;
+            result.expect("clear task")
+        }
+        Err(_) => {
+            pass_test_pause(pause).await;
+            tokio::time::timeout(std::time::Duration::from_secs(30), clear)
+                .await
+                .expect("clear finishes after pause release")
+                .expect("clear task")
+        }
+    }
+}
+
+/// Hydration eagerly re-stores a legacy no-password seed envelope as
+/// `seed.raw.v1`. Clear Database must be refused while that re-store is in
+/// flight so it cannot delete the metadata and leave an orphaned raw seed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_database_is_refused_while_hydration_rewrites_no_password_seed() {
+    use crate::wallet_backend::secret_seam::SecretScheme;
+
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let (seed_hash, _seed) = seed_legacy_no_password_wallet_on_disk(&ctx);
+    let store = ctx.secret_store();
+    let view = WalletSeedView::new(&store);
+
+    let pause = backend.set_hydration_eager_rewrite_test_pause();
+    let hydration = {
+        let backend = Arc::clone(&backend);
+        let ctx = Arc::clone(&ctx);
+        tokio::task::spawn_blocking(move || backend.hydrate_context_wallets(&ctx))
+    };
+    // Hydration has read the legacy envelope and has not written `seed.raw.v1` yet.
+    pass_test_pause(&pause).await;
+    let refused = clear_while_paused_and_release(&ctx, &pause).await;
+    let hydrated = hydration.await.expect("hydration task");
+    let seed_left = view.contains(&seed_hash).expect("vault read");
+
+    assert!(
+        !(refused.is_ok() && seed_left),
+        "a Clear reported complete must leave no orphaned seed"
+    );
+    assert!(
+        matches!(refused, Err(TaskError::WalletDataClearShieldedBusy { .. })),
+        "Clear must be refused while hydration rewrites a legacy seed: {refused:?}"
+    );
+    hydrated.expect("hydration completes after the refused Clear");
+    assert_eq!(
+        view.scheme(&seed_hash).expect("vault scheme"),
+        SecretScheme::Unprotected,
+        "hydration eagerly re-stored the no-password seed"
+    );
+
+    ctx.clear_network_database()
+        .await
+        .expect("clear after hydration");
+    assert!(
+        !view.contains(&seed_hash).expect("vault read"),
+        "second Clear leaves no copy of the seed"
+    );
+    backend.shutdown().await;
+}
+
+/// While Clear Database holds exclusive access, hydration must skip its eager
+/// `seed.raw.v1` re-store so no raw seed is written during the wipe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hydration_skips_eager_seed_restore_while_clear_runs() {
+    use crate::wallet_backend::secret_seam::SecretScheme;
+
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let (seed_hash, _seed) = seed_legacy_no_password_wallet_on_disk(&ctx);
+    let store = ctx.secret_store();
+    let view = WalletSeedView::new(&store);
+
+    let pause = backend.set_clear_test_pause();
+    let clear = {
+        let ctx = Arc::clone(&ctx);
+        tokio::spawn(async move { ctx.clear_network_database().await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("clear acquired admission");
+
+    backend
+        .hydrate_context_wallets(&ctx)
+        .expect("hydration still reconstructs while Clear holds admission");
+    let scheme_during_clear = view.scheme(&seed_hash).expect("vault scheme");
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("release clear");
+    clear.await.expect("clear task").expect("clear wallet data");
+
+    assert_eq!(
+        scheme_during_clear,
+        SecretScheme::Absent,
+        "hydration must skip eager seed re-store while Clear runs"
+    );
+    assert!(
+        !view.contains(&seed_hash).expect("vault read"),
+        "Clear leaves no copy of the seed"
+    );
+    backend.shutdown().await;
+}
+
+/// Wallet registration writes the seed to the vault before writing `WalletMeta`.
+/// Clear Database must be refused while registration is in flight so it cannot
+/// miss the new seed and report a clean wipe while registration finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_database_is_refused_while_wallet_registration_writes_seed() {
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let seed = crate::test_support::keys::seed();
+    let wallet = Wallet::new_from_seed(seed, Network::Testnet, None, None).expect("build wallet");
+    let seed_hash = wallet.seed_hash();
+    let store = ctx.secret_store();
+    let view = WalletSeedView::new(&store);
+
+    let pause = backend.set_wallet_register_test_pause();
+    let registration = {
+        let ctx = Arc::clone(&ctx);
+        tokio::task::spawn_blocking(move || ctx.register_wallet(wallet, &seed, WalletOrigin::Fresh))
+    };
+    // Registration has written the seed to the vault and has not written WalletMeta yet.
+    pass_test_pause(&pause).await;
+    let refused = clear_while_paused_and_release(&ctx, &pause).await;
+    let registered = registration.await.expect("registration task");
+    let seed_left = view.contains(&seed_hash).expect("vault read");
+
+    assert!(
+        !(refused.is_ok() && seed_left),
+        "a Clear reported complete must leave no surviving or orphaned seed"
+    );
+    assert!(
+        matches!(refused, Err(TaskError::WalletDataClearShieldedBusy { .. })),
+        "Clear must be refused while wallet registration writes a seed: {refused:?}"
+    );
+    registered.expect("wallet registration completes after the refused Clear");
+    assert!(
+        WalletMetaView::new(&ctx.app_kv())
+            .get(Network::Testnet, &seed_hash)
+            .is_some(),
+        "registered wallet metadata is present"
+    );
+
+    let _ = ctx.subtasks.shutdown_async().await;
+    ctx.clear_network_database()
+        .await
+        .expect("clear after wallet registration");
+    assert!(
+        !view.contains(&seed_hash).expect("vault read"),
+        "second Clear leaves no copy of the seed"
+    );
+    assert!(
+        WalletMetaView::new(&ctx.app_kv())
+            .get(Network::Testnet, &seed_hash)
+            .is_none(),
+        "second Clear removes wallet metadata"
+    );
+    backend.shutdown().await;
+}
+
+/// While Clear Database holds exclusive access, registering a new wallet must
+/// be refused immediately without writing any seed or metadata.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wallet_registration_is_refused_while_clear_database_runs() {
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let seed = crate::test_support::keys::seed();
+    let wallet = Wallet::new_from_seed(seed, Network::Testnet, None, None).expect("build wallet");
+    let seed_hash = wallet.seed_hash();
+    let store = ctx.secret_store();
+    let view = WalletSeedView::new(&store);
+
+    let pause = backend.set_clear_test_pause();
+    let clear = {
+        let ctx = Arc::clone(&ctx);
+        tokio::spawn(async move { ctx.clear_network_database().await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("clear acquired admission");
+
+    let registered = ctx.register_wallet(wallet, &seed, WalletOrigin::Fresh);
+    let seed_during_clear = view.contains(&seed_hash).expect("vault read");
+    let meta_during_clear = WalletMetaView::new(&ctx.app_kv())
+        .get(Network::Testnet, &seed_hash)
+        .is_some();
+
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("release clear");
+    clear.await.expect("clear task").expect("clear wallet data");
+
+    assert!(
+        matches!(registered, Err(TaskError::WalletSaveDuringClear)),
+        "wallet registration must be refused while Clear runs: {registered:?}"
+    );
+    assert!(
+        !seed_during_clear,
+        "a refused wallet registration must write no seed"
+    );
+    assert!(
+        !meta_during_clear,
+        "a refused wallet registration must write no metadata"
+    );
+    assert!(
+        !view.contains(&seed_hash).expect("vault read"),
+        "Clear leaves no copy of the seed"
+    );
+    backend.shutdown().await;
+}
+
+/// If Clear Database completes after `register_wallet` returns and before the
+/// `wallet_upstream_registration` subtask acquires admission, the subtask's
+/// `contains_hd` re-check must skip `register_wallet_from_seed` so no cleared
+/// wallet is re-registered upstream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_registration_subtask_skips_wallet_cleared_before_admission() {
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let seed = crate::test_support::keys::seed();
+    let wallet = Wallet::new_from_seed(seed, Network::Testnet, None, None).expect("build wallet");
+
+    let pause = backend.set_upstream_register_subtask_test_pause();
+    ctx.register_wallet(wallet, &seed, WalletOrigin::Fresh)
+        .expect("register wallet");
+    // Wait until the subtask is spawned and paused before taking admission.
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("upstream registration subtask reached pre-admission pause");
+
+    let clear_result = ctx.clear_network_database().await;
+
+    // Release the subtask before any assertion so a failure cannot hang CI.
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("release upstream registration subtask");
+    let _ = ctx.subtasks.shutdown_async().await;
+
+    let upstream = backend.upstream_wallet_ids().await;
+    backend.shutdown().await;
+
+    clear_result.expect("clear succeeds while subtask has not acquired admission");
+    assert!(
+        upstream.is_empty(),
+        "subtask must not re-register a cleared wallet upstream: {upstream:?}"
+    );
+}
+
+/// While the spawned `wallet_upstream_registration` subtask holds shared
+/// admission across `register_wallet_from_seed`, Clear Database must be
+/// refused with `WalletDataClearShieldedBusy`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_database_is_refused_while_upstream_registration_subtask_registers() {
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let seed = crate::test_support::keys::seed();
+    let wallet = Wallet::new_from_seed(seed, Network::Testnet, None, None).expect("build wallet");
+
+    let pause = backend.set_upstream_register_subtask_admitted_test_pause();
+    ctx.register_wallet(wallet, &seed, WalletOrigin::Fresh)
+        .expect("register wallet");
+    // Wait until the subtask holds admission and is paused before register_wallet_from_seed.
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("upstream registration subtask paused after acquiring admission");
+
+    let refused = ctx.clear_network_database().await;
+
+    // Release the subtask before any assertion so a failure cannot hang CI.
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("release upstream registration subtask");
+    let _ = ctx.subtasks.shutdown_async().await;
+
+    assert!(
+        matches!(refused, Err(TaskError::WalletDataClearShieldedBusy { .. })),
+        "Clear must be refused while wallet_upstream_registration runs: {refused:?}"
+    );
+
+    ctx.clear_network_database()
+        .await
+        .expect("second Clear succeeds once upstream registration finishes");
+    let remaining = backend.upstream_wallet_ids().await;
+    backend.shutdown().await;
+    assert!(
+        remaining.is_empty(),
+        "second Clear removes the upstream wallet: {remaining:?}"
+    );
+}
+
+/// Imported-key registration persists metadata before writing the private key
+/// to the vault. Clear Database must be refused while the import is in flight
+/// so it cannot delete the metadata and leave an orphaned private key behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_database_is_refused_while_single_key_import_writes_secret() {
+    use crate::model::wallet::alias::AliasSource;
+    use crate::wallet_backend::secret_seam::SecretScheme;
+    use crate::wallet_backend::single_key::ImportPassphrase;
+
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let raw = crate::test_support::keys::secret_bytes();
+    let wif = testnet_wif_from_raw(&raw);
+    let priv_key = dash_sdk::dpp::dashcore::PrivateKey::from_wif(&wif).expect("parse test wif");
+    let address = dash_sdk::dpp::dashcore::Address::p2pkh(&priv_key.public_key(), Network::Testnet)
+        .to_string();
+
+    let pause = ctx.wallet_context().set_single_key_import_test_pause();
+    let import = {
+        let ctx = Arc::clone(&ctx);
+        let wif = wif.clone();
+        tokio::task::spawn_blocking(move || {
+            ctx.import_single_key_wif(
+                &wif,
+                AliasSource::UserEntered("Race key".to_string()),
+                ImportPassphrase::default(),
+            )
+        })
+    };
+    // Import has persisted metadata and has not written the vault secret yet.
+    pass_test_pause(&pause).await;
+    let refused = clear_while_paused_and_release(&ctx, &pause).await;
+    let imported = import.await.expect("import task");
+    let key_left = single_key_scheme(&ctx, &address) != SecretScheme::Absent;
+
+    assert!(
+        !(refused.is_ok() && key_left),
+        "a Clear reported complete must leave no orphaned imported key"
+    );
+    assert!(
+        matches!(refused, Err(TaskError::WalletDataClearShieldedBusy { .. })),
+        "Clear must be refused while single-key import writes a secret: {refused:?}"
+    );
+    imported.expect("single-key import completes after the refused Clear");
+    assert_eq!(
+        single_key_scheme(&ctx, &address),
+        SecretScheme::Unprotected,
+        "imported key was saved to the vault"
+    );
+
+    ctx.clear_network_database()
+        .await
+        .expect("clear after single-key import");
+    assert_eq!(
+        single_key_scheme(&ctx, &address),
+        SecretScheme::Absent,
+        "second Clear leaves no copy of the imported key"
+    );
+    backend.shutdown().await;
+}
+
+/// While Clear Database holds exclusive access, importing a private key must
+/// be refused immediately without writing any secret or metadata.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_key_import_is_refused_while_clear_database_runs() {
+    use crate::model::wallet::alias::AliasSource;
+    use crate::wallet_backend::secret_seam::SecretScheme;
+    use crate::wallet_backend::single_key::ImportPassphrase;
+
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let raw = crate::test_support::keys::secret_bytes();
+    let wif = testnet_wif_from_raw(&raw);
+    let priv_key = dash_sdk::dpp::dashcore::PrivateKey::from_wif(&wif).expect("parse test wif");
+    let address = dash_sdk::dpp::dashcore::Address::p2pkh(&priv_key.public_key(), Network::Testnet)
+        .to_string();
+
+    let pause = backend.set_clear_test_pause();
+    let clear = {
+        let ctx = Arc::clone(&ctx);
+        tokio::spawn(async move { ctx.clear_network_database().await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("clear acquired admission");
+
+    let imported = ctx.import_single_key_wif(
+        &wif,
+        AliasSource::UserEntered("Blocked key".to_string()),
+        ImportPassphrase::default(),
+    );
+    let scheme_during_clear = single_key_scheme(&ctx, &address);
+    let persisted_during_clear = backend.single_key().list_persisted();
+
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("release clear");
+    clear.await.expect("clear task").expect("clear wallet data");
+
+    assert!(
+        matches!(imported, Err(TaskError::WalletSaveDuringClear)),
+        "single-key import must be refused while Clear runs: {imported:?}"
+    );
+    assert_eq!(
+        scheme_during_clear,
+        SecretScheme::Absent,
+        "a refused single-key import must write no secret"
+    );
+    assert!(
+        persisted_during_clear.is_empty(),
+        "a refused single-key import must write no metadata"
+    );
+    assert_eq!(
+        single_key_scheme(&ctx, &address),
+        SecretScheme::Absent,
+        "Clear leaves no copy of the imported key"
+    );
+    backend.shutdown().await;
+}
+
+/// `FinishUnwire` copies legacy HD wallet seeds into the vault before copying
+/// `WalletMeta`. Clear Database must be refused while `FinishUnwire` is in
+/// flight so it cannot miss the migrated seed and report a clean wipe while
+/// migration restores the wallet right afterward.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clear_database_is_refused_while_finish_unwire_copies_seeds() {
+    use crate::database::test_helpers::seed_legacy_unprotected_hd_wallet_row;
+
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    let seed = crate::test_support::keys::seed();
+    let seed_hash: WalletSeedHash = crate::model::wallet::ClosedKeyItem::compute_seed_hash(&seed);
+    let epk = legacy_master_epk_bytes(&seed);
+    seed_legacy_unprotected_hd_wallet_row(
+        &ctx.db,
+        &seed_hash,
+        &seed,
+        &epk,
+        "FinishUnwire race wallet",
+        Network::Testnet,
+    )
+    .expect("insert legacy wallet row");
+
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let store = ctx.secret_store();
+    let view = WalletSeedView::new(&store);
+
+    let pause = ctx.set_finish_unwire_seed_copy_test_pause();
+    let migration = {
+        let ctx = Arc::clone(&ctx);
+        tokio::spawn(async move { crate::backend_task::migration::finish_unwire::run(&ctx).await })
+    };
+    // FinishUnwire has copied the legacy seed envelope and has not copied WalletMeta yet.
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("finish_unwire paused after seed copy");
+
+    let refused = ctx.clear_network_database().await;
+    let seed_kept = view.contains(&seed_hash).expect("vault read");
+
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("release finish_unwire");
+    let migrated = tokio::time::timeout(std::time::Duration::from_secs(30), migration)
+        .await
+        .expect("finish_unwire finishes")
+        .expect("finish_unwire task")
+        .expect("finish_unwire succeeds");
+
+    assert!(
+        !(refused.is_ok() && seed_kept),
+        "a Clear reported complete must leave no migrated seed behind"
+    );
+    assert!(
+        matches!(refused, Err(TaskError::WalletDataClearShieldedBusy { .. })),
+        "Clear must be refused while FinishUnwire copies seeds: {refused:?}"
+    );
+    assert!(seed_kept, "a refused Clear deletes nothing");
+    assert!(migrated, "FinishUnwire migrated the legacy wallet");
+
+    let _ = ctx.subtasks.shutdown_async().await;
+    // Wait for the detached post-migration DAPI refresh to release `prepare_gate`.
+    drop(
+        tokio::time::timeout(std::time::Duration::from_secs(30), ctx.lock_prepare_gate())
+            .await
+            .expect("prepare_gate released after FinishUnwire"),
+    );
+    ctx.clear_network_database()
+        .await
+        .expect("clear after FinishUnwire");
+    assert!(
+        !view.contains(&seed_hash).expect("vault read"),
+        "second Clear leaves no copy of the migrated seed"
+    );
+    assert!(
+        WalletMetaView::new(&ctx.app_kv())
+            .get(Network::Testnet, &seed_hash)
+            .is_none(),
+        "second Clear removes migrated wallet metadata"
+    );
+    backend.shutdown().await;
+}
+
+/// While Clear Database holds `prepare_gate`, `FinishUnwire` must wait until
+/// Clear completes instead of copying legacy seeds concurrently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finish_unwire_waits_while_clear_database_runs() {
+    use crate::database::test_helpers::seed_legacy_unprotected_hd_wallet_row;
+
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    let seed = crate::test_support::keys::seed();
+    let seed_hash: WalletSeedHash = crate::model::wallet::ClosedKeyItem::compute_seed_hash(&seed);
+    let epk = legacy_master_epk_bytes(&seed);
+    seed_legacy_unprotected_hd_wallet_row(
+        &ctx.db,
+        &seed_hash,
+        &seed,
+        &epk,
+        "FinishUnwire wait wallet",
+        Network::Testnet,
+    )
+    .expect("insert legacy wallet row");
+
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let store = ctx.secret_store();
+    let view = WalletSeedView::new(&store);
+
+    let pause = backend.set_clear_test_pause();
+    let clear = {
+        let ctx = Arc::clone(&ctx);
+        tokio::spawn(async move { ctx.clear_network_database().await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("clear acquired admission");
+
+    let gate_held_by_clear = ctx.try_lock_prepare_gate().is_err();
+    let gate_wait = ctx.set_finish_unwire_gate_wait_test_signal();
+    let migration = {
+        let ctx = Arc::clone(&ctx);
+        tokio::spawn(async move { crate::backend_task::migration::finish_unwire::run(&ctx).await })
+    };
+    let reached_gate_wait = if gate_held_by_clear {
+        tokio::time::timeout(std::time::Duration::from_secs(30), gate_wait)
+            .await
+            .is_ok_and(|res| res.is_ok())
+    } else {
+        false
+    };
+    let seed_written_during_clear = view.contains(&seed_hash).expect("vault read");
+    let finished_during_clear = migration.is_finished();
+
+    // Release Clear before any assertion so a failure cannot hang CI.
+    tokio::time::timeout(std::time::Duration::from_secs(30), pause.wait())
+        .await
+        .expect("release clear");
+    clear.await.expect("clear task").expect("clear wallet data");
+    tokio::time::timeout(std::time::Duration::from_secs(30), migration)
+        .await
+        .expect("finish_unwire completes after clear")
+        .expect("finish_unwire task")
+        .expect("finish_unwire ok");
+
+    assert!(
+        gate_held_by_clear,
+        "Clear Database must hold prepare_gate while running"
+    );
+    assert!(
+        reached_gate_wait,
+        "FinishUnwire must reach and wait on prepare_gate while Clear Database runs"
+    );
+    assert!(
+        !finished_during_clear,
+        "FinishUnwire must wait while Clear Database holds prepare_gate"
+    );
+    assert!(
+        !seed_written_during_clear,
+        "FinishUnwire must not write seeds while Clear Database runs"
+    );
+    let _ = ctx.subtasks.shutdown_async().await;
     backend.shutdown().await;
 }
 

@@ -630,6 +630,8 @@ pub async fn run(app_context: &Arc<AppContext>) -> Result<bool, TaskError> {
     let _run_guard = match app_context.try_lock_prepare_gate() {
         Ok(guard) => guard,
         Err(_) => {
+            #[cfg(test)]
+            app_context.notify_finish_unwire_gate_wait_test();
             let guard = app_context.lock_prepare_gate().await;
             match app_context.migration_status().state().as_ref() {
                 MigrationState::Failed { error }
@@ -1019,6 +1021,8 @@ async fn drain_wallets(
         step: MigrationStep::WalletSeeds,
     });
     migrate_wallet_seeds_rows(app_context)?;
+    #[cfg(test)]
+    app_context.finish_unwire_seed_copy_test_pause_point().await;
 
     // T-W-00 — mirror legacy `wallet` rows (alias / `is_main` /
     // `core_wallet_name` / master xpub) into the DET wallet-metadata

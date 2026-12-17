@@ -169,6 +169,9 @@ async fn deletion_paths_leave_every_untargeted_file_intact() {
     let seed_hash = wallet.seed_hash();
     ctx.register_wallet(wallet, &seed, WalletOrigin::Fresh)
         .expect("register wallet");
+    // Wait for the background upstream-registration subtask to finish and
+    // release its Clear Database admission before snapshotting and clearing.
+    let _ = ctx.subtasks.shutdown_async().await;
     let identity = wallet_owned_qualified_identity(None);
     ctx.insert_local_qualified_identity(&identity, &None)
         .expect("insert identity");

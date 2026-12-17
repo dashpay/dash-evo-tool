@@ -41,6 +41,8 @@ pub struct WalletContext {
     state: RwLock<WalletState>,
     #[cfg(test)]
     single_key_verify_test_pause: Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
+    #[cfg(test)]
+    single_key_import_test_pause: Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
 }
 
 impl std::fmt::Debug for WalletContext {
@@ -118,6 +120,31 @@ impl WalletContext {
     pub(crate) fn single_key_verify_test_pause_point(&self) {
         let pause = self
             .single_key_verify_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(pause) = pause {
+            pause.wait();
+            pause.wait();
+        }
+    }
+
+    /// Pause the next imported-key write twice on a two-party barrier, after
+    /// persisting metadata and before writing the secret to the vault.
+    #[cfg(test)]
+    pub(crate) fn set_single_key_import_test_pause(&self) -> std::sync::Arc<std::sync::Barrier> {
+        let pause = std::sync::Arc::new(std::sync::Barrier::new(2));
+        *self
+            .single_key_import_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(std::sync::Arc::clone(&pause));
+        pause
+    }
+
+    #[cfg(test)]
+    pub(crate) fn single_key_import_test_pause_point(&self) {
+        let pause = self
+            .single_key_import_test_pause
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();

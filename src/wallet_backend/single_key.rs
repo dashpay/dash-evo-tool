@@ -324,6 +324,8 @@ impl<'a> SingleKeyView<'a> {
                 if existing == ExistingKey::Keep {
                     self.persist_metadata(&imported)?;
                 }
+                #[cfg(test)]
+                self.context.single_key_import_test_pause_point();
                 if scheme == SecretScheme::Absent {
                     match password {
                         Some(p) => seam.put_secret_protected(

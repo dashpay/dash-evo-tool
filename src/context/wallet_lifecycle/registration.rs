@@ -33,6 +33,11 @@ impl AppContext {
     /// [`AliasSource::Preserved`](crate::model::wallet::alias::AliasSource::Preserved)
     /// keeps a legacy alias's absence as stored, but disambiguates a legacy
     /// duplicate with a `_1`, `_2`, … suffix rather than keeping it exact.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TaskError::WalletSaveDuringClear`] if Clear Database is
+    /// currently running.
     pub fn import_single_key_wif(
         &self,
         wif: &str,
@@ -46,6 +51,10 @@ impl AppContext {
         TaskError,
     > {
         let backend = self.wallet_backend()?;
+        // Hold shared Clear access across metadata + vault write so Clear
+        // Database cannot delete metadata before the private key lands.
+        // Lock order: `shielded_lifecycle` -> `wallet_context.writer`.
+        let _admission = backend.try_admit_wallet_save()?;
         let (imported, wallet) = backend
             .single_key()
             .import_with_wallet(wif, alias, passphrase)?;
@@ -57,12 +66,18 @@ impl AppContext {
     /// overwritten; missing public metadata can be repaired. Returns `Ok(None)`
     /// when both secret and metadata are present. See
     /// [`SingleKeyView::import_wif_if_absent`](crate::wallet_backend::single_key::SingleKeyView::import_wif_if_absent).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TaskError::WalletSaveDuringClear`] if Clear Database is
+    /// currently running.
     pub(crate) fn import_single_key_wif_if_absent(
         &self,
         wif: &str,
         alias: crate::model::wallet::alias::AliasSource,
     ) -> Result<Option<crate::model::single_key::ImportedKey>, TaskError> {
         let backend = self.wallet_backend()?;
+        let _admission = backend.try_admit_wallet_save()?;
         let imported = backend.single_key().import_wif_if_absent(wif, alias)?;
         if imported.is_some() {
             self.has_wallet.store(true, Ordering::Relaxed);
@@ -117,6 +132,11 @@ impl AppContext {
     /// missing alias becomes the smallest unused "Wallet N", and an alias
     /// another loaded HD wallet already uses is rejected with
     /// [`TaskError::WalletAliasAlreadyUsed`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TaskError::WalletSaveDuringClear`] if Clear Database is
+    /// currently running.
     pub fn register_wallet(
         self: &Arc<Self>,
         wallet: Wallet,
@@ -125,6 +145,14 @@ impl AppContext {
     ) -> Result<(WalletSeedHash, Arc<RwLock<Wallet>>), TaskError> {
         let seed_hash = wallet.seed_hash();
         let uses_password = wallet.uses_password;
+        // Hold shared Clear access across the seed write, metadata write, and
+        // session promotion so Clear Database cannot interleave between them.
+        // Lock order: `shielded_lifecycle` -> `wallet_context.writer`.
+        let backend = self.wallet_backend().ok();
+        let _admission = backend
+            .as_ref()
+            .map(|b| b.try_admit_wallet_save())
+            .transpose()?;
 
         let wallet_arc = self.wallet_context().register_hd(wallet, |wallet| {
             if let Some(meta) = WalletMetaView::new(&self.app_kv).get(self.network, &seed_hash) {
@@ -132,6 +160,10 @@ impl AppContext {
                 return Err(TaskError::WalletAlreadyImported { alias });
             }
             self.write_seed_envelope(wallet)?;
+            #[cfg(test)]
+            if let Ok(backend) = self.wallet_backend() {
+                backend.wallet_register_test_pause_point();
+            }
             self.write_wallet_meta(wallet)
         })?;
         self.has_wallet.store(true, Ordering::Relaxed);
@@ -180,9 +212,24 @@ impl AppContext {
         };
         let seed = zeroize::Zeroizing::new(*seed);
         let birth_height = registration_birth_height(origin);
+        let ctx = Arc::clone(self);
         let _ = self
             .subtasks
             .spawn_sync("wallet_upstream_registration", async move {
+                #[cfg(test)]
+                backend.upstream_register_subtask_test_pause_point().await;
+                let _admission = backend.shielded_operation_admission().await;
+                if !ctx.wallet_context().contains_hd(&seed_hash) {
+                    tracing::debug!(
+                        wallet = %hex::encode(seed_hash),
+                        "Upstream wallet registration dropped; the wallet was cleared while it waited"
+                    );
+                    return;
+                }
+                #[cfg(test)]
+                backend
+                    .upstream_register_subtask_admitted_test_pause_point()
+                    .await;
                 if let Err(error) = backend
                     .register_wallet_from_seed(&seed_hash, &seed, birth_height)
                     .await

@@ -64,13 +64,37 @@ pub fn hydrate_hd_wallets_from_views(
     meta_view: &super::wallet_meta::WalletMetaView<'_>,
     network: Network,
 ) -> Result<Vec<(WalletSeedHash, Wallet)>, TaskError> {
+    hydrate_hd_wallets_from_views_with_options(
+        seed_view,
+        meta_view,
+        network,
+        true,
+        #[cfg(test)]
+        None,
+    )
+}
+
+pub(crate) fn hydrate_hd_wallets_from_views_with_options(
+    seed_view: &super::wallet_seed_store::WalletSeedView<'_>,
+    meta_view: &super::wallet_meta::WalletMetaView<'_>,
+    network: Network,
+    allow_eager_migrate: bool,
+    #[cfg(test)] eager_rewrite_pause: Option<&std::sync::Barrier>,
+) -> Result<Vec<(WalletSeedHash, Wallet)>, TaskError> {
     let entries = meta_view.list(network);
     let mut out = Vec::with_capacity(entries.len());
     for (seed_hash, meta) in entries {
-        match reconstruct_wallet(seed_view, &seed_hash, &meta) {
+        match reconstruct_wallet_with_options(
+            seed_view,
+            &seed_hash,
+            &meta,
+            allow_eager_migrate,
+            #[cfg(test)]
+            eager_rewrite_pause,
+        ) {
             Ok(Some(wallet)) => out.push((seed_hash, wallet)),
             Ok(None) => {
-                // Logged inside `reconstruct_wallet` — orphaned meta
+                // Logged inside `reconstruct_wallet_with_options` — orphaned meta
                 // or empty xpub is a "skip and continue" path.
             }
             Err(e) => {
@@ -90,10 +114,21 @@ pub fn hydrate_hd_wallets_from_views(
 /// pair. Returns `Ok(None)` when the wallet must be skipped (envelope
 /// missing, xpub absent or undecodable) — the call site logs and moves
 /// on. Errors propagate only when the sidecar accessor itself errored.
+#[cfg(test)]
 fn reconstruct_wallet(
     seed_view: &super::wallet_seed_store::WalletSeedView<'_>,
     seed_hash: &WalletSeedHash,
     meta: &WalletMeta,
+) -> Result<Option<Wallet>, TaskError> {
+    reconstruct_wallet_with_options(seed_view, seed_hash, meta, true, None)
+}
+
+fn reconstruct_wallet_with_options(
+    seed_view: &super::wallet_seed_store::WalletSeedView<'_>,
+    seed_hash: &WalletSeedHash,
+    meta: &WalletMeta,
+    allow_eager_migrate: bool,
+    #[cfg(test)] eager_rewrite_pause: Option<&std::sync::Barrier>,
 ) -> Result<Option<Wallet>, TaskError> {
     // Branch on the raw-seam at-rest scheme BEFORE reading the seed. A Tier-2
     // protected seed is intentionally unreadable at cold boot (the object
@@ -159,15 +194,28 @@ fn reconstruct_wallet(
         && envelope.encrypted_seed.len() == EXPECTED_SEED_LEN as usize
         && let Ok(seed) = <[u8; 64]>::try_from(envelope.encrypted_seed.as_slice())
     {
-        // Keep the extracted raw seed in `Zeroizing` so the stack copy wipes on
-        // drop, matching every other raw-seed site introduced by this work.
-        let seed = zeroize::Zeroizing::new(seed);
-        if let Err(e) = seed_view.set_raw(seed_hash, &seed) {
-            tracing::warn!(
+        if allow_eager_migrate {
+            #[cfg(test)]
+            if let Some(pause) = eager_rewrite_pause {
+                pause.wait();
+                pause.wait();
+            }
+            // Keep the extracted raw seed in `Zeroizing` so the stack copy wipes on
+            // drop, matching every other raw-seed site introduced by this work.
+            let seed = zeroize::Zeroizing::new(seed);
+            if let Err(e) = seed_view.set_raw(seed_hash, &seed) {
+                tracing::warn!(
+                    target = "wallet_backend::hydration",
+                    seed_hash = %hex::encode(seed_hash),
+                    error = ?e,
+                    "Eager no-password seed migration deferred (raw write failed)",
+                );
+            }
+        } else {
+            tracing::debug!(
                 target = "wallet_backend::hydration",
                 seed_hash = %hex::encode(seed_hash),
-                error = ?e,
-                "Eager no-password seed migration deferred (raw write failed)",
+                "Eager no-password seed migration skipped while Clear Database is running",
             );
         }
     }

@@ -301,6 +301,12 @@ pub struct AppContext {
     /// it starts, so a test can hold it and observe the task finishing first.
     #[cfg(test)]
     pub(crate) test_fee_payer_refresh_gate: tokio::sync::Mutex<()>,
+    /// Test seam: pause `finish_unwire` after copying wallet seeds and before
+    /// copying wallet metadata.
+    #[cfg(test)]
+    finish_unwire_seed_copy_test_pause: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    #[cfg(test)]
+    finish_unwire_gate_wait_test_signal: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Process-local claim shared by every UI surface before a paid DashPay
     /// request action enters its backend flow.
     contact_request_actions_in_flight: Mutex<HashSet<Identifier>>,
@@ -659,6 +665,10 @@ impl AppContext {
             test_wallet_backend_hooks: Default::default(),
             #[cfg(test)]
             test_fee_payer_refresh_gate: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            finish_unwire_seed_copy_test_pause: Mutex::new(None),
+            #[cfg(test)]
+            finish_unwire_gate_wait_test_signal: Mutex::new(None),
             contact_request_actions_in_flight: Mutex::new(HashSet::new()),
             contact_info_writes: Default::default(),
             dpns_vote_operation_guard: Mutex::new(()),

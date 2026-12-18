@@ -111,6 +111,12 @@ session_live() {
 }
 require_live() { session_live || die "session $NAME is not running (display, bus or their processes are gone)"; }
 
+# A finished launch that was never collected: drop its records and exit status together.
+retire_launch() {
+  if [ -f "$S/pids" ]; then sed -i '/^\(app\|wrap\) /d' "$S/pids"; fi
+  rm -f "$S/app.pid" "$S/app.exit"
+}
+
 spawn() { # role log cmd...
   local role=$1 log=$2; shift 2
   setsid env -i "${SESSION_ENV[@]}" "$@" </dev/null >"$log" 2>&1 &
@@ -160,7 +166,8 @@ cmd_start() {
   parse "$@"; cmd_check
   [ -n "$NAME" ] || die "--name is required"
   S=$(session_dir "$NAME")
-  [ $((${#S} + 12)) -lt 99 ] || die "session path is too long for the D-Bus socket limit; set GUI_SESSION_ROOT to a shorter directory"
+  local sock_len; sock_len=$(LC_ALL=C; echo $((${#S} + 12))) # bytes, not characters
+  [ "$sock_len" -lt 99 ] || die "session path is too long for the D-Bus socket limit; set GUI_SESSION_ROOT to a shorter directory"
   if [ -e "$S" ]; then die "session $NAME already exists: pick another name (it may belong to another run)"; fi
   mkdir -m 700 "$S"
   trap start_cleanup EXIT
@@ -256,14 +263,14 @@ cmd_datadir() { parse "$@"; load; datadir; }
 
 cmd_launch() {
   parse "$@"; load
-  local d w h wid pid st wrap info
+  local d w h wid pid st wrap info end rem
   require_live
   d=$(datadir)
   [ -f "$d/.env" ] || die "prepared data directory has no .env"
   [[ $BIN == /* && -x $BIN ]] || die "--bin must be an absolute executable path"
   [[ $DET_CLI == /* && -x $DET_CLI ]] || die "--det-cli must be an absolute executable path (the network is checked before every launch)"
   if role_alive wrap || role_alive app; then die "an app is already running in this session (or its launch is incomplete): run stop-gui first"; fi
-  rm -f "$S/app.pid" "$S/app.exit"
+  retire_launch
 
   info=$(env -i PATH="$PATH" HOME="$S/home" DASH_EVO_DATA_DIR="$d" RUST_LOG=off "$DET_CLI" --standalone network-info) \
     || die "det-cli network-info failed"
@@ -281,6 +288,7 @@ cmd_launch() {
     DASH_EVO_DATA_DIR="$d" RUST_LOG=info,wgpu_hal=warn "$BIN" </dev/null >"$log" 2>&1 &
   wrap=$!
   record wrap "$wrap"
+  end=$((SECONDS + WIN_TIMEOUT))
   for _ in $(seq 50); do [ -s "$S/app.pid" ] && break; sleep 0.1; done
   [ -s "$S/app.pid" ] || { stop_gui || true; die "app did not start; see $log"; }
   pid=$(<"$S/app.pid")
@@ -291,17 +299,19 @@ cmd_launch() {
   echo "app $pid $st" >>"$S/pids"
 
   wid=
-  for _ in $(seq "$WIN_TIMEOUT"); do
+  while [ "$SECONDS" -lt "$end" ]; do
     if ! role_alive app; then
       if [ -s "$S/app.exit" ]; then { stop_gui || true; die "app exited early; see $log"; }; fi
     fi
-    wid=$(find_window "$pid")
+    rem=$((end - SECONDS))
+    wid=$(find_window "$pid" "$((rem < 5 ? rem : 5))")
     [ -n "$wid" ] && break
-    sleep 1
+    sleep 0.5
   done
   [ -n "$wid" ] || { stop_gui || true; die "no GUI window; read $log"; }
   w=$(<"$S/size"); h=${w#*x}; w=${w%x*}
-  { srun xdotool windowsize "$wid" $((w - 20)) $((h - 20)) windowmove "$wid" 10 0 windowactivate --sync "$wid" \
+  rem=$((end - SECONDS)); [ "$rem" -ge 1 ] || rem=1
+  { timeout "$rem" env -i "${SESSION_ENV[@]}" xdotool windowsize "$wid" $((w - 20)) $((h - 20)) windowmove "$wid" 10 0 windowactivate --sync "$wid" \
     && srun xdotool getwindowgeometry "$wid" >&2; } || { stop_gui || true; die "could not place the window"; }
   echo "app pid $pid log $log" >&2
   echo "$wid" # stdout: the window id only
@@ -331,14 +341,14 @@ stop_gui() {
         sent=1
       fi
     fi
-    sleep 1
+    sleep 0.5
   done
   if alive_recorded "$pid" "$st"; then
     echo "gui-session: app $pid is still running: do not reuse $(cat "$S/datadir" 2>/dev/null); close it by hand" >&2
     return 1
   fi
-  for _ in $(seq 50); do [ -s "$S/app.exit" ] && break; sleep 0.1; done
-  [ -s "$S/app.exit" ] && rc=$(<"$S/app.exit") || rc=unknown
+  while [ ! -s "$S/app.exit" ] && [ "$SECONDS" -le "$end" ]; do sleep 0.1; done # 1 s grace for the wrapper
+  if [ -s "$S/app.exit" ]; then rc=$(<"$S/app.exit"); else rc=unknown; fi
   sed -i '/^app /d;/^wrap /d' "$S/pids"; rm -f "$S/app.pid" "$S/app.exit"
   [ "$rc" = 0 ] || { echo "gui-session: app exited with status $rc; read $(cat "$S/applog" 2>/dev/null) and the data directory det.log" >&2; return 2; }
 }
@@ -372,7 +382,7 @@ cmd_scan_logs() {
 cmd_run() {
   parse "$@"; load
   [ "${#REST[@]}" -gt 0 ] || die "run needs a command after --"
-  [[ ${REST[0]} =~ ^([A-Za-z_][A-Za-z0-9_]*=|-) ]] && die "run: the command may not start with NAME=value or an option (use --env)"
+  if [[ ${REST[0]} == *=* || ${REST[0]} == -* ]]; then die "run: the command word may not contain '=' or start with '-' (use --env)"; fi
   require_live
   exec env -i "${SESSION_ENV[@]}" "${EXTRA_ENV[@]}" "${REST[@]}"
 }

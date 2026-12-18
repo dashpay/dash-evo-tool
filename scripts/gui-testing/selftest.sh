@@ -26,6 +26,7 @@ refuse() {
 cleanup() {
   local rc=$?
   trap - EXIT
+  if [ -n "${S:-}" ] && [ -f "$S/pids.bak" ]; then mv "$S/pids.bak" "$S/pids"; fi
   "$SESSION" stop --session "$N" >/dev/null 2>&1 || true
   if [ -f "$WORK/datadirs" ]; then while read -r d; do rm -rf -- "$d"; done <"$WORK/datadirs"; fi
   rm -rf -- "$WORK"
@@ -44,9 +45,11 @@ close_app() {
 # Fake apps: they open a real window (xterm) so launch and Alt+F4 are exercised end to end.
 printf '#!/bin/sh\necho "{\\"active\\": \\"mainnet\\"}"\n' >"$WORK/fake-det-mainnet"
 printf '#!/bin/sh\necho "{\\"active\\": \\"testnet\\"}"\n' >"$WORK/fake-det-testnet"
-printf '#!/bin/sh\nexit 3\n' >"$WORK/fake-app-exit"
+printf '#!/bin/sh\ntouch %s/invoked-exit\nexit 3\n' "$WORK" >"$WORK/fake-app-exit"
+mkdir "$WORK/fakebin"
+printf '#!/bin/sh\necho 99 >&3\nexec sleep 300\n' >"$WORK/fakebin/Xvfb"
 printf '#!/bin/sh\nenv >%s/app.env\nexec xterm\n' "$WORK" >"$WORK/fake-app"
-chmod +x "$WORK"/fake-*
+chmod +x "$WORK"/fake-* "$WORK/fakebin/Xvfb"
 HAVE_XTERM=; if command -v xterm >/dev/null; then HAVE_XTERM=1; fi
 
 # Declarative guards.
@@ -68,6 +71,10 @@ refuse "other networks than testnet" "only testnet" "$SESSION" launch --session 
 refuse "bad --env echoes no value" "bad --env" "$SESSION" run --session "$N" --env 'bad=hunter2' -- true
 LONG=$WORK/long-$(printf 'x%.0s' $(seq 80)); mkdir "$LONG"
 refuse "session path too long for the bus socket" "too long" env GUI_SESSION_ROOT="$LONG" "$SESSION" start --name "$N"
+WIDE=$WORK/wide-$(printf 'ż%.0s' $(seq 24)); mkdir "$WIDE" # short in characters, over the limit in bytes
+refuse "socket path length counts bytes" "too long" env LC_ALL=C.UTF-8 GUI_SESSION_ROOT="$WIDE" "$SESSION" start --name "$N"
+refuse "Xvfb that reports :99 is refused at start" "reserved" env PATH="$WORK/fakebin:$PATH" "$SESSION" start --name "${N}f"
+[ ! -e "$WORK/det-gui-session-${N}f" ] || fail "refused start left its session dir behind"
 
 # A session started from a polluted caller environment.
 SECRET_TOKEN=hunter2 WAYLAND_DISPLAY=wayland-9 DISPLAY=:77 XDG_SESSION_ID=77 AT_SPI_BUS_ADDRESS=x \
@@ -96,8 +103,9 @@ if grep -qE '^(WAYLAND_DISPLAY|XDG_SESSION_ID|SECRET_TOKEN)=' <<<"$ENVOUT"; then
 ok "run scrubs the caller environment"
 refuse "run --env DISPLAY" "owned by the session" "$SESSION" run --session "$N" --env DISPLAY=:0 -- true
 refuse "run --env DBUS_*" "owned by the session" "$SESSION" run --session "$N" --env DBUS_SESSION_BUS_ADDRESS=x -- true
-refuse "run with an assignment as the command" "may not start" "$SESSION" run --session "$N" -- DISPLAY=:0 env
-refuse "run with an env option as the command" "may not start" "$SESSION" run --session "$N" -- -i env
+refuse "run with an assignment as the command" "may not contain" "$SESSION" run --session "$N" -- DISPLAY=:0 env
+refuse "run with a hyphenated assignment as the command" "may not contain" "$SESSION" run --session "$N" -- MY-VAR=x env
+refuse "run with an env option as the command" "may not contain" "$SESSION" run --session "$N" -- -i env
 
 WMCHK=$("$SESSION" run --session "$N" -- xprop -root _NET_SUPPORTING_WM_CHECK)
 grep -q "window id" <<<"$WMCHK" || fail "no window manager"
@@ -105,12 +113,21 @@ grep -q "window id" <<<"$WMCHK" || fail "no window manager"
 "$SESSION" run --session "$N" -- gdbus call --session --dest org.freedesktop.DBus \
   --object-path /org/freedesktop/DBus --method org.freedesktop.DBus.GetId >/dev/null || fail "bus unreachable"
 ok "display, window manager and bus"
-if "$SESSION" a11y --session "$N" >/dev/null 2>&1; then ok "a11y bus enabled"; else echo "skip: a11y (at-spi2-core missing)"; fi
+# The a11y dependency is detected independently: org.a11y.Bus must be activatable on the session bus.
+ACTIVATABLE=$("$SESSION" run --session "$N" -- gdbus call --session --dest org.freedesktop.DBus \
+  --object-path /org/freedesktop/DBus --method org.freedesktop.DBus.ListActivatableNames)
+HAVE_A11Y=; if grep -q "org.a11y.Bus" <<<"$ACTIVATABLE"; then HAVE_A11Y=1; fi
+if [ -n "$HAVE_A11Y" ]; then
+  "$SESSION" a11y --session "$N" >/dev/null || fail "a11y must succeed when at-spi2-core is installed"
+  [ -f "$S/a11y" ] || fail "a11y left no marker"
+  ok "a11y bus enabled"
+else echo "skip: a11y (org.a11y.Bus is not activatable: at-spi2-core missing)"; fi
 
 # Fail closed when the session's processes are gone (simulated by a wrong recorded start time).
 cp "$S/pids" "$S/pids.bak"; sed -i 's/^xvfb \([0-9]*\) .*/xvfb \1 1/' "$S/pids"
 refuse "run on a dead session" "is not running" "$SESSION" run --session "$N" -- true
 refuse "a11y on a dead session" "is not running" "$SESSION" a11y --session "$N"
+refuse "launch on a dead session" "is not running" "$SESSION" launch --session "$N" --bin "$WORK/fake-app-exit" --det-cli "$WORK/fake-det-testnet"
 mv "$S/pids.bak" "$S/pids"
 
 # Launch refusals (fake det-cli and fake apps; nothing real runs).
@@ -123,10 +140,20 @@ refuse "scan-logs with no logs" "nothing was scanned" "$SESSION" scan-logs --ses
 refuse "launch without det-cli" "--det-cli must be" "$SESSION" launch --session "$N" --bin /bin/true
 refuse "launch when the active network is mainnet" "active network is not testnet" \
   "$SESSION" launch --session "$N" --bin "$WORK/fake-app-exit" --det-cli "$WORK/fake-det-mainnet"
+[ ! -e "$WORK/invoked-exit" ] || fail "the app was started although the network check refused"
 refuse "launch of an app that exits early" "app exited" \
   "$SESSION" launch --session "$N" --bin "$WORK/fake-app-exit" --det-cli "$WORK/fake-det-testnet" --timeout 10
+[ -e "$WORK/invoked-exit" ] || fail "the early-exit app was never started"
 STATUS=$("$SESSION" status --session "$N")
 if grep -q '^app .* running' <<<"$STATUS"; then fail "app left running"; fi
+
+# A finished launch nobody collected is retired as a whole: records and exit status together.
+sleep 0.3 & STALE=$!
+echo "app $STALE $(. "$SESSION"; proc_start "$STALE")" >>"$S/pids"; echo "wrap $STALE 1" >>"$S/pids"
+wait "$STALE"; echo 3 >"$S/app.exit"
+( . "$SESSION"; S=$S retire_launch ) || fail "retire_launch"
+if grep -qE '^(app|wrap) ' "$S/pids" || [ -e "$S/app.exit" ]; then fail "retire_launch left launch state behind"; fi
+ok "an uncollected launch is retired as a whole"
 
 # An incomplete launch (wrapper alive, no app recorded) blocks launch and keeps its state.
 sleep 300 & SLEEPER=$!
@@ -158,6 +185,10 @@ if [ -n "$HAVE_XTERM" ]; then
   refuse "second launch while the app runs" "already running" \
     "$SESSION" launch --session "$N" --bin "$WORK/fake-app" --det-cli "$WORK/fake-det-testnet"
   "$SESSION" scan-logs --session "$N" >/dev/null || fail "scan-logs on clean logs"
+  cp "$S/pids" "$S/pids.bak"; sed -i 's/^dbus \([0-9]*\) .*/dbus \1 1/' "$S/pids"
+  refuse "stop-gui with a live app and a dead session" "gone" "$SESSION" stop-gui --session "$N" --timeout 5
+  mv "$S/pids.bak" "$S/pids"
+  "$SESSION" status --session "$N" | grep -q '^app .* running' || fail "the app was touched on a dead session"
   close_app || fail "graceful close of a windowed app"
   ok "launch prints the window id, the app environment is scrubbed, graceful close works"
 else echo "skip: windowed launch (xterm missing)"; fi
@@ -179,6 +210,6 @@ for p in "${PIDS[@]}"; do if kill -0 "$p" 2>/dev/null; then fail "pid $p still a
 ok "stop preserves the app status, leaves no process, session dir or X socket; the data dir is kept"
 refuse "stop of an already stopped session" "no session named" "$SESSION" stop --session "$N"
 for f in "$WORK"/*; do
-  case ${f##*/} in fake-*|long-*|datadirs|app.env) ;; *) fail "unexpected file in the test root: $f" ;; esac
+  case ${f##*/} in fake-*|fakebin|long-*|wide-*|datadirs|app.env|invoked-exit) ;; *) fail "unexpected file in the test root: $f" ;; esac
 done
 echo "selftest: $PASS checks passed"

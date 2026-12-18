@@ -29,27 +29,23 @@ first-run branches also depend on on-disk state a real launch creates.
 ## Setup
 
 ```bash
-# Isolated data dir — never point at a real user's default location.
-# Every level must be 0700; see Prerequisites.
-SCRATCH=$(mktemp -d); chmod 700 "$SCRATCH"
-DATADIR="$SCRATCH/datadir"; mkdir -p "$DATADIR"; chmod 700 "$DATADIR"
-cp .env.example "$DATADIR/.env"
-
-# Confirm no conflicting instance is already using this display/data dir
-pgrep -af dash-evo-tool
+S=scripts/gui-testing/session.sh
+NAME=startup-gate-$(head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n')   # unique per run
+$S check && $S start --name "$NAME"
+DATADIR=$($S prepare-profile --session "$NAME")   # a fresh 0700 directory with .env
 
 TARGET_DIR=$(cargo metadata --format-version 1 --no-deps | \
   python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
 BIN="$TARGET_DIR/debug/dash-evo-tool"
-test -x "$BIN"
-LOG="$DATADIR/startup-storage-gate-and-sync-cancel.log"
+DET_CLI="$TARGET_DIR/debug/det-cli"  # cargo build --bin det-cli --features cli
+test -x "$BIN" && test -x "$DET_CLI"
+det() { env -u MCP_API_KEY DASH_EVO_DATA_DIR="$DATADIR" RUST_LOG=off "$DET_CLI" --standalone "$@"; }
 
-# Verify the display before launching — never launch onto a forwarded/real desktop.
-: "${DISPLAY:?Set DISPLAY to the desktop used for GUI testing}"
-xdpyinfo >/dev/null
+det network-info                                   # record the fresh default network (step 6)
+det network-switch network=testnet                 # never start the GUI on Mainnet
 
 date -Ins   # record the launch instant; the gate's duration is measured against it
-DASH_EVO_DATA_DIR="$DATADIR" nohup "$BIN" >"$LOG" 2>&1 &
+WID=$($S launch --session "$NAME" --bin "$BIN" --det-cli "$DET_CLI")
 ```
 
 ## Procedure
@@ -70,8 +66,10 @@ DASH_EVO_DATA_DIR="$DATADIR" nohup "$BIN" >"$LOG" 2>&1 &
 
 ### 2. Which network a fresh install starts on
 
-6. Before touching anything else, read the network selector and record the network the
-   app chose for itself on a fresh data directory. Do not assume; read it.
+6. Record the network a fresh data directory selects for itself from the `det network-info`
+   output taken in Setup before the switch (the GUI is never started on Mainnet), then read
+   the network selector and confirm Testnet. Do not assume; read it. `det-cli` has already
+   created the profile's settings, so this is not a pristine cold boot: say so in the report.
 
 ### 3. Cold run with real wallet state
 
@@ -115,7 +113,7 @@ Perform on the launch from step 9, while chain sync is still running.
 
 - This scenario broadcasts nothing and moves no funds. If any step appears to offer a
   transaction, that is a deviation — stop and record it rather than proceeding.
-- Never launch against a data directory outside the scenario's own scratch tree, and
+- Never launch against a data directory outside the scenario's own session profile, and
   never against a display that could be a real person's desktop (see Setup).
 - Step 15 disconnects the wallet deliberately. Do it last within its build's pass, so
   nothing after it inherits a disconnected wallet unnoticed.

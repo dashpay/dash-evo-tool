@@ -414,11 +414,11 @@ rendering only.
 
 ## How to run a scenario
 
-Run in a private session by default: `scripts/gui-testing/session.sh` starts
-its own display, session bus and window manager and leaves every desktop
-alone. To observe a desktop you chose yourself instead, set `DISPLAY`, verify
-it with `xdpyinfo` (package `x11-utils`) and never launch if it is unreachable;
-the scenario files guard their own launch line the same way.
+Always run in a private session: `scripts/gui-testing/session.sh` starts its
+own display, session bus and window manager and leaves every desktop alone. The
+scenario files start the app only through its `launch` command, which also
+checks that the profile is on Testnet. Never start the app on an inherited
+desktop.
 
 `session.sh check` lists missing tools and an `apt-get install` line derived
 from `scripts/ci/release-qa/setup.sh`. It never installs anything: hand the line
@@ -435,8 +435,7 @@ to someone with root. The script (Bash, no `sudo`) guarantees:
   name; it never kills the app (see `stop-gui`) and removes only the session
   directory it created;
 - testnet only: `launch` runs `det-cli network-info` on the data directory and
-  refuses unless the active network is the expected one (`testnet` by default;
-  `mainnet` is refused outright).
+  refuses unless the active network is `testnet`, the only network it accepts.
 
 Xvfb has no access cookie, so any local user can connect to the display: use
 this only on a trusted single-user host, never on a shared one (the script has
@@ -460,12 +459,14 @@ Every command below is its own process and takes an explicit `--session NAME`
 once, write the value down and reuse it literally if later commands run in a
 fresh shell. Run the commands in order; at the first failure stop and run
 `$S stop --session "$NAME"` (it closes the app first and keeps the data
-directory) so no session is left running. In a script, add `set -e` and
-`trap '$S stop --session "$NAME"' EXIT`.
+directory) so no session is left running. In a script, add `set -e`, arm
+`trap '$S stop --session "$NAME"' EXIT` only right after `start` succeeded (a
+refused start must never stop another run's session) and disarm it with
+`trap - EXIT` after the explicit `stop`.
 
 ```bash
 S=scripts/gui-testing/session.sh
-NAME=gate-$(date +%s)                              # unique per run
+NAME=gate-$(head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n')   # unique per run
 $S check                                           # tools present? never installs
 $S start --name "$NAME"                            # private display, bus, window manager
 DATADIR=$($S prepare-profile --session "$NAME")    # fresh data dir with .env.example
@@ -482,14 +483,16 @@ $S stop --session "$NAME"                          # closes the app first, then 
   accepts), prints how many other `dash-evo-tool` processes exist (it leaves
   them alone) and writes `gui-test-launch-*.log` into the data directory. It
   waits up to two minutes for the window (`--timeout SECONDS` changes this and
-  the `stop-gui` deadline), sizes it to the display minus 20 pixels (1260x780
+  the `stop-gui` deadline; one deadline bounds the window search and the
+  placement), sizes it to the display minus 20 pixels (1260x780
   on the default 1280x800) at 10,0 and prints the window id alone on stdout.
   `$S window --session "$NAME"` prints it again. It refuses to start while an
   app or an unfinished launch exists in the session, and it adds
   `DASH_EVO_TOOL_ACCESSIBILITY=1` when `--a11y` is given or `a11y` ran before.
   If it fails after the app started, it closes the app like `stop-gui`; a
   profile whose app is still running must not be reused.
-- `stop-gui` sends Alt+F4 once, waits up to the deadline and fails (status 1)
+- `stop-gui` sends Alt+F4 once, waits up to one deadline (search, key and exit
+  status included) and fails (status 1)
   while the app runs; status 2 means the app exited with a non-zero status.
   A SIGKILL can corrupt the throwaway profile, so there is no kill option:
   close a stuck app by hand. After closing the window by hand, still run

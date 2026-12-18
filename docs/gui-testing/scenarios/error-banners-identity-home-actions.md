@@ -37,18 +37,19 @@ contract](../README.md#ab-build-comparison-contract).
 ## Setup
 
 ```bash
-DATADIR=$(mktemp -d)
-cp .env.example "$DATADIR/.env"
-pgrep -af dash-evo-tool
+S=scripts/gui-testing/session.sh
+NAME=error-banners-identity-h-$(head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n')   # unique per run
+$S check && $S start --name "$NAME"
+DATADIR=$($S prepare-profile --session "$NAME")
 
 BIN=<path to the build under test — baseline or development worktree binary>
 test -x "$BIN"
-LOG="$DATADIR/identity-home-actions.log"
-if [ -n "${DISPLAY:-}" ] && xdpyinfo >/dev/null 2>&1; then
-  DASH_EVO_DATA_DIR="$DATADIR" nohup "$BIN" >"$LOG" 2>&1 &
-else
-  echo "DISPLAY is unset or unreachable; not launching" >&2
-fi
+
+DET_CLI=<path to the det-cli built from the same commit as BIN>
+test -x "$DET_CLI"
+# A fresh profile defaults to Mainnet: select Testnet before the first launch.
+env -u MCP_API_KEY DASH_EVO_DATA_DIR="$DATADIR" RUST_LOG=off "$DET_CLI" --standalone network-switch network=testnet
+WID=$($S launch --session "$NAME" --bin "$BIN" --det-cli "$DET_CLI")
 ```
 
 ## Procedure
@@ -74,12 +75,12 @@ fi
 6. **Deposit verification stability.** Perform several deposit verifications
    in a row (fund an identity via deposit two or three times). Record whether
    the app crashes, then check the logs for a panic marker even if the UI
-   appeared fine. Confirm the log targets exist first — `ls -l "$LOG"` and
-   `ls -l "$DATADIR"`, which is where the app writes `det.log` (older builds also
+   appeared fine. Confirm the log targets exist first — `ls -l "$DATADIR"`,
+   which holds `gui-test-launch-*.log` and where the app writes `det.log` (older builds also
    `det-stderr.log`) — then search them:
 
    ```bash
-   grep -R -e 'panicked' -e 'location=' "$LOG" "$DATADIR"
+   grep -R -e 'panicked' -e 'location=' "$DATADIR"
    ```
 
    Record "no panic" only after confirming the files exist and are non-empty —

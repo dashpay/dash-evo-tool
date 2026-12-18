@@ -43,18 +43,19 @@ contract](../README.md#ab-build-comparison-contract).
 ## Setup
 
 ```bash
-DATADIR=$(mktemp -d)
-cp .env.example "$DATADIR/.env"
-pgrep -af dash-evo-tool
+S=scripts/gui-testing/session.sh
+NAME=identity-key-recovery-mi-$(head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n')   # unique per run
+$S check && $S start --name "$NAME"
+DATADIR=$($S prepare-profile --session "$NAME")
 
 BIN=<path to the build under test — baseline or development worktree binary>
 test -x "$BIN"
-LOG="$DATADIR/identity-key-recovery.log"
-if [ -n "${DISPLAY:-}" ] && xdpyinfo >/dev/null 2>&1; then
-  DASH_EVO_DATA_DIR="$DATADIR" nohup "$BIN" >"$LOG" 2>&1 &
-else
-  echo "DISPLAY is unset or unreachable; not launching" >&2
-fi
+
+DET_CLI=<path to the det-cli built from the same commit as BIN>
+test -x "$DET_CLI"
+# A fresh profile defaults to Mainnet: select Testnet before the first launch.
+env -u MCP_API_KEY DASH_EVO_DATA_DIR="$DATADIR" RUST_LOG=off "$DET_CLI" --standalone network-switch network=testnet
+WID=$($S launch --session "$NAME" --bin "$BIN" --det-cli "$DET_CLI")
 ```
 
 ## Procedure

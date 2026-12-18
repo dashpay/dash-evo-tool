@@ -1,6 +1,6 @@
 use crate::backend_task::error::{
     TaskError, ensure_existing_funding_covers_network_fee, ensure_existing_funding_pays_identity,
-    ensure_funding_covers_network_fee,
+    ensure_funding_covers_network_fee, own_identity_slot,
 };
 use crate::backend_task::identity::{IdentityTopUpInfo, TopUpIdentityFundingMethod};
 use crate::backend_task::{BackendTaskSuccessResult, FeeResult};
@@ -145,11 +145,15 @@ impl AppContext {
                     // The wallet refuses a funding transaction saved for another
                     // purpose or identity only after the unlock, so it is refused
                     // here, on either route.
+                    let identity_id = qualified_identity.identity.id();
                     ensure_existing_funding_pays_identity(
                         &tracked,
                         &out_point,
-                        qualified_identity.identity.id(),
-                        qualified_identity.wallet_index,
+                        identity_id,
+                        own_identity_slot(
+                            self.stored_identity_wallet_link(&identity_id)?,
+                            &seed_hash,
+                        ),
                     )?;
                     let funding = platform_wallet::wallet::asset_lock::AssetLockFunding::FromExistingAssetLock {
                         out_point,

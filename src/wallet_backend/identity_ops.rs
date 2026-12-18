@@ -8,7 +8,7 @@
 //! Upstream errors are classified into typed `TaskError` variants by the
 //! `map_identity_*` / `map_platform_address_fund_error` helpers.
 
-use crate::backend_task::error::TaskError;
+use crate::backend_task::error::{TaskError, unresolved_top_up_funding};
 use crate::model::identity_balance::BalanceProvenance;
 use crate::model::wallet::WalletSeedHash;
 use dash_sdk::dpp::key_wallet::ChildIndex;
@@ -808,6 +808,21 @@ impl WalletBackend {
             super::payments::unbound_topup_lock_eligible(
                 saved.as_ref().map(|lock| (lock.funding_type, &lock.status)),
             )?;
+        }
+        // A new funding is not built while an earlier top-up of this identity
+        // still holds a saved one: a retry after an uncertain result must
+        // resume it, or the identity is paid for twice.
+        if matches!(
+            funding,
+            platform_wallet::wallet::asset_lock::AssetLockFunding::FromWalletBalance { .. }
+        ) && let Some(out_point) = unresolved_top_up_funding(
+            &self.list_tracked_asset_locks(seed_hash).await?,
+            identity_id,
+        ) {
+            return Err(TaskError::IdentityTopUpFundingExists {
+                identity_id,
+                out_point,
+            });
         }
         let _spend = self.begin_core_spend(seed_hash);
         self.ensure_asset_lock_within_input_cap(seed_hash, &funding)

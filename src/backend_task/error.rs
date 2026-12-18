@@ -810,6 +810,25 @@ pub enum TaskError {
         source: Box<TaskError>,
     },
 
+    /// An earlier top-up of this identity left a funding transaction in the
+    /// wallet that is not used up. A new top-up from the wallet balance is
+    /// refused until the saved funding is used, so the identity is not paid for
+    /// twice.
+    #[error(
+        "An earlier top-up of identity {identity_id} left its funds in a saved funding transaction. Use the saved funding to finish it instead of paying again."
+    )]
+    IdentityTopUpFundingExists {
+        identity_id: dash_sdk::platform::Identifier,
+        out_point: dashcore::OutPoint,
+    },
+
+    /// A funding transaction was requested for a top-up without the identity
+    /// it pays; nothing was built.
+    #[error(
+        "This funding must name the identity it pays, so it was not created. Top up from the identity's own top-up screen instead."
+    )]
+    AssetLockBuildNeedsIdentity,
+
     /// The wallet reports the funding transaction as already used, but not
     /// whether the operation it was meant for completed.
     #[error(
@@ -5344,6 +5363,36 @@ pub(crate) fn ensure_existing_funding_covers_network_fee(
     }
 }
 
+/// The saved funding transaction of an earlier top-up of `identity_id` that is
+/// not used up, if the wallet holds one: it records that identity and is not
+/// consumed. A new funding for the same top-up must wait for it. Pure — no I/O.
+pub(crate) fn unresolved_top_up_funding(
+    tracked: &[TrackedAssetLock],
+    identity_id: dash_sdk::platform::Identifier,
+) -> Option<dashcore::OutPoint> {
+    use platform_wallet::AssetLockFundingType;
+    use platform_wallet::wallet::asset_lock::tracked::AssetLockStatus;
+    tracked
+        .iter()
+        .find(|lock| {
+            lock.funding_type == AssetLockFundingType::IdentityTopUpNotBound
+                && lock.identity_recipient == Some(identity_id)
+                && !matches!(lock.status, AssetLockStatus::Consumed)
+        })
+        .map(|lock| lock.out_point)
+}
+
+/// The wallet slot an identity's saved funding must be bound to when `paying`
+/// funds its top-up: its own slot if `paying` holds the identity, none for an
+/// identity of another wallet (which only index-less funding can pay). Pure.
+pub(crate) fn own_identity_slot(
+    link: Option<(crate::model::wallet::WalletSeedHash, u32)>,
+    paying: &crate::model::wallet::WalletSeedHash,
+) -> Option<u32> {
+    link.filter(|(owner, _)| owner == paying)
+        .map(|(_, slot)| slot)
+}
+
 /// Refuse, before any secret is opened, a saved funding transaction that cannot
 /// top up `identity_id`, as the wallet would refuse it after the unlock: one
 /// saved for another purpose, or bound to another wallet identity slot than
@@ -8845,6 +8894,91 @@ mod tests {
         // An untracked outpoint is not judged here.
         assert!(
             ensure_existing_funding_pays_identity(&[], &unbound.out_point, identity, None).is_ok()
+        );
+    }
+
+    /// A saved funding transaction of an earlier top-up that is not used up
+    /// holds the next funding back; one for another identity, or used up, does
+    /// not.
+    #[test]
+    fn an_unfinished_top_up_funding_holds_back_a_new_one_for_the_same_identity() {
+        use crate::model::asset_lock::confirmed_funding_for_test;
+        use platform_wallet::AssetLockFundingType;
+        use platform_wallet::wallet::asset_lock::tracked::AssetLockStatus;
+
+        let identity = dash_sdk::platform::Identifier::from([7; 32]);
+        let mut saved = confirmed_funding_for_test(1, 50_500);
+        saved.funding_type = AssetLockFundingType::IdentityTopUpNotBound;
+        saved.identity_recipient = Some(identity);
+        assert_eq!(
+            unresolved_top_up_funding(std::slice::from_ref(&saved), identity),
+            Some(saved.out_point)
+        );
+        assert_eq!(
+            unresolved_top_up_funding(
+                std::slice::from_ref(&saved),
+                dash_sdk::platform::Identifier::from([8; 32])
+            ),
+            None
+        );
+        saved.status = AssetLockStatus::Consumed;
+        assert_eq!(unresolved_top_up_funding(&[saved.clone()], identity), None);
+        saved.status = AssetLockStatus::Built;
+        saved.identity_recipient = None;
+        assert_eq!(unresolved_top_up_funding(&[saved], identity), None);
+    }
+
+    /// Saved funding bound to wallet slot n pays only the identity at slot n of
+    /// the paying wallet itself, not an identity of another wallet that sits
+    /// at the same slot.
+    #[test]
+    fn a_bound_saved_funding_is_judged_by_the_paying_wallets_own_slot_only() {
+        use crate::model::asset_lock::confirmed_funding_for_test;
+
+        let paying = [1u8; 32];
+        let other_wallet = [2u8; 32];
+        let identity = dash_sdk::platform::Identifier::from([7; 32]);
+        let bound = confirmed_funding_for_test(1, 50_500);
+        let slot = bound.identity_index;
+
+        let own = own_identity_slot(Some((paying, slot)), &paying);
+        let foreign = own_identity_slot(Some((other_wallet, slot)), &paying);
+        assert_eq!(own, Some(slot));
+        assert_eq!(foreign, None);
+        assert_eq!(own_identity_slot(None, &paying), None);
+
+        let check = |wallet_index| {
+            ensure_existing_funding_pays_identity(
+                std::slice::from_ref(&bound),
+                &bound.out_point,
+                identity,
+                wallet_index,
+            )
+        };
+        assert!(check(own).is_ok());
+        assert!(matches!(
+            check(foreign),
+            Err(TaskError::AssetLockForAnotherIdentity { .. })
+        ));
+    }
+
+    /// The refusals of this round read as plain advice and carry what they name.
+    #[test]
+    fn saved_funding_refusals_ask_for_the_saved_funding_not_a_new_payment() {
+        let identity = dash_sdk::platform::Identifier::from([7; 32]);
+        let held = TaskError::IdentityTopUpFundingExists {
+            identity_id: identity,
+            out_point: dashcore::OutPoint::null(),
+        };
+        assert!(held.to_string().contains("instead of paying again"));
+        assert!(
+            held.to_string()
+                .contains(&identity.to_string(Encoding::Base58))
+        );
+        assert!(
+            TaskError::AssetLockBuildNeedsIdentity
+                .to_string()
+                .contains("must name the identity it pays")
         );
     }
 

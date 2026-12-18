@@ -22,7 +22,12 @@ impl TopUpIdentityScreen {
             };
 
         let identity_id = self.identity.identity.id();
-        let wallet_index = self.identity.wallet_index;
+        // The paying wallet's slot applies only to an identity it holds itself.
+        let paying_wallet = self
+            .wallet
+            .as_ref()
+            .and_then(|wallet| wallet.read().ok().map(|wallet| wallet.seed_hash()));
+        let wallet_index = paying_wallet.and_then(|paying| self.paying_wallet_slot(&paying));
         // Funding saved for another identity, slot or purpose is not offered.
         let fits: Vec<(TrackedAssetLock, TopUpFundingFit)> = tracked
             .into_iter()
@@ -75,6 +80,10 @@ impl TopUpIdentityScreen {
                             self.set_step(WalletFundedScreenStep::ReadyToCreate);
                         }
                     } else if ui.button("Select").clicked() {
+                        // The proof may have arrived since the list was read.
+                        if let Some(paying) = paying_wallet {
+                            self.asset_lock_cache.invalidate_one(&paying);
+                        }
                         MessageBanner::set_global(
                             ui.ctx(),
                             "This funding isn't ready to use yet. Wait for it to be confirmed on the Dash network, then try again.",

@@ -7,6 +7,7 @@ mod success_screen;
 use crate::app::AppAction;
 use crate::backend_task::core::CoreItem;
 use crate::backend_task::error::TaskError;
+use crate::backend_task::error::own_identity_slot;
 use crate::backend_task::identity::{IdentityTask, IdentityTopUpInfo, TopUpIdentityFundingMethod};
 use crate::backend_task::wallet::WalletTask;
 use crate::backend_task::{BackendTask, BackendTaskContext, BackendTaskSuccessResult, FeeResult};
@@ -32,10 +33,10 @@ use crate::ui::components::{
     BannerHandle, MessageBanner, OptionBannerExt, OptionOverlayExt, OverlayConfig, OverlayHandle,
 };
 use crate::ui::identity::funding_common::{
-    FUNDING_FEE_NOT_COVERED, FundingMethod, WalletFundedScreenStep, asset_lock_amount_refusal,
-    default_funding_state, deposit_event_outcome, max_amount_after_fee_reserve,
-    receive_deposit_ceiling_duffs, required_deposit_credits, required_wallet_credits,
-    show_network_fee_minimum, step_after_task_failure,
+    FUNDING_FEE_NOT_COVERED, FundingMethod, TopUpFundingFit, WalletFundedScreenStep,
+    asset_lock_amount_refusal, default_funding_state, deposit_event_outcome,
+    max_amount_after_fee_reserve, receive_deposit_ceiling_duffs, required_deposit_credits,
+    required_wallet_credits, show_network_fee_minimum, step_after_task_failure, top_up_funding_fit,
 };
 use crate::ui::state::{AssetLockBalanceCache, PendingRequest, TrackedAssetLockCache};
 use crate::ui::theme::DashColors;
@@ -51,6 +52,7 @@ use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
 use dash_sdk::dpp::platform_value::string_encoding::Encoding;
 use dash_sdk::platform::Identifier;
 use egui::{ComboBox, ScrollArea, Ui};
+use platform_wallet::wallet::asset_lock::tracked::AssetLockStatus;
 use std::ops::RangeInclusive;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
@@ -293,6 +295,10 @@ pub struct TopUpIdentityScreen {
     top_up_overlay: Option<OverlayHandle>,
     /// Whether the overlay already carries its background button.
     top_up_background_offered: bool,
+    /// A failed top-up of this identity may have left its funds in a saved
+    /// funding transaction, or its outcome is unknown: only saved funding is
+    /// offered until the wallet's list shows nothing left to finish.
+    funding_unresolved: bool,
 }
 
 impl TopUpIdentityScreen {
@@ -328,6 +334,7 @@ impl TopUpIdentityScreen {
             top_up_context: PendingRequest::default(),
             top_up_overlay: None,
             top_up_background_offered: false,
+            funding_unresolved: false,
         }
     }
 
@@ -353,6 +360,25 @@ impl TopUpIdentityScreen {
         );
         self.top_up_context.track(context.clone());
         AppAction::BackendTaskWithContext { task, context }
+    }
+
+    fn is_selected_wallet(&self, seed_hash: &WalletSeedHash) -> bool {
+        self.wallet
+            .as_ref()
+            .and_then(|wallet| wallet.read().ok().map(|wallet| wallet.seed_hash()))
+            .is_some_and(|selected| selected == *seed_hash)
+    }
+
+    /// The wallet slot saved funding must be bound to for this identity when
+    /// `paying` funds the top-up: only the identity's own wallet has one.
+    fn paying_wallet_slot(&self, paying: &WalletSeedHash) -> Option<u32> {
+        own_identity_slot(
+            self.app_context
+                .stored_identity_wallet_link(&self.identity.identity.id())
+                .ok()
+                .flatten(),
+            paying,
+        )
     }
 
     /// Stop waiting on the top-up: lower the overlay and forget its dispatch.
@@ -802,7 +828,8 @@ impl TopUpIdentityScreen {
                     }
                 });
 
-                ui.add_enabled_ui(has_any_balance, |ui| {
+                let fresh_funding_allowed = !self.funding_unresolved;
+                ui.add_enabled_ui(has_any_balance && fresh_funding_allowed, |ui| {
                     if ui
                         .selectable_value(
                             &mut *funding_method,
@@ -815,7 +842,7 @@ impl TopUpIdentityScreen {
                     }
                 });
 
-                ui.add_enabled_ui(has_any_platform_balance, |ui| {
+                ui.add_enabled_ui(has_any_platform_balance && fresh_funding_allowed, |ui| {
                     if ui
                         .selectable_value(
                             &mut *funding_method,
@@ -828,27 +855,29 @@ impl TopUpIdentityScreen {
                     }
                 });
 
-                // "Receive a new deposit" is always offered: it needs no existing
-                // balance or asset lock, it creates the funds the top-up will use.
-                if ui
-                    .selectable_value(
-                        &mut *funding_method,
-                        FundingMethod::ReceiveDeposit,
-                        FundingMethod::ReceiveDeposit.top_up_label(),
-                    )
-                    .changed()
-                {
-                    self.set_step(WalletFundedScreenStep::WaitingOnFunds);
-                    self.funding_address = None;
-                    self.pending_funding_address_request = None;
-                    self.funding_address_request_in_flight = false;
-                    self.funding_address_request_failed = false;
-                    self.funding_address_balance_duffs = 0;
-                    self.prefill_funding_amount = false;
-                    self.funding_amount_input = None;
-                    self.funding_amount_exact = None;
-                    self.funding_amount.clear();
-                }
+                // "Receive a new deposit" needs no existing balance or asset lock,
+                // it creates the funds the top-up will use.
+                ui.add_enabled_ui(fresh_funding_allowed, |ui| {
+                    if ui
+                        .selectable_value(
+                            &mut *funding_method,
+                            FundingMethod::ReceiveDeposit,
+                            FundingMethod::ReceiveDeposit.top_up_label(),
+                        )
+                        .changed()
+                    {
+                        self.set_step(WalletFundedScreenStep::WaitingOnFunds);
+                        self.funding_address = None;
+                        self.pending_funding_address_request = None;
+                        self.funding_address_request_in_flight = false;
+                        self.funding_address_request_failed = false;
+                        self.funding_address_balance_duffs = 0;
+                        self.prefill_funding_amount = false;
+                        self.funding_amount_input = None;
+                        self.funding_amount_exact = None;
+                        self.funding_amount.clear();
+                    }
+                });
             })
             .response
             .accessible_name("Funding method");
@@ -858,6 +887,14 @@ impl TopUpIdentityScreen {
         let Some(selected_wallet) = &self.wallet else {
             return AppAction::None;
         };
+        if self.funding_unresolved && funding_method != FundingMethod::UseUnusedAssetLock {
+            MessageBanner::set_global(
+                self.app_context.egui_ctx(),
+                "An earlier top-up of this identity may still be waiting in a saved funding transaction. Choose the saved funding to finish it instead of paying again.",
+                MessageType::Warning,
+            );
+            return AppAction::None;
+        }
         match funding_method {
             FundingMethod::UseUnusedAssetLock => {
                 if let Some(out_point) = self.funding_asset_lock {
@@ -1064,6 +1101,7 @@ impl ScreenLike for TopUpIdentityScreen {
 
     fn refresh(&mut self) {
         self.asset_lock_balance.invalidate();
+        self.asset_lock_cache.invalidate();
         self.reload_identity();
     }
 
@@ -1076,9 +1114,16 @@ impl ScreenLike for TopUpIdentityScreen {
             // A failed top-up may have left a funding transaction behind, so
             // the list the form shows is read again.
             self.asset_lock_cache.invalidate();
-            if matches!(error, TaskError::IdentityTopUpFundingSaved { .. }) {
-                // The funds are already in a saved funding transaction: only
-                // choosing it is offered, so a second one is not built.
+            if matches!(
+                error,
+                TaskError::IdentityTopUpFundingSaved { .. }
+                    | TaskError::TransactionConfirmationUnknown { .. }
+                    | TaskError::PlatformResultUnconfirmed { .. }
+            ) {
+                // The funds may already be in a saved funding transaction, or
+                // their outcome is unknown: only choosing saved funding is
+                // offered, so a second one is not built.
+                self.funding_unresolved = true;
                 self.funding_asset_lock = None;
                 if let Ok(mut method) = self.funding_method.write() {
                     *method = FundingMethod::UseUnusedAssetLock;
@@ -1164,6 +1209,16 @@ impl ScreenLike for TopUpIdentityScreen {
         if let BackendTaskSuccessResult::TrackedAssetLocks { seed_hash, locks } =
             backend_task_success_result
         {
+            // Nothing left to finish for this identity: fresh funding is offered again.
+            if self.funding_unresolved && self.is_selected_wallet(&seed_hash) {
+                let identity_id = self.identity.identity.id();
+                let wallet_index = self.paying_wallet_slot(&seed_hash);
+                self.funding_unresolved = locks.iter().any(|lock| {
+                    !matches!(lock.status, AssetLockStatus::Consumed)
+                        && top_up_funding_fit(lock, identity_id, wallet_index)
+                            != TopUpFundingFit::NotForThisIdentity
+                });
+            }
             self.asset_lock_cache.store(seed_hash, locks);
             return;
         }
@@ -1825,11 +1880,19 @@ mod tests {
         use crate::model::asset_lock::confirmed_funding_for_test;
         let (mut screen, seed_hash, _temp_dir) = wallet_balance_screen(0x51);
         let minimum = screen.minimum_top_up_duffs().expect("the network fee");
+        // Saved funding that records this identity, so it is on offer.
+        let identity_id = screen.identity.identity.id();
+        let for_this_identity = |byte, amount| {
+            let mut lock = confirmed_funding_for_test(byte, amount);
+            lock.funding_type = platform_wallet::AssetLockFundingType::IdentityTopUpNotBound;
+            lock.identity_recipient = Some(identity_id);
+            lock
+        };
         let reason = funding_too_small(minimum);
 
         screen
             .asset_lock_cache
-            .store(seed_hash, vec![confirmed_funding_for_test(1, minimum - 1)]);
+            .store(seed_hash, vec![for_this_identity(1, minimum - 1)]);
         let shown = select_only_existing_funding(&mut screen, &[&reason, NO_FUNDING_LARGE_ENOUGH]);
         assert_eq!(
             screen.funding_asset_lock, None,
@@ -1841,7 +1904,7 @@ mod tests {
             "the entry says why, and a list with nothing usable says what to do instead"
         );
 
-        let enough = confirmed_funding_for_test(2, minimum);
+        let enough = for_this_identity(2, minimum);
         screen
             .asset_lock_cache
             .store(seed_hash, vec![enough.clone()]);
@@ -2261,6 +2324,54 @@ mod tests {
             FundingMethod::UseUnusedAssetLock
         );
         assert_eq!(screen.funding_asset_lock, None);
+    }
+
+    /// While a failed top-up may have left its funds saved, or its outcome is
+    /// unknown, a fresh funding cannot be started from the form; it is offered
+    /// again once the wallet's list holds nothing left to finish.
+    #[test]
+    fn fresh_funding_waits_until_an_unfinished_top_up_is_resolved() {
+        let (mut screen, context, _temp_dir) = dispatched_top_up_screen(0x44);
+        let seed_hash = screen
+            .wallet
+            .as_ref()
+            .and_then(|wallet| wallet.read().ok().map(|wallet| wallet.seed_hash()))
+            .expect("the form holds a wallet");
+        assert!(!screen.funding_unresolved);
+        let unknown = TaskError::TransactionConfirmationUnknown {
+            txid: None,
+            source: Box::new(platform_wallet::error::PlatformWalletError::WalletLocked),
+        };
+        screen.display_backend_task_error(&context, &unknown);
+        assert!(
+            screen.funding_unresolved,
+            "an unknown outcome holds fresh funding back"
+        );
+
+        let action = screen.top_up_identity_clicked(FundingMethod::UseWalletBalance);
+        assert!(
+            matches!(action, AppAction::None),
+            "no fresh funding is dispatched meanwhile: {action:?}"
+        );
+
+        // Nothing left to finish in the wallet's list: fresh funding is back.
+        screen.display_task_result(BackendTaskSuccessResult::TrackedAssetLocks {
+            seed_hash,
+            locks: Vec::new(),
+        });
+        assert!(!screen.funding_unresolved);
+    }
+
+    /// A saved funding list read before its proof existed does not stay: an
+    /// explicit refresh reads it again.
+    #[test]
+    fn a_refresh_reads_the_saved_funding_again() {
+        let (mut screen, _context, _temp_dir) = dispatched_top_up_screen(0x45);
+        let seed_hash = [0x45; 32];
+        screen.asset_lock_cache.store(seed_hash, Vec::new());
+        assert!(screen.asset_lock_cache.get(&seed_hash).is_some());
+        screen.refresh();
+        assert!(screen.asset_lock_cache.get(&seed_hash).is_none());
     }
 
     /// A top-up sent from elsewhere changes the balance this screen shows:

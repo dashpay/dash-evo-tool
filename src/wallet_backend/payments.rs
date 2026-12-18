@@ -1270,14 +1270,7 @@ impl WalletBackend {
         use platform_wallet::AssetLockFundingType;
 
         if funding_type == AssetLockFundingType::IdentityTopUpNotBound {
-            return Err(TaskError::AssetLockWithoutIdentity {
-                source: Box::new(
-                    platform_wallet::error::PlatformWalletError::InvalidParameter(
-                        "an unbound identity top-up lock must name the identity it pays"
-                            .to_string(),
-                    ),
-                ),
-            });
+            return Err(TaskError::AssetLockBuildNeedsIdentity);
         }
         let _spend = self.begin_core_spend(seed_hash);
         self.ensure_asset_lock_amount_within_input_cap(seed_hash, amount_duffs)
@@ -3617,7 +3610,7 @@ mod tests {
             )
             .await;
         assert!(
-            matches!(result, Err(TaskError::AssetLockWithoutIdentity { .. })),
+            matches!(result, Err(TaskError::AssetLockBuildNeedsIdentity)),
             "{result:?}"
         );
     }

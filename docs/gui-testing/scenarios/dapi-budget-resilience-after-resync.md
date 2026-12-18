@@ -34,15 +34,30 @@ contract](../README.md#ab-build-comparison-contract).
 ## Setup
 
 ```bash
-DATADIR=$(mktemp -d)
-cp .env.example "$DATADIR/.env"
-pgrep -af dash-evo-tool
+S=scripts/gui-testing/session.sh
+NAME=dapi-budget-resilience-a-$(head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n')   # unique per run
+$S check && $S start --name "$NAME"
+DATADIR=$($S prepare-profile --session "$NAME")
 
 BIN=<path to the build under test — baseline or development worktree binary>
 test -x "$BIN"
-LOG="$DATADIR/dapi-budget-resilience.log"
-DASH_EVO_DATA_DIR="$DATADIR" nohup "$BIN" >"$LOG" 2>&1 &
+
+DET_CLI=<path to the det-cli built from the same commit as BIN>
+test -x "$DET_CLI"
+# A fresh profile defaults to Mainnet: select Testnet before the first launch.
+env -u MCP_API_KEY DASH_EVO_DATA_DIR="$DATADIR" RUST_LOG=off "$DET_CLI" --standalone network-switch network=testnet
+WID=$($S launch --session "$NAME" --bin "$BIN" --det-cli "$DET_CLI")
 ```
+
+The setup selects Testnet before the first start (a fresh profile defaults to
+Mainnet) and `launch` refuses to start otherwise; confirm the **Testnet**
+indicator on screen. Drive the window through `$S run --session "$NAME" -- ...`,
+close it with `$S stop-gui --session "$NAME"`, check the logs with `$S scan-logs
+--session "$NAME"` and end the session with `$S stop --session "$NAME"` (see the
+README's [How to run a scenario](../README.md#how-to-run-a-scenario)). In a
+script, arm `trap '$S stop --session "$NAME"' EXIT` only after `start` succeeded
+and disarm it after the explicit `stop`. For an A/B comparison give each build its
+own session and profile.
 
 ## Procedure
 
@@ -65,12 +80,12 @@ DASH_EVO_DATA_DIR="$DATADIR" nohup "$BIN" >"$LOG" 2>&1 &
 4. **Repeat the top-up attempt once more** a short time later (a minute or
    two) without additional resync cycling, to distinguish "budget recovers
    on its own" from "budget stays exhausted."
-5. **Check the logs.** Confirm the log targets exist first — `ls -l "$LOG"`
-   and `ls -l "$DATADIR"`, which is where the app writes `det.log` (older builds also
+5. **Check the logs.** Confirm the log targets exist first — `ls -l "$DATADIR"`,
+   which holds `gui-test-launch-*.log` and where the app writes `det.log` (older builds also
    `det-stderr.log`) — then search them:
 
    ```bash
-   grep -R 'DapiAllAddressesExhausted' "$LOG" "$DATADIR"
+   grep -R 'DapiAllAddressesExhausted' "$DATADIR"
    ```
 
    Look for that or similar rate-limit/address-pool exhaustion markers

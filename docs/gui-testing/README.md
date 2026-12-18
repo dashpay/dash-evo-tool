@@ -18,10 +18,163 @@ doesn't cover.
 | `tests/backend-e2e/` | `BackendTask`s directly, no UI | Live testnet | Backend correctness (SDK calls, signing, persistence) without UI concerns |
 | **`docs/gui-testing/`** (this dir) | The actual compiled binary, real display | Live testnet (usually) | End-to-end flows a user would actually experience — navigation, real async timing, visual verification |
 
-If a scenario can be expressed as a `kittest` test, write a `kittest` test
-instead — it's faster, deterministic, and runs in CI on every PR. Reach for
-this tier only when the thing under test genuinely needs a real display, real
-network timing, or a flow `kittest` can't simulate.
+For routine development testing: if a scenario can be expressed as a `kittest`
+test, write a `kittest` test instead — it's faster, deterministic, and runs in
+CI on eligible PRs. Reach for this tier only when the thing under test genuinely
+needs a real display, real network timing, or a flow `kittest` can't simulate.
+
+This guidance does not replace the
+[GUI test gate](#gui-test-gate-for-gui-changing-prs): a GUI-changing PR needs
+the real-app run before human review even when a `kittest` covers the change.
+
+## GUI test gate for GUI-changing PRs
+
+Applies to a PR that changes anything a user can see or operate in the app
+window, whatever files it touches: widgets, layout, theme, user-facing text
+(including error messages produced by backend code), screen flows. It applies
+even when a `kittest` covers the change. A PR with no visible effect (docs, CI,
+tests, internal refactors) is exempt.
+
+Gates, in this order:
+
+1. **Bot review rounds have settled:** every expected bot review of the current
+   head, including queued reruns, has finished, and each finding is fixed or
+   answered with a reason.
+2. **Real GUI test of the current head** in the running app on **Testnet**
+   (procedure below).
+3. **The PR body links the screenshot gallery from that run** (evidence below).
+4. Only then is the PR handed to human review.
+
+After any push that changes the head, settle the bot rounds again, test the new
+head and replace the evidence before human review.
+
+### Procedure
+
+Do the setup with `det-cli` from the same build as the GUI; drive the GUI only
+for steps `det-cli` lacks (identity registration) and for the screens the PR
+changes. One process at a time uses a data directory: run `det-cli` before the
+GUI starts or after it is closed, never against a running GUI.
+
+1. Build the exact PR head in a separate worktree: the GUI and
+   `cargo build --bin det-cli --features cli`. Record the commit SHA and
+   `sha256sum "$BIN"` of the GUI binary (see
+   [How to run a scenario](#how-to-run-a-scenario) for `BIN` and `DET_CLI`).
+2. Start the private session and prepare a fresh data directory (the first
+   commands of [How to run a scenario](#how-to-run-a-scenario): `S`, `NAME`,
+   `start`, `prepare-profile`), then, before the first GUI
+   launch, select testnet and create an empty wallet used only for this run
+   (the default network is **Mainnet**, so never launch the GUI first):
+
+   ```bash
+   DATADIR=$($S datadir --session "$NAME")
+   det() { env -u MCP_API_KEY DASH_EVO_DATA_DIR="$DATADIR" RUST_LOG=off "$DET_CLI" --standalone "$@"; }
+   det network-switch network=testnet
+   python3 -c 'from mnemonic import Mnemonic; print(Mnemonic("english").generate(strength=256))' \
+     | det core-wallet-import --mnemonic-stdin network=testnet alias=gate
+   det core-address-create network=testnet wallet-id=gate
+   ```
+
+   The phrase stays in the pipe: never in a file, argument, log or screenshot.
+   Never use a shared test (E2E) wallet or any wallet that holds other funds:
+   step 6 returns the whole balance. Prefer `det network-switch` before launch:
+   switching inside the running GUI clears banners, overlays and detail
+   screens, but operations already submitted (a top-up, say) keep running, so
+   check their outcome before retrying.
+3. Fund that address by hand from the testnet faucet with the
+   `claudash:dash-faucet` skill. Check the faucet's Testnet `depositAddress` in
+   `/api/status` first, ask once for what the flow needs (limits are in
+   `/api/status`), and never rotate addresses or faucets to get around a limit.
+   There is no automation for local runs: `scripts/ci/release-qa/wallet.py` is
+   tied to the release-QA state, `det-cli` and a 1 tDASH cap, and is not meant
+   for local use. Check the balance with
+   `det core-balances-get wallet-id=gate network=testnet`.
+4. Run `det network-info` and stop unless `active` is `testnet`, then launch the
+   GUI on that directory with `$S launch` (it re-checks the network itself; see
+   [How to run a scenario](#how-to-run-a-scenario)). After every launch,
+   confirm Testnet on screen before
+   any step that moves funds: if the saved network fails to start, the app
+   falls back to another one (Mainnet first).
+   Exercise the whole flow the PR touches, including creating every object it
+   needs (identity, credits, contracts), the happy path and the edge cases the
+   PR description promises. Compare each result with the description. Take a
+   screenshot at every meaningful step: before and after, success states,
+   errors, and disabled controls with their stated reason
+   (`$S run --session "$NAME" -- scrot -o <file>.png`, or `$S run --session
+   "$NAME" -- .claude/skills/visual-diff/scripts/cap.sh <dir> <name>`; never
+   call either without `run`, they would capture whatever `DISPLAY` the caller
+   has). While any secret is visible or
+   being typed (recovery phrase, password, private key or WIF, token), do not
+   capture the full screen: crop around it or omit the shot. Inspect every
+   image before sharing it. Credits top-ups and similar setup can use
+   `det identity-credits-topup` between GUI runs instead of the GUI.
+5. After every GUI session closes, before any relaunch, run
+   `$S scan-logs --session "$NAME"`: it scans all `gui-test-launch-*.log` and
+   `det*.log` files in the data directory for panics (rule 7). Each launch
+   writes its own log and a
+   relaunch rotates `det.log`, so earlier sessions stay readable. Do the same
+   after the refund session in step 6.
+6. **Return the funds.** Withdraw any Platform address balance to Core in the
+   GUI first (Send screen, `WalletTask::WithdrawFromPlatformAddress`): no
+   `det-cli` tool does this, and `platform-withdrawals-get` only queries. Then
+   close the GUI gracefully (`$S stop-gui --session "$NAME"`). With `det`, withdraw identity and shielded credits to a Core
+   address of the wallet: `identity-credits-withdraw wallet-id=gate
+   identity-id=<id> to-address=<address> amount-credits=<credits>
+   network=testnet`, and `shielded-withdraw wallet-id=gate to-address=<address>
+   amount-credits=<credits> network=testnet` (amounts in credits). `det` cannot
+   sign for a password-protected wallet: withdraw its identity credits in the GUI
+   (Identities, Move to wallet) and sweep from the GUI. A withdrawal needs the
+   balance to cover the amount plus an estimated fee of about 0.004 DASH, so a
+   few thousandths of a DASH can stay on the identity; record that residual. Wait until
+   `core-balances-get wallet-id=gate network=testnet` shows the expected
+   incoming funds as confirmed; the balance is only a display snapshot and does
+   not prove they are spendable. Sweep the Core balance to the faucet's
+   `depositAddress` from the GUI (relaunch it on the data directory): Send
+   screen, Core, that destination, **Max**. Max is the backend's quote for that
+   destination; never compute "balance less fee" by hand. `det-cli` has no
+   equivalent, so `core-funds-send wallet-id=gate address=<depositAddress>
+   amount-duffs=<duffs> network=testnet` (1 DASH = 100,000,000 duffs) is only a
+   fallback for a fixed amount you already know builds. Wait and retry only
+   while funds are unconfirmed or still pending. If the send fails to build
+   (insufficient funds, too many inputs), waiting will not help: lower the
+   amount, consolidate the inputs with a smaller send, or use the GUI Max.
+   This full return of a disposable testnet wallet is the one exception to the
+   fund-movement cap in the safety rules below. Verify the transactions on
+   Insight and record the faucet payout and every return transaction ID, plus
+   any residual balance and why it stays (for example, smaller than a
+   withdrawal fee).
+
+If the faucet is down or the run cannot be completed or refunded, say so in the
+PR, mark the untested parts NOT TESTED, and keep the PR out of human review
+until the run and refund are done.
+
+### Evidence and hosting
+
+The standard evidence is a **screenshot gallery**: one offline `gallery.html`
+(inline CSS and JavaScript) kept beside its PNGs and `index.md`, with arrow-key
+navigation, a thumbnail strip, a caption per screenshot and a link to
+`index.md`.
+
+- Keep the PNGs (`NN-name.png`) and an `index.md` together in a clean
+  directory that holds only inspected screenshots (no uncropped originals), a
+  sanitized `index.md` and the generated gallery. Read the captions and file
+  names before publishing: they come from your own text. The index lists the
+  PR head SHA, the binary hash, each step with its expectation, result (PASS,
+  FAIL or NOT TESTED) and the screenshot numbers, observations, and the
+  transaction IDs.
+- Build the gallery next to them:
+  `python3 .claude/skills/visual-diff/scripts/evidence_gallery.py <evidence dir>`.
+  It takes each caption from the `index.md` table rows that reference the
+  screenshot number.
+- With the Claude Code Artifact tool, publish the directory (gallery, PNGs and
+  index) as a claude.ai Artifact. Otherwise publish it on the maintainer's
+  artifact host at
+  `https://agentic.manago.cloud/artifacts/dash-evo-tool/<YYYY-MM-DD>/pr<N>-gui/`
+  (approved for screenshot evidence only).
+- The PR body links the gallery, not single PNGs, and carries the step table
+  and transaction IDs.
+- **Never commit images to the repository.**
+- For annotated before/after galleries of what changed, use the `visual-diff`
+  skill.
 
 ## Release GUI QA in GitHub Actions
 
@@ -194,7 +347,8 @@ repository startup instructions. Do not add `--bare`: it disables explicit hooks
 and OAuth ([Claude automation documentation](https://code.claude.com/docs/en/headless)). The release reviewer may delegate public source chunks to read-only
 `release-change-reviewer` agents. A complete read records a controller receipt for
 that chunk. General shell access, WebFetch and MCP servers remain disabled.
-Xvfb/lavapipe follow the render-spike setup; the helper provides xdotool/scrot
+Xvfb 1280x800x24, openbox and lavapipe (`mesa-vulkan-drivers`) provide the display
+(packages in `scripts/ci/release-qa/setup.sh`); the helper provides xdotool/scrot
 and AT-SPI labels/rectangles. Its fixed `insight addr ADDRESS` / `insight tx TXID`
 commands allow read-only UI cross-checks against testnet Insight (GET only, no
 redirects, five seconds, 1 MB); response text is untrusted data. Any well-formed
@@ -260,34 +414,37 @@ rendering only.
 
 ## How to run a scenario
 
-Use a graphical session whose `DISPLAY` already points at the desktop you want
-to observe. Do not assume a display number: local desktops, SSH forwarding,
-CI, and headless X servers all use different values. Verify the selected
-display before launching:
+Always run in a private session: `scripts/gui-testing/session.sh` starts its
+own display, session bus and window manager and leaves every desktop alone. The
+scenario files start the app only through its `launch` command, which also
+checks that the profile is on Testnet. Never start the app on an inherited
+desktop. The one documented exception is
+[`migration-fixture-capture.md`](scenarios/migration-fixture-capture.md): it
+starts the released v0.9.3 binary through `run` inside the session, because
+v0.9.3 has no `det-cli` network check and resolves its data directory through
+`XDG_CONFIG_HOME` (which `run --env` refuses), so Testnet is selected by hand
+there.
 
-```bash
-if [ -n "${DISPLAY:-}" ] && xdpyinfo >/dev/null 2>&1; then
-  echo "Display $DISPLAY is reachable"
-else
-  echo "DISPLAY is unset or unreachable; set it to the desktop used for GUI testing and do not launch" >&2
-fi
-```
+`session.sh check` lists missing tools and an `apt-get install` line derived
+from `scripts/ci/release-qa/setup.sh`. It never installs anything: hand the line
+to someone with root. The script (Bash, no `sudo`) guarantees:
 
-Do not launch the app if the check printed the error. Scenarios guard their own
-launch line with the same test, so a pasted block skips the launch instead of
-closing your terminal.
+- its own Xvfb 1280x800x24 (`-displayfd`, no TCP, never `:99`), private D-Bus
+  session bus and openbox, readiness checked inside the session, any failure
+  aborts non-zero;
+- a throwaway `HOME`/`XDG_*` and `GSETTINGS_BACKEND=memory`; everything runs
+  under `env -i`, so no Wayland, bus, AT-SPI, session-manager or secret
+  variable of the caller reaches the app (winit would otherwise open the app on
+  the real desktop);
+- it records each process's pid and start time and stops only those, never by
+  name; it never kills the app (see `stop-gui`) and removes only the session
+  directory it created;
+- testnet only: `launch` runs `det-cli network-info` on the data directory and
+  refuses unless the active network is `testnet`, the only network it accepts.
 
-The check needs `xdpyinfo` (package `x11-utils` on Debian and Ubuntu). Without
-it a working display reads as unreachable and every scenario skips its launch,
-so confirm `command -v xdpyinfo` prints a path before you start.
-
-On a minimal Ubuntu host, egui/eframe also needs an X keyboard library and a
-wgpu backend. Install missing packages only after the launch log identifies
-the corresponding failure:
-
-```bash
-sudo apt-get install -y libxkbcommon-x11-0 mesa-vulkan-drivers xdotool
-```
+Xvfb has no access cookie, so any local user can connect to the display: use
+this only on a trusted single-user host, never on a shared one (the script has
+no `-auth` option).
 
 Build in the checkout under test, then ask Cargo for the effective target
 directory. This honors `CARGO_TARGET_DIR` and any `target-dir` configured in
@@ -298,55 +455,93 @@ cargo build
 TARGET_DIR=$(cargo metadata --format-version 1 --no-deps | \
   python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
 BIN="$TARGET_DIR/debug/dash-evo-tool"
+DET_CLI="$TARGET_DIR/debug/det-cli"  # built by `cargo build --bin det-cli --features cli`
 test -x "$BIN"
 ```
 
-Prepare isolated state and launch the binary as a detached process. The app
-redirects some diagnostics into its data directory, so inspect both the launch
-log and `det.log` (older builds also `det-stderr.log`) after a crash or panic.
+Every command below is its own process and takes an explicit `--session NAME`
+(never a shared or default name, so two runs cannot collide). Choose the name
+once, write the value down and reuse it literally if later commands run in a
+fresh shell. Run the commands in order; at the first failure stop and run
+`$S stop --session "$NAME"` (it closes an app started by `launch` first and
+keeps the data directory) so no session is left running. In a script, add `set -e`, arm
+`trap '$S stop --session "$NAME"' EXIT` only right after `start` succeeded (a
+refused start must never stop another run's session) and disarm it with
+`trap - EXIT` after the explicit `stop`.
 
 ```bash
-DATADIR=$(mktemp -d)
-cp .env.example "$DATADIR/.env"
-LOG="$DATADIR/gui-test-launch.log"
-
-pgrep -af dash-evo-tool
-DASH_EVO_DATA_DIR="$DATADIR" nohup "$BIN" >"$LOG" 2>&1 &
-APP_PID=$!
-
-pgrep -af "$BIN"
-WID=$(xdotool search --pid "$APP_PID" | head -1)
-xdotool getwindowgeometry "$WID"
-xdotool windowsize "$WID" 1260 780
-xdotool windowactivate "$WID"
+S=scripts/gui-testing/session.sh
+NAME=gate-$(head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n')   # unique per run
+$S check                                           # tools present? never installs
+$S start --name "$NAME"                            # private display, bus, window manager
+DATADIR=$($S prepare-profile --session "$NAME")    # fresh data dir with .env.example
+# network and wallet setup with det-cli (gate steps 2 and 3), then:
+WID=$($S launch --session "$NAME" --bin "$BIN" --det-cli "$DET_CLI")   # window id on stdout
+$S run --session "$NAME" -- xdotool windowactivate --sync "$WID"
+$S run --session "$NAME" -- scrot -o "$PWD/shot.png"
+$S stop-gui --session "$NAME"                      # Alt+F4, waits up to 70 s, never kills
+$S scan-logs --session "$NAME"                     # panic/crash markers in the data dir
+$S stop --session "$NAME"                          # closes the launched app first, then tears down
 ```
+
+- `launch` checks that the active network is `testnet` (the only network it
+  accepts), prints how many other `dash-evo-tool` processes exist (it leaves
+  them alone) and writes `gui-test-launch-*.log` into the data directory. It
+  waits up to two minutes for the window (`--timeout SECONDS` changes this and
+  the `stop-gui` deadline; one deadline bounds the window search, the placement
+  and the geometry read, each step checking the time left), sizes it to the display minus 20 pixels (1260x780
+  on the default 1280x800) at 10,0 and prints the window id alone on stdout.
+  `$S window --session "$NAME"` prints it again. It refuses to start while an
+  app or an unfinished launch exists in the session, and it adds
+  `DASH_EVO_TOOL_ACCESSIBILITY=1` when `--a11y` is given or `a11y` ran before.
+  `--env K=V` adds variables to the app's environment (for example
+  `--env TZ=Pacific/Auckland`); the session-owned names stay refused.
+  If it fails after the app started, it closes the app like `stop-gui`; a
+  profile whose app is still running must not be reused.
+- `stop-gui` sends Alt+F4 once, waits up to one deadline (search, key and exit
+  status included, each checking the time left) and fails (status 1)
+  while the app runs; status 2 means the app exited with a non-zero status.
+  A SIGKILL can corrupt the throwaway profile, so there is no kill option:
+  close a stuck app by hand. After closing the window by hand, still run
+  `stop-gui` to collect the exit status before any relaunch; only then run
+  `det-cli` on the same data directory.
+- `stop` runs `stop-gui` first, so it closes an app started by `launch` with
+  Alt+F4 (an app started through `run` is not tracked and is not closed), and refuses
+  to tear the session down while the app still runs. It exits 2 when the app
+  had exited non-zero. It leaves the data directory (a test wallet may still
+  hold funds): delete it by hand once the run, the refund and the log scan are
+  done.
+- Commands that use the display or the bus (`launch`, `a11y`, `run`,
+  `stop-gui` with a running app) fail unless the session's own Xvfb and bus
+  are alive.
+- `run --session NAME [--env K=V] -- CMD` is the only way to reach the
+  session's display and bus (`xdotool`, `scrot`, `cap.sh`, an AT-SPI client).
+  It refuses `--env` for display, bus, `XDG_*` and similar variables, and a
+  command that starts with `NAME=value` or an option. Run
+  `$S run --session "$NAME" -- xdotool windowactivate --sync "$WID"` again
+  before each click or key.
+
+The app redirects some diagnostics into its data directory, so after a crash or
+panic inspect each session's launch log and `det*.log` (older builds also
+`det-stderr.log`).
+
+`scripts/gui-testing/selftest.sh` checks the script itself: it starts and stops
+a private session with no real app, exercises the refusals and verifies that no
+process, directory or X socket is left behind (it skips with a message when a
+tool is missing). Run it after changing the script.
 
 ### Accessibility tree
 
 Dash Evo Tool publishes its AccessKit tree over AT-SPI2 when accessibility is
-enabled. A headless Ubuntu session needs the accessibility bus and Python
-bindings:
+enabled. `launch --a11y` (or `$S a11y --session "$NAME"` beforehand) sets
+the accessibility flags on the **session's own** bus and starts the app with
+`DASH_EVO_TOOL_ACCESSIBILITY=1`; it never touches a desktop's settings. It needs
+`at-spi2-core` and `python3-pyatspi` (both in the `check` line). Focus the
+window with `$S run --session "$NAME" -- xdotool windowactivate "$WID"` and
+inspect the tree with any AT-SPI client. This self-contained Python example prints roles and labels:
 
 ```bash
-sudo apt-get install -y at-spi2-core python3-pyatspi
-export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
-
-dbus-send --session --print-reply \
-  --dest=org.a11y.Bus /org/a11y/bus org.a11y.Bus.GetAddress
-gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
-  --method org.freedesktop.DBus.Properties.Set \
-  org.a11y.Status ScreenReaderEnabled '<true>'
-gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
-  --method org.freedesktop.DBus.Properties.Set \
-  org.a11y.Status IsEnabled '<true>'
-```
-
-Add `DASH_EVO_TOOL_ACCESSIBILITY=1` to the launch command, focus the window
-with `xdotool windowactivate "$WID"`, and inspect the tree with any AT-SPI
-client. This self-contained Python example prints roles and labels:
-
-```bash
-python3 - <<'PY'
+$S run --session "$NAME" -- python3 - <<'PY'
 import pyatspi
 
 
@@ -366,7 +561,8 @@ An empty application list normally means the AT-SPI status flags are still
 disabled or the app window is not focused. The tree can lag during screen
 transitions and omits purely decorative visuals, so use it for semantic labels
 and structure while using screenshots for pixels, colors, and final visual
-confirmation. Capture durable screenshots with `scrot -o <path>.png`.
+confirmation. Capture durable screenshots with `$S run --session "$NAME" -- scrot
+-o <path>.png`.
 
 The complete recipe is versioned here because an installed `desktop-gui`
 automation skill is not available to every contributor. When present, that
@@ -375,10 +571,11 @@ skill may still provide convenient screenshot and input tooling.
 ## Non-negotiable safety rules
 
 1. **Always use an isolated data directory.** Never point `DASH_EVO_DATA_DIR`
-   at a real user's default location. Use a fresh `mktemp -d` per run, copy
-   `.env.example` into it, and adjust network config as the scenario requires.
-2. **Never touch an already-running instance.** Check `pgrep -af dash-evo-tool`
-   before launching; if one is already running, leave it alone and launch a
+   at a real user's default location. Use a fresh directory per run from
+   `session.sh prepare-profile` (it copies `.env.example`) and adjust network
+   config as the scenario requires.
+2. **Never touch an already-running instance.** `session.sh launch` reports
+   other `dash-evo-tool` processes (`pgrep -af dash-evo-tool` by hand); if one is already running, leave it alone and launch a
    second, separately-windowed instance for your test.
 3. **Never hardcode secrets in a scenario file.** Reference environment
    variable *names* only (matching the `tests/backend-e2e/` convention — e.g.
@@ -394,15 +591,19 @@ skill may still provide convenient screenshot and input tooling.
    irreversible and get explicit confirmation before broadcasting.
 5. **Cap fund movement.** When a scenario broadcasts a real transaction
    (withdrawal, send, etc.), move the smallest amount that still proves the
-   behavior (e.g. ≤10% of an available balance), never "whatever's available."
+   behavior (e.g. ≤10% of an available balance), never "whatever's available." Returning a disposable testnet
+   wallet's remainder to the faucet at the end of a GUI test gate is the one
+   exception.
 6. **Prefer destination paths that can't misfire.** Where the app offers a
    consensus-enforced or otherwise fixed destination (e.g. a masternode
    owner-key withdrawal forcing the registered payout address), use that path
    over one where you type an arbitrary address by hand.
 7. **Check the logs, not just the screen.** A crash or panic doesn't always
-   show a UI error — check `det.log` (older builds also `det-stderr.log`) in the test's data
-   directory (or the default location if unset) for a Rust panic
-   (`location=...` line) even when the UI appeared to work.
+   show a UI error — after every session check `det*.log` (older builds also
+   `det-stderr.log`) in the test's data directory (or the default location if
+   unset) and every `gui-test-launch-*.log` for `panicked at`, `location=...rs:N` or
+   `FATAL: SIG...` even when the UI appeared to work (`session.sh scan-logs`
+   greps for these markers).
 
 For annotated screenshots that show what changed in the UI between two builds (slides, release review), see the `visual-diff` skill in `.claude/skills/visual-diff/`.
 
@@ -502,12 +703,21 @@ one scenario silently invalidating another:
 
 ## Known UI/environment quirks
 
-- **Default window is small (800×600) and clips controls** (sidebar items,
-  settings sections below the fold). Resize immediately after launch with the
-  `xdotool windowsize` command above. Some settings sections are collapsible
+- **Window size varies and can clip controls** (sidebar items, settings
+  sections below the fold). A fresh profile starts maximized; a profile with an
+  `app.ron` restores its saved size, and the position can still be re-centered
+  at start-up. Always set the size explicitly after the window appears (1260×780 at 10,0 on a 1280×800 display,
+  as `session.sh launch` does). Some settings sections are collapsible
   *and* below the fold even after resizing: expect to expand a section, then
   scroll, before a control becomes visible — don't conclude a control doesn't
   exist from the first screenshot after expanding.
+- **Banners, scroll and overlays.** While a banner shows (usually 5 s for
+  info/success, 9 s for warning/error) it inserts a strip at the top and moves
+  every control below: inspect the current layout (screenshot or tree) before
+  each click. A screen can keep its scroll offset when you leave and return, so
+  scroll to the top before judging a layout. After a relaunch the app restores
+  the last root screen, not detail screens, and some tabs (Identity Hub) reset.
+  A start-up or sync overlay blocks input until it clears: wait for it.
 - **Confirmation dialogs can self-dismiss on a very fast synthetic click.**
   Several dialogs share a common "click outside closes the dialog" helper
   (`clicked_outside_window()` in `src/ui/helpers.rs`). A scripted click (e.g.

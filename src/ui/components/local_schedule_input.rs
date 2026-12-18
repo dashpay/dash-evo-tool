@@ -26,6 +26,14 @@ pub struct LocalScheduleInputResponse {
     changed: bool,
     changed_value: Option<u64>,
     value: Option<u64>,
+    date: egui::Response,
+}
+
+impl LocalScheduleInputResponse {
+    /// The date field, the input to focus when the instant needs a correction.
+    pub fn date_input(&self) -> &egui::Response {
+        &self.date
+    }
 }
 
 impl ComponentResponse for LocalScheduleInputResponse {
@@ -168,16 +176,19 @@ impl Component for LocalScheduleInput {
     type Response = LocalScheduleInputResponse;
 
     fn show(&mut self, ui: &mut Ui) -> InnerResponse<Self::Response> {
-        let InnerResponse { inner, response } = ui.horizontal_wrapped(|ui| {
+        let InnerResponse {
+            inner: (inner, date),
+            response,
+        } = ui.horizontal_wrapped(|ui| {
             let caption = ui.label(self.label());
-            let mut changed = ui
+            let date = ui
                 .add(
                     egui::TextEdit::singleline(&mut self.date)
                         .desired_width(DATE_FIELD_WIDTH)
                         .hint_text(DATE_HINT_TEXT),
                 )
-                .labelled_by(caption.id)
-                .changed();
+                .labelled_by(caption.id);
+            let mut changed = date.changed();
             changed |= ui
                 .add(
                     egui::DragValue::new(&mut self.hour)
@@ -192,7 +203,7 @@ impl Component for LocalScheduleInput {
                         .range(0..=59),
                 )
                 .changed();
-            changed
+            (changed, date)
         });
         if inner {
             self.filled_from = None;
@@ -203,6 +214,7 @@ impl Component for LocalScheduleInput {
                 changed: inner,
                 changed_value: inner.then_some(value).flatten(),
                 value,
+                date,
             },
             response,
         )

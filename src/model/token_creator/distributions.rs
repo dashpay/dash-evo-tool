@@ -2,8 +2,9 @@
 
 use std::collections::BTreeMap;
 use dash_sdk::dpp::data_contract::associated_token::token_perpetual_distribution::distribution_function::DistributionFunction;
+use dash_sdk::dpp::consensus::{ConsensusError, basic::basic_error::BasicError};
 use dash_sdk::dpp::version::PlatformVersion;
-use super::{DraftError, DraftField, DraftIssue, Section};
+use super::{DraftError, DraftField, DraftInput, DraftIssue, Section};
 use super::amount::{TokenAmountInput};
 
 /// The eight supported recurring functions. Random is not accepted by Platform.
@@ -57,6 +58,25 @@ impl FunctionKind {
             Self::Logarithmic => "function.Logarithmic",
             Self::InvertedLogarithmic => "function.InvertedLogarithmic",
         }
+    }
+    /// The parameter Platform's validation names `name` for this function.
+    fn parameter_named(self, name: &str) -> Option<Parameter> {
+        use Parameter::*;
+        let parameter = match (self, name) {
+            (Self::Fixed, "n") => Amount,
+            (Self::StepDecreasing, "n") => Initial,
+            (Self::StepDecreasing, "decrease_per_interval_numerator") => Numerator,
+            (Self::StepDecreasing, "max_interval_count") => MaxEra,
+            (_, "a") => A,
+            (_, "b") => B,
+            (_, "m") => M,
+            (_, "n") => N,
+            (_, "o") => O,
+            (_, "s") => S,
+            (_, "max") => Maximum,
+            _ => return None,
+        };
+        self.parameters().contains(&parameter).then_some(parameter)
     }
     /// Fields actually accepted for this function.
     pub fn parameters(self) -> &'static [Parameter] {
@@ -350,17 +370,19 @@ impl FunctionDraft {
             },
             FunctionKind::Stepwise => {
                 let mut steps = BTreeMap::new();
-                let phase =
-                    |issue| DraftError::new(Section::Distribution, DraftField::PhaseAmount, issue);
-                for (index, amount) in &self.steps {
+                let phase = |input, issue| {
+                    DraftError::new(Section::Distribution, DraftField::PhaseAmount, issue).at(input)
+                };
+                for (row, (index, amount)) in self.steps.iter().enumerate() {
+                    let start = DraftInput::PhaseStart(row);
                     let index = index
                         .parse::<u64>()
-                        .map_err(|_| phase(DraftIssue::PhaseStart))?;
-                    let amount = amount
-                        .parse(decimals)
-                        .map_err(|source| phase(DraftIssue::Amount(source)))?;
+                        .map_err(|_| phase(start, DraftIssue::PhaseStart))?;
+                    let amount = amount.parse(decimals).map_err(|source| {
+                        phase(DraftInput::PhaseAmount(row), DraftIssue::Amount(source))
+                    })?;
                     if steps.insert(index, amount).is_some() {
-                        return Err(phase(DraftIssue::DuplicateStep));
+                        return Err(phase(start, DraftIssue::DuplicateStep));
                     }
                 }
                 DistributionFunction::Stepwise(steps)
@@ -424,9 +446,24 @@ impl FunctionDraft {
                 DraftError::protocol(Section::Distribution, DraftField::RecurringFunction, source)
             })?;
         if !validation.is_valid() {
+            let field = match validation.errors.first() {
+                Some(ConsensusError::BasicError(
+                    BasicError::InvalidTokenDistributionFunctionInvalidParameterError(error),
+                )) => self.kind.parameter_named(error.parameter()),
+                Some(ConsensusError::BasicError(
+                    BasicError::InvalidTokenDistributionFunctionDivideByZeroError(error),
+                )) if matches!(
+                    error.distribution_function(),
+                    DistributionFunction::Linear { d: 0, .. }
+                ) =>
+                {
+                    Some(Parameter::D)
+                }
+                _ => None,
+            };
             return Err(DraftError::consensus(
                 Section::Distribution,
-                DraftField::RecurringFunction,
+                field.map_or(DraftField::RecurringFunction, DraftField::FunctionParameter),
                 validation.errors,
             ));
         }
@@ -540,6 +577,88 @@ mod tests {
                 "{start:?}"
             );
         }
+    }
+
+    /// Platform's refusal of a single parameter leads to that parameter;
+    /// a refusal of a combination leads to the function.
+    #[test]
+    fn a_refused_parameter_names_its_own_field() {
+        let version = PlatformVersion::latest();
+        let field = |kind, edit: &dyn Fn(&mut FunctionDraft)| {
+            let mut draft = FunctionDraft::example(kind);
+            edit(&mut draft);
+            let error = draft.parse(2, 0, version).unwrap_err();
+            assert!(
+                matches!(error.issue, DraftIssue::Consensus { .. }),
+                "{error:?}"
+            );
+            error.field
+        };
+        let parameter = |parameter| DraftField::FunctionParameter(parameter);
+        assert_eq!(
+            field(FunctionKind::Linear, &|draft| {
+                draft.values.insert(Parameter::A, "0".into());
+            }),
+            parameter(Parameter::A)
+        );
+        assert_eq!(
+            field(FunctionKind::Fixed, &|draft| {
+                draft
+                    .amounts
+                    .insert(Parameter::Amount, TokenAmountInput::tokens("0"));
+            }),
+            parameter(Parameter::Amount)
+        );
+        assert_eq!(
+            field(FunctionKind::StepDecreasing, &|draft| {
+                draft.values.insert(Parameter::MaxEra, "1".into());
+            }),
+            parameter(Parameter::MaxEra)
+        );
+        assert_eq!(
+            field(FunctionKind::Polynomial, &|draft| {
+                draft.values.insert(Parameter::M, "0".into());
+            }),
+            parameter(Parameter::M)
+        );
+        assert_eq!(
+            field(FunctionKind::Linear, &|draft| {
+                draft
+                    .amounts
+                    .insert(Parameter::Minimum, TokenAmountInput::tokens("0.30"));
+            }),
+            DraftField::RecurringFunction
+        );
+    }
+
+    /// A zero Linear scaling divisor leads to `d`; a divide-by-zero error that
+    /// does not identify a single input falls back to the function chooser.
+    #[test]
+    fn a_zero_linear_divisor_names_the_divisor_parameter() {
+        let version = PlatformVersion::latest();
+        let field = |kind, edit: &dyn Fn(&mut FunctionDraft)| {
+            let mut draft = FunctionDraft::example(kind);
+            edit(&mut draft);
+            let error = draft.parse(2, 0, version).unwrap_err();
+            assert!(
+                matches!(error.issue, DraftIssue::Consensus { .. }),
+                "{error:?}"
+            );
+            error.field
+        };
+        assert_eq!(
+            field(FunctionKind::Linear, &|draft| {
+                draft.values.insert(Parameter::D, "0".into());
+            }),
+            DraftField::FunctionParameter(Parameter::D)
+        );
+        assert_eq!(
+            field(FunctionKind::Polynomial, &|draft| {
+                draft.values.insert(Parameter::D, "0".into());
+                draft.values.insert(Parameter::N, "0".into());
+            }),
+            DraftField::RecurringFunction
+        );
     }
 
     #[test]

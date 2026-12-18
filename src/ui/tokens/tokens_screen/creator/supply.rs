@@ -204,6 +204,8 @@ pub(super) fn yes(value: bool) -> &'static str {
     if value { "allowed" } else { "not allowed" }
 }
 
+/// The actor chooser; returns its identity input when one is shown,
+/// otherwise the chooser.
 pub(super) fn actor(
     ui: &mut Ui,
     caption: &str,
@@ -212,9 +214,9 @@ pub(super) fn actor(
     groups: &[GroupDraft],
     main: Option<u16>,
     topic: &mut Option<String>,
-) {
+) -> egui::Response {
     let caption_response = label(ui, caption, key, topic);
-    egui::ComboBox::from_id_salt(caption)
+    let mut input = egui::ComboBox::from_id_salt(caption)
         .selected_text(value.label())
         .show_ui(ui, |ui| {
             ui.selectable_value(value, ActorDraft::NoOne, "No one");
@@ -241,7 +243,7 @@ pub(super) fn actor(
         .response
         .labelled_by(caption_response.id);
     if let ActorDraft::Identity(identity) = value {
-        text(ui, "Identity ID", "identity", identity, topic);
+        input = text(ui, "Identity ID", "identity", identity, topic);
         if !identity.is_empty() {
             match parse_identity(identity) {
                 Ok(_) => {
@@ -259,6 +261,7 @@ pub(super) fn actor(
             "Select a main group in Groups before using this authority.",
         );
     }
+    input
 }
 
 /// The recipient chooser; returns its identity input when one is shown,

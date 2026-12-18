@@ -37,7 +37,7 @@ parse() {
       --env)
         [ $# -ge 2 ] || die "--env needs K=V"
         [[ $2 =~ ^[A-Z][A-Z0-9_]*=.*$ ]] || die "bad --env argument (expected NAME=value)"
-        [[ ${2%%=*} =~ ^(DISPLAY|WAYLAND|DBUS|XDG_|GSETTINGS|AT_SPI|SESSION_MANAGER|HOME$|PATH$|GDK_|WINIT_|BROWSER$) ]] \
+        [[ ${2%%=*} =~ ^(DISPLAY|WAYLAND|DBUS|XDG_|GSETTINGS|AT_SPI|SESSION_MANAGER|HOME$|PATH$|GDK_|WINIT_|BROWSER$|DASH_EVO_DATA_DIR$|RUST_LOG$) ]] \
           && die "--env cannot set ${2%%=*}: owned by the session"
         EXTRA_ENV+=("$2"); shift 2 ;;
       --) shift; REST=("$@"); break ;;
@@ -116,6 +116,9 @@ retire_launch() {
   if [ -f "$S/pids" ]; then sed -i '/^\(app\|wrap\) /d' "$S/pids"; fi
   rm -f "$S/app.pid" "$S/app.exit"
 }
+
+# Whole seconds left until deadline $1 land in REM; false once it has expired.
+budget() { REM=$(($1 - SECONDS)); [ "$REM" -ge 1 ]; }
 
 spawn() { # role log cmd...
   local role=$1 log=$2; shift 2
@@ -284,7 +287,7 @@ cmd_launch() {
   # The wrapper keeps the app's exit status; the app itself is never killed.
   # shellcheck disable=SC2016  # expanded by the inner bash on purpose
   setsid bash -c 'pf=$1; ef=$2; shift 2; "$@" & echo $! >"$pf"; wait $!; echo $? >"$ef"' _ \
-    "$S/app.pid" "$S/app.exit" env -i "${SESSION_ENV[@]}" ${A11Y:+DASH_EVO_TOOL_ACCESSIBILITY=1} \
+    "$S/app.pid" "$S/app.exit" env -i "${SESSION_ENV[@]}" "${EXTRA_ENV[@]}" ${A11Y:+DASH_EVO_TOOL_ACCESSIBILITY=1} \
     DASH_EVO_DATA_DIR="$d" RUST_LOG=info,wgpu_hal=warn "$BIN" </dev/null >"$log" 2>&1 &
   wrap=$!
   record wrap "$wrap"
@@ -310,16 +313,18 @@ cmd_launch() {
   done
   [ -n "$wid" ] || { stop_gui || true; die "no GUI window; read $log"; }
   w=$(<"$S/size"); h=${w#*x}; w=${w%x*}
-  rem=$((end - SECONDS)); [ "$rem" -ge 1 ] || rem=1
-  { timeout "$rem" env -i "${SESSION_ENV[@]}" xdotool windowsize "$wid" $((w - 20)) $((h - 20)) windowmove "$wid" 10 0 windowactivate --sync "$wid" \
-    && srun xdotool getwindowgeometry "$wid" >&2; } || { stop_gui || true; die "could not place the window"; }
+  if ! budget "$end"; then stop_gui || true; die "timed out before the window could be placed; read $log"; fi
+  timeout "$REM" env -i "${SESSION_ENV[@]}" xdotool windowsize "$wid" $((w - 20)) $((h - 20)) windowmove "$wid" 10 0 windowactivate --sync "$wid" \
+    || { stop_gui || true; die "could not place the window"; }
+  if ! budget "$end"; then stop_gui || true; die "timed out before the window could be placed; read $log"; fi
+  timeout "$REM" env -i "${SESSION_ENV[@]}" xdotool getwindowgeometry "$wid" >&2 || { stop_gui || true; die "could not read the window geometry"; }
   echo "app pid $pid log $log" >&2
   echo "$wid" # stdout: the window id only
 }
 
 # Alt+F4 once the window exists, one deadline, never a kill. Returns 1 while the app still runs, 2 on a non-zero exit.
 stop_gui() {
-  local pa pid st end rem sent='' wid rc=0
+  local pa pid st end sent='' wid rc=0
   pa=$(recorded app)
   if [ -z "$pa" ]; then
     if role_alive wrap; then echo "gui-session: an app launch is incomplete (wrapper running, no app recorded); state kept" >&2; return 1; fi
@@ -332,12 +337,10 @@ stop_gui() {
   fi
   end=$((SECONDS + CLOSE_TIMEOUT))
   while alive_recorded "$pid" "$st" && [ "$SECONDS" -lt "$end" ]; do
-    rem=$((end - SECONDS))
-    if [ -z "$sent" ]; then # a late window is found here too
-      wid=$(find_window "$pid" "$((rem < 5 ? rem : 5))")
-      if [ -n "$wid" ]; then
-        rem=$((end - SECONDS)); [ "$rem" -ge 1 ] || rem=1
-        timeout "$((rem < 10 ? rem : 10))" env -i "${SESSION_ENV[@]}" xdotool windowactivate --sync "$wid" sleep 0.5 key --clearmodifiers alt+F4 || true
+    if [ -z "$sent" ] && budget "$end"; then # a late window is found here too
+      wid=$(find_window "$pid" "$((REM < 5 ? REM : 5))")
+      if [ -n "$wid" ] && budget "$end"; then
+        timeout "$((REM < 10 ? REM : 10))" env -i "${SESSION_ENV[@]}" xdotool windowactivate --sync "$wid" sleep 0.5 key --clearmodifiers alt+F4 || true
         sent=1
       fi
     fi
@@ -347,7 +350,7 @@ stop_gui() {
     echo "gui-session: app $pid is still running: do not reuse $(cat "$S/datadir" 2>/dev/null); close it by hand" >&2
     return 1
   fi
-  while [ ! -s "$S/app.exit" ] && [ "$SECONDS" -le "$end" ]; do sleep 0.1; done # 1 s grace for the wrapper
+  while [ ! -s "$S/app.exit" ] && [ "$SECONDS" -lt "$end" ]; do sleep 0.1; done
   if [ -s "$S/app.exit" ]; then rc=$(<"$S/app.exit"); else rc=unknown; fi
   sed -i '/^app /d;/^wrap /d' "$S/pids"; rm -f "$S/app.pid" "$S/app.exit"
   [ "$rc" = 0 ] || { echo "gui-session: app exited with status $rc; read $(cat "$S/applog" 2>/dev/null) and the data directory det.log" >&2; return 2; }

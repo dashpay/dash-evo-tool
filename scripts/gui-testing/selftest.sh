@@ -104,6 +104,7 @@ ok "run scrubs the caller environment"
 refuse "run --env DISPLAY" "owned by the session" "$SESSION" run --session "$N" --env DISPLAY=:0 -- true
 refuse "run --env DBUS_*" "owned by the session" "$SESSION" run --session "$N" --env DBUS_SESSION_BUS_ADDRESS=x -- true
 refuse "run with an assignment as the command" "may not contain" "$SESSION" run --session "$N" -- DISPLAY=:0 env
+refuse "launch --env DASH_EVO_DATA_DIR" "owned by the session" "$SESSION" launch --session "$N" --env DASH_EVO_DATA_DIR=/x
 refuse "run with a hyphenated assignment as the command" "may not contain" "$SESSION" run --session "$N" -- MY-VAR=x env
 refuse "run with an env option as the command" "may not contain" "$SESSION" run --session "$N" -- -i env
 
@@ -175,11 +176,13 @@ kill "$SLEEPER"; wait "$SLEEPER" 2>/dev/null || true
 if [ -n "$HAVE_XTERM" ]; then
   # The app sees only the session's environment, and a11y state set earlier is honored by launch.
   WID=$(SECRET_TOKEN=hunter2 WAYLAND_DISPLAY=wayland-9 DISPLAY=:77 XDG_SESSION_ID=77 \
-    "$SESSION" launch --session "$N" --bin "$WORK/fake-app" --det-cli "$WORK/fake-det-testnet" --timeout 30 2>/dev/null)
+    "$SESSION" launch --session "$N" --bin "$WORK/fake-app" --det-cli "$WORK/fake-det-testnet" --timeout 30 \
+    --env TZ=Pacific/Auckland 2>/dev/null)
   [[ $WID =~ ^[0-9]+$ ]] || fail "launch must print only the window id on stdout, got: $WID"
   [ "$("$SESSION" window --session "$N")" = "$WID" ] || fail "window must print the launched window id"
   grep -qx "DISPLAY=:$DISP" "$WORK/app.env" || fail "app DISPLAY is not the session's"
   grep -qx "HOME=$S/home" "$WORK/app.env" || fail "app HOME is not private"
+  grep -qx "TZ=Pacific/Auckland" "$WORK/app.env" || fail "launch --env TZ did not reach the app"
   if grep -qE '^(SECRET_TOKEN|WAYLAND_DISPLAY|XDG_SESSION_ID)=' "$WORK/app.env"; then fail "caller environment leaked into the app"; fi
   if [ -f "$S/a11y" ]; then grep -qx "DASH_EVO_TOOL_ACCESSIBILITY=1" "$WORK/app.env" || fail "launch ignored the a11y state"; fi
   refuse "second launch while the app runs" "already running" \

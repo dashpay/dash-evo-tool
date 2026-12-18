@@ -61,7 +61,7 @@ gh release download v0.9.3 --repo dashpay/dash-evo-tool \
   --pattern dash-evo-tool-x86_64-linux.zip --dir "$SCRATCH"
 unzip -q "$SCRATCH/dash-evo-tool-x86_64-linux.zip" -d "$SCRATCH/bin"
 OLD_BIN=$(find "$SCRATCH/bin" -type f -name 'dash-evo-tool*' | head -1)
-chmod +x "$OLD_BIN"; "$OLD_BIN" --version 2>&1 | head -2
+chmod +x "$OLD_BIN"   # never run it outside the session below: v0.9.3 starts its GUI unconditionally
 
 # v0.9.3 has no DASH_EVO_DATA_DIR (absent from src/app_dir.rs at that tag).
 # It resolves its data directory through ProjectDirs, so XDG_CONFIG_HOME is
@@ -76,15 +76,26 @@ DATADIR="$FIXTURE_HOME/dash-evo-tool"; mkdir -p "$DATADIR"; chmod 700 "$DATADIR"
 git show v0.9.3:.env.example > "$DATADIR/.env"
 
 pgrep -af dash-evo-tool           # never disturb an instance already running
-: "${DISPLAY:?Set DISPLAY to the desktop used for GUI testing}"
-xdpyinfo >/dev/null
 
+# Private session (README, "How to run a scenario"). This is the one scenario that
+# does not use `launch`: v0.9.3 has no det-cli network check and resolves its data
+# directory through XDG_CONFIG_HOME, which `run --env` refuses, so the binary starts
+# through `run` with `env XDG_CONFIG_HOME=...` as the command. Testnet is selected by
+# hand in the GUI (Procedure step 1).
+S=scripts/gui-testing/session.sh
+NAME=fixture-$(head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n')   # unique per run
+$S check && $S start --name "$NAME"
 LOG="$SCRATCH/migration-fixture-capture.log"
-env -u DASH_EVO_DATA_DIR XDG_CONFIG_HOME="$FIXTURE_HOME" \
-  nohup "$OLD_BIN" >"$LOG" 2>&1 &
-APP_PID=$!
-WID=$(xdotool search --pid "$APP_PID" | head -1)
-xdotool windowsize "$WID" 1260 780; xdotool windowactivate "$WID"
+$S run --session "$NAME" -- env XDG_CONFIG_HOME="$FIXTURE_HOME" "$OLD_BIN" >"$LOG" 2>&1 &
+APP_PID=$!   # the app itself: run replaces itself with the command
+WID=
+for _ in $(seq 120); do
+  WID=$($S run --session "$NAME" -- xdotool search --onlyvisible --pid "$APP_PID" | head -1)
+  [ -n "$WID" ] && break
+  kill -0 "$APP_PID" 2>/dev/null || { echo "app exited early; see $LOG" >&2; break; }
+  sleep 1
+done
+$S run --session "$NAME" -- xdotool windowsize "$WID" 1260 780 windowmove "$WID" 10 0 windowactivate --sync "$WID"
 ```
 
 Confirm before touching anything: `ls "$DATADIR"` shows `.env`, and `data.db`
@@ -109,7 +120,7 @@ app resolved a *different* directory — stop, do not continue, and check
    steps to import your wallet").
 4. Select the seed-phrase length matching `MIGRATION_FIXTURE_MNEMONIC`, then
    enter the words. The screen has **one field per word**, not a single
-   paste-able box — type or `xdotool type` into each field and tab between
+   paste-able box — type or `$S run --session "$NAME" -- xdotool type` into each field and tab between
    them. The screen validates continuously and shows "Invalid seed phrase…"
    until every word is present and valid.
 5. Under step 2 of that screen, set the **Wallet Name** to a recognisable,
@@ -152,16 +163,18 @@ app resolved a *different* directory — stop, do not continue, and check
 16. Either path fetches the identity's DPNS names as part of the load. Wait for
     the load to report success and for the name to actually appear beside the
     identity in the identities list. **Do not proceed on the ID alone.**
-17. Screenshot the identities list showing the name (`scrot -o …`). At this era
+17. Screenshot the identities list showing the name (`$S run --session "$NAME" -- scrot -o …`). At this era
     the name lives inside the opaque `identity.data` bincode blob, so the
     screenshot is the only practical evidence — no SQL query can confirm it.
 
 ### 6. Quit cleanly and pack
 
-18. Quit through the app's own window close. Do not `kill` it: a half-written
-    WAL sidecar is not a valid fixture.
-19. Confirm the process is gone (`pgrep -af dash-evo-tool`) before touching the
-    files.
+18. Quit through the app's own window close (`$S run --session "$NAME" --
+    xdotool windowactivate --sync "$WID" key alt+F4`). Do not `kill` it: a
+    half-written WAL sidecar is not a valid fixture.
+19. Confirm the process is gone (`kill -0 "$APP_PID"` fails, `pgrep -af
+    dash-evo-tool`) before touching the files, then end the session with
+    `$S stop --session "$NAME"`.
 20. Verify the shape of what was captured:
 
     ```bash

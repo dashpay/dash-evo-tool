@@ -1,6 +1,6 @@
 # Scenario: Startup storage gate and SPV sync cancellation
 
-**Verifies:** that a cold launch blocks the UI behind exactly one storage-preparation
+**Verifies:** that the first GUI launch of a prepared profile blocks the UI behind exactly one storage-preparation
 gate which always releases, that chain sync only starts after that gate has released,
 and that cancelling the SPV sync overlay is a deliberate two-step choice in which no
 single keypress or reflexive click ever disconnects the wallet.
@@ -48,12 +48,19 @@ date -Ins   # record the launch instant; the gate's duration is measured against
 WID=$($S launch --session "$NAME" --bin "$BIN" --det-cli "$DET_CLI")
 ```
 
+**Coverage limit.** `det-cli network-switch`, and the network check inside `launch`,
+start the wallet backend on the profile, which already runs storage preparation (the
+legacy `data.db` drain included) before the first GUI start. The GUI therefore boots a
+profile that is already prepared. A pristine cold boot (the app's first start on a
+directory nothing has touched) is **NOT COVERED** by this procedure: record it as NOT
+COVERED rather than claiming it.
+
 ## Procedure
 
-### 1. Cold first run — the gate raises and releases
+### 1. First launch on a prepared profile — the gate raises and releases
 
-1. Launch against a **brand-new, empty** data directory as in Setup. Start a
-   wall-clock timer at launch.
+1. Launch on the new profile prepared in Setup (not a pristine boot; see the coverage
+   limit). Start a wall-clock timer at launch.
 2. Watch the window from the moment it maps. Note whether a blocking progress overlay
    is shown, what it says, and whether anything behind it is clickable while it is up.
 3. Wait until the overlay lowers on its own. Record how long that took. Do not click
@@ -68,8 +75,8 @@ WID=$($S launch --session "$NAME" --bin "$BIN" --det-cli "$DET_CLI")
 
 6. Record the network a fresh data directory selects for itself from the `det network-info`
    output taken in Setup before the switch (the GUI is never started on Mainnet), then read
-   the network selector and confirm Testnet. Do not assume; read it. `det-cli` has already
-   created the profile's settings, so this is not a pristine cold boot: say so in the report.
+   the network selector and confirm Testnet. Do not assume; read it. Say in the report that
+   this profile was prepared by `det-cli` first (see the coverage limit).
 
 ### 3. Cold run with real wallet state
 
@@ -103,9 +110,11 @@ Perform on the launch from step 9, while chain sync is still running.
 
 ### 5. Migration variant (only if a legacy `data.db` is available)
 
-17. Seed a data directory containing a legacy `data.db`, then launch.
-18. Record whether the gate reports migration/drain work, whether any banner is raised
-    about it, and whether the gate still releases without intervention.
+17. Seed a new profile with a legacy `data.db` before the first `det-cli` call in Setup,
+    then launch. The CLI's backend start consumes the drain, so the GUI start can only
+    show its outcome: observing the drain work on the GUI start is **NOT COVERED**.
+18. Record the outcome: the data migrated once, whether any banner is raised about it,
+    and whether the gate still releases without intervention.
 19. Relaunch once more against the same directory and confirm the migration work is not
     repeated and no banner reappears.
 

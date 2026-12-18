@@ -418,7 +418,12 @@ Always run in a private session: `scripts/gui-testing/session.sh` starts its
 own display, session bus and window manager and leaves every desktop alone. The
 scenario files start the app only through its `launch` command, which also
 checks that the profile is on Testnet. Never start the app on an inherited
-desktop.
+desktop. The one documented exception is
+[`migration-fixture-capture.md`](scenarios/migration-fixture-capture.md): it
+starts the released v0.9.3 binary through `run` inside the session, because
+v0.9.3 has no `det-cli` network check and resolves its data directory through
+`XDG_CONFIG_HOME` (which `run --env` refuses), so Testnet is selected by hand
+there.
 
 `session.sh check` lists missing tools and an `apt-get install` line derived
 from `scripts/ci/release-qa/setup.sh`. It never installs anything: hand the line
@@ -483,16 +488,18 @@ $S stop --session "$NAME"                          # closes the app first, then 
   accepts), prints how many other `dash-evo-tool` processes exist (it leaves
   them alone) and writes `gui-test-launch-*.log` into the data directory. It
   waits up to two minutes for the window (`--timeout SECONDS` changes this and
-  the `stop-gui` deadline; one deadline bounds the window search and the
-  placement), sizes it to the display minus 20 pixels (1260x780
+  the `stop-gui` deadline; one deadline bounds the window search, the placement
+  and the geometry read, each step checking the time left), sizes it to the display minus 20 pixels (1260x780
   on the default 1280x800) at 10,0 and prints the window id alone on stdout.
   `$S window --session "$NAME"` prints it again. It refuses to start while an
   app or an unfinished launch exists in the session, and it adds
   `DASH_EVO_TOOL_ACCESSIBILITY=1` when `--a11y` is given or `a11y` ran before.
+  `--env K=V` adds variables to the app's environment (for example
+  `--env TZ=Pacific/Auckland`); the session-owned names stay refused.
   If it fails after the app started, it closes the app like `stop-gui`; a
   profile whose app is still running must not be reused.
 - `stop-gui` sends Alt+F4 once, waits up to one deadline (search, key and exit
-  status included) and fails (status 1)
+  status included, each checking the time left) and fails (status 1)
   while the app runs; status 2 means the app exited with a non-zero status.
   A SIGKILL can corrupt the throwaway profile, so there is no kill option:
   close a stuck app by hand. After closing the window by hand, still run

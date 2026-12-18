@@ -21,8 +21,8 @@ All steps are read-only.
 - Network: testnet, with data that has dates: wallet transactions, an
   identity with token claims or withdrawals, a proof-verification result in the
   GroveSTARK tool, and (optional) a contested name or request
-- Host time zone set to a non-UTC zone for the launch (for example
-  `TZ=Pacific/Auckland`); record it
+- App time zone set to a non-UTC zone: the session ignores the caller's `TZ`, so
+  pass it to `launch` (`--env TZ=Pacific/Auckland`, as in Setup); record it
 - Verify exact labels during execution
 
 ## Setup
@@ -40,7 +40,7 @@ DET_CLI=<path to the det-cli built from the same commit as BIN>
 test -x "$DET_CLI"
 # A fresh profile defaults to Mainnet: select Testnet before the first launch.
 env -u MCP_API_KEY DASH_EVO_DATA_DIR="$DATADIR" RUST_LOG=off "$DET_CLI" --standalone network-switch network=testnet
-WID=$($S launch --session "$NAME" --bin "$BIN" --det-cli "$DET_CLI")
+WID=$($S launch --session "$NAME" --bin "$BIN" --det-cli "$DET_CLI" --env TZ=Pacific/Auckland)
 ```
 
 The setup selects Testnet before the first start (a fresh profile defaults to

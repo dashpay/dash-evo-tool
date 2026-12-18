@@ -66,7 +66,10 @@ judging layout. Run `$S scan-logs --session "$NAME"` after each run.
    its own.
 2. **Connect again.** Press "Connect". Record that it connects, and then switch
    back and forth once more while connected.
-3. **Disconnect while starting.** Restart the app (auto-start on). Within the
+3. **Disconnect while starting.** First make sure the app is back on **Testnet**
+   (the GUI saves the selected network, and `launch` refuses a profile that is not
+   on Testnet), close it with `$S stop-gui --session "$NAME"` and start it again
+   with `launch` (auto-start on). Within the
    first seconds, press "Disconnect" on the Network screen, or on the startup
    sync screen choose Cancel and then "Stop syncing". Record the indicator for
    a minute: does it come online anyway?
@@ -75,7 +78,8 @@ judging layout. Run `$S scan-logs --session "$NAME"` after each run.
 5. **Background network.** Start a connection on network A, switch to B
    without disconnecting, then press "Disconnect". Record whether A's
    connection continues (peer counts/log lines).
-6. **Import while connecting.** Use a fresh data directory. As soon as the
+6. **Import while connecting.** Use a fresh data directory (a new session with its
+   own `prepare-profile`, as in Setup). As soon as the
    app starts connecting, import `E2E_WALLET_MNEMONIC` through the import screen,
    choosing a small number of identities to check. Record the Identities list
    immediately and for several minutes, without pressing any manual load

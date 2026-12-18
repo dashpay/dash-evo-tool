@@ -52,6 +52,16 @@ env -u MCP_API_KEY DASH_EVO_DATA_DIR="$DATADIR" RUST_LOG=off "$DET_CLI" --standa
 WID=$($S launch --session "$NAME" --bin "$BIN" --det-cli "$DET_CLI")
 ```
 
+The setup selects Testnet before the first start (a fresh profile defaults to
+Mainnet) and `launch` refuses to start otherwise; confirm the **Testnet**
+indicator on screen. Drive the window through `$S run --session "$NAME" -- ...`,
+close it with `$S stop-gui --session "$NAME"`, check the logs with `$S scan-logs
+--session "$NAME"` and end the session with `$S stop --session "$NAME"` (see the
+README's [How to run a scenario](../README.md#how-to-run-a-scenario)). In a
+script, arm `trap '$S stop --session "$NAME"' EXIT` only after `start` succeeded
+and disarm it after the explicit `stop`. For an A/B comparison give each build its
+own session and profile.
+
 ## Procedure
 
 1. **Identity Home button row.** Open Identity Home. Record how many action

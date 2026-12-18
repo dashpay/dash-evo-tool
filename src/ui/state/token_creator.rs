@@ -47,8 +47,12 @@ pub struct CreatorWorkspace {
     pub recovery: Option<crate::model::token_creator::registration::RegistrationRecord>,
     pub outcome: Option<crate::model::token_creator::registration::RegistrationOutcome>,
     pub recovery_loaded: bool,
+    /// Suppress repeated warnings while Review retries the same failed read.
+    pub(crate) recovery_read_logged: bool,
     pub dismissed_receipt: Option<[u8; 32]>,
     pub acknowledged: bool,
+    /// The creation dialog is open: choose the owner, check, confirm and pay.
+    pub creating: bool,
     pub last_navigation: Option<(Section, u32)>,
     pub problems: DraftProblems,
 }
@@ -60,6 +64,11 @@ pub struct DraftProblems {
     shown: BTreeMap<DraftField, (Section, String)>,
     /// The owner and draft the shown problems were checked against.
     checked: Option<(Option<Identifier>, TokenDraft)>,
+    /// Whether Continue checked an owner. Until then the creation dialog has
+    /// not chosen one, and field checks compare owner rows only with each other.
+    pub owner_chosen: bool,
+    /// The draft the last failed check judged.
+    reported: Option<TokenDraft>,
     /// The steps marked at the end of the last frame.
     marked: Vec<Section>,
     /// A newly marked step whose tab should be scrolled into view.
@@ -89,6 +98,7 @@ impl DraftProblems {
     ) {
         self.shown
             .insert(error.field, (error.section, error.to_string()));
+        self.reported = Some(checked.1.clone());
         self.checked = Some(checked);
         if lead {
             self.arrive = Some(error.field);
@@ -102,6 +112,28 @@ impl DraftProblems {
         self.arrive = None;
         self.raise = None;
         if let Some((_, banner)) = self.banner.take() {
+            banner.clear();
+        }
+    }
+
+    /// Keep problems that still fail for the chosen owner. A problem only the
+    /// network can check stays while the reported draft is unchanged.
+    pub fn passed_offline(
+        &mut self,
+        draft: &TokenDraft,
+        check: impl Fn(DraftField) -> Option<Result<(), DraftError>>,
+    ) {
+        let unchanged = self.reported.as_ref() == Some(draft);
+        self.shown.retain(|field, _| match check(*field) {
+            Some(result) => result.is_err(),
+            None => unchanged,
+        });
+        self.arrive = None;
+        self.raise = None;
+        if let Some((_, banner)) = self
+            .banner
+            .take_if(|(field, _)| !self.shown.contains_key(field))
+        {
             banner.clear();
         }
     }

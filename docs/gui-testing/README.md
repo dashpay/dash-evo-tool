@@ -463,8 +463,8 @@ Every command below is its own process and takes an explicit `--session NAME`
 (never a shared or default name, so two runs cannot collide). Choose the name
 once, write the value down and reuse it literally if later commands run in a
 fresh shell. Run the commands in order; at the first failure stop and run
-`$S stop --session "$NAME"` (it closes the app first and keeps the data
-directory) so no session is left running. In a script, add `set -e`, arm
+`$S stop --session "$NAME"` (it closes an app started by `launch` first and
+keeps the data directory) so no session is left running. In a script, add `set -e`, arm
 `trap '$S stop --session "$NAME"' EXIT` only right after `start` succeeded (a
 refused start must never stop another run's session) and disarm it with
 `trap - EXIT` after the explicit `stop`.
@@ -481,7 +481,7 @@ $S run --session "$NAME" -- xdotool windowactivate --sync "$WID"
 $S run --session "$NAME" -- scrot -o "$PWD/shot.png"
 $S stop-gui --session "$NAME"                      # Alt+F4, waits up to 70 s, never kills
 $S scan-logs --session "$NAME"                     # panic/crash markers in the data dir
-$S stop --session "$NAME"                          # closes the app first, then tears down
+$S stop --session "$NAME"                          # closes the launched app first, then tears down
 ```
 
 - `launch` checks that the active network is `testnet` (the only network it
@@ -505,7 +505,8 @@ $S stop --session "$NAME"                          # closes the app first, then 
   close a stuck app by hand. After closing the window by hand, still run
   `stop-gui` to collect the exit status before any relaunch; only then run
   `det-cli` on the same data directory.
-- `stop` runs `stop-gui` first, so it closes the app with Alt+F4, and refuses
+- `stop` runs `stop-gui` first, so it closes an app started by `launch` with
+  Alt+F4 (an app started through `run` is not tracked and is not closed), and refuses
   to tear the session down while the app still runs. It exits 2 when the app
   had exited non-zero. It leaves the data directory (a test wallet may still
   hold funds): delete it by hand once the run, the refund and the log scan are

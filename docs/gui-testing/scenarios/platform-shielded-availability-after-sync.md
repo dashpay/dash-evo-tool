@@ -59,8 +59,9 @@ own session and profile.
 ## Procedure
 
 1. **First launch.** Launch the app on the new profile from Setup. `det-cli
-   network-switch` has already started the wallet backend on it (storage preparation and
-   a sync start), so "no prior sync state" does not hold: a cold sync from a pristine
+   network-switch` can already have started the wallet backend on it (storage
+   preparation and a sync start; it returns early when Testnet is already saved), so
+   "no prior sync state" may not hold: record whether it did. A cold sync from a pristine
    profile is **NOT COVERED** by this procedure. Wait for SPV sync to complete. Record whether any generic
    error banner (e.g. "An unexpected error occurred") appears purely as a
    side effect of sync completing.

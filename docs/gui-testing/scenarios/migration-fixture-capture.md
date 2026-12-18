@@ -95,8 +95,15 @@ for _ in $(seq 120); do
   kill -0 "$APP_PID" 2>/dev/null || { echo "app exited early; see $LOG" >&2; break; }
   sleep 1
 done
+[ -n "$WID" ] || { echo "no window for pid $APP_PID; see $LOG" >&2; false; }
 $S run --session "$NAME" -- xdotool windowsize "$WID" 1260 780 windowmove "$WID" 10 0 windowactivate --sync "$WID"
 ```
+
+Because v0.9.3 is started through `run`, `$S stop` neither tracks nor closes it. On any
+failure, or to quit, close it with Alt+F4 (`$S run --session "$NAME" -- xdotool
+windowactivate --sync "$WID" key alt+F4`), wait until `kill -0 "$APP_PID"` fails, and
+only then run `$S stop --session "$NAME"`. Never `kill` it (a half-written WAL sidecar
+is not a valid fixture).
 
 Confirm before touching anything: `ls "$DATADIR"` shows `.env`, and `data.db`
 and `det.log` appear as the app starts. If the data directory stayed empty, the

@@ -48,12 +48,20 @@ date -Ins   # record the launch instant; the gate's duration is measured against
 WID=$($S launch --session "$NAME" --bin "$BIN" --det-cli "$DET_CLI")
 ```
 
-**Coverage limit.** `det-cli network-switch`, and the network check inside `launch`,
-start the wallet backend on the profile, which already runs storage preparation (the
-legacy `data.db` drain included) before the first GUI start. The GUI therefore boots a
-profile that is already prepared. A pristine cold boot (the app's first start on a
-directory nothing has touched) is **NOT COVERED** by this procedure: record it as NOT
-COVERED rather than claiming it.
+**Coverage limit.** `det-cli network-switch` can start the wallet backend on the profile,
+and that start runs storage preparation (the legacy `data.db` drain included) before the
+GUI starts; when the saved network is already Testnet, `network-switch` returns early and
+`network-info` starts no backend, so the drain can still run at the GUI start. Where the
+preparation ran therefore depends on the saved network: record where it was observed
+(launch log lines, banner). A pristine cold boot (the app's first start on a directory
+nothing has touched) is **NOT COVERED** by this procedure: record it as NOT COVERED
+rather than claiming it.
+
+The `$S` and `$NAME` of Setup drive the window and the teardown: close the app with
+`$S stop-gui --session "$NAME"`, check the logs with `$S scan-logs --session "$NAME"` and
+end the session with `$S stop --session "$NAME"` (see the README's [How to run a
+scenario](../README.md#how-to-run-a-scenario)). In a script, arm `trap '$S stop --session
+"$NAME"' EXIT` only after `start` succeeded and disarm it after the explicit `stop`.
 
 ## Procedure
 
@@ -78,14 +86,17 @@ COVERED rather than claiming it.
    the network selector and confirm Testnet. Do not assume; read it. Say in the report that
    this profile was prepared by `det-cli` first (see the coverage limit).
 
-### 3. Cold run with real wallet state
+### 3. Launch with real wallet state
 
-7. Fully close the app and confirm the process has exited.
-8. Relaunch against the **same** data directory, restore the wallet from
-   `E2E_WALLET_MNEMONIC` through the app's own import flow, then fully close again.
-9. Relaunch a third time against that now-populated data directory and repeat steps
-   1–5. Record whether the gate takes noticeably longer than on the empty directory
-   and whether it still releases without intervention.
+7. Fully close the app with `$S stop-gui --session "$NAME"` and confirm the process has
+   exited.
+8. Relaunch against the **same** data directory (`WID=$($S launch --session "$NAME" --bin
+   "$BIN" --det-cli "$DET_CLI")`), restore the wallet from `E2E_WALLET_MNEMONIC` through
+   the app's own import flow, then close again with `$S stop-gui --session "$NAME"`.
+9. Relaunch a third time with `launch` against that now-populated data directory and
+   repeat steps 1–5. Record whether the gate takes noticeably longer than on the freshly
+   prepared profile of step 1 and whether it still releases without intervention. (A
+   pristine cold boot stays NOT COVERED; see the coverage limit.)
 
 ### 4. The SPV sync overlay's Cancel is two-step
 
@@ -111,10 +122,11 @@ Perform on the launch from step 9, while chain sync is still running.
 ### 5. Migration variant (only if a legacy `data.db` is available)
 
 17. Seed a new profile with a legacy `data.db` before the first `det-cli` call in Setup,
-    then launch. The CLI's backend start consumes the drain, so the GUI start can only
-    show its outcome: observing the drain work on the GUI start is **NOT COVERED**.
-18. Record the outcome: the data migrated once, whether any banner is raised about it,
-    and whether the gate still releases without intervention.
+    then launch. Whether the drain runs during the CLI preparation or at the GUI start
+    depends on the saved network (see the coverage limit): record which one it was.
+18. Record the outcome: the data migrated once, where the migration was reported (CLI
+    preparation or the GUI start), whether any banner is raised about it, and whether the
+    gate still releases without intervention.
 19. Relaunch once more against the same directory and confirm the migration work is not
     repeated and no banner reappears.
 
@@ -171,7 +183,8 @@ Step by step, "it worked" means:
 - **15–16**: stopping is honoured, the app says so, and the route the question named
   really does restart sync. A confirmation that names a route which does not work is a
   failure of the message, not only of the flow.
-- **17–19** (if run): the gate reports the migration, still releases on its own, and
+- **17–19** (if run): the migration is reported where it ran (when that is the GUI start,
+  the gate reports it), the gate still releases on its own, and
   the second launch neither repeats the work nor re-raises the banner. Repeating
   migration work on every launch is a failure.
 

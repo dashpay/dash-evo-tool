@@ -6814,6 +6814,40 @@ mod tests {
         assert_eq!(screen.missing_step(), Some("Fix the highlighted field."));
     }
 
+    /// A locked wallet is not asked for its password while an explicit Core
+    /// source's largest payment is still being quoted: the wallet may refuse
+    /// the payment once the answer arrives.
+    #[test]
+    fn a_core_send_waits_for_its_quote_before_asking_for_the_password() {
+        let (mut screen, _temp_dir) = send_screen();
+        let password = format!("{:032x}", rand::random::<u128>());
+        let mut locked = Wallet::new_from_seed(
+            rand::random(),
+            Network::Testnet,
+            Some("Savings".to_string()),
+            Some(&crate::model::secret::Secret::new(password)),
+        )
+        .expect("wallet from seed");
+        locked.wallet_seed.close();
+        screen.selected_wallet = Some(Arc::new(RwLock::new(locked)));
+        screen
+            .form
+            .choose_pay_from(PayFrom::Core, crate::model::send_route::PayFromKind::Core);
+        screen.selected_source = Some(SourceSelection::CoreWallet);
+        screen.validated_destination = Some(ValidatedAddress::Core(testnet_core_address(3)));
+        screen.amount = Some(Amount::new_dash(0.01));
+        let _task = screen
+            .request_spend_limit()
+            .expect("the Core send form must ask for the pooled quote");
+
+        screen.press_send(&egui::Context::default());
+
+        assert!(
+            screen.unlock_target.is_none() && !screen.wallet_unlock_popup.is_open(),
+            "the password must not be asked while the quote is pending"
+        );
+    }
+
     /// With several Core recipients there is no Amount field, so the reason
     /// a settled Core shortfall keeps Send disabled must still be shown.
     #[test]

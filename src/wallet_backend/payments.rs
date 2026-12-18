@@ -1249,9 +1249,10 @@ impl WalletBackend {
     /// `IdentityWallet::*_with_funding` orchestrators submit the
     /// Platform-side state transition themselves and never expose a
     /// credit-output `PrivateKey` — use [`Self::register_identity`] /
-    /// [`Self::top_up_identity`] instead. `IdentityTopUpNotBound` has no such
-    /// orchestrator: it funds a top-up of an identity outside this wallet,
-    /// which the caller submits through the SDK itself.
+    /// [`Self::top_up_identity`] instead. `IdentityTopUpNotBound` is refused:
+    /// it would build a funding transaction that records no identity, which the
+    /// wallet cannot resume; a top-up of an identity outside this wallet goes
+    /// through [`Self::top_up_external_identity`].
     pub(crate) async fn create_asset_lock_proof(
         &self,
         seed_hash: &WalletSeedHash,
@@ -1268,6 +1269,16 @@ impl WalletBackend {
     > {
         use platform_wallet::AssetLockFundingType;
 
+        if funding_type == AssetLockFundingType::IdentityTopUpNotBound {
+            return Err(TaskError::AssetLockWithoutIdentity {
+                source: Box::new(
+                    platform_wallet::error::PlatformWalletError::InvalidParameter(
+                        "an unbound identity top-up lock must name the identity it pays"
+                            .to_string(),
+                    ),
+                ),
+            });
+        }
         let _spend = self.begin_core_spend(seed_hash);
         self.ensure_asset_lock_amount_within_input_cap(seed_hash, amount_duffs)
             .await?;
@@ -1297,15 +1308,9 @@ impl WalletBackend {
                         self.ensure_identity_funding_accounts(seed_hash, seed, identity_index)
                             .await?;
                     }
-                    AssetLockFundingType::IdentityTopUpNotBound => {
-                        let plaintext = session.plaintext();
-                        let seed = plaintext
-                            .expose_hd_seed()
-                            .ok_or(TaskError::WalletStateInconsistent)?;
-                        self.ensure_unbound_topup_funding_account(seed_hash, seed)
-                            .await?;
-                    }
-                    AssetLockFundingType::IdentityInvitation
+                    // Refused above: no recipient to record.
+                    AssetLockFundingType::IdentityTopUpNotBound
+                    | AssetLockFundingType::IdentityInvitation
                     | AssetLockFundingType::AssetLockAddressTopUp
                     | AssetLockFundingType::AssetLockShieldedAddressTopUp => {}
                 }
@@ -1693,6 +1698,11 @@ pub(super) fn map_asset_lock_refusal_or(
             source: Box::new(source),
         },
         P::AssetLockAbandonedBeforeSend { .. } => TaskError::AssetLockNotSent {
+            source: Box::new(source),
+        },
+        // The wallet can tell that the lock was used, not whether the operation
+        // it funded completed.
+        P::AssetLockAlreadyConsumed(_) => TaskError::AssetLockCompletionUnconfirmed {
             source: Box::new(source),
         },
         // An existing top-up lock that names no identity, or another one than
@@ -3588,6 +3598,27 @@ mod tests {
         assert_eq!(
             refused.to_string(),
             "This payment would use 0.01 DASH of your funds that are still waiting to be confirmed. Wait a few minutes for the confirmation, then try again."
+        );
+    }
+
+    /// A funding transaction that records no identity is never built for a
+    /// top-up: the wallet could not resume it, so it is refused before any
+    /// secret is opened.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unbound_top_up_funding_without_an_identity_is_refused_before_building() {
+        let (_dir, _ctx, backend, seed_hash, _platform_wallet) =
+            backend_with_registered_wallet().await;
+        let result = backend
+            .create_asset_lock_proof(
+                &seed_hash,
+                50_000,
+                platform_wallet::AssetLockFundingType::IdentityTopUpNotBound,
+                0,
+            )
+            .await;
+        assert!(
+            matches!(result, Err(TaskError::AssetLockWithoutIdentity { .. })),
+            "{result:?}"
         );
     }
 

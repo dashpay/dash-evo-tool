@@ -1073,6 +1073,17 @@ impl ScreenLike for TopUpIdentityScreen {
         if self.top_up_context.owns(context) {
             self.release_top_up();
             self.set_step(step_after_task_failure(self.current_step()));
+            // A failed top-up may have left a funding transaction behind, so
+            // the list the form shows is read again.
+            self.asset_lock_cache.invalidate();
+            if matches!(error, TaskError::IdentityTopUpFundingSaved { .. }) {
+                // The funds are already in a saved funding transaction: only
+                // choosing it is offered, so a second one is not built.
+                self.funding_asset_lock = None;
+                if let Ok(mut method) = self.funding_method.write() {
+                    *method = FundingMethod::UseUnusedAssetLock;
+                }
+            }
         }
         if let Some((seed_hash, snapshot_generation, request_id)) =
             context.asset_lock_max_amount_request()
@@ -2213,6 +2224,43 @@ mod tests {
         screen.display_backend_task_error(&context, &TaskError::NoIdentitiesFound);
         assert!(!ProgressOverlay::has_global(&ctx));
         assert_eq!(screen.current_step(), WalletFundedScreenStep::ReadyToCreate);
+    }
+
+    /// A top-up that failed with its funds saved offers only that funding next,
+    /// and every failure of the top-up reads the saved list again, so the
+    /// recovery the message names is reachable in the open form.
+    #[test]
+    fn a_top_up_failure_reads_the_saved_funding_again_and_offers_only_it_when_funds_are_saved() {
+        let (mut screen, context, _temp_dir) = dispatched_top_up_screen(0x43);
+        let seed_hash = [0x43; 32];
+        screen.asset_lock_cache.store(seed_hash, Vec::new());
+        screen.funding_asset_lock = Some(OutPoint::null());
+
+        screen.display_backend_task_error(&context, &TaskError::NoIdentitiesFound);
+        assert!(
+            screen.asset_lock_cache.get(&seed_hash).is_none(),
+            "the list is read again after a failure"
+        );
+        assert_ne!(
+            screen.current_funding_method(),
+            FundingMethod::UseUnusedAssetLock,
+            "an unrelated failure leaves the funding choice alone"
+        );
+
+        let context = screen
+            .begin_top_up_for_test()
+            .expect("a second top-up is dispatched");
+        let saved = TaskError::IdentityTopUpFundingSaved {
+            identity_id: screen.identity.identity.id(),
+            out_point: OutPoint::null(),
+            source: Box::new(TaskError::NoIdentitiesFound),
+        };
+        screen.display_backend_task_error(&context, &saved);
+        assert_eq!(
+            screen.current_funding_method(),
+            FundingMethod::UseUnusedAssetLock
+        );
+        assert_eq!(screen.funding_asset_lock, None);
     }
 
     /// A top-up sent from elsewhere changes the balance this screen shows:

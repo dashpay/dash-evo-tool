@@ -4164,7 +4164,7 @@ fn map_shielded_op_error(e: platform_wallet::error::PlatformWalletError) -> Task
             source: Box::new(other),
         },
 
-        other @ (P::AssetLockTooManyInputs { .. } | P::AssetLockFundsAwaitingFinality { .. } | P::AssetLockAbandonedBeforeSend { .. } | P::RefusedBeforeDispatch { .. } | P::PaymentAlreadyDispatched { .. }) => {
+        other @ (P::AssetLockTooManyInputs { .. } | P::AssetLockFundsAwaitingFinality { .. } | P::AssetLockAbandonedBeforeSend { .. } | P::AssetLockAlreadyConsumed(_) | P::RefusedBeforeDispatch { .. } | P::PaymentAlreadyDispatched { .. }) => {
             payments::map_asset_lock_refusal_or(other, |other| TaskError::WalletBackend {
                 source: Arc::new(other),
             })
@@ -4277,7 +4277,6 @@ fn map_shielded_op_error(e: platform_wallet::error::PlatformWalletError) -> Task
         | P::DashpayExternalAccountAlreadyExists { .. }
         | P::AssetLockTransaction(_)
         | P::AssetLockNotTracked(_)
-        | P::AssetLockAlreadyConsumed(_)
         | P::AssetLockFundingMismatch { .. }
         | P::TransactionBroadcast(_)
         | P::MasternodeWithdrawalUnconfirmed { .. }
@@ -4557,13 +4556,15 @@ fn map_identity_top_up_error(
 /// Classify a failed top-up of an identity outside this wallet, as
 /// [`map_identity_top_up_error`] does for one it holds, with two differences.
 /// The identity is looked up on Platform, not in this wallet, so an unknown one
-/// is not "not ready in this wallet". And when the funding transaction is
-/// still `saved` for the identity, a rejection or a finality timeout tells the
-/// user to reuse it, never to pay again.
+/// is not "not ready in this wallet". And when the funding transaction
+/// `saved` (its outpoint) is still held for the identity, every failure that
+/// does not already say not to pay again tells the user to reuse it: a raw
+/// network timeout or transport failure after the build must not read as
+/// "please retry", which funds the top-up a second time.
 fn map_external_top_up_error(
     identity_id: dash_sdk::platform::Identifier,
     error: platform_wallet::error::PlatformWalletError,
-    saved: bool,
+    saved: Option<dash_sdk::dpp::dashcore::OutPoint>,
 ) -> TaskError {
     use platform_wallet::error::PlatformWalletError as P;
     match error {
@@ -4573,19 +4574,36 @@ fn map_external_top_up_error(
                 source: Arc::new(e),
             })
         }
-        error => match map_identity_top_up_error(identity_id, error) {
-            TaskError::IdentityTopUpRejected { source, .. }
-            | TaskError::AssetLockFinalityTimeout { source }
-                if saved =>
-            {
-                TaskError::IdentityTopUpFundingSaved {
-                    identity_id,
-                    source,
+        error => {
+            let mapped = map_identity_top_up_error(identity_id, error);
+            match saved {
+                Some(out_point) if !already_advises_against_funding_again(&mapped) => {
+                    TaskError::IdentityTopUpFundingSaved {
+                        identity_id,
+                        out_point,
+                        source: Box::new(mapped),
+                    }
                 }
+                _ => mapped,
             }
-            mapped => mapped,
-        },
+        }
     }
+}
+
+/// Whether the user is already told not to fund again, or why the funding in
+/// hand cannot be used: the outcome is unknown, the funding is held by another
+/// operation, it was already used, or it was saved for no or another identity.
+fn already_advises_against_funding_again(error: &TaskError) -> bool {
+    matches!(
+        error,
+        TaskError::PlatformResultUnconfirmed { .. }
+            | TaskError::TransactionConfirmationUnknown { .. }
+            | TaskError::WalletPaymentFundingLockHeld { .. }
+            | TaskError::AssetLockOutPointAlreadyConsumed { .. }
+            | TaskError::AssetLockCompletionUnconfirmed { .. }
+            | TaskError::AssetLockWithoutIdentity { .. }
+            | TaskError::AssetLockForAnotherIdentity { .. }
+    )
 }
 
 /// Shape persisted platform-address state into per-wallet warm-start seed data.
@@ -5174,12 +5192,12 @@ mod tests {
             (
                 &no_identity,
                 |e| matches!(e, TaskError::AssetLockWithoutIdentity { .. }),
-                "This saved funding transaction does not say which identity it was meant for, so it was not used. Fund the top-up from your wallet balance instead.",
+                "This saved funding transaction does not say which identity it was meant for, so it cannot be used for this top-up. Fund the top-up from your wallet balance instead; the saved funding stays in your wallet.",
             ),
             (
                 &other_identity,
                 |e| matches!(e, TaskError::AssetLockForAnotherIdentity { .. }),
-                "This saved funding transaction was prepared for a different identity, so it was not used. Choose a different one, or fund the top-up from your wallet balance instead.",
+                "This saved funding transaction was prepared for a different identity or purpose, so it cannot be used for this top-up. Choose a different one, or fund the top-up from your wallet balance instead.",
             ),
         ];
         for (error, is_expected, text) in cases {
@@ -5221,7 +5239,7 @@ mod tests {
             payments::map_asset_lock_error(abandoned(false)),
             map_identity_register_error(abandoned(false)),
             map_identity_top_up_error(identity_id, abandoned(false)),
-            map_external_top_up_error(identity_id, abandoned(false), false),
+            map_external_top_up_error(identity_id, abandoned(false), None),
             map_platform_address_fund_error(abandoned(false)),
             map_shielded_op_error(abandoned(false)),
         ] {
@@ -5242,35 +5260,106 @@ mod tests {
     }
 
     /// A top-up of an identity outside this wallet tells the user its funding
-    /// is saved only when the wallet still holds it; an unknown identity is not
-    /// "not ready in this wallet".
+    /// is saved whenever the wallet still holds it and the failure does not
+    /// already say not to pay again, including a raw network failure after the
+    /// build; an unknown identity is not "not ready in this wallet".
     #[test]
-    fn an_external_top_up_failure_reports_saved_funding_only_when_it_is_kept() {
+    fn an_external_top_up_failure_reports_saved_funding_whenever_it_is_kept() {
+        use dash_sdk::dapi_client::DapiClientError;
+        use dash_sdk::dapi_client::transport::TransportError;
         use platform_wallet::error::PlatformWalletError as P;
 
         let identity_id = dash_sdk::platform::Identifier::from([1; 32]);
-        let refused = || P::TransactionBroadcast("rejected".to_string());
-
-        let saved = map_external_top_up_error(identity_id, refused(), true);
-        assert!(
-            matches!(&saved, TaskError::IdentityTopUpFundingSaved { identity_id: got, .. } if *got == identity_id),
-            "{saved:?}"
+        let out_point = dash_sdk::dpp::dashcore::OutPoint::new(
+            dash_sdk::dpp::dashcore::Txid::from_byte_array([9; 32]),
+            1,
         );
-        assert!(saved.to_string().contains("Do not pay again"), "{saved}");
-        assert!(std::error::Error::source(&saved).is_some());
+        let refused = || P::TransactionBroadcast("rejected".to_string());
+        let unreachable = || {
+            P::Sdk(dash_sdk::Error::DapiClientError(
+                DapiClientError::Transport(TransportError::Grpc(
+                    dash_sdk::dapi_grpc::tonic::Status::unavailable("connection refused"),
+                )),
+            ))
+        };
+        let finality_timeout = || P::FinalityTimeout(out_point);
 
-        let released = map_external_top_up_error(identity_id, refused(), false);
+        // Held and tracked: every failure that is not already a no-repay
+        // advice is reported as saved, with the outpoint kept.
+        for error in [refused(), unreachable(), finality_timeout()] {
+            let saved = map_external_top_up_error(identity_id, error, Some(out_point));
+            assert!(
+                matches!(&saved, TaskError::IdentityTopUpFundingSaved { identity_id: got, out_point: kept, .. }
+                    if *got == identity_id && *kept == out_point),
+                "{saved:?}"
+            );
+            assert!(saved.to_string().contains("Do not pay again"), "{saved}");
+            assert!(std::error::Error::source(&saved).is_some());
+        }
+
+        // Not held (released after a refused broadcast): the plain rejection.
+        let released = map_external_top_up_error(identity_id, refused(), None);
         assert!(
             matches!(released, TaskError::IdentityTopUpRejected { .. }),
             "{released:?}"
         );
 
-        let unknown =
-            map_external_top_up_error(identity_id, P::IdentityNotFound(identity_id), true);
+        // Outcomes that already say not to pay again, or why the funding in
+        // hand cannot be used, keep their own text.
+        for unconfirmed in unconfirmed_platform_results() {
+            let mapped = map_external_top_up_error(identity_id, unconfirmed, Some(out_point));
+            assert!(
+                matches!(mapped, TaskError::PlatformResultUnconfirmed { .. }),
+                "{mapped:?}"
+            );
+        }
+        let no_recipient = map_external_top_up_error(
+            identity_id,
+            P::AssetLockRecipientUnknown(out_point),
+            Some(out_point),
+        );
+        assert!(
+            matches!(no_recipient, TaskError::AssetLockWithoutIdentity { .. }),
+            "{no_recipient:?}"
+        );
+
+        let unknown = map_external_top_up_error(
+            identity_id,
+            P::IdentityNotFound(identity_id),
+            Some(out_point),
+        );
         assert!(
             matches!(unknown, TaskError::IdentityNotFound),
             "{unknown:?}"
         );
+    }
+
+    /// The wallet reporting a funding transaction as already used does not say
+    /// the operation completed: every lock flow tells the user to check the
+    /// balance, never to retry.
+    #[test]
+    fn an_already_used_asset_lock_asks_to_check_the_balance_in_every_lock_flow() {
+        use platform_wallet::error::PlatformWalletError as P;
+
+        let identity_id = dash_sdk::platform::Identifier::from([1; 32]);
+        let used = || P::AssetLockAlreadyConsumed(dash_sdk::dpp::dashcore::OutPoint::null());
+        for mapped in [
+            payments::map_asset_lock_error(used()),
+            map_identity_register_error(used()),
+            map_identity_top_up_error(identity_id, used()),
+            map_external_top_up_error(identity_id, used(), None),
+            map_platform_address_fund_error(used()),
+            map_shielded_op_error(used()),
+        ] {
+            assert!(
+                matches!(mapped, TaskError::AssetLockCompletionUnconfirmed { .. }),
+                "{mapped:?}"
+            );
+            let text = mapped.to_string();
+            assert!(text.contains("Check the balance"), "{text}");
+            assert!(!text.contains("retry"), "{text}");
+            assert!(std::error::Error::source(&mapped).is_some(), "{mapped:?}");
+        }
     }
 
     /// DET never assigns a recipient to a lock or resumes a top-up to its

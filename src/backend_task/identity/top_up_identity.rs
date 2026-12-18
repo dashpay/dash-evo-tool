@@ -107,7 +107,8 @@ impl AppContext {
 
         // Both wallet-funded top-up paths (fresh asset lock or resume from a
         // tracked asset lock) run end-to-end through the upstream
-        // `IdentityWallet::top_up_identity_with_funding`. Upstream owns the
+        // `IdentityWallet::top_up_identity_with_funding` for an identity of this
+        // wallet, or `top_up_external_identity_with_funding` for one outside it. Upstream owns the
         // asset-lock build/broadcast, the IS→CL fallback, the
         // `TopUpIdentity` submission, and the asset-lock cleanup. DET only
         // mirrors the new balance into its local stores.
@@ -141,12 +142,14 @@ impl AppContext {
                         &out_point,
                         identity_topup_min_funding_duffs(sdk.version()),
                     )?;
-                    // An index-less funding transaction pays the identity it
-                    // was built for, on either route.
+                    // The wallet refuses a funding transaction saved for another
+                    // purpose or identity only after the unlock, so it is refused
+                    // here, on either route.
                     ensure_existing_funding_pays_identity(
                         &tracked,
                         &out_point,
                         qualified_identity.identity.id(),
+                        qualified_identity.wallet_index,
                     )?;
                     let funding = platform_wallet::wallet::asset_lock::AssetLockFunding::FromExistingAssetLock {
                         out_point,

@@ -782,10 +782,11 @@ impl WalletBackend {
     /// the funding transaction once Platform accepts the top-up. It registers
     /// nothing in this wallet's identity state.
     ///
-    /// A failure that leaves the funding transaction it built tracked reports
-    /// it as saved for the identity ([`TaskError::IdentityTopUpFundingSaved`]),
-    /// unless the outcome is ambiguous or nothing was sent, which keep their
-    /// own advice: a second funding transaction must not be built for it.
+    /// A failure that leaves the funding transaction it built or resumed
+    /// tracked unspent reports it as saved for the identity
+    /// ([`TaskError::IdentityTopUpFundingSaved`], with its outpoint), so a
+    /// second funding transaction is not built for it; outcomes that already
+    /// say not to pay again keep their own advice.
     pub async fn top_up_external_identity(
         &self,
         seed_hash: &WalletSeedHash,
@@ -811,7 +812,16 @@ impl WalletBackend {
         let _spend = self.begin_core_spend(seed_hash);
         self.ensure_asset_lock_within_input_cap(seed_hash, &funding)
             .await?;
-        let built = std::sync::Mutex::new(None);
+        // The outpoint the call ends up holding: a saved one it resumes, or
+        // the one it builds (reported through `on_built`).
+        let resumed = match &funding {
+            platform_wallet::wallet::asset_lock::AssetLockFunding::FromExistingAssetLock {
+                out_point,
+                ..
+            } => Some(*out_point),
+            _ => None,
+        };
+        let built = std::sync::Mutex::new(resumed);
         let scope = Self::hd_scope(seed_hash);
         self.inner
             .secret_access
@@ -847,26 +857,28 @@ impl WalletBackend {
                     Ok(credits) => return Ok(credits),
                     Err(error) => error,
                 };
-                // A funding transaction the call built is saved for the
-                // identity only if the wallet still tracks it unspent: a
-                // broadcast refused outright releases it.
-                let built = *built
+                // The funding transaction the call held is saved for the
+                // identity unless the wallet released it (a broadcast refused
+                // outright) or it was used. A lock list that cannot be read
+                // counts as saved: the safe error is "do not pay again".
+                let held = *built
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let saved = match built {
-                    Some(out_point) => self
-                        .list_tracked_asset_locks(seed_hash)
-                        .await
-                        .is_ok_and(|locks| {
-                            locks.iter().any(|lock| {
+                let saved = match held {
+                    Some(out_point) => match self.list_tracked_asset_locks(seed_hash).await {
+                        Ok(locks) => locks
+                            .iter()
+                            .any(|lock| {
                                 lock.out_point == out_point
                                     && !matches!(
                                         lock.status,
                                         platform_wallet::wallet::asset_lock::tracked::AssetLockStatus::Consumed
                                     )
                             })
-                        }),
-                    None => false,
+                            .then_some(out_point),
+                        Err(_) => Some(out_point),
+                    },
+                    None => None,
                 };
                 Err(map_external_top_up_error(identity_id, error, saved))
             })

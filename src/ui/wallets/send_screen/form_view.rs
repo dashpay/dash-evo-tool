@@ -1908,6 +1908,26 @@ impl WalletSendScreen {
         action
     }
 
+    /// Whether the chosen Core wallet is still working out its largest payment
+    /// (being quoted, or held by another transaction) for a Core destination.
+    fn core_quote_unsettled(&self) -> bool {
+        let Some(source @ SourceSelection::CoreWallet) = &self.selected_source else {
+            return false;
+        };
+        self.form.pay_from() != PayFrom::Advanced
+            && matches!(
+                self.validated_destination
+                    .as_ref()
+                    .map(ValidatedAddress::kind),
+                Some(AddressKind::Core) | None
+            )
+            && matches!(
+                self.amount_limits_for(source, self.validated_destination.as_ref())
+                    .quote,
+                QuoteState::Pending | QuoteState::Busy
+            )
+    }
+
     /// Send was pressed: unlock first if the wallet needs it, then confirm.
     pub(super) fn press_send(&mut self, ctx: &Context) {
         let wallet_source = !matches!(self.selected_source, Some(SourceSelection::Identity(_)));
@@ -1916,6 +1936,16 @@ impl WalletSendScreen {
             && !wallet.read().map(|w| w.is_open()).unwrap_or(false)
             && wallet_needs_unlock(wallet)
         {
+            // The password is not asked for a payment the wallet may refuse
+            // once its largest payment is known.
+            if self.core_quote_unsettled() {
+                MessageBanner::set_global(
+                    ctx,
+                    "The wallet is still checking what it can send. Try again in a moment.",
+                    MessageType::Warning,
+                );
+                return;
+            }
             self.unlock_target = Some(wallet.clone());
             self.unlock_then_send = true;
             self.wallet_unlock_popup.open();

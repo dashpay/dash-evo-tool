@@ -59,13 +59,14 @@ GUI starts or after it is closed, never against a running GUI.
    `cargo build --bin det-cli --features cli`. Record the commit SHA and
    `sha256sum "$BIN"` of the GUI binary (see
    [How to run a scenario](#how-to-run-a-scenario) for `BIN` and `DET_CLI`).
-2. Prepare a fresh data directory as described there
-   (`DATADIR=$($S prepare-profile --session gate)`, with
-   `S=scripts/gui-testing/session.sh`), then, before the first GUI
+2. Start the private session and prepare a fresh data directory (the first
+   commands of [How to run a scenario](#how-to-run-a-scenario): `S`, `NAME`,
+   `start`, `prepare-profile`), then, before the first GUI
    launch, select testnet and create an empty wallet used only for this run
    (the default network is **Mainnet**, so never launch the GUI first):
 
    ```bash
+   DATADIR=$($S datadir --session "$NAME")
    det() { env -u MCP_API_KEY DASH_EVO_DATA_DIR="$DATADIR" RUST_LOG=off "$DET_CLI" --standalone "$@"; }
    det network-switch network=testnet
    python3 -c 'from mnemonic import Mnemonic; print(Mnemonic("english").generate(strength=256))' \
@@ -89,28 +90,33 @@ GUI starts or after it is closed, never against a running GUI.
    `det core-balances-get wallet-id=gate network=testnet`.
 4. Run `det network-info` and stop unless `active` is `testnet`, then launch the
    GUI on that directory with `$S launch` (it re-checks the network itself; see
-   [How to run a scenario](#how-to-run-a-scenario)). After every launch, confirm Testnet on screen before
+   [How to run a scenario](#how-to-run-a-scenario)). After every launch,
+   confirm Testnet on screen before
    any step that moves funds: if the saved network fails to start, the app
    falls back to another one (Mainnet first).
    Exercise the whole flow the PR touches, including creating every object it
    needs (identity, credits, contracts), the happy path and the edge cases the
    PR description promises. Compare each result with the description. Take a
    screenshot at every meaningful step: before and after, success states,
-   errors, and disabled controls with their stated reason (`scrot`, or
-   `.claude/skills/visual-diff/scripts/cap.sh`). While any secret is visible or
+   errors, and disabled controls with their stated reason
+   (`$S run --session "$NAME" -- scrot -o <file>.png`, or `$S run --session
+   "$NAME" -- .claude/skills/visual-diff/scripts/cap.sh <dir> <name>`; never
+   call either without `run`, they would capture whatever `DISPLAY` the caller
+   has). While any secret is visible or
    being typed (recovery phrase, password, private key or WIF, token), do not
    capture the full screen: crop around it or omit the shot. Inspect every
    image before sharing it. Credits top-ups and similar setup can use
    `det identity-credits-topup` between GUI runs instead of the GUI.
 5. After every GUI session closes, before any relaunch, run
-   `$S scan-logs --session gate`: it scans all `gui-test-launch-*.log` and
-   `det*.log` files in the data directory for panics (rule 7). Each launch writes its own log and a
+   `$S scan-logs --session "$NAME"`: it scans all `gui-test-launch-*.log` and
+   `det*.log` files in the data directory for panics (rule 7). Each launch
+   writes its own log and a
    relaunch rotates `det.log`, so earlier sessions stay readable. Do the same
    after the refund session in step 6.
 6. **Return the funds.** Withdraw any Platform address balance to Core in the
    GUI first (Send screen, `WalletTask::WithdrawFromPlatformAddress`): no
    `det-cli` tool does this, and `platform-withdrawals-get` only queries. Then
-   close the GUI gracefully (`$S stop-gui`). With `det`, withdraw identity and shielded credits to a Core
+   close the GUI gracefully (`$S stop-gui --session "$NAME"`). With `det`, withdraw identity and shielded credits to a Core
    address of the wallet: `identity-credits-withdraw wallet-id=gate
    identity-id=<id> to-address=<address> amount-credits=<credits>
    network=testnet`, and `shielded-withdraw wallet-id=gate to-address=<address>
@@ -432,8 +438,9 @@ to someone with root. The script (Bash, no `sudo`) guarantees:
   refuses unless the active network is the expected one (`testnet` by default;
   `mainnet` is refused outright).
 
-This is for trusted single-user hosts: Xvfb has no access cookie, so any local
-user can connect to it.
+Xvfb has no access cookie, so any local user can connect to the display: use
+this only on a trusted single-user host, never on a shared one (the script has
+no `-auth` option).
 
 Build in the checkout under test, then ask Cargo for the effective target
 directory. This honors `CARGO_TARGET_DIR` and any `target-dir` configured in
@@ -448,40 +455,60 @@ DET_CLI="$TARGET_DIR/debug/det-cli"  # built by `cargo build --bin det-cli --fea
 test -x "$BIN"
 ```
 
-Every command below is its own process: pass the explicit session name each
-time, and run `det-cli` only while the GUI is closed.
+Every command below is its own process and takes an explicit `--session NAME`
+(never a shared or default name, so two runs cannot collide). Choose the name
+once, write the value down and reuse it literally if later commands run in a
+fresh shell. Run the commands in order; at the first failure stop and run
+`$S stop --session "$NAME"` (it closes the app first and keeps the data
+directory) so no session is left running. In a script, add `set -e` and
+`trap '$S stop --session "$NAME"' EXIT`.
 
 ```bash
 S=scripts/gui-testing/session.sh
-$S check && $S start --name gate                   # private display, bus, window manager
-DATADIR=$($S prepare-profile --session gate)       # fresh data dir with .env.example
+NAME=gate-$(date +%s)                              # unique per run
+$S check                                           # tools present? never installs
+$S start --name "$NAME"                            # private display, bus, window manager
+DATADIR=$($S prepare-profile --session "$NAME")    # fresh data dir with .env.example
 # network and wallet setup with det-cli (gate steps 2 and 3), then:
-$S launch --session gate --bin "$BIN" --det-cli "$DET_CLI" [--a11y]
-$S run --session gate -- scrot -o "$PWD/shot.png"  # any command, inside the session
-$S stop-gui --session gate                         # Alt+F4, waits up to 70 s, never kills
-$S scan-logs --session gate                        # panic/crash markers in the data dir
-$S stop --session gate                             # refuses while the app runs
+WID=$($S launch --session "$NAME" --bin "$BIN" --det-cli "$DET_CLI")   # window id on stdout
+$S run --session "$NAME" -- xdotool windowactivate --sync "$WID"
+$S run --session "$NAME" -- scrot -o "$PWD/shot.png"
+$S stop-gui --session "$NAME"                      # Alt+F4, waits up to 70 s, never kills
+$S scan-logs --session "$NAME"                     # panic/crash markers in the data dir
+$S stop --session "$NAME"                          # closes the app first, then tears down
 ```
 
-- `launch` checks the active network (`--expect-net`, default `testnet`),
-  prints how many other `dash-evo-tool` processes exist (it leaves them alone),
-  writes `gui-test-launch-*.log` into the data directory, waits up to two
-  minutes for the window, sizes it to 1260x780 at 10,0 and prints its window id.
-  It refuses a second app in the same session. If it fails after the app
-  started, it closes the app like `stop-gui`; a profile whose app is still
-  running must not be reused.
-- `stop-gui` fails while the app runs and when it exits with a non-zero status.
-  A SIGKILL can corrupt the throwaway profile, so there is no kill option: close
-  a stuck app by hand. After closing the window by hand, still run `stop-gui`
-  to collect the exit status before any relaunch; only then run `det-cli` on
-  the same data directory.
-- `stop` leaves the data directory (a test wallet may still hold funds): delete
-  it by hand once the run, the refund and the log scan are done.
-- `run --session NAME [--env K=V] -- CMD` is how to reach the session's display
-  and bus (`xdotool`, `scrot`, an AT-SPI client). It refuses `--env` for
-  display, bus, `XDG_*` and similar variables. Run
-  `$S run --session gate -- xdotool windowactivate --sync "$WID"` again before
-  each click or key.
+- `launch` checks that the active network is `testnet` (the only network it
+  accepts), prints how many other `dash-evo-tool` processes exist (it leaves
+  them alone) and writes `gui-test-launch-*.log` into the data directory. It
+  waits up to two minutes for the window (`--timeout SECONDS` changes this and
+  the `stop-gui` deadline), sizes it to the display minus 20 pixels (1260x780
+  on the default 1280x800) at 10,0 and prints the window id alone on stdout.
+  `$S window --session "$NAME"` prints it again. It refuses to start while an
+  app or an unfinished launch exists in the session, and it adds
+  `DASH_EVO_TOOL_ACCESSIBILITY=1` when `--a11y` is given or `a11y` ran before.
+  If it fails after the app started, it closes the app like `stop-gui`; a
+  profile whose app is still running must not be reused.
+- `stop-gui` sends Alt+F4 once, waits up to the deadline and fails (status 1)
+  while the app runs; status 2 means the app exited with a non-zero status.
+  A SIGKILL can corrupt the throwaway profile, so there is no kill option:
+  close a stuck app by hand. After closing the window by hand, still run
+  `stop-gui` to collect the exit status before any relaunch; only then run
+  `det-cli` on the same data directory.
+- `stop` runs `stop-gui` first, so it closes the app with Alt+F4, and refuses
+  to tear the session down while the app still runs. It exits 2 when the app
+  had exited non-zero. It leaves the data directory (a test wallet may still
+  hold funds): delete it by hand once the run, the refund and the log scan are
+  done.
+- Commands that use the display or the bus (`launch`, `a11y`, `run`,
+  `stop-gui` with a running app) fail unless the session's own Xvfb and bus
+  are alive.
+- `run --session NAME [--env K=V] -- CMD` is the only way to reach the
+  session's display and bus (`xdotool`, `scrot`, `cap.sh`, an AT-SPI client).
+  It refuses `--env` for display, bus, `XDG_*` and similar variables, and a
+  command that starts with `NAME=value` or an option. Run
+  `$S run --session "$NAME" -- xdotool windowactivate --sync "$WID"` again
+  before each click or key.
 
 The app redirects some diagnostics into its data directory, so after a crash or
 panic inspect each session's launch log and `det*.log` (older builds also
@@ -495,15 +522,15 @@ tool is missing). Run it after changing the script.
 ### Accessibility tree
 
 Dash Evo Tool publishes its AccessKit tree over AT-SPI2 when accessibility is
-enabled. `launch --a11y` (or `session.sh a11y --session NAME` beforehand) sets
+enabled. `launch --a11y` (or `$S a11y --session "$NAME"` beforehand) sets
 the accessibility flags on the **session's own** bus and starts the app with
 `DASH_EVO_TOOL_ACCESSIBILITY=1`; it never touches a desktop's settings. It needs
 `at-spi2-core` and `python3-pyatspi` (both in the `check` line). Focus the
-window with `xdotool windowactivate "$WID"` and inspect the tree with any AT-SPI
-client. This self-contained Python example prints roles and labels:
+window with `$S run --session "$NAME" -- xdotool windowactivate "$WID"` and
+inspect the tree with any AT-SPI client. This self-contained Python example prints roles and labels:
 
 ```bash
-$S run --session gate -- python3 - <<'PY'
+$S run --session "$NAME" -- python3 - <<'PY'
 import pyatspi
 
 
@@ -523,7 +550,7 @@ An empty application list normally means the AT-SPI status flags are still
 disabled or the app window is not focused. The tree can lag during screen
 transitions and omits purely decorative visuals, so use it for semantic labels
 and structure while using screenshots for pixels, colors, and final visual
-confirmation. Capture durable screenshots with `$S run --session gate -- scrot
+confirmation. Capture durable screenshots with `$S run --session "$NAME" -- scrot
 -o <path>.png`.
 
 The complete recipe is versioned here because an installed `desktop-gui`
@@ -563,8 +590,9 @@ skill may still provide convenient screenshot and input tooling.
 7. **Check the logs, not just the screen.** A crash or panic doesn't always
    show a UI error — after every session check `det*.log` (older builds also
    `det-stderr.log`) in the test's data directory (or the default location if
-   unset) and every `gui-test-launch-*.log` for `panicked at` (`session.sh scan-logs` greps for them), `location=...rs:N` or `FATAL: SIG...` even when the UI
-   appeared to work.
+   unset) and every `gui-test-launch-*.log` for `panicked at`, `location=...rs:N` or
+   `FATAL: SIG...` even when the UI appeared to work (`session.sh scan-logs`
+   greps for these markers).
 
 For annotated screenshots that show what changed in the UI between two builds (slides, release review), see the `visual-diff` skill in `.claude/skills/visual-diff/`.
 

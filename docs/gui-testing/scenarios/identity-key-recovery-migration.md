@@ -50,7 +50,11 @@ pgrep -af dash-evo-tool
 BIN=<path to the build under test — baseline or development worktree binary>
 test -x "$BIN"
 LOG="$DATADIR/identity-key-recovery.log"
-DASH_EVO_DATA_DIR="$DATADIR" nohup "$BIN" >"$LOG" 2>&1 &
+if [ -n "${DISPLAY:-}" ] && xdpyinfo >/dev/null 2>&1; then
+  DASH_EVO_DATA_DIR="$DATADIR" nohup "$BIN" >"$LOG" 2>&1 &
+else
+  echo "DISPLAY is unset or unreachable; not launching" >&2
+fi
 ```
 
 ## Procedure

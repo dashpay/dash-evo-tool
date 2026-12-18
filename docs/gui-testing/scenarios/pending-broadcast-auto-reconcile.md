@@ -33,7 +33,11 @@ TARGET_DIR=$(cargo metadata --format-version 1 --no-deps | \
 BIN="$TARGET_DIR/debug/dash-evo-tool"
 test -x "$BIN"
 LOG="$DATADIR/pending-broadcast-auto-reconcile.log"
-DASH_EVO_DATA_DIR="$DATADIR" nohup "$BIN" >"$LOG" 2>&1 &
+if [ -n "${DISPLAY:-}" ] && xdpyinfo >/dev/null 2>&1; then
+  DASH_EVO_DATA_DIR="$DATADIR" nohup "$BIN" >"$LOG" 2>&1 &
+else
+  echo "DISPLAY is unset or unreachable; not launching" >&2
+fi
 ```
 
 ## Procedure

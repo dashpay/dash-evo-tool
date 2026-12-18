@@ -29,7 +29,13 @@ TARGET_DIR=$(cargo metadata --format-version 1 --no-deps | \
 BIN="$TARGET_DIR/debug/dash-evo-tool"
 test -x "$BIN"
 LOG="$DATADIR/<scenario-slug>.log"
-DASH_EVO_DATA_DIR="$DATADIR" nohup "$BIN" >"$LOG" 2>&1 &
+# The guard keeps the app off a desktop you did not choose; for a private session use
+# scripts/gui-testing/session.sh launch instead (see ../README.md).
+if [ -n "${DISPLAY:-}" ] && xdpyinfo >/dev/null 2>&1; then
+  DASH_EVO_DATA_DIR="$DATADIR" nohup "$BIN" >"$LOG" 2>&1 &
+else
+  echo "DISPLAY is unset or unreachable; not launching" >&2
+fi
 ```
 
 ## Procedure

@@ -15,7 +15,7 @@ die() { echo "gui-session: $*" >&2; exit 1; }
 usage() {
   cat >&2 <<'EOF'
 usage: session.sh check | start --name N [--size WxH] | stop|status|a11y|prepare-profile|datadir|scan-logs --session N
-       launch --session N --bin B --det-cli C [--expect-net testnet] [--a11y] | stop-gui --session N [--timeout S]
+       launch --session N --bin B --det-cli C [--a11y] [--timeout S] | stop-gui|window --session N [--timeout S]
        run --session N [--env K=V] -- CMD      (details: docs/gui-testing/README.md)
 EOF
   exit 2
@@ -36,16 +36,17 @@ parse() {
       --a11y) A11Y=1; shift ;;
       --env)
         [ $# -ge 2 ] || die "--env needs K=V"
-        [[ $2 =~ ^[A-Z][A-Z0-9_]*=.*$ ]] || die "bad --env $2"
+        [[ $2 =~ ^[A-Z][A-Z0-9_]*=.*$ ]] || die "bad --env argument (expected NAME=value)"
         [[ ${2%%=*} =~ ^(DISPLAY|WAYLAND|DBUS|XDG_|GSETTINGS|AT_SPI|SESSION_MANAGER|HOME$|PATH$|GDK_|WINIT_|BROWSER$) ]] \
           && die "--env cannot set ${2%%=*}: owned by the session"
         EXTRA_ENV+=("$2"); shift 2 ;;
       --) shift; REST=("$@"); break ;;
-      *) die "unknown option $1" ;;
+      *) die "unknown or unexpected argument (see usage)" ;;
     esac
   done
-  [[ $SIZE =~ ^[0-9]{3,4}x[0-9]{3,4}$ ]] || die "bad --size $SIZE"
-  [[ $CLOSE_TIMEOUT =~ ^[0-9]+$ && $WIN_TIMEOUT =~ ^[0-9]+$ ]] || die "bad --timeout"
+  [[ $SIZE =~ ^[1-9][0-9]{2,3}x[1-9][0-9]{2,3}$ ]] || die "bad --size (expected WxH, decimal, no leading zeros)"
+  [[ $CLOSE_TIMEOUT =~ ^[1-9][0-9]{0,3}$ && $WIN_TIMEOUT =~ ^[1-9][0-9]{0,3}$ ]] || die "bad --timeout (seconds, decimal, no leading zeros)"
+  [ "$EXPECT_NET" = testnet ] || die "--expect-net accepts only testnet: GUI tests never run on another network"
 }
 
 # ---- session state --------------------------------------------------------
@@ -103,6 +104,13 @@ terminate_recorded() { # pid start grace-seconds: TERM, wait, KILL; only the rec
   if alive_recorded "$pid" "$st"; then kill -KILL "$pid" 2>/dev/null || true; fi
 }
 
+# Fail closed: a command that touches the display or bus needs the session's own live processes.
+session_live() {
+  role_alive xvfb && role_alive dbus || return 1
+  [ -S "$S/runtime/bus" ] && [ -s "$S/display" ]
+}
+require_live() { session_live || die "session $NAME is not running (display, bus or their processes are gone)"; }
+
 spawn() { # role log cmd...
   local role=$1 log=$2; shift 2
   setsid env -i "${SESSION_ENV[@]}" "$@" </dev/null >"$log" 2>&1 &
@@ -111,10 +119,12 @@ spawn() { # role log cmd...
 
 # ---- check ----------------------------------------------------------------
 packages() { # apt packages from the release-QA setup, minus image-analysis libs, plus gdbus
-  awk '/apt-get install/ {on=1}
+  local out
+  out=$(awk '/^[[:space:]]*sudo apt-get install[[:space:]]/ {on=1}
        on {for (i=1;i<=NF;i++) if ($i !~ /^(sudo|apt-get|install|-y|--no-install-recommends|\\|python3-pil|python3-numpy)$/) printf "%s ", $i
-           if ($0 !~ /\\$/) exit}' "$SETUP_SH"
-  echo libglib2.0-bin
+           if ($0 !~ /\\$/) exit}' "$SETUP_SH")
+  [ -n "$out" ] || { echo "gui-session: no package list found in release-qa/setup.sh" >&2; return 1; }
+  echo "$out libglib2.0-bin"
 }
 
 cmd_check() {
@@ -124,6 +134,11 @@ cmd_check() {
   echo "gui-session: missing tools: ${missing[*]}" >&2
   echo "install them yourself (needs root): sudo apt-get install -y --no-install-recommends $(packages)" >&2
   return 1
+}
+
+check_display_number() { # :99 belongs to another tool
+  [[ $1 =~ ^[0-9]+$ ]] || die "unexpected display number"
+  [ "$1" != 99 ] || die "Xvfb picked :99, reserved for another tool"
 }
 
 # ---- start / stop ---------------------------------------------------------
@@ -145,7 +160,8 @@ cmd_start() {
   parse "$@"; cmd_check
   [ -n "$NAME" ] || die "--name is required"
   S=$(session_dir "$NAME")
-  if [ -e "$S" ]; then die "session $NAME already exists (stop --session $NAME first)"; fi
+  [ $((${#S} + 12)) -lt 99 ] || die "session path is too long for the D-Bus socket limit; set GUI_SESSION_ROOT to a shorter directory"
+  if [ -e "$S" ]; then die "session $NAME already exists: pick another name (it may belong to another run)"; fi
   mkdir -m 700 "$S"
   trap start_cleanup EXIT
   : >"$S/.gui-testing-session"
@@ -159,8 +175,7 @@ cmd_start() {
   record xvfb "$!"
   for _ in $(seq 50); do [ -s "$S/display" ] && break; sleep 0.1; done
   [ -s "$S/display" ] || die "Xvfb did not report a display"
-  [[ $(<"$S/display") =~ ^[0-9]+$ ]] || die "unexpected display number"
-  [ "$(<"$S/display")" != 99 ] || die "Xvfb picked :99, reserved for another tool"
+  check_display_number "$(<"$S/display")"
   build_env
   srun xdpyinfo >/dev/null || die "the session's own display is not reachable"
 
@@ -192,18 +207,30 @@ stop_session() {
     if [ -n "$pa" ]; then read -r p st <<<"$pa"; terminate_recorded "$p" "$st" 5; fi
   done
   if [ -f "$S/.gui-testing-session" ] && [[ $S == "$ROOT"/det-gui-session-* ]]; then rm -rf -- "$S"; fi
+  return "$grc"
 }
 
-cmd_stop() { parse "$@"; load; stop_session; echo "session $NAME stopped"; }
+cmd_stop() {
+  parse "$@"; load
+  local rc=0; stop_session || rc=$?
+  case $rc in
+    0) echo "session $NAME stopped" ;;
+    2) echo "session $NAME stopped, but the app exited with a non-zero status" >&2 ;;
+  esac
+  return "$rc"
+}
 
 # ---- app lifecycle --------------------------------------------------------
-find_window() { { srun xdotool search --onlyvisible --pid "$1" 2>/dev/null || true; } | head -1; }
+find_window() { # pid [seconds]
+  { timeout "${2:-5}" env -i "${SESSION_ENV[@]}" xdotool search --onlyvisible --pid "$1" 2>/dev/null || true; } | head -1
+}
 
 cmd_a11y() {
   parse "$@"; load; enable_a11y
 }
 enable_a11y() {
   local addr set_flag
+  require_live
   addr=$(srun gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
     --method org.a11y.Bus.GetAddress) || die "no accessibility bus (install at-spi2-core)"
   [[ $addr == *unix* ]] || die "unexpected accessibility bus address"
@@ -229,13 +256,13 @@ cmd_datadir() { parse "$@"; load; datadir; }
 
 cmd_launch() {
   parse "$@"; load
-  local d pa w h wid pid wrap info
+  local d w h wid pid st wrap info
+  require_live
   d=$(datadir)
   [ -f "$d/.env" ] || die "prepared data directory has no .env"
-  [ "$EXPECT_NET" != mainnet ] || die "mainnet is refused: GUI tests run on testnet"
   [[ $BIN == /* && -x $BIN ]] || die "--bin must be an absolute executable path"
   [[ $DET_CLI == /* && -x $DET_CLI ]] || die "--det-cli must be an absolute executable path (the network is checked before every launch)"
-  if role_alive wrap; then die "an app is already running in this session: run stop-gui first"; fi
+  if role_alive wrap || role_alive app; then die "an app is already running in this session (or its launch is incomplete): run stop-gui first"; fi
   rm -f "$S/app.pid" "$S/app.exit"
 
   info=$(env -i PATH="$PATH" HOME="$S/home" DASH_EVO_DATA_DIR="$d" RUST_LOG=off "$DET_CLI" --standalone network-info) \
@@ -243,7 +270,7 @@ cmd_launch() {
   printf '%s' "$info" | python3 -I -c 'import json, sys; sys.exit(json.load(sys.stdin)["active"] != sys.argv[1])' "$EXPECT_NET" \
     || die "active network is not $EXPECT_NET"
   echo "other dash-evo-tool processes on this host (left alone): $(pgrep -c -x dash-evo-tool || true)" >&2
-  if [ -n "$A11Y" ]; then enable_a11y; fi
+  if [ -n "$A11Y" ] || [ -f "$S/a11y" ]; then A11Y=1; enable_a11y; fi
 
   local log; log=$(mktemp "$d/gui-test-launch-XXXXXX.log")
   echo "$log" >"$S/applog"
@@ -257,7 +284,11 @@ cmd_launch() {
   for _ in $(seq 50); do [ -s "$S/app.pid" ] && break; sleep 0.1; done
   [ -s "$S/app.pid" ] || { stop_gui || true; die "app did not start; see $log"; }
   pid=$(<"$S/app.pid")
-  record app "$pid"
+  if ! st=$(proc_start "$pid"); then
+    for _ in $(seq 50); do role_alive wrap || break; sleep 0.1; done
+    stop_gui || true; die "app exited right after start; see $log"
+  fi
+  echo "app $pid $st" >>"$S/pids"
 
   wid=
   for _ in $(seq "$WIN_TIMEOUT"); do
@@ -271,22 +302,32 @@ cmd_launch() {
   [ -n "$wid" ] || { stop_gui || true; die "no GUI window; read $log"; }
   w=$(<"$S/size"); h=${w#*x}; w=${w%x*}
   { srun xdotool windowsize "$wid" $((w - 20)) $((h - 20)) windowmove "$wid" 10 0 windowactivate --sync "$wid" \
-    && srun xdotool getwindowgeometry "$wid"; } || { stop_gui || true; die "could not place the window"; }
-  pa=$(recorded app); echo "app pid ${pa% *} window $wid log $log"
+    && srun xdotool getwindowgeometry "$wid" >&2; } || { stop_gui || true; die "could not place the window"; }
+  echo "app pid $pid log $log" >&2
+  echo "$wid" # stdout: the window id only
 }
 
 # Alt+F4 once the window exists, one deadline, never a kill. Returns 1 while the app still runs, 2 on a non-zero exit.
 stop_gui() {
-  local pa pid st end sent='' wid rc=0
+  local pa pid st end rem sent='' wid rc=0
   pa=$(recorded app)
-  [ -n "$pa" ] || return 0
+  if [ -z "$pa" ]; then
+    if role_alive wrap; then echo "gui-session: an app launch is incomplete (wrapper running, no app recorded); state kept" >&2; return 1; fi
+    if [ -f "$S/pids" ]; then sed -i '/^wrap /d' "$S/pids"; fi
+    return 0
+  fi
   pid=${pa% *}; st=${pa#* }
+  if alive_recorded "$pid" "$st" && ! session_live; then
+    echo "gui-session: app $pid runs but the session display or bus is gone; close it by hand" >&2; return 1
+  fi
   end=$((SECONDS + CLOSE_TIMEOUT))
   while alive_recorded "$pid" "$st" && [ "$SECONDS" -lt "$end" ]; do
+    rem=$((end - SECONDS))
     if [ -z "$sent" ]; then # a late window is found here too
-      wid=$(find_window "$pid")
+      wid=$(find_window "$pid" "$((rem < 5 ? rem : 5))")
       if [ -n "$wid" ]; then
-        timeout 10 env -i "${SESSION_ENV[@]}" xdotool windowactivate --sync "$wid" sleep 0.5 key --clearmodifiers alt+F4 || true
+        rem=$((end - SECONDS)); [ "$rem" -ge 1 ] || rem=1
+        timeout "$((rem < 10 ? rem : 10))" env -i "${SESSION_ENV[@]}" xdotool windowactivate --sync "$wid" sleep 0.5 key --clearmodifiers alt+F4 || true
         sent=1
       fi
     fi
@@ -304,18 +345,35 @@ stop_gui() {
 
 cmd_stop_gui() { parse "$@"; load; stop_gui; }
 
+cmd_window() { # print the running app's window id
+  parse "$@"; load; require_live
+  local pa wid; pa=$(recorded app)
+  if [ -z "$pa" ] || ! role_alive app; then die "no running app in session $NAME"; fi
+  wid=$(find_window "${pa% *}")
+  [ -n "$wid" ] || die "the app has no visible window"
+  echo "$wid"
+}
+
 cmd_scan_logs() {
   parse "$@"; load
-  local d hits; d=$(datadir)
-  hits=$(grep -lsE 'panicked at|location=.*\.rs:[0-9]+|FATAL: SIG|Segmentation fault' "$d"/gui-test-launch-*.log "$d"/det*.log || true)
+  local d hits grc=0 files
+  d=$(datadir)
+  if [ ! -d "$d" ] || [ ! -r "$d" ]; then die "data directory is missing or unreadable"; fi
+  shopt -s nullglob
+  files=("$d"/gui-test-launch-*.log "$d"/det*.log)
+  shopt -u nullglob
+  [ "${#files[@]}" -gt 0 ] || die "no log files in the data directory: nothing was scanned"
+  hits=$(grep -lE 'panicked at|location=.*\.rs:[0-9]+|FATAL: SIG|Segmentation fault' "${files[@]}") || grc=$?
+  [ "$grc" -le 1 ] || die "a log file could not be read"
   if [ -n "$hits" ]; then echo "gui-session: panic or crash markers in:" >&2; echo "$hits" >&2; return 1; fi
-  echo "no panic markers in the launch and det logs"
+  echo "no panic markers in ${#files[@]} log file(s)"
 }
 
 cmd_run() {
   parse "$@"; load
   [ "${#REST[@]}" -gt 0 ] || die "run needs a command after --"
-  role_alive xvfb || die "session $NAME is not running"
+  [[ ${REST[0]} =~ ^([A-Za-z_][A-Za-z0-9_]*=|-) ]] && die "run: the command may not start with NAME=value or an option (use --env)"
+  require_live
   exec env -i "${SESSION_ENV[@]}" "${EXTRA_ENV[@]}" "${REST[@]}"
 }
 
@@ -343,6 +401,7 @@ main() {
     datadir) cmd_datadir "$@" ;;
     launch) cmd_launch "$@" ;;
     stop-gui) cmd_stop_gui "$@" ;;
+    window) cmd_window "$@" ;;
     scan-logs) cmd_scan_logs "$@" ;;
     run) cmd_run "$@" ;;
     status) cmd_status "$@" ;;

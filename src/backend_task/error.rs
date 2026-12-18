@@ -805,6 +805,8 @@ pub enum TaskError {
     )]
     IdentityTopUpFundingSaved {
         identity_id: dash_sdk::platform::Identifier,
+        /// The wallet that holds the funding transaction.
+        wallet: crate::model::wallet::WalletSeedHash,
         out_point: dashcore::OutPoint,
         #[source]
         source: Box<TaskError>,
@@ -819,6 +821,8 @@ pub enum TaskError {
     )]
     IdentityTopUpFundingExists {
         identity_id: dash_sdk::platform::Identifier,
+        /// The wallet that holds the funding transaction.
+        wallet: crate::model::wallet::WalletSeedHash,
         out_point: dashcore::OutPoint,
     },
 
@@ -5391,6 +5395,18 @@ pub(crate) fn unresolved_top_up_funding(
         .map(|lock| lock.out_point)
 }
 
+/// The first wallet among `wallets` (each with its tracked locks) that holds an
+/// unfinished saved funding for `identity_id`, with its outpoint. Whoever pays,
+/// the funding is the one to resume. Pure — no I/O.
+pub(crate) fn unresolved_top_up_funding_in(
+    wallets: &[(crate::model::wallet::WalletSeedHash, Vec<TrackedAssetLock>)],
+    identity_id: dash_sdk::platform::Identifier,
+) -> Option<(crate::model::wallet::WalletSeedHash, dashcore::OutPoint)> {
+    wallets.iter().find_map(|(wallet, tracked)| {
+        unresolved_top_up_funding(tracked, identity_id).map(|out_point| (*wallet, out_point))
+    })
+}
+
 /// The wallet slot an identity's saved funding must be bound to when `paying`
 /// funds its top-up: its own slot if `paying` holds the identity, none for an
 /// identity of another wallet (which only index-less funding can pay). Pure.
@@ -8944,6 +8960,30 @@ mod tests {
         assert_eq!(unresolved_top_up_funding(&[saved], identity), None);
     }
 
+    /// An unfinished saved funding held by one wallet holds a new funding back
+    /// whichever wallet pays, the identity's own wallet included.
+    #[test]
+    fn a_saved_funding_in_another_wallet_holds_back_a_payment_from_the_owner() {
+        use crate::model::asset_lock::confirmed_funding_for_test;
+        use platform_wallet::AssetLockFundingType;
+
+        let (owner, holder) = ([1u8; 32], [2u8; 32]);
+        let identity = dash_sdk::platform::Identifier::from([7; 32]);
+        let mut saved = confirmed_funding_for_test(1, 50_500);
+        saved.funding_type = AssetLockFundingType::IdentityTopUpNotBound;
+        saved.identity_recipient = Some(identity);
+        let wallets = vec![(owner, Vec::new()), (holder, vec![saved.clone()])];
+
+        assert_eq!(
+            unresolved_top_up_funding_in(&wallets, identity),
+            Some((holder, saved.out_point))
+        );
+        assert_eq!(
+            unresolved_top_up_funding_in(&wallets, dash_sdk::platform::Identifier::from([8; 32])),
+            None
+        );
+    }
+
     /// Saved funding bound to wallet slot n pays only the identity at slot n of
     /// the paying wallet itself, not an identity of another wallet that sits
     /// at the same slot.
@@ -8984,6 +9024,7 @@ mod tests {
         let identity = dash_sdk::platform::Identifier::from([7; 32]);
         let held = TaskError::IdentityTopUpFundingExists {
             identity_id: identity,
+            wallet: [3; 32],
             out_point: dashcore::OutPoint::null(),
         };
         assert!(held.to_string().contains("instead of paying again"));

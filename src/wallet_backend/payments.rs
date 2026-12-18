@@ -3608,7 +3608,7 @@ mod tests {
         };
 
         let running = backend
-            .begin_external_top_up(identity_id)
+            .begin_identity_top_up(identity_id)
             .expect("the first top-up starts");
         let overlapping = backend
             .top_up_external_identity(&seed_hash, identity_id, funding())
@@ -3620,12 +3620,12 @@ mod tests {
         // Another identity is not held back.
         assert!(
             backend
-                .begin_external_top_up(dash_sdk::platform::Identifier::from([6; 32]))
+                .begin_identity_top_up(dash_sdk::platform::Identifier::from([6; 32]))
                 .is_ok()
         );
 
         drop(running);
-        assert!(backend.begin_external_top_up(identity_id).is_ok());
+        assert!(backend.begin_identity_top_up(identity_id).is_ok());
     }
 
     /// A funding transaction that records no identity is never built for a

@@ -8,7 +8,7 @@
 //! Upstream errors are classified into typed `TaskError` variants by the
 //! `map_identity_*` / `map_platform_address_fund_error` helpers.
 
-use crate::backend_task::error::{TaskError, unresolved_top_up_funding};
+use crate::backend_task::error::{TaskError, unresolved_top_up_funding_in};
 use crate::model::identity_balance::BalanceProvenance;
 use crate::model::wallet::WalletSeedHash;
 use dash_sdk::dpp::key_wallet::ChildIndex;
@@ -727,6 +727,16 @@ impl WalletBackend {
     ) -> Result<(u64, BalanceProvenance), TaskError> {
         use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
         let identity_id = identity.id();
+        // Held until the top-up ends, and no new funding while an earlier
+        // top-up of this identity still holds a saved one in any wallet.
+        let _in_progress = self.begin_identity_top_up(identity_id)?;
+        if matches!(
+            funding,
+            platform_wallet::wallet::asset_lock::AssetLockFunding::FromWalletBalance { .. }
+        ) {
+            self.ensure_no_unfinished_top_up_funding(seed_hash, identity_id)
+                .await?;
+        }
         let _spend = self.begin_core_spend(seed_hash);
         self.ensure_asset_lock_within_input_cap(seed_hash, &funding)
             .await?;
@@ -771,6 +781,35 @@ impl WalletBackend {
             .await
     }
 
+    /// Refuse a new funding for a top-up of `identity_id` while any loaded
+    /// wallet holds a saved funding transaction that records that identity and
+    /// can still be resumed: a retry must resume it, or the identity is paid
+    /// for twice. The paying wallet's list must be readable; another wallet
+    /// that is not loaded cannot hold a funding to resume.
+    async fn ensure_no_unfinished_top_up_funding(
+        &self,
+        paying: &WalletSeedHash,
+        identity_id: dash_sdk::platform::Identifier,
+    ) -> Result<(), TaskError> {
+        let loaded: Vec<WalletSeedHash> = self.inner.id_map.read()?.keys().copied().collect();
+        let mut wallets = Vec::with_capacity(loaded.len());
+        for wallet in loaded {
+            match self.list_tracked_asset_locks(&wallet).await {
+                Ok(tracked) => wallets.push((wallet, tracked)),
+                Err(error) if wallet == *paying => return Err(error),
+                Err(_) => {}
+            }
+        }
+        if let Some((wallet, out_point)) = unresolved_top_up_funding_in(&wallets, identity_id) {
+            return Err(TaskError::IdentityTopUpFundingExists {
+                identity_id,
+                wallet,
+                out_point,
+            });
+        }
+        Ok(())
+    }
+
     /// Top up an identity this wallet does not hold, from this wallet's Core
     /// balance (a new funding transaction) or from a saved one. Returns the
     /// identity's balance after the top-up, in credits.
@@ -796,7 +835,7 @@ impl WalletBackend {
         // Held until the top-up ends: an overlapping request for the same
         // identity would otherwise pass the checks below before this one has
         // built its funding transaction.
-        let _in_progress = self.begin_external_top_up(identity_id)?;
+        let _in_progress = self.begin_identity_top_up(identity_id)?;
         // A saved funding transaction of another role, or one already spent,
         // is refused before the unlock prompt.
         if let platform_wallet::wallet::asset_lock::AssetLockFunding::FromExistingAssetLock {
@@ -814,28 +853,13 @@ impl WalletBackend {
             )?;
         }
         // A new funding is not built while an earlier top-up of this identity
-        // still holds a saved one, in any wallet: a retry after an uncertain
-        // result must resume it, or the identity is paid for twice. The paying
-        // wallet's list must be readable; another wallet that is not loaded
-        // cannot hold a funding to resume.
+        // still holds a saved one.
         if matches!(
             funding,
             platform_wallet::wallet::asset_lock::AssetLockFunding::FromWalletBalance { .. }
         ) {
-            let wallets: Vec<WalletSeedHash> = self.inner.id_map.read()?.keys().copied().collect();
-            for wallet in wallets {
-                let tracked = match self.list_tracked_asset_locks(&wallet).await {
-                    Ok(tracked) => tracked,
-                    Err(error) if wallet == *seed_hash => return Err(error),
-                    Err(_) => continue,
-                };
-                if let Some(out_point) = unresolved_top_up_funding(&tracked, identity_id) {
-                    return Err(TaskError::IdentityTopUpFundingExists {
-                        identity_id,
-                        out_point,
-                    });
-                }
-            }
+            self.ensure_no_unfinished_top_up_funding(seed_hash, identity_id)
+                .await?;
         }
         let _spend = self.begin_core_spend(seed_hash);
         self.ensure_asset_lock_within_input_cap(seed_hash, &funding)
@@ -896,15 +920,9 @@ impl WalletBackend {
                     Some(out_point) => match self.list_tracked_asset_locks(seed_hash).await {
                         Ok(locks) => locks
                             .iter()
-                            .any(|lock| {
-                                lock.out_point == out_point
-                                    && !matches!(
-                                        lock.status,
-                                        platform_wallet::wallet::asset_lock::tracked::AssetLockStatus::Consumed
-                                    )
-                            })
-                            .then_some(out_point),
-                        Err(_) => Some(out_point),
+                            .any(|lock| lock.out_point == out_point && lock.status.is_resumable())
+                            .then_some((*seed_hash, out_point)),
+                        Err(_) => Some((*seed_hash, out_point)),
                     },
                     None => None,
                 };

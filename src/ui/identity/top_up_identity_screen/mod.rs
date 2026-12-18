@@ -242,6 +242,14 @@ pub(crate) fn finish_top_up(
     true
 }
 
+/// Saved funding of an earlier top-up that the form waits on: the wallet that
+/// holds it and, when known, its outpoint.
+#[derive(Clone)]
+struct UnresolvedFunding {
+    wallet: WalletSeedHash,
+    out_point: Option<OutPoint>,
+}
+
 pub struct TopUpIdentityScreen {
     pub identity: QualifiedIdentity,
     step: Arc<RwLock<WalletFundedScreenStep>>,
@@ -297,11 +305,8 @@ pub struct TopUpIdentityScreen {
     top_up_background_offered: bool,
     /// A failed top-up of this identity may have left its funds in a saved
     /// funding transaction, or its outcome is unknown: only saved funding is
-    /// offered until the wallet's list shows nothing left to finish.
-    funding_unresolved: bool,
-    /// The saved funding transaction the failure named, chosen once the
-    /// wallet's list holds it ready to use.
-    saved_funding_hint: Option<OutPoint>,
+    /// offered until the holding wallet's list shows nothing left to finish.
+    unresolved_funding: Option<UnresolvedFunding>,
 }
 
 impl TopUpIdentityScreen {
@@ -337,8 +342,7 @@ impl TopUpIdentityScreen {
             top_up_context: PendingRequest::default(),
             top_up_overlay: None,
             top_up_background_offered: false,
-            funding_unresolved: false,
-            saved_funding_hint: None,
+            unresolved_funding: None,
         }
     }
 
@@ -364,6 +368,67 @@ impl TopUpIdentityScreen {
         );
         self.top_up_context.track(context.clone());
         AppAction::BackendTaskWithContext { task, context }
+    }
+
+    fn selected_seed_hash(&self) -> Option<WalletSeedHash> {
+        self.wallet
+            .as_ref()
+            .and_then(|wallet| wallet.read().ok().map(|wallet| wallet.seed_hash()))
+    }
+
+    /// Make `seed_hash` the paying wallet, so its saved funding is the list
+    /// shown. A wallet that is not loaded is left alone.
+    fn select_wallet_by_hash(&mut self, seed_hash: &WalletSeedHash) {
+        if self.is_selected_wallet(seed_hash) {
+            return;
+        }
+        let wallet = self
+            .app_context
+            .wallet_context()
+            .wallets()
+            .get(seed_hash)
+            .cloned();
+        if let Some(wallet) = wallet {
+            self.wallet = Some(wallet);
+            self.asset_lock_balance.invalidate();
+            self.wallet_open_attempted = false;
+        }
+    }
+
+    /// Re-check the unresolved funding against the list just read for
+    /// `seed_hash`: only the holding wallet's list decides, whichever wallet
+    /// is selected. Fresh funding is offered again once that wallet holds no
+    /// usable saved funding for this identity; the funding the failure named is
+    /// chosen when it is ready and its wallet pays.
+    fn reconcile_unresolved_funding(
+        &mut self,
+        seed_hash: &WalletSeedHash,
+        locks: &[TrackedAssetLock],
+    ) {
+        let Some(unresolved) = self.unresolved_funding.clone() else {
+            return;
+        };
+        if unresolved.wallet != *seed_hash {
+            return;
+        }
+        let identity_id = self.identity.identity.id();
+        let wallet_index = self.paying_wallet_slot(seed_hash);
+        let usable = |lock: &&TrackedAssetLock| {
+            lock.status.is_resumable()
+                && top_up_funding_fit(lock, identity_id, wallet_index) == TopUpFundingFit::Usable
+        };
+        if !locks.iter().any(|lock| usable(&lock)) {
+            self.unresolved_funding = None;
+            return;
+        }
+        if let Some(hint) = unresolved.out_point
+            && self.is_selected_wallet(seed_hash)
+            && locks
+                .iter()
+                .any(|lock| lock.out_point == hint && usable(&lock) && lock.proof.is_some())
+        {
+            self.funding_asset_lock = Some(hint);
+        }
     }
 
     fn is_selected_wallet(&self, seed_hash: &WalletSeedHash) -> bool {
@@ -832,7 +897,7 @@ impl TopUpIdentityScreen {
                     }
                 });
 
-                let fresh_funding_allowed = !self.funding_unresolved;
+                let fresh_funding_allowed = self.unresolved_funding.is_none();
                 ui.add_enabled_ui(has_any_balance && fresh_funding_allowed, |ui| {
                     if ui
                         .selectable_value(
@@ -891,7 +956,8 @@ impl TopUpIdentityScreen {
         let Some(selected_wallet) = &self.wallet else {
             return AppAction::None;
         };
-        if self.funding_unresolved && funding_method != FundingMethod::UseUnusedAssetLock {
+        if self.unresolved_funding.is_some() && funding_method != FundingMethod::UseUnusedAssetLock
+        {
             MessageBanner::set_global(
                 self.app_context.egui_ctx(),
                 "An earlier top-up of this identity may still be waiting in a saved funding transaction. Choose the saved funding to finish it instead of paying again.",
@@ -1128,12 +1194,21 @@ impl ScreenLike for TopUpIdentityScreen {
                 // The funds may already be in a saved funding transaction, or
                 // their outcome is unknown: only choosing saved funding is
                 // offered, so a second one is not built.
-                self.funding_unresolved = true;
                 self.funding_asset_lock = None;
-                if let TaskError::IdentityTopUpFundingSaved { out_point, .. }
-                | TaskError::IdentityTopUpFundingExists { out_point, .. } = error
-                {
-                    self.saved_funding_hint = Some(*out_point);
+                // The funding is held by the wallet the failure names; for an
+                // unknown outcome, by the wallet that paid.
+                let holding = match error {
+                    TaskError::IdentityTopUpFundingSaved {
+                        wallet, out_point, ..
+                    }
+                    | TaskError::IdentityTopUpFundingExists {
+                        wallet, out_point, ..
+                    } => Some((*wallet, Some(*out_point))),
+                    _ => self.selected_seed_hash().map(|wallet| (wallet, None)),
+                };
+                if let Some((wallet, out_point)) = holding {
+                    self.unresolved_funding = Some(UnresolvedFunding { wallet, out_point });
+                    self.select_wallet_by_hash(&wallet);
                 }
                 if let Ok(mut method) = self.funding_method.write() {
                     *method = FundingMethod::UseUnusedAssetLock;
@@ -1219,27 +1294,7 @@ impl ScreenLike for TopUpIdentityScreen {
         if let BackendTaskSuccessResult::TrackedAssetLocks { seed_hash, locks } =
             backend_task_success_result
         {
-            // Nothing left to finish for this identity: fresh funding is offered again.
-            if self.funding_unresolved && self.is_selected_wallet(&seed_hash) {
-                let identity_id = self.identity.identity.id();
-                let wallet_index = self.paying_wallet_slot(&seed_hash);
-                let usable = |lock: &&TrackedAssetLock| {
-                    lock.status.is_resumable()
-                        && top_up_funding_fit(lock, identity_id, wallet_index)
-                            == TopUpFundingFit::Usable
-                };
-                self.funding_unresolved = locks.iter().any(|lock| usable(&lock));
-                // Choose the funding the failure named, once it can be used.
-                if let Some(hint) = self.saved_funding_hint
-                    && let Some(lock) = locks
-                        .iter()
-                        .find(|lock| lock.out_point == hint && usable(lock))
-                    && lock.proof.is_some()
-                {
-                    self.funding_asset_lock = Some(hint);
-                    self.saved_funding_hint = None;
-                }
-            }
+            self.reconcile_unresolved_funding(&seed_hash, &locks);
             self.asset_lock_cache.store(seed_hash, locks);
             return;
         }
@@ -2336,6 +2391,7 @@ mod tests {
             .expect("a second top-up is dispatched");
         let saved = TaskError::IdentityTopUpFundingSaved {
             identity_id: screen.identity.identity.id(),
+            wallet: [0x43; 32],
             out_point: OutPoint::null(),
             source: Box::new(TaskError::NoIdentitiesFound),
         };
@@ -2358,14 +2414,14 @@ mod tests {
             .as_ref()
             .and_then(|wallet| wallet.read().ok().map(|wallet| wallet.seed_hash()))
             .expect("the form holds a wallet");
-        assert!(!screen.funding_unresolved);
+        assert!(screen.unresolved_funding.is_none());
         let unknown = TaskError::TransactionConfirmationUnknown {
             txid: None,
             source: Box::new(platform_wallet::error::PlatformWalletError::WalletLocked),
         };
         screen.display_backend_task_error(&context, &unknown);
         assert!(
-            screen.funding_unresolved,
+            screen.unresolved_funding.is_some(),
             "an unknown outcome holds fresh funding back"
         );
 
@@ -2380,7 +2436,7 @@ mod tests {
             seed_hash,
             locks: Vec::new(),
         });
-        assert!(!screen.funding_unresolved);
+        assert!(screen.unresolved_funding.is_none());
     }
 
     /// Only funding that can still finish this identity's top-up holds fresh
@@ -2408,11 +2464,12 @@ mod tests {
         let saved = unbound(1, Some(identity_id));
         let refusal = TaskError::IdentityTopUpFundingExists {
             identity_id,
+            wallet: seed_hash,
             out_point: saved.out_point,
         };
 
         screen.display_backend_task_error(&context, &refusal);
-        assert!(screen.funding_unresolved);
+        assert!(screen.unresolved_funding.is_some());
         assert_eq!(
             screen.current_funding_method(),
             FundingMethod::UseUnusedAssetLock
@@ -2427,19 +2484,78 @@ mod tests {
             locks: vec![unbound(2, None), recovered],
         });
         assert!(
-            !screen.funding_unresolved,
+            screen.unresolved_funding.is_none(),
             "nothing that can still finish this top-up is left"
         );
 
         // The named funding, ready to use, is chosen.
-        screen.funding_unresolved = true;
-        screen.saved_funding_hint = Some(saved.out_point);
+        screen.unresolved_funding = Some(UnresolvedFunding {
+            wallet: seed_hash,
+            out_point: Some(saved.out_point),
+        });
         screen.display_task_result(BackendTaskSuccessResult::TrackedAssetLocks {
             seed_hash,
             locks: vec![saved.clone()],
         });
-        assert!(screen.funding_unresolved);
+        assert!(screen.unresolved_funding.is_some());
         assert_eq!(screen.funding_asset_lock, Some(saved.out_point));
+    }
+
+    /// Saved funding held by another wallet than the selected payer keeps the
+    /// form locked whichever list arrives first: only the holding wallet's own
+    /// list resolves it, and its funding is chosen when that wallet pays.
+    #[test]
+    fn saved_funding_in_another_wallet_keeps_fresh_funding_locked_until_that_wallet_is_clear() {
+        use crate::model::asset_lock::confirmed_funding_for_test;
+        let (mut screen, [alpha, beta], _temp_dir) = two_wallet_screen();
+        let context = screen
+            .begin_top_up_for_test()
+            .expect("a top-up is dispatched");
+        let identity_id = screen.identity.identity.id();
+        let mut saved = confirmed_funding_for_test(1, 50_500);
+        saved.funding_type = platform_wallet::AssetLockFundingType::IdentityTopUpNotBound;
+        saved.identity_recipient = Some(identity_id);
+        let lists = |screen: &mut TopUpIdentityScreen, seed_hash, locks| {
+            screen.display_task_result(BackendTaskSuccessResult::TrackedAssetLocks {
+                seed_hash,
+                locks,
+            });
+        };
+
+        // Alpha pays and is refused: beta holds the funding.
+        screen.display_backend_task_error(
+            &context,
+            &TaskError::IdentityTopUpFundingExists {
+                identity_id,
+                wallet: beta,
+                out_point: saved.out_point,
+            },
+        );
+        assert!(screen.is_selected_wallet(&beta), "its funding is shown");
+        assert_eq!(
+            screen.current_funding_method(),
+            FundingMethod::UseUnusedAssetLock
+        );
+
+        // The payer is switched away; an empty list of the payer, and the
+        // holding wallet's list, in either order, do not unlock the form.
+        screen.select_wallet_by_hash(&alpha);
+        lists(&mut screen, alpha, Vec::new());
+        assert!(screen.unresolved_funding.is_some());
+        lists(&mut screen, beta, vec![saved.clone()]);
+        assert!(screen.unresolved_funding.is_some());
+        assert_eq!(screen.funding_asset_lock, None, "alpha does not pay it");
+        lists(&mut screen, alpha, Vec::new());
+        assert!(screen.unresolved_funding.is_some());
+
+        // The holding wallet pays: its funding is chosen.
+        screen.select_wallet_by_hash(&beta);
+        lists(&mut screen, beta, vec![saved.clone()]);
+        assert_eq!(screen.funding_asset_lock, Some(saved.out_point));
+
+        // Only its own empty list frees the form.
+        lists(&mut screen, beta, Vec::new());
+        assert!(screen.unresolved_funding.is_none());
     }
 
     /// A saved funding list read before its proof existed does not stay: an

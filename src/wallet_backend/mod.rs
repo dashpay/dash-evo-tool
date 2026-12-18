@@ -508,12 +508,12 @@ impl RegistrationFlight {
 
 /// Releases an identity's claim on an in-progress top-up from another wallet's
 /// funding when dropped.
-struct ExternalTopUpGuard {
+struct IdentityTopUpGuard {
     running: Arc<std::sync::Mutex<std::collections::BTreeSet<dash_sdk::platform::Identifier>>>,
     identity_id: dash_sdk::platform::Identifier,
 }
 
-impl Drop for ExternalTopUpGuard {
+impl Drop for IdentityTopUpGuard {
     fn drop(&mut self) {
         self.running
             .lock()
@@ -692,7 +692,7 @@ struct Inner {
     /// Identities with a top-up from another wallet's funding in progress, so
     /// two overlapping requests cannot both build a funding transaction for
     /// the same identity.
-    external_top_ups:
+    top_ups_in_progress:
         Arc<std::sync::Mutex<std::collections::BTreeSet<dash_sdk::platform::Identifier>>>,
 }
 
@@ -986,7 +986,7 @@ impl WalletBackend {
                 task_result_sender,
                 spend_activity: Arc::default(),
                 platform_shield_activity: Arc::default(),
-                external_top_ups: Arc::default(),
+                top_ups_in_progress: Arc::default(),
             }),
         };
 
@@ -3590,20 +3590,20 @@ impl WalletBackend {
 
     /// Claim the top-up of `identity_id` from another wallet's funding for as
     /// long as the returned guard lives; an overlapping request is refused.
-    fn begin_external_top_up(
+    fn begin_identity_top_up(
         &self,
         identity_id: dash_sdk::platform::Identifier,
-    ) -> Result<ExternalTopUpGuard, TaskError> {
+    ) -> Result<IdentityTopUpGuard, TaskError> {
         let mut running = self
             .inner
-            .external_top_ups
+            .top_ups_in_progress
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !running.insert(identity_id) {
             return Err(TaskError::IdentityTopUpAlreadyRunning { identity_id });
         }
-        Ok(ExternalTopUpGuard {
-            running: Arc::clone(&self.inner.external_top_ups),
+        Ok(IdentityTopUpGuard {
+            running: Arc::clone(&self.inner.top_ups_in_progress),
             identity_id,
         })
     }
@@ -4606,7 +4606,7 @@ fn map_identity_top_up_error(
 fn map_external_top_up_error(
     identity_id: dash_sdk::platform::Identifier,
     error: platform_wallet::error::PlatformWalletError,
-    saved: Option<dash_sdk::dpp::dashcore::OutPoint>,
+    saved: Option<(WalletSeedHash, dash_sdk::dpp::dashcore::OutPoint)>,
 ) -> TaskError {
     use platform_wallet::error::PlatformWalletError as P;
     match error {
@@ -4619,9 +4619,10 @@ fn map_external_top_up_error(
         error => {
             let mapped = map_identity_top_up_error(identity_id, error);
             match saved {
-                Some(out_point) if !already_advises_against_funding_again(&mapped) => {
+                Some((wallet, out_point)) if !already_advises_against_funding_again(&mapped) => {
                     TaskError::IdentityTopUpFundingSaved {
                         identity_id,
+                        wallet,
                         out_point,
                         source: Box::new(mapped),
                     }
@@ -5329,10 +5330,10 @@ mod tests {
         // Held and tracked: every failure that is not already a no-repay
         // advice is reported as saved, with the outpoint kept.
         for error in [refused(), unreachable(), finality_timeout()] {
-            let saved = map_external_top_up_error(identity_id, error, Some(out_point));
+            let saved = map_external_top_up_error(identity_id, error, Some(([3; 32], out_point)));
             assert!(
-                matches!(&saved, TaskError::IdentityTopUpFundingSaved { identity_id: got, out_point: kept, .. }
-                    if *got == identity_id && *kept == out_point),
+                matches!(&saved, TaskError::IdentityTopUpFundingSaved { identity_id: got, wallet, out_point: kept, .. }
+                    if *got == identity_id && *kept == out_point && *wallet == [3; 32]),
                 "{saved:?}"
             );
             assert!(saved.to_string().contains("Do not pay again"), "{saved}");
@@ -5349,7 +5350,8 @@ mod tests {
         // Outcomes that already say not to pay again, or why the funding in
         // hand cannot be used, keep their own text.
         for unconfirmed in unconfirmed_platform_results() {
-            let mapped = map_external_top_up_error(identity_id, unconfirmed, Some(out_point));
+            let mapped =
+                map_external_top_up_error(identity_id, unconfirmed, Some(([3; 32], out_point)));
             assert!(
                 matches!(mapped, TaskError::PlatformResultUnconfirmed { .. }),
                 "{mapped:?}"
@@ -5358,7 +5360,7 @@ mod tests {
         let no_recipient = map_external_top_up_error(
             identity_id,
             P::AssetLockRecipientUnknown(out_point),
-            Some(out_point),
+            Some(([3; 32], out_point)),
         );
         assert!(
             matches!(no_recipient, TaskError::AssetLockWithoutIdentity { .. }),
@@ -5368,7 +5370,7 @@ mod tests {
         let unknown = map_external_top_up_error(
             identity_id,
             P::IdentityNotFound(identity_id),
-            Some(out_point),
+            Some(([3; 32], out_point)),
         );
         assert!(
             matches!(unknown, TaskError::IdentityNotFound),

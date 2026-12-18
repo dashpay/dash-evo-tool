@@ -506,6 +506,22 @@ impl RegistrationFlight {
     }
 }
 
+/// Releases an identity's claim on an in-progress top-up from another wallet's
+/// funding when dropped.
+struct ExternalTopUpGuard {
+    running: Arc<std::sync::Mutex<std::collections::BTreeSet<dash_sdk::platform::Identifier>>>,
+    identity_id: dash_sdk::platform::Identifier,
+}
+
+impl Drop for ExternalTopUpGuard {
+    fn drop(&mut self) {
+        self.running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.identity_id);
+    }
+}
+
 struct Inner {
     pwm: PlatformWalletManager<SqlitePersister>,
     /// Native persistence handle for operations the manager does not expose,
@@ -673,6 +689,11 @@ struct Inner {
     /// Shields from Platform in flight; keys the shield-from-Platform Max
     /// quote. See [`spend_activity`].
     platform_shield_activity: Arc<spend_activity::SpendActivity>,
+    /// Identities with a top-up from another wallet's funding in progress, so
+    /// two overlapping requests cannot both build a funding transaction for
+    /// the same identity.
+    external_top_ups:
+        Arc<std::sync::Mutex<std::collections::BTreeSet<dash_sdk::platform::Identifier>>>,
 }
 
 /// The single wallet entry point. See module docs.
@@ -965,6 +986,7 @@ impl WalletBackend {
                 task_result_sender,
                 spend_activity: Arc::default(),
                 platform_shield_activity: Arc::default(),
+                external_top_ups: Arc::default(),
             }),
         };
 
@@ -3564,6 +3586,26 @@ impl WalletBackend {
         self.inner
             .platform_shield_activity
             .idle_quote_key(seed_hash)
+    }
+
+    /// Claim the top-up of `identity_id` from another wallet's funding for as
+    /// long as the returned guard lives; an overlapping request is refused.
+    fn begin_external_top_up(
+        &self,
+        identity_id: dash_sdk::platform::Identifier,
+    ) -> Result<ExternalTopUpGuard, TaskError> {
+        let mut running = self
+            .inner
+            .external_top_ups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !running.insert(identity_id) {
+            return Err(TaskError::IdentityTopUpAlreadyRunning { identity_id });
+        }
+        Ok(ExternalTopUpGuard {
+            running: Arc::clone(&self.inner.external_top_ups),
+            identity_id,
+        })
     }
 
     /// Mark an operation that can take or release Core input reservations

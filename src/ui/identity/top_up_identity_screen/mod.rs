@@ -52,7 +52,7 @@ use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
 use dash_sdk::dpp::platform_value::string_encoding::Encoding;
 use dash_sdk::platform::Identifier;
 use egui::{ComboBox, ScrollArea, Ui};
-use platform_wallet::wallet::asset_lock::tracked::AssetLockStatus;
+use platform_wallet::wallet::asset_lock::tracked::TrackedAssetLock;
 use std::ops::RangeInclusive;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
@@ -299,6 +299,9 @@ pub struct TopUpIdentityScreen {
     /// funding transaction, or its outcome is unknown: only saved funding is
     /// offered until the wallet's list shows nothing left to finish.
     funding_unresolved: bool,
+    /// The saved funding transaction the failure named, chosen once the
+    /// wallet's list holds it ready to use.
+    saved_funding_hint: Option<OutPoint>,
 }
 
 impl TopUpIdentityScreen {
@@ -335,6 +338,7 @@ impl TopUpIdentityScreen {
             top_up_overlay: None,
             top_up_background_offered: false,
             funding_unresolved: false,
+            saved_funding_hint: None,
         }
     }
 
@@ -1117,6 +1121,7 @@ impl ScreenLike for TopUpIdentityScreen {
             if matches!(
                 error,
                 TaskError::IdentityTopUpFundingSaved { .. }
+                    | TaskError::IdentityTopUpFundingExists { .. }
                     | TaskError::TransactionConfirmationUnknown { .. }
                     | TaskError::PlatformResultUnconfirmed { .. }
             ) {
@@ -1125,6 +1130,11 @@ impl ScreenLike for TopUpIdentityScreen {
                 // offered, so a second one is not built.
                 self.funding_unresolved = true;
                 self.funding_asset_lock = None;
+                if let TaskError::IdentityTopUpFundingSaved { out_point, .. }
+                | TaskError::IdentityTopUpFundingExists { out_point, .. } = error
+                {
+                    self.saved_funding_hint = Some(*out_point);
+                }
                 if let Ok(mut method) = self.funding_method.write() {
                     *method = FundingMethod::UseUnusedAssetLock;
                 }
@@ -1213,11 +1223,22 @@ impl ScreenLike for TopUpIdentityScreen {
             if self.funding_unresolved && self.is_selected_wallet(&seed_hash) {
                 let identity_id = self.identity.identity.id();
                 let wallet_index = self.paying_wallet_slot(&seed_hash);
-                self.funding_unresolved = locks.iter().any(|lock| {
-                    !matches!(lock.status, AssetLockStatus::Consumed)
+                let usable = |lock: &&TrackedAssetLock| {
+                    lock.status.is_resumable()
                         && top_up_funding_fit(lock, identity_id, wallet_index)
-                            != TopUpFundingFit::NotForThisIdentity
-                });
+                            == TopUpFundingFit::Usable
+                };
+                self.funding_unresolved = locks.iter().any(|lock| usable(&lock));
+                // Choose the funding the failure named, once it can be used.
+                if let Some(hint) = self.saved_funding_hint
+                    && let Some(lock) = locks
+                        .iter()
+                        .find(|lock| lock.out_point == hint && usable(lock))
+                    && lock.proof.is_some()
+                {
+                    self.funding_asset_lock = Some(hint);
+                    self.saved_funding_hint = None;
+                }
             }
             self.asset_lock_cache.store(seed_hash, locks);
             return;
@@ -2360,6 +2381,65 @@ mod tests {
             locks: Vec::new(),
         });
         assert!(!screen.funding_unresolved);
+    }
+
+    /// Only funding that can still finish this identity's top-up holds fresh
+    /// funding back: not a used-up one, not one recovered as used, and not an
+    /// unrelated one that records no identity. A refusal that names saved
+    /// funding switches the form to it and chooses it once it is ready.
+    #[test]
+    fn only_resumable_funding_for_this_identity_holds_fresh_funding_back() {
+        use crate::model::asset_lock::confirmed_funding_for_test;
+        use platform_wallet::wallet::asset_lock::tracked::AssetLockStatus;
+
+        let (mut screen, context, _temp_dir) = dispatched_top_up_screen(0x46);
+        let seed_hash = screen
+            .wallet
+            .as_ref()
+            .and_then(|wallet| wallet.read().ok().map(|wallet| wallet.seed_hash()))
+            .expect("the form holds a wallet");
+        let identity_id = screen.identity.identity.id();
+        let unbound = |byte, recipient| {
+            let mut lock = confirmed_funding_for_test(byte, 50_500);
+            lock.funding_type = platform_wallet::AssetLockFundingType::IdentityTopUpNotBound;
+            lock.identity_recipient = recipient;
+            lock
+        };
+        let saved = unbound(1, Some(identity_id));
+        let refusal = TaskError::IdentityTopUpFundingExists {
+            identity_id,
+            out_point: saved.out_point,
+        };
+
+        screen.display_backend_task_error(&context, &refusal);
+        assert!(screen.funding_unresolved);
+        assert_eq!(
+            screen.current_funding_method(),
+            FundingMethod::UseUnusedAssetLock
+        );
+
+        // An unrelated funding that records no identity, and one recovered as
+        // used, do not keep the form locked.
+        let mut recovered = saved.clone();
+        recovered.status = AssetLockStatus::RecoveredFromChain;
+        screen.display_task_result(BackendTaskSuccessResult::TrackedAssetLocks {
+            seed_hash,
+            locks: vec![unbound(2, None), recovered],
+        });
+        assert!(
+            !screen.funding_unresolved,
+            "nothing that can still finish this top-up is left"
+        );
+
+        // The named funding, ready to use, is chosen.
+        screen.funding_unresolved = true;
+        screen.saved_funding_hint = Some(saved.out_point);
+        screen.display_task_result(BackendTaskSuccessResult::TrackedAssetLocks {
+            seed_hash,
+            locks: vec![saved.clone()],
+        });
+        assert!(screen.funding_unresolved);
+        assert_eq!(screen.funding_asset_lock, Some(saved.out_point));
     }
 
     /// A saved funding list read before its proof existed does not stay: an

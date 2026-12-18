@@ -793,6 +793,10 @@ impl WalletBackend {
         identity_id: dash_sdk::platform::Identifier,
         funding: platform_wallet::wallet::asset_lock::AssetLockFunding,
     ) -> Result<u64, TaskError> {
+        // Held until the top-up ends: an overlapping request for the same
+        // identity would otherwise pass the checks below before this one has
+        // built its funding transaction.
+        let _in_progress = self.begin_external_top_up(identity_id)?;
         // A saved funding transaction of another role, or one already spent,
         // is refused before the unlock prompt.
         if let platform_wallet::wallet::asset_lock::AssetLockFunding::FromExistingAssetLock {
@@ -810,19 +814,28 @@ impl WalletBackend {
             )?;
         }
         // A new funding is not built while an earlier top-up of this identity
-        // still holds a saved one: a retry after an uncertain result must
-        // resume it, or the identity is paid for twice.
+        // still holds a saved one, in any wallet: a retry after an uncertain
+        // result must resume it, or the identity is paid for twice. The paying
+        // wallet's list must be readable; another wallet that is not loaded
+        // cannot hold a funding to resume.
         if matches!(
             funding,
             platform_wallet::wallet::asset_lock::AssetLockFunding::FromWalletBalance { .. }
-        ) && let Some(out_point) = unresolved_top_up_funding(
-            &self.list_tracked_asset_locks(seed_hash).await?,
-            identity_id,
         ) {
-            return Err(TaskError::IdentityTopUpFundingExists {
-                identity_id,
-                out_point,
-            });
+            let wallets: Vec<WalletSeedHash> = self.inner.id_map.read()?.keys().copied().collect();
+            for wallet in wallets {
+                let tracked = match self.list_tracked_asset_locks(&wallet).await {
+                    Ok(tracked) => tracked,
+                    Err(error) if wallet == *seed_hash => return Err(error),
+                    Err(_) => continue,
+                };
+                if let Some(out_point) = unresolved_top_up_funding(&tracked, identity_id) {
+                    return Err(TaskError::IdentityTopUpFundingExists {
+                        identity_id,
+                        out_point,
+                    });
+                }
+            }
         }
         let _spend = self.begin_core_spend(seed_hash);
         self.ensure_asset_lock_within_input_cap(seed_hash, &funding)

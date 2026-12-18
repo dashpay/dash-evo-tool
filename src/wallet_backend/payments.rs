@@ -3594,6 +3594,40 @@ mod tests {
         );
     }
 
+    /// Two overlapping top-ups of one identity from another wallet's funding
+    /// cannot both start: the second is refused until the first ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_overlapping_top_up_of_the_same_identity_is_refused_until_the_first_ends() {
+        let (_dir, _ctx, backend, seed_hash, _platform_wallet) =
+            backend_with_registered_wallet().await;
+        let identity_id = dash_sdk::platform::Identifier::from([5; 32]);
+        let funding = || platform_wallet::wallet::asset_lock::AssetLockFunding::FromWalletBalance {
+            amount_duffs: 50_000,
+            account_index: 0,
+            max_fee_duffs: None,
+        };
+
+        let running = backend
+            .begin_external_top_up(identity_id)
+            .expect("the first top-up starts");
+        let overlapping = backend
+            .top_up_external_identity(&seed_hash, identity_id, funding())
+            .await;
+        assert!(
+            matches!(overlapping, Err(TaskError::IdentityTopUpAlreadyRunning { identity_id: id }) if id == identity_id),
+            "{overlapping:?}"
+        );
+        // Another identity is not held back.
+        assert!(
+            backend
+                .begin_external_top_up(dash_sdk::platform::Identifier::from([6; 32]))
+                .is_ok()
+        );
+
+        drop(running);
+        assert!(backend.begin_external_top_up(identity_id).is_ok());
+    }
+
     /// A funding transaction that records no identity is never built for a
     /// top-up: the wallet could not resume it, so it is refused before any
     /// secret is opened.

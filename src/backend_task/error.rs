@@ -815,11 +815,20 @@ pub enum TaskError {
     /// refused until the saved funding is used, so the identity is not paid for
     /// twice.
     #[error(
-        "An earlier top-up of identity {identity_id} left its funds in a saved funding transaction. Use the saved funding to finish it instead of paying again."
+        "An earlier top-up of identity {identity_id} left its funds in a saved funding transaction, which may be in another of your wallets. Use the saved funding to finish it instead of paying again."
     )]
     IdentityTopUpFundingExists {
         identity_id: dash_sdk::platform::Identifier,
         out_point: dashcore::OutPoint,
+    },
+
+    /// Another top-up of this identity from a wallet's funding is still being
+    /// made, so this one was not started.
+    #[error(
+        "A top-up of identity {identity_id} is already in progress. Wait for it to finish, check the identity's balance, then top up again if it is still needed."
+    )]
+    IdentityTopUpAlreadyRunning {
+        identity_id: dash_sdk::platform::Identifier,
     },
 
     /// A funding transaction was requested for a top-up without the identity
@@ -5364,20 +5373,20 @@ pub(crate) fn ensure_existing_funding_covers_network_fee(
 }
 
 /// The saved funding transaction of an earlier top-up of `identity_id` that is
-/// not used up, if the wallet holds one: it records that identity and is not
-/// consumed. A new funding for the same top-up must wait for it. Pure — no I/O.
+/// not used up, if the wallet holds one: it records that identity and can still
+/// be resumed (a used one, or one recovered as used, cannot). A new funding for
+/// the same top-up must wait for it. Pure — no I/O.
 pub(crate) fn unresolved_top_up_funding(
     tracked: &[TrackedAssetLock],
     identity_id: dash_sdk::platform::Identifier,
 ) -> Option<dashcore::OutPoint> {
     use platform_wallet::AssetLockFundingType;
-    use platform_wallet::wallet::asset_lock::tracked::AssetLockStatus;
     tracked
         .iter()
         .find(|lock| {
             lock.funding_type == AssetLockFundingType::IdentityTopUpNotBound
                 && lock.identity_recipient == Some(identity_id)
-                && !matches!(lock.status, AssetLockStatus::Consumed)
+                && lock.status.is_resumable()
         })
         .map(|lock| lock.out_point)
 }
@@ -8921,8 +8930,15 @@ mod tests {
             ),
             None
         );
-        saved.status = AssetLockStatus::Consumed;
-        assert_eq!(unresolved_top_up_funding(&[saved.clone()], identity), None);
+        // Used up, or recovered as used after an "already used" report: it
+        // can no longer be resumed, so it must not hold a new funding back.
+        for finished in [
+            AssetLockStatus::Consumed,
+            AssetLockStatus::RecoveredFromChain,
+        ] {
+            saved.status = finished;
+            assert_eq!(unresolved_top_up_funding(&[saved.clone()], identity), None);
+        }
         saved.status = AssetLockStatus::Built;
         saved.identity_recipient = None;
         assert_eq!(unresolved_top_up_funding(&[saved], identity), None);

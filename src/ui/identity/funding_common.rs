@@ -296,6 +296,22 @@ pub fn existing_funding_refusal(amount_duffs: u64, minimum_duffs: Option<u64>) -
     Some(refusal.to_string())
 }
 
+/// Why the saved funding transaction `lock` cannot top up `identity_id`, as
+/// text for its entry: an index-less one that records no identity, or another
+/// one. `None` when it can, or when only the wallet can tell.
+pub fn top_up_recipient_refusal(
+    lock: &TrackedAssetLock,
+    identity_id: dash_sdk::platform::Identifier,
+) -> Option<String> {
+    crate::backend_task::error::ensure_existing_funding_pays_identity(
+        std::slice::from_ref(lock),
+        &lock.out_point,
+        identity_id,
+    )
+    .err()
+    .map(|refusal| refusal.to_string())
+}
+
 /// Say what to do instead when no entry of `locks` covers the network fee.
 pub fn show_no_funding_large_enough(
     ui: &mut Ui,
@@ -506,7 +522,26 @@ pub fn actionable_asset_locks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::asset_lock::asset_lock_user_max_amount;
+    use crate::model::asset_lock::{asset_lock_user_max_amount, confirmed_funding_for_test};
+
+    /// The entry of a saved funding transaction says why it cannot top up the
+    /// identity (none recorded, another one), and offers it when it can.
+    #[test]
+    fn a_saved_funding_entry_is_refused_when_it_pays_no_or_another_identity() {
+        let identity = dash_sdk::platform::Identifier::from([7; 32]);
+        let mut lock = confirmed_funding_for_test(1, 50_500);
+        lock.funding_type = platform_wallet::AssetLockFundingType::IdentityTopUpNotBound;
+
+        let none_recorded = top_up_recipient_refusal(&lock, identity).expect("refused");
+        assert!(none_recorded.contains("does not say which identity"));
+
+        lock.identity_recipient = Some(dash_sdk::platform::Identifier::from([8; 32]));
+        let other = top_up_recipient_refusal(&lock, identity).expect("refused");
+        assert!(other.contains("different identity"));
+
+        lock.identity_recipient = Some(identity);
+        assert_eq!(top_up_recipient_refusal(&lock, identity), None);
+    }
 
     /// The refusal is shared by adding funds to a Platform address, creating
     /// and topping up an identity, and moving funds to a private balance, so it

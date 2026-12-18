@@ -5,9 +5,11 @@ use crate::ui::components::message_banner::MessageBanner;
 use crate::ui::identity::funding_common::{
     FundingAssetLockPicker, FundingMethod, actionable_asset_locks, asset_lock_address,
     asset_lock_status_label, existing_funding_refusal, show_no_funding_large_enough,
+    top_up_recipient_refusal,
 };
 use crate::ui::identity::top_up_identity_screen::{TopUpIdentityScreen, WalletFundedScreenStep};
 use crate::ui::theme::DashColors;
+use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
 use egui::{Color32, Frame, Margin, RichText, Ui};
 
 impl TopUpIdentityScreen {
@@ -21,9 +23,11 @@ impl TopUpIdentityScreen {
         ui.heading("Select the unfinished funding to use:");
 
         let minimum_duffs = self.minimum_top_up_duffs();
+        let identity_id = self.identity.identity.id();
         egui::ScrollArea::vertical().show(ui, |ui| {
             for lock in &tracked {
-                let refusal = existing_funding_refusal(lock.amount, minimum_duffs);
+                let refusal = existing_funding_refusal(lock.amount, minimum_duffs)
+                    .or_else(|| top_up_recipient_refusal(lock, identity_id));
                 ui.horizontal(|ui| {
                     let selected_text = if self.funding_asset_lock == Some(lock.out_point) {
                         " (Selected)"

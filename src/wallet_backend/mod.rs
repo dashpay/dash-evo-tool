@@ -4554,18 +4554,38 @@ fn map_identity_top_up_error(
     })
 }
 
-/// Classify an SDK error from a directly-submitted identity top-up — the path a
-/// foreign identity takes, which has no upstream orchestrator to translate for
-/// it. Shares [`map_identity_top_up_error`]'s classifier, so both paths report
-/// the same typed error for the same Platform rejection.
-pub(crate) fn map_identity_top_up_sdk_error(
+/// Classify a failed top-up of an identity outside this wallet, as
+/// [`map_identity_top_up_error`] does for one it holds, with two differences.
+/// The identity is looked up on Platform, not in this wallet, so an unknown one
+/// is not "not ready in this wallet". And when the funding transaction is
+/// still `saved` for the identity, a rejection or a finality timeout tells the
+/// user to reuse it, never to pay again.
+fn map_external_top_up_error(
     identity_id: dash_sdk::platform::Identifier,
-    error: dash_sdk::Error,
+    error: platform_wallet::error::PlatformWalletError,
+    saved: bool,
 ) -> TaskError {
-    classify_sdk_error_or(error, |e| TaskError::IdentityTopUpRejected {
-        identity_id,
-        source: Box::new(e),
-    })
+    use platform_wallet::error::PlatformWalletError as P;
+    match error {
+        P::IdentityNotFound(_) => TaskError::IdentityNotFound,
+        P::IdentityLookupFailed { source, .. } => {
+            classify_sdk_error_or(source, |e| TaskError::WalletBackend {
+                source: Arc::new(e),
+            })
+        }
+        error => match map_identity_top_up_error(identity_id, error) {
+            TaskError::IdentityTopUpRejected { source, .. }
+            | TaskError::AssetLockFinalityTimeout { source }
+                if saved =>
+            {
+                TaskError::IdentityTopUpFundingSaved {
+                    identity_id,
+                    source,
+                }
+            }
+            mapped => mapped,
+        },
+    }
 }
 
 /// Shape persisted platform-address state into per-wallet warm-start seed data.
@@ -5183,6 +5203,74 @@ mod tests {
             map_shielded_op_error(not_sent()),
             TaskError::AssetLockNotSent { .. }
         ));
+    }
+
+    /// A lock the wallet gave up for good says so: retrying cannot help, so the
+    /// advice is to choose another funding source, in every lock flow.
+    #[test]
+    fn a_permanently_abandoned_asset_lock_does_not_advise_trying_again() {
+        use platform_wallet::error::PlatformWalletError as P;
+
+        let identity_id = dash_sdk::platform::Identifier::from([1; 32]);
+        let abandoned = |retryable| P::AssetLockAbandonedBeforeSend {
+            out_point: dash_sdk::dpp::dashcore::OutPoint::null(),
+            reason: "store refused the row".to_string(),
+            retryable,
+        };
+        for mapped in [
+            payments::map_asset_lock_error(abandoned(false)),
+            map_identity_register_error(abandoned(false)),
+            map_identity_top_up_error(identity_id, abandoned(false)),
+            map_external_top_up_error(identity_id, abandoned(false), false),
+            map_platform_address_fund_error(abandoned(false)),
+            map_shielded_op_error(abandoned(false)),
+        ] {
+            assert!(
+                matches!(mapped, TaskError::AssetLockNotSentPermanently { .. }),
+                "{mapped:?}"
+            );
+            assert_eq!(
+                mapped.to_string(),
+                "Your wallet could not save this funding transaction, so nothing was sent and your funds are unchanged. Trying again will not help. Choose a different way to fund this."
+            );
+            assert!(std::error::Error::source(&mapped).is_some(), "{mapped:?}");
+        }
+        assert!(matches!(
+            payments::map_asset_lock_error(abandoned(true)),
+            TaskError::AssetLockNotSent { .. }
+        ));
+    }
+
+    /// A top-up of an identity outside this wallet tells the user its funding
+    /// is saved only when the wallet still holds it; an unknown identity is not
+    /// "not ready in this wallet".
+    #[test]
+    fn an_external_top_up_failure_reports_saved_funding_only_when_it_is_kept() {
+        use platform_wallet::error::PlatformWalletError as P;
+
+        let identity_id = dash_sdk::platform::Identifier::from([1; 32]);
+        let refused = || P::TransactionBroadcast("rejected".to_string());
+
+        let saved = map_external_top_up_error(identity_id, refused(), true);
+        assert!(
+            matches!(&saved, TaskError::IdentityTopUpFundingSaved { identity_id: got, .. } if *got == identity_id),
+            "{saved:?}"
+        );
+        assert!(saved.to_string().contains("Do not pay again"), "{saved}");
+        assert!(std::error::Error::source(&saved).is_some());
+
+        let released = map_external_top_up_error(identity_id, refused(), false);
+        assert!(
+            matches!(released, TaskError::IdentityTopUpRejected { .. }),
+            "{released:?}"
+        );
+
+        let unknown =
+            map_external_top_up_error(identity_id, P::IdentityNotFound(identity_id), true);
+        assert!(
+            matches!(unknown, TaskError::IdentityNotFound),
+            "{unknown:?}"
+        );
     }
 
     /// DET never assigns a recipient to a lock or resumes a top-up to its

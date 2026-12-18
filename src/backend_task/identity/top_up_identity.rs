@@ -1,5 +1,6 @@
 use crate::backend_task::error::{
-    TaskError, ensure_existing_funding_covers_network_fee, ensure_funding_covers_network_fee,
+    TaskError, ensure_existing_funding_covers_network_fee, ensure_existing_funding_pays_identity,
+    ensure_funding_covers_network_fee, own_identity_slot,
 };
 use crate::backend_task::identity::{IdentityTopUpInfo, TopUpIdentityFundingMethod};
 use crate::backend_task::{BackendTaskSuccessResult, FeeResult};
@@ -106,7 +107,8 @@ impl AppContext {
 
         // Both wallet-funded top-up paths (fresh asset lock or resume from a
         // tracked asset lock) run end-to-end through the upstream
-        // `IdentityWallet::top_up_identity_with_funding`. Upstream owns the
+        // `IdentityWallet::top_up_identity_with_funding` for an identity of this
+        // wallet, or `top_up_external_identity_with_funding` for one outside it. Upstream owns the
         // asset-lock build/broadcast, the IS→CL fallback, the
         // `TopUpIdentity` submission, and the asset-lock cleanup. DET only
         // mirrors the new balance into its local stores.
@@ -134,10 +136,24 @@ impl AppContext {
                     // Before any signing or network work.
                     let seed_hash = wallet.read().map_err(TaskError::from)?.seed_hash();
                     let backend = self.wallet_backend()?;
+                    let tracked = backend.list_tracked_asset_locks(&seed_hash).await?;
                     ensure_existing_funding_covers_network_fee(
-                        &backend.list_tracked_asset_locks(&seed_hash).await?,
+                        &tracked,
                         &out_point,
                         identity_topup_min_funding_duffs(sdk.version()),
+                    )?;
+                    // The wallet refuses a funding transaction saved for another
+                    // purpose or identity only after the unlock, so it is refused
+                    // here, on either route.
+                    let identity_id = qualified_identity.identity.id();
+                    ensure_existing_funding_pays_identity(
+                        &tracked,
+                        &out_point,
+                        identity_id,
+                        own_identity_slot(
+                            self.stored_identity_wallet_link(&identity_id)?,
+                            &seed_hash,
+                        ),
                     )?;
                     let funding = platform_wallet::wallet::asset_lock::AssetLockFunding::FromExistingAssetLock {
                         out_point,
@@ -174,11 +190,10 @@ impl AppContext {
                     .await?
             }
             TopUpRoute::ForeignIdentity => {
-                // TODO(upstream): no `top_up_identity_with_private_key` variant
-                // returns the response metadata, so this balance has no height
-                // (https://github.com/dashpay/platform/issues/5658).
+                // The balance comes without the response height.
                 let balance = self
-                    .top_up_foreign_identity(sdk, &qualified_identity.identity, &seed_hash, funding)
+                    .wallet_backend()?
+                    .top_up_external_identity(&seed_hash, identity_id, funding)
                     .await?;
                 (balance, BalanceProvenance::ConfirmedUnordered)
             }
@@ -246,71 +261,6 @@ impl AppContext {
             }
         }
         self.store_topped_up_identity(topped_up, provenance)
-    }
-
-    /// Top up an identity that belongs to another wallet, paying from this one.
-    /// Returns the identity's post-top-up balance (credits).
-    ///
-    /// The upstream orchestrator can only top up identities registered in the
-    /// paying wallet's own manager, and registering one there files another
-    /// wallet's identity — and its keys — under this wallet, state its next
-    /// load cannot resolve. So this path funds an index-less asset lock and
-    /// submits the transition through the SDK directly, exactly as the
-    /// platform-address funding fallback does, leaving the paying wallet's
-    /// identity state untouched. The credit output is derived in the paying
-    /// wallet's own tree, so only its funds move.
-    ///
-    /// Two recovery steps the orchestrated path performs are unavailable here,
-    /// because upstream keeps both `pub(crate)`: a Platform-rejected InstantSend
-    /// proof is not retried under a ChainLock, and the spent lock is not marked
-    /// consumed — it keeps its pre-consumption status in the funding list.
-    async fn top_up_foreign_identity(
-        &self,
-        sdk: &Sdk,
-        identity: &dash_sdk::platform::Identity,
-        seed_hash: &WalletSeedHash,
-        funding: platform_wallet::wallet::asset_lock::AssetLockFunding,
-    ) -> Result<u64, TaskError> {
-        use dash_sdk::platform::transition::top_up_identity::TopUpIdentity;
-        use platform_wallet::AssetLockFundingType;
-        use platform_wallet::wallet::asset_lock::AssetLockFunding;
-
-        // TODO(upstream): restore the two recovery steps this path cannot run
-        //   while `AssetLockManager::upgrade_to_chain_lock_proof` and
-        //   `consume_asset_lock` stay `pub(crate)` — the IS→ChainLock retry on a
-        //   rejected InstantSend proof, and marking the spent lock consumed so
-        //   it leaves the resumable-funding list.
-        let backend = self.wallet_backend()?;
-        let (proof, credit_output_key) = match funding {
-            AssetLockFunding::FromWalletBalance { amount_duffs, .. } => {
-                let (proof, key, _txid) = backend
-                    .create_asset_lock_proof(
-                        seed_hash,
-                        amount_duffs,
-                        AssetLockFundingType::IdentityTopUpNotBound,
-                        0,
-                    )
-                    .await?;
-                (proof, key)
-            }
-            AssetLockFunding::FromExistingAssetLock { out_point, .. } => {
-                backend
-                    .resume_unbound_topup_asset_lock(seed_hash, out_point)
-                    .await?
-            }
-            // Unreachable from here — the caller builds only the two modes
-            // above — but this is a funds path, so an upstream funding mode
-            // this path cannot build fails closed instead of panicking.
-            AssetLockFunding::DrainAccountBalance { .. }
-            | AssetLockFunding::DrainWalletBalance { .. } => {
-                return Err(TaskError::TopUpFundingMethodUnsupported);
-            }
-        };
-
-        identity
-            .top_up_identity_with_private_key(sdk, proof, &credit_output_key, None)
-            .await
-            .map_err(|e| crate::wallet_backend::map_identity_top_up_sdk_error(identity.id(), e))
     }
 }
 

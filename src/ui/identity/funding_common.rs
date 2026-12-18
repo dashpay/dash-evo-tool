@@ -296,6 +296,42 @@ pub fn existing_funding_refusal(amount_duffs: u64, minimum_duffs: Option<u64>) -
     Some(refusal.to_string())
 }
 
+/// Whether a saved funding transaction is offered for a top-up of one identity.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TopUpFundingFit {
+    /// It can pay this identity.
+    Usable,
+    /// It records no identity (recovered from the chain, or saved by an older
+    /// version), so it is shown disabled, with the reason.
+    Unrecorded(String),
+    /// It was saved for another identity or purpose: not offered at all.
+    NotForThisIdentity,
+}
+
+/// How the saved funding transaction `lock` fits a top-up of `identity_id`,
+/// whose wallet slot is `wallet_index` (`None` outside the wallet).
+pub fn top_up_funding_fit(
+    lock: &TrackedAssetLock,
+    identity_id: dash_sdk::platform::Identifier,
+    wallet_index: Option<u32>,
+) -> TopUpFundingFit {
+    match crate::backend_task::error::ensure_existing_funding_pays_identity(
+        std::slice::from_ref(lock),
+        &lock.out_point,
+        identity_id,
+        wallet_index,
+    ) {
+        Ok(()) => TopUpFundingFit::Usable,
+        // TODO: offer to attach the identity to such a funding transaction
+        // (upstream `assign_identity_top_up_recipient`), once the user can be
+        // asked to confirm that Platform may already have used it.
+        Err(refusal @ TaskError::AssetLockWithoutIdentity { .. }) => {
+            TopUpFundingFit::Unrecorded(refusal.to_string())
+        }
+        Err(_) => TopUpFundingFit::NotForThisIdentity,
+    }
+}
+
 /// Say what to do instead when no entry of `locks` covers the network fee.
 pub fn show_no_funding_large_enough(
     ui: &mut Ui,
@@ -506,7 +542,44 @@ pub fn actionable_asset_locks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::asset_lock::asset_lock_user_max_amount;
+    use crate::model::asset_lock::{asset_lock_user_max_amount, confirmed_funding_for_test};
+
+    /// A saved funding transaction that records no identity is shown with the
+    /// reason; one saved for another identity, slot or purpose is not offered.
+    #[test]
+    fn a_saved_funding_is_offered_only_when_it_can_pay_this_identity() {
+        let identity = dash_sdk::platform::Identifier::from([7; 32]);
+        let mut lock = confirmed_funding_for_test(1, 50_500);
+        lock.funding_type = platform_wallet::AssetLockFundingType::IdentityTopUpNotBound;
+
+        let TopUpFundingFit::Unrecorded(reason) = top_up_funding_fit(&lock, identity, None) else {
+            panic!("an index-less funding that records nobody is shown disabled");
+        };
+        assert!(reason.contains("does not say which identity"), "{reason}");
+        assert!(!reason.contains("was not used"), "{reason}");
+
+        lock.identity_recipient = Some(dash_sdk::platform::Identifier::from([8; 32]));
+        assert_eq!(
+            top_up_funding_fit(&lock, identity, None),
+            TopUpFundingFit::NotForThisIdentity
+        );
+
+        lock.identity_recipient = Some(identity);
+        assert_eq!(
+            top_up_funding_fit(&lock, identity, None),
+            TopUpFundingFit::Usable
+        );
+
+        let bound = confirmed_funding_for_test(2, 50_500);
+        assert_eq!(
+            top_up_funding_fit(&bound, identity, Some(bound.identity_index)),
+            TopUpFundingFit::Usable
+        );
+        assert_eq!(
+            top_up_funding_fit(&bound, identity, Some(bound.identity_index + 1)),
+            TopUpFundingFit::NotForThisIdentity
+        );
+    }
 
     /// The refusal is shared by adding funds to a Platform address, creating
     /// and topping up an identity, and moving funds to a private balance, so it

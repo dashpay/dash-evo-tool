@@ -6,8 +6,7 @@
 //! once, borrowed by the [`DetSigner`] for signing, and zeroized when the
 //! scope ends. `send_payment` builds and broadcasts a payment from the pooled
 //! accounts; `create_asset_lock_proof` builds an asset lock whose credit
-//! output DET spends itself and returns its one-time key, and
-//! `resume_unbound_topup_asset_lock` does the same for one already broadcast.
+//! output DET spends itself and returns its one-time key.
 
 use crate::backend_task::error::TaskError;
 use crate::model::spend_limit::{
@@ -238,8 +237,14 @@ pub(super) fn pooled_send_utxos<'a>(
     .flat_map(|managed| managed.utxos.values())
 }
 
+/// Whether a coin is final: confirmed or InstantSend locked. The Core build
+/// spends nothing else.
+pub(super) fn is_final_coin(utxo: &Utxo) -> bool {
+    utxo.is_confirmed || utxo.is_instantlocked
+}
+
 /// How many coins a pooled Core send of the whole balance spends, counted as
-/// platform-wallet's `pooled_max_sendable` counts them: spendable at the
+/// platform-wallet's `pooled_max_sendable` counts them: final, spendable at the
 /// wallet's height, worth more than their own input's fee, and no more than
 /// one standard transaction carries.
 pub(super) fn pooled_send_input_count(wallet: &Wallet, info: &ManagedWalletInfo) -> usize {
@@ -248,7 +253,7 @@ pub(super) fn pooled_send_input_count(wallet: &Wallet, info: &ManagedWalletInfo)
     let height = info.last_processed_height();
     let input_fee = core_send_input_fee_duffs();
     pooled_send_utxos(wallet, info)
-        .filter(|utxo| utxo.is_spendable(height) && utxo.value() > input_fee)
+        .filter(|utxo| is_final_coin(utxo) && utxo.is_spendable(height) && utxo.value() > input_fee)
         .count()
         .min(CORE_STANDARD_TX_MAX_INPUTS)
 }
@@ -831,10 +836,12 @@ impl WalletBackend {
                         )
                         .await
                         .map_err(quote_failed)?;
-                    let reason = if spendable_duffs == 0 {
-                        CoreSendShortfall::NothingSpendable
-                    } else {
+                    let reason = if spendable_duffs > 0 {
                         CoreSendShortfall::BelowFee
+                    } else if self.core_send_coins_await_confirmation(&wallet).await? {
+                        CoreSendShortfall::AwaitingConfirmation
+                    } else {
+                        CoreSendShortfall::NothingSpendable
                     };
                     return Err(TaskError::CoreSendMaxUnavailable { reason });
                 }
@@ -892,6 +899,22 @@ impl WalletBackend {
                     .map_err(quote_failed)
             }
         }
+    }
+
+    /// Whether a coin the pooled Core send could otherwise spend waits for its
+    /// first confirmation or InstantSend lock.
+    async fn core_send_coins_await_confirmation(
+        &self,
+        wallet: &platform_wallet::PlatformWallet,
+    ) -> Result<bool, TaskError> {
+        use dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface;
+        let manager = wallet.wallet_manager().read().await;
+        let (key_wallet, info) = manager
+            .get_wallet_and_info(&wallet.wallet_id())
+            .ok_or(TaskError::WalletStateInconsistent)?;
+        let height = info.core_wallet.last_processed_height();
+        Ok(pooled_send_utxos(key_wallet, &info.core_wallet)
+            .any(|utxo| !is_final_coin(utxo) && utxo.is_spendable(height)))
     }
 
     /// Narrow upstream's Core-send quote to what the pooled build accepts now
@@ -1172,7 +1195,8 @@ impl WalletBackend {
         let requested = requested_duffs(recipients);
         dry_run_core_payment(key_wallet, &info.core_wallet, recipients)
             .map(|_| ())
-            .map_err(|source| match source {
+            .map_err(|source| {
+                match source {
                 BuilderError::InsufficientFunds {
                     available,
                     required,
@@ -1193,9 +1217,21 @@ impl WalletBackend {
                 BuilderError::TooManyInputs { count, max } => {
                     TaskError::WalletPaymentTooManyInputs { count, max }
                 }
+                // The refusal the real build gives, before the unlock prompt.
+                BuilderError::FundsAwaitingFinality { waiting } => {
+                    TaskError::CoreFundsAwaitingConfirmation {
+                        waiting,
+                        source: Box::new(
+                            platform_wallet::error::PlatformWalletError::CoreFundsAwaitingFinality {
+                                waiting,
+                            },
+                        ),
+                    }
+                }
                 other => TaskError::WalletPaymentBuildFailed {
                     source: Box::new(other),
                 },
+            }
             })
     }
 
@@ -1213,9 +1249,10 @@ impl WalletBackend {
     /// `IdentityWallet::*_with_funding` orchestrators submit the
     /// Platform-side state transition themselves and never expose a
     /// credit-output `PrivateKey` — use [`Self::register_identity`] /
-    /// [`Self::top_up_identity`] instead. `IdentityTopUpNotBound` has no such
-    /// orchestrator: it funds a top-up of an identity outside this wallet,
-    /// which the caller submits through the SDK itself.
+    /// [`Self::top_up_identity`] instead. `IdentityTopUpNotBound` is refused:
+    /// it would build a funding transaction that records no identity, which the
+    /// wallet cannot resume; a top-up of an identity outside this wallet goes
+    /// through [`Self::top_up_external_identity`].
     pub(crate) async fn create_asset_lock_proof(
         &self,
         seed_hash: &WalletSeedHash,
@@ -1232,6 +1269,9 @@ impl WalletBackend {
     > {
         use platform_wallet::AssetLockFundingType;
 
+        if funding_type == AssetLockFundingType::IdentityTopUpNotBound {
+            return Err(TaskError::AssetLockBuildNeedsIdentity);
+        }
         let _spend = self.begin_core_spend(seed_hash);
         self.ensure_asset_lock_amount_within_input_cap(seed_hash, amount_duffs)
             .await?;
@@ -1261,15 +1301,9 @@ impl WalletBackend {
                         self.ensure_identity_funding_accounts(seed_hash, seed, identity_index)
                             .await?;
                     }
-                    AssetLockFundingType::IdentityTopUpNotBound => {
-                        let plaintext = session.plaintext();
-                        let seed = plaintext
-                            .expose_hd_seed()
-                            .ok_or(TaskError::WalletStateInconsistent)?;
-                        self.ensure_unbound_topup_funding_account(seed_hash, seed)
-                            .await?;
-                    }
-                    AssetLockFundingType::IdentityInvitation
+                    // Refused above: no recipient to record.
+                    AssetLockFundingType::IdentityTopUpNotBound
+                    | AssetLockFundingType::IdentityInvitation
                     | AssetLockFundingType::AssetLockAddressTopUp
                     | AssetLockFundingType::AssetLockShieldedAddressTopUp => {}
                 }
@@ -1300,59 +1334,6 @@ impl WalletBackend {
             })
             .await
     }
-
-    /// Resume a tracked **index-less** top-up asset lock: its finalized proof
-    /// plus the one-time credit-output key that signs the transition consuming
-    /// it. The counterpart of [`Self::create_asset_lock_proof`] for a lock this
-    /// wallet already broadcast.
-    ///
-    /// Only an index-less lock is eligible — see
-    /// [`unbound_topup_lock_eligible`] for why the other kinds are refused.
-    ///
-    /// # Errors
-    /// [`TaskError::AssetLockAlreadyUsed`] when the lock was already spent,
-    /// [`TaskError::AssetLockNotEligibleForTopUp`] when it belongs to another
-    /// role or this wallet does not track it,
-    /// [`TaskError::AssetLockTransferTooManyInputs`] when the input cap blocks
-    /// resending it, and [`TaskError::WalletBackend`] for other resume failures.
-    pub(crate) async fn resume_unbound_topup_asset_lock(
-        &self,
-        seed_hash: &WalletSeedHash,
-        out_point: dash_sdk::dpp::dashcore::OutPoint,
-    ) -> Result<
-        (
-            dash_sdk::dpp::prelude::AssetLockProof,
-            dash_sdk::dpp::dashcore::PrivateKey,
-        ),
-        TaskError,
-    > {
-        let tracked = self
-            .list_tracked_asset_locks(seed_hash)
-            .await?
-            .into_iter()
-            .find(|lock| lock.out_point == out_point);
-        unbound_topup_lock_eligible(
-            tracked
-                .as_ref()
-                .map(|lock| (lock.funding_type, &lock.status)),
-        )?;
-
-        let scope = Self::hd_scope(seed_hash);
-        self.inner
-            .secret_access
-            .with_secret_session(&scope, async |session| {
-                let wallet = self.resolve_wallet(seed_hash).await?;
-                let (proof, credit_output_path) = wallet
-                    .asset_locks()
-                    .resume_asset_lock(&out_point, None)
-                    .await
-                    .map_err(map_asset_lock_error)?;
-                let private_key =
-                    self.derive_private_key_from_held(session.plaintext(), &credit_output_path)?;
-                Ok((proof, private_key))
-            })
-            .await
-    }
 }
 
 /// Whether a tracked lock may fund a top-up of an identity this wallet does not
@@ -1365,7 +1346,7 @@ impl WalletBackend {
 /// would take funds earmarked elsewhere. Mirrors the role check the upstream
 /// orchestrator applies to its own resume path. Pure — no I/O — so it is
 /// unit-testable.
-fn unbound_topup_lock_eligible(
+pub(super) fn unbound_topup_lock_eligible(
     lock: Option<(
         platform_wallet::AssetLockFundingType,
         &platform_wallet::wallet::asset_lock::tracked::AssetLockStatus,
@@ -1480,7 +1461,9 @@ impl PooledScratch {
         for (managed, account) in self.accounts.iter_mut() {
             builder = builder.add_funding(managed, account);
         }
-        let (transaction, fee, reservation) = builder.build_unsigned_reserved()?;
+        // As the finalizer builds: only final coins are spent.
+        let (transaction, fee, reservation) =
+            builder.require_final_inputs().build_unsigned_reserved()?;
         if let Some(token) = reservation {
             for (managed, _) in &self.accounts {
                 managed.release_reservation_if_owner(&transaction, token);
@@ -1514,7 +1497,8 @@ fn largest_core_payment_at_most(
 }
 
 /// A trial build's fee, or `None` when the build refused to fund the amount:
-/// the funds fall short or need more inputs than one transaction takes.
+/// the funds fall short, need more inputs than one transaction takes, or only
+/// coins that are not final could cover it.
 fn core_payment_trial(build: Result<u64, BuilderError>) -> Result<Option<u64>, BuilderError> {
     match build {
         Ok(fee) => Ok(Some(fee)),
@@ -1523,7 +1507,8 @@ fn core_payment_trial(build: Result<u64, BuilderError>) -> Result<Option<u64>, B
             | BuilderError::CoinSelection(
                 SelectionError::InsufficientFunds { .. } | SelectionError::NoUtxosAvailable,
             )
-            | BuilderError::TooManyInputs { .. },
+            | BuilderError::TooManyInputs { .. }
+            | BuilderError::FundsAwaitingFinality { .. },
         ) => Ok(None),
         Err(source) => Err(source),
     }
@@ -1698,7 +1683,19 @@ pub(super) fn map_asset_lock_refusal_or(
         }
         // The lock's row could not be saved before the broadcast, so the wallet
         // removed it: nothing was sent and a new call cannot pay twice.
+        // A permanent refusal meets the same refusal again, so it is not
+        // advised as a retry.
+        P::AssetLockAbandonedBeforeSend {
+            retryable: false, ..
+        } => TaskError::AssetLockNotSentPermanently {
+            source: Box::new(source),
+        },
         P::AssetLockAbandonedBeforeSend { .. } => TaskError::AssetLockNotSent {
+            source: Box::new(source),
+        },
+        // The wallet can tell that the lock was used, not whether the operation
+        // it funded completed.
+        P::AssetLockAlreadyConsumed(_) => TaskError::AssetLockCompletionUnconfirmed {
             source: Box::new(source),
         },
         // An existing top-up lock that names no identity, or another one than
@@ -1773,6 +1770,7 @@ mod tests {
     use crate::model::fee_estimation::estimate_core_send_fee_duffs;
     use crate::model::spend_limit::CoreDestinationScript;
     use crate::wallet_backend::snapshot::DetWalletBalance;
+    use dash_sdk::dpp::balances::credits::CREDITS_PER_DUFF;
     use dash_sdk::dpp::dashcore::ScriptBuf;
     use dash_sdk::dpp::dashcore::blockdata::transaction::special_transaction::TransactionPayload;
     use dash_sdk::dpp::dashcore::blockdata::transaction::special_transaction::asset_lock::AssetLockPayload;
@@ -3313,6 +3311,261 @@ mod tests {
         );
     }
 
+    /// A top-up of an identity another wallet holds, paid from this wallet's
+    /// Core balance, now builds and broadcasts its funding transaction (the
+    /// pinned wallet refuses one that names no identity before building it)
+    /// and fails offline only at the broadcast.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_top_up_of_another_wallets_identity_is_built_and_broadcast_not_refused_up_front() {
+        use crate::app::TaskResult;
+        use crate::context::test_support::{mock_sdk_at_minimum, test_app_context};
+        use crate::utils::egui_mpsc::SenderAsync;
+        use dash_sdk::dpp::identity::Identity;
+        use dash_sdk::dpp::version::PlatformVersion;
+        use dash_sdk::platform::Identifier;
+        use platform_wallet::wallet::asset_lock::AssetLockFunding;
+
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let ctx = test_app_context(temp_dir.path());
+        let identity_id = Identifier::from([0x44; 32]);
+        let mut sdk = mock_sdk_at_minimum();
+        sdk.mock()
+            .expect_fetch::<Identity, _>(
+                identity_id,
+                Some(
+                    Identity::create_basic_identity(identity_id, PlatformVersion::latest())
+                        .expect("identity"),
+                ),
+            )
+            .await
+            .expect("mock the identity lookup");
+        ctx.sdk.store(std::sync::Arc::new(sdk));
+        let (sender, _receiver) = tokio::sync::mpsc::channel::<TaskResult>(16);
+        ctx.ensure_wallet_backend(SenderAsync::new(sender, ctx.egui_ctx().clone()))
+            .await
+            .expect("wallet backend");
+        let backend = ctx.wallet_backend().expect("wired backend");
+        // The paying wallet; the identity belongs to another one.
+        let seed: [u8; 64] = rand::random();
+        let seed_hash = crate::model::wallet::Wallet::new_from_seed(
+            seed,
+            Network::Testnet,
+            Some("Payer".to_string()),
+            None,
+        )
+        .expect("DET wallet")
+        .seed_hash();
+        backend
+            .register_wallet_from_seed(&seed_hash, &seed, None)
+            .await
+            .expect("register wallet");
+        crate::wallet_backend::wallet_seed_store::WalletSeedView::new(&ctx.secret_store())
+            .set_raw(&seed_hash, &seed)
+            .expect("seed");
+        let platform_wallet = backend
+            .resolve_wallet(&seed_hash)
+            .await
+            .expect("platform wallet");
+        fund_account(&platform_wallet, bip44(), 0x90, &[1_000_000]).await;
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            backend.top_up_external_identity(
+                &seed_hash,
+                identity_id,
+                AssetLockFunding::FromWalletBalance {
+                    amount_duffs: 200_000,
+                    account_index: 0,
+                    max_fee_duffs: None,
+                },
+            ),
+        )
+        .await
+        .expect("an offline top-up must fail, not wait");
+
+        // The broadcast was refused outright, which releases the funding
+        // transaction, so the top-up is a rejection, not a saved funding.
+        let Err(TaskError::IdentityTopUpRejected { source, .. }) = &result else {
+            panic!("expected a refused broadcast: {result:?}");
+        };
+        assert!(
+            matches!(
+                **source,
+                platform_wallet::error::PlatformWalletError::TransactionBroadcast(_)
+            ),
+            "{source:?}"
+        );
+    }
+
+    /// Set the finality of the coin `txid_byte`:`vout` of `account_type`.
+    async fn set_coin_finality(
+        platform_wallet: &platform_wallet::PlatformWallet,
+        account_type: dash_sdk::dpp::key_wallet::account::AccountType,
+        txid_byte: u8,
+        vout: u32,
+        (confirmed, instant_locked): (bool, bool),
+    ) {
+        let wallet_id = platform_wallet.wallet_id();
+        let mut manager = platform_wallet.wallet_manager().write().await;
+        let info = manager
+            .get_wallet_info_mut(&wallet_id)
+            .expect("wallet info");
+        let coin = info
+            .core_wallet
+            .accounts
+            .funds_account_mut(&account_type)
+            .expect("managed funding account")
+            .utxos
+            .get_mut(&OutPoint::new(Txid::from_byte_array([txid_byte; 32]), vout))
+            .expect("the coin");
+        coin.is_confirmed = confirmed;
+        coin.is_instantlocked = instant_locked;
+    }
+
+    fn bip44() -> dash_sdk::dpp::key_wallet::account::AccountType {
+        use dash_sdk::dpp::key_wallet::account::{AccountType, StandardAccountType};
+        AccountType::Standard {
+            index: ChildIndex::ZERO,
+            standard_account_type: StandardAccountType::BIP44Account,
+        }
+    }
+
+    /// Two confirmed coins and one still pending, as one wallet after a
+    /// payment arrived: the build spends final coins only, so the Max, the
+    /// fee shown with it and the preflight must all price the two.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn core_send_max_prices_final_coins_only() {
+        use crate::model::spend_limit::{CoreDestinationScript, SpendLimitKind};
+        const CONFIRMED_DUFFS: u64 = 500_000;
+        const PENDING_DUFFS: u64 = 999_852;
+
+        let (_dir, _ctx, backend, seed_hash, platform_wallet) =
+            backend_with_registered_wallet().await;
+        fund_account(
+            &platform_wallet,
+            bip44(),
+            0x80,
+            &[CONFIRMED_DUFFS, CONFIRMED_DUFFS],
+        )
+        .await;
+        fund_account(&platform_wallet, bip44(), 0x81, &[PENDING_DUFFS]).await;
+        set_coin_finality(&platform_wallet, bip44(), 0x81, 0, (false, false)).await;
+
+        let quote = backend
+            .spend_limit(
+                &seed_hash,
+                SpendLimitKind::CoreSend {
+                    destination: CoreDestinationScript::PubkeyHash,
+                },
+            )
+            .await
+            .expect("a Core Max");
+        let fee = quote.core_fee.expect("a Core send quotes its fee");
+        assert_eq!(
+            fee.spendable_input_count, 2,
+            "the pending coin is not spent"
+        );
+        assert_eq!(fee.spendable_total_duffs, Some(2 * CONFIRMED_DUFFS));
+        let max_duffs = quote.max_credits / CREDITS_PER_DUFF;
+        assert_eq!(
+            max_duffs + fee.fee_at_max_duffs,
+            2 * CONFIRMED_DUFFS,
+            "the Max plus the fee its build charges is the final balance"
+        );
+        backend
+            .ensure_core_payment_builds(&seed_hash, &[(payment_recipient(), max_duffs)])
+            .await
+            .expect("the quoted Max builds");
+
+        // Above what final coins hold, but within what the pending coin
+        // would add: the user is told to wait, before any unlock prompt.
+        let waiting = backend
+            .ensure_core_payment_builds(&seed_hash, &[(payment_recipient(), max_duffs + 1)])
+            .await;
+        assert!(
+            matches!(
+                waiting,
+                Err(TaskError::CoreFundsAwaitingConfirmation {
+                    waiting: PENDING_DUFFS,
+                    ..
+                })
+            ),
+            "{waiting:?}"
+        );
+        let short = backend
+            .ensure_core_payment_builds(&seed_hash, &[(payment_recipient(), 5 * CONFIRMED_DUFFS)])
+            .await;
+        assert!(
+            matches!(short, Err(TaskError::InsufficientFunds { .. })),
+            "{short:?}"
+        );
+    }
+
+    /// With every coin pending there is no Max, and the reason is the wait,
+    /// not CoinJoin or maturing rewards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn core_send_max_says_to_wait_when_every_coin_is_pending() {
+        use crate::model::spend_limit::{CoreDestinationScript, CoreSendShortfall, SpendLimitKind};
+
+        let (_dir, _ctx, backend, seed_hash, platform_wallet) =
+            backend_with_registered_wallet().await;
+        fund_account(&platform_wallet, bip44(), 0x82, &[1_000_000]).await;
+        set_coin_finality(&platform_wallet, bip44(), 0x82, 0, (false, false)).await;
+
+        let refused = backend
+            .spend_limit(
+                &seed_hash,
+                SpendLimitKind::CoreSend {
+                    destination: CoreDestinationScript::PubkeyHash,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(TaskError::CoreSendMaxUnavailable {
+                    reason: CoreSendShortfall::AwaitingConfirmation
+                })
+            ),
+            "{refused:?}"
+        );
+        let text = CoreSendShortfall::AwaitingConfirmation.message();
+        assert!(
+            text.contains("waiting to be confirmed") && text.contains("Wait"),
+            "{text}"
+        );
+    }
+
+    /// A coin that becomes confirmed or InstantSend locked changes what the
+    /// build can spend, with its outpoint and value unchanged, so it re-keys
+    /// the quote.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_coin_becoming_final_re_keys_the_core_send_quote() {
+        let (_dir, _ctx, backend, seed_hash, platform_wallet) =
+            backend_with_registered_wallet().await;
+        let wallet_id = platform_wallet.wallet_id();
+        fund_account(&platform_wallet, bip44(), 0x83, &[1_000_000]).await;
+        set_coin_finality(&platform_wallet, bip44(), 0x83, 0, (false, false)).await;
+        backend.inner.snapshots.recompute(&wallet_id);
+        let pending = backend.core_send_quote_revision(&seed_hash);
+
+        for (finality, how) in [
+            ((true, false), "confirmed"),
+            ((false, true), "InstantSend locked"),
+        ] {
+            set_coin_finality(&platform_wallet, bip44(), 0x83, 0, finality).await;
+            backend.inner.snapshots.recompute(&wallet_id);
+            assert_ne!(
+                backend.core_send_quote_revision(&seed_hash),
+                pending,
+                "a coin that became {how} re-keys the quote"
+            );
+            set_coin_finality(&platform_wallet, bip44(), 0x83, 0, (false, false)).await;
+            backend.inner.snapshots.recompute(&wallet_id);
+            assert_eq!(backend.core_send_quote_revision(&seed_hash), pending);
+        }
+    }
+
     /// The build of a Core payment that only unconfirmed coins could fund is
     /// refused by the wallet; the user is told how much is waiting and to wait,
     /// not to retry at once.
@@ -3338,6 +3591,61 @@ mod tests {
         assert_eq!(
             refused.to_string(),
             "This payment would use 0.01 DASH of your funds that are still waiting to be confirmed. Wait a few minutes for the confirmation, then try again."
+        );
+    }
+
+    /// Two overlapping top-ups of one identity from another wallet's funding
+    /// cannot both start: the second is refused until the first ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_overlapping_top_up_of_the_same_identity_is_refused_until_the_first_ends() {
+        let (_dir, _ctx, backend, seed_hash, _platform_wallet) =
+            backend_with_registered_wallet().await;
+        let identity_id = dash_sdk::platform::Identifier::from([5; 32]);
+        let funding = || platform_wallet::wallet::asset_lock::AssetLockFunding::FromWalletBalance {
+            amount_duffs: 50_000,
+            account_index: 0,
+            max_fee_duffs: None,
+        };
+
+        let running = backend
+            .begin_identity_top_up(identity_id)
+            .expect("the first top-up starts");
+        let overlapping = backend
+            .top_up_external_identity(&seed_hash, identity_id, funding())
+            .await;
+        assert!(
+            matches!(overlapping, Err(TaskError::IdentityTopUpAlreadyRunning { identity_id: id }) if id == identity_id),
+            "{overlapping:?}"
+        );
+        // Another identity is not held back.
+        assert!(
+            backend
+                .begin_identity_top_up(dash_sdk::platform::Identifier::from([6; 32]))
+                .is_ok()
+        );
+
+        drop(running);
+        assert!(backend.begin_identity_top_up(identity_id).is_ok());
+    }
+
+    /// A funding transaction that records no identity is never built for a
+    /// top-up: the wallet could not resume it, so it is refused before any
+    /// secret is opened.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unbound_top_up_funding_without_an_identity_is_refused_before_building() {
+        let (_dir, _ctx, backend, seed_hash, _platform_wallet) =
+            backend_with_registered_wallet().await;
+        let result = backend
+            .create_asset_lock_proof(
+                &seed_hash,
+                50_000,
+                platform_wallet::AssetLockFundingType::IdentityTopUpNotBound,
+                0,
+            )
+            .await;
+        assert!(
+            matches!(result, Err(TaskError::AssetLockBuildNeedsIdentity)),
+            "{result:?}"
         );
     }
 

@@ -437,6 +437,37 @@ fn a_passing_create_keeps_a_problem_it_cannot_check() {
     );
 }
 
+/// The whole-draft offline check judges the document types, so a passing
+/// Create clears an old document problem although the draft is unchanged.
+#[test]
+fn a_passing_create_clears_a_document_problem_the_whole_draft_check_accepts() {
+    use crate::model::token_creator::{DraftError, DraftField, DraftIssue};
+    let (dir, context) = context();
+    let mut screen = screen(&context);
+    let error = DraftError::new(
+        Section::Documents,
+        DraftField::DocumentTypes,
+        DraftIssue::Unsigned,
+    );
+    let draft = screen.creator_workspace.draft.clone();
+    screen
+        .creator_workspace
+        .problems
+        .report(&error, (None, draft), error.to_string(), false);
+    let mut creator = creator(dir, screen, egui::vec2(1260.0, 780.0));
+    click(&mut creator.harness, "Create");
+
+    let harness = &creator.harness;
+    harness.get_by_label(TITLE);
+    assert!(
+        !harness
+            .state()
+            .creator_workspace
+            .problems
+            .marks(Section::Documents)
+    );
+}
+
 #[test]
 fn the_dialog_explains_why_it_cannot_continue_without_an_owner() {
     let (dir, context) = context();

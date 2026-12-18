@@ -5,7 +5,9 @@ use super::review::{copy_id, human_review, json_tools};
 use super::*;
 use crate::backend_task::error::TaskError;
 use crate::backend_task::tokens::TokenTask;
-use crate::model::token_creator::{DraftError, TokenDraft, registration::RegistrationStatus};
+use crate::model::token_creator::{
+    DraftError, DraftField, TokenDraft, registration::RegistrationStatus,
+};
 use crate::ui::theme::ResponseExt;
 use dash_sdk::dpp::{
     data_contract::accessors::{v0::DataContractV0Getters, v1::DataContractV1Getters},
@@ -92,9 +94,13 @@ impl TokensScreen {
                 let draft = &workspace.draft;
                 // Recheck existing problems against the last chosen owner without
                 // preventing the user from choosing a different one in the dialog.
-                workspace.problems.passed_offline(draft, |field| {
-                    draft.check_field(field, owner, network, version, now_ms)
-                });
+                workspace
+                    .problems
+                    .passed_offline(draft, |field| match field {
+                        // Only the whole-draft check above judges the document types.
+                        DraftField::DocumentTypes => Some(Ok(())),
+                        _ => draft.check_field(field, owner, network, version, now_ms),
+                    });
                 workspace.creating = true;
             }
             Err(source) => {

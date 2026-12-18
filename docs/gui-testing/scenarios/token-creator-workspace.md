@@ -130,8 +130,10 @@ settled total. An equivalent fixture is required for each build in an A/B run.
    history, documents and the full JSON. Compare the displayed registration
    charge and owner balance in DASH and credits.
 2. If the confirmation is in a dialog, select **Cancel**. Edit one setting
-   in the workspace. Verify that the old review no longer permits payment.
-   Repeat the check from step 1 and review the updated settings and charge.
+   in the workspace. Reopen **Create** and verify that **Continue** is required
+   again before payment appears (on the inline route, that **Check settings**
+   is required again). Repeat the check from step 1 and review the updated
+   settings and charge.
    If another client changes the owner's state before creation, the app must
    return to review before broadcasting a changed payload.
 3. Acknowledge the reviewed settings and select **Create token and pay fees**

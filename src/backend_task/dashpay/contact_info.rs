@@ -955,6 +955,7 @@ mod tests {
         DppDocument::V0(DocumentV0 {
             moderated_at: None,
             moderated_by: None,
+            editor_id: None,
             id: id(1),
             owner_id: id(2),
             creator_id: None,
@@ -992,6 +993,7 @@ mod tests {
         DppDocument::V0(DocumentV0 {
             moderated_at: None,
             moderated_by: None,
+            editor_id: None,
             id: id(document_id),
             owner_id: id(254),
             creator_id: None,

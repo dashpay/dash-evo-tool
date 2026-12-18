@@ -927,11 +927,11 @@ mod policy_tests {
 #[cfg(test)]
 mod private_document_guidance_tests {
     use super::*;
-    use dash_sdk::dpp::{dashcore::Network, version::PlatformVersion};
+    use dash_sdk::dpp::dashcore::Network;
     use dash_sdk::platform::Identifier;
 
     fn refusal(max_items: Option<u32>) -> DraftError {
-        let version = PlatformVersion::latest();
+        let version = crate::sdk_wrapper::MIN_PLATFORM_VERSION;
         let owner = Identifier::from([18; 32]);
         let mut draft = TokenDraft::example(false);
         let mut property = serde_json::json!({

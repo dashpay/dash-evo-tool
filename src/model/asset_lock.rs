@@ -103,6 +103,7 @@ pub(crate) fn confirmed_funding_for_test(
             out_point,
         })),
         shielded_recipient: None,
+        identity_recipient: None,
     }
 }
 

@@ -5,7 +5,7 @@
 #
 # fingerprint = sha256 of the LC_ALL=C-sorted "<sha256>  <path>" listing of every
 # file under packages/rs-platform-wallet-storage/migrations at that rev.
-pin=9b3bb433708daa33e0118be2c80ad056796b074c
+pin=de5371a391c90a3aea1fd1b5ce049fb266901b5b
 target_branch=v5.2-dev
-migration_count=25
-fingerprint=38decc30582ed5c5fdc0a27563e9533ceb2cac9f38a244e7f6ccc012c744a240
+migration_count=27
+fingerprint=ecb111230b1a5698ccc131667d16f7e7ddf98e46aa0a3caef0004b356c119b75

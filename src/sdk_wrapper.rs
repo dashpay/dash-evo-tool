@@ -1,10 +1,10 @@
 use dash_sdk::dapi_client::AddressList;
 use dash_sdk::dpp::dashcore::Network;
-use dash_sdk::dpp::version::{PlatformVersion, v14::PLATFORM_V14};
+use dash_sdk::dpp::version::{PlatformVersion, v15::PLATFORM_V15};
 use dash_sdk::platform::ContextProvider;
 
 /// The oldest Platform version DET uses to build new operations.
-pub const MIN_PLATFORM_VERSION: &PlatformVersion = &PLATFORM_V14;
+pub const MIN_PLATFORM_VERSION: &PlatformVersion = &PLATFORM_V15;
 use dash_sdk::{RequestSettings, Sdk, SdkBuilder};
 use std::time::Duration;
 use tracing::info;
@@ -60,6 +60,12 @@ mod tests {
         Address, ExecutionError, ExecutionResult, update_address_ban_status,
     };
     use dash_sdk::error::ContextProviderError;
+
+    /// DET supports Platform protocol 15 or newer on every network.
+    #[test]
+    fn the_minimum_platform_protocol_is_15() {
+        assert_eq!(MIN_PLATFORM_VERSION.protocol_version, 15);
+    }
 
     /// A proof-verifying read sent before the masternode list has synced.
     /// The provider answers "not ready", the proof verifier reports that the

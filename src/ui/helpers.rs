@@ -478,32 +478,11 @@ pub(crate) fn refresh_contract_signing_key(
     true
 }
 
-/// Explain why contract signing cannot proceed before the network is known.
-pub(crate) fn contract_signing_key_notice(
-    app_context: &AppContext,
-    identity: Option<&QualifiedIdentity>,
-    security_levels: &[SecurityLevel],
-) -> &'static str {
-    if app_context
-        .protocol_version_info()
-        .verified_version
-        .is_none()
-        && identity.is_some_and(|identity| {
-            identity
-                .signing_key_now(crate::model::identity_key_usability::KeyRequirements::new(
-                    Purpose::AUTHENTICATION,
-                    security_levels,
-                    SigningScope::DataContract {
-                        protocol_version: Some(14),
-                    },
-                ))
-                .is_some()
-        })
-    {
-        "The network's signing rules are not confirmed yet. Wait for the connection to refresh and try again."
-    } else {
-        "This identity has no key on this device that can sign this action. Add or load a suitable key from the identity's keys, or select another identity."
-    }
+/// Explain what to do when no key of the identity can sign a contract. The
+/// supported networks accept no key with a spending limit or an expiry date
+/// there, so the advice is to add an unrestricted one, not to wait.
+pub(crate) fn contract_signing_key_notice() -> &'static str {
+    "This identity has no key on this device that can sign this action. Add or load a key without a spending limit or an expiry date from the identity's keys, or select another identity."
 }
 
 /// What a key chooser offers for one transaction: the purposes, security

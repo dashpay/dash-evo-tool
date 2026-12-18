@@ -117,7 +117,8 @@ pub enum FeatureGate {
     /// Gated at [`UserRole::Developer`]; the successor to the old overloaded
     /// developer-mode flag, which conflated this tier with Power-role disclosure.
     DeveloperTools,
-    /// Deleting index-only entries on the required protocol 14 or newer network.
+    /// Deleting index-only entries, introduced in protocol 14 and so always
+    /// available on the protocol 15 minimum DET requires.
     IndexOnlyDocumentDelete,
 }
 

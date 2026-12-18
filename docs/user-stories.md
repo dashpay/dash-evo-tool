@@ -432,7 +432,7 @@ As a developer, I want to shield DASH directly from my Core wallet so that I can
 - System creates an asset lock, waits for proof, and shields the credits.
 - The amount entered is the amount shielded: the fee the network takes is paid on top, shown before sending, and reserved by Max. When the wallet cannot cover that fee, the form says so instead of offering an amount.
 - Progress banner shows multi-step operation status.
-- On a network confirmed to run a Platform protocol older than 14, shielding is refused before any funds are locked, with a message to wait for the upgrade or choose another network.
+- On a network confirmed to run a Platform protocol older than 15, shielding is refused before any funds are locked, with a message to wait for the upgrade or choose another network.
 - Available when Expert view or Developer view is selected (DET requires Platform protocol 15 or newer).
 
 ### SND-008: Top up identity from Send screen [Implemented]
@@ -891,7 +891,7 @@ As a user, I want the app to sign with a key that can actually sign the action, 
 
 - On supported Platform networks (protocol 15 and newer), automatic key choice skips disabled and expired keys, keys limited to other contracts or document types, and keys bound to a contract group.
 - Only keys this device holds the private key of are chosen; among those, one without limits is preferred over a limited one.
-- Creating or updating a contract (including registering a token contract) accepts a key with a spending limit or future expiry on verified protocol 14. On protocol 15, or before the network version is verified, both automatic and manual selection require a key without either restriction. Open forms follow newly verified network rules; the backend confirms them again before signing and sending.
+- Creating or updating a contract (including registering a token contract) requires a key without a spending limit or future expiry in both automatic and manual selection (DET requires protocol 15, where the network refuses limited keys for contracts). The runtime still accepts such a key on a network verified at protocol 14, which DET no longer supports. When the identity has no such key, the form says to add one instead of waiting. Open forms follow newly verified network rules; the backend confirms them again before signing and sending.
 - Signing eligibility never hides imported identities, keys, contracts, documents, token prices or configuration. Disabled voting keys remain importable for history and key management but cannot cast votes.
 - For other actions where the user picks the key, limited and expired keys stay selectable, the key list marks them, and the key chooser shows a warning explaining the limit. Keys bound to another contract or document type are not offered.
 

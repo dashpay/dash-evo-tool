@@ -59,7 +59,9 @@ GUI starts or after it is closed, never against a running GUI.
    `cargo build --bin det-cli --features cli`. Record the commit SHA and
    `sha256sum "$BIN"` of the GUI binary (see
    [How to run a scenario](#how-to-run-a-scenario) for `BIN` and `DET_CLI`).
-2. Prepare a fresh data directory as described there, then, before the first GUI
+2. Prepare a fresh data directory as described there
+   (`DATADIR=$($S prepare-profile --session gate)`, with
+   `S=scripts/gui-testing/session.sh`), then, before the first GUI
    launch, select testnet and create an empty wallet used only for this run
    (the default network is **Mainnet**, so never launch the GUI first):
 
@@ -86,8 +88,8 @@ GUI starts or after it is closed, never against a running GUI.
    for local use. Check the balance with
    `det core-balances-get wallet-id=gate network=testnet`.
 4. Run `det network-info` and stop unless `active` is `testnet`, then launch the
-   GUI on that directory with `EXPECT_NET=testnet` (see the launch function
-   below). After every launch, confirm Testnet on screen before
+   GUI on that directory with `$S launch` (it re-checks the network itself; see
+   [How to run a scenario](#how-to-run-a-scenario)). After every launch, confirm Testnet on screen before
    any step that moves funds: if the saved network fails to start, the app
    falls back to another one (Mainnet first).
    Exercise the whole flow the PR touches, including creating every object it
@@ -100,15 +102,15 @@ GUI starts or after it is closed, never against a running GUI.
    capture the full screen: crop around it or omit the shot. Inspect every
    image before sharing it. Credits top-ups and similar setup can use
    `det identity-credits-topup` between GUI runs instead of the GUI.
-5. After every GUI session closes, before any relaunch, scan all
-   `gui-test-launch-*.log` and `det*.log` files in the data directory for
-   panics, as for any GUI test (rule 7). Each launch writes its own log and a
+5. After every GUI session closes, before any relaunch, run
+   `$S scan-logs --session gate`: it scans all `gui-test-launch-*.log` and
+   `det*.log` files in the data directory for panics (rule 7). Each launch writes its own log and a
    relaunch rotates `det.log`, so earlier sessions stay readable. Do the same
    after the refund session in step 6.
 6. **Return the funds.** Withdraw any Platform address balance to Core in the
    GUI first (Send screen, `WalletTask::WithdrawFromPlatformAddress`): no
    `det-cli` tool does this, and `platform-withdrawals-get` only queries. Then
-   close the GUI gracefully and wait for it to exit (see below). With `det`, withdraw identity and shielded credits to a Core
+   close the GUI gracefully (`$S stop-gui`). With `det`, withdraw identity and shielded credits to a Core
    address of the wallet: `identity-credits-withdraw wallet-id=gate
    identity-id=<id> to-address=<address> amount-credits=<credits>
    network=testnet`, and `shielded-withdraw wallet-id=gate to-address=<address>
@@ -406,72 +408,32 @@ rendering only.
 
 ## How to run a scenario
 
-Use a graphical session whose `DISPLAY` already points at the desktop you want
-to observe. Do not assume a display number: local desktops, SSH forwarding,
-CI, and headless X servers all use different values. Verify the selected
-display before launching:
+Run in a private session by default: `scripts/gui-testing/session.sh` starts
+its own display, session bus and window manager and leaves every desktop
+alone. To observe a desktop you chose yourself instead, set `DISPLAY`, verify
+it with `xdpyinfo` (package `x11-utils`) and never launch if it is unreachable;
+the scenario files guard their own launch line the same way.
 
-```bash
-if [ -n "${DISPLAY:-}" ] && xdpyinfo >/dev/null 2>&1; then
-  echo "Display $DISPLAY is reachable"
-else
-  echo "DISPLAY is unset or unreachable; set it to the desktop used for GUI testing and do not launch" >&2
-fi
-```
+`session.sh check` lists missing tools and an `apt-get install` line derived
+from `scripts/ci/release-qa/setup.sh`. It never installs anything: hand the line
+to someone with root. The script (Bash, no `sudo`) guarantees:
 
-Do not launch the app if the check printed the error. Scenarios guard their own
-launch line with the same test, so a pasted block skips the launch instead of
-closing your terminal.
+- its own Xvfb 1280x800x24 (`-displayfd`, no TCP, never `:99`), private D-Bus
+  session bus and openbox, readiness checked inside the session, any failure
+  aborts non-zero;
+- a throwaway `HOME`/`XDG_*` and `GSETTINGS_BACKEND=memory`; everything runs
+  under `env -i`, so no Wayland, bus, AT-SPI, session-manager or secret
+  variable of the caller reaches the app (winit would otherwise open the app on
+  the real desktop);
+- it records each process's pid and start time and stops only those, never by
+  name; it never kills the app (see `stop-gui`) and removes only the session
+  directory it created;
+- testnet only: `launch` runs `det-cli network-info` on the data directory and
+  refuses unless the active network is the expected one (`testnet` by default;
+  `mainnet` is refused outright).
 
-The check needs `xdpyinfo` (package `x11-utils` on Debian and Ubuntu). Without
-it a working display reads as unreachable and every scenario skips its launch,
-so confirm `command -v xdpyinfo` prints a path before you start.
-
-To leave every desktop alone, run in a private session, as release QA does.
-Requirements: its own display (Xvfb 1280x800x24, `-displayfd` so the number is
-allocated atomically, `-nolisten tcp`), window manager and session bus; a throwaway `HOME` and `GSETTINGS_BACKEND=memory` (the AT-SPI
-setup writes settings into the user's dconf); none of the desktop's Wayland,
-bus, AT-SPI or session-manager variables (winit prefers Wayland, so an
-inherited `WAYLAND_DISPLAY` would open the app on the real desktop); readiness
-checked inside the session; any failure aborts. Build and `export BIN DET_CLI`
-first (see below: the session's `HOME` hides your toolchain). This opens a shell
-in such a session; run every later command there, `stop_gui` (below) and then
-`exit` to stop it all. The shell has `pipefail` but no `errexit`: check each
-step's status. Skip the desktop `DISPLAY` check above: it would query the
-desktop. This recipe is for trusted single-user hosts: Xvfb has no access
-cookie, so any local user can connect to it. On a shared host create a private
-MIT-MAGIC-COOKIE file (`xauth`), start Xvfb with `-auth FILE`, and export the
-same file as `XAUTHORITY` for every client.
-
-```bash
-(
-set -euo pipefail
-HOME=$(mktemp -d); export HOME GSETTINGS_BACKEND=memory BROWSER=/bin/true
-unset WAYLAND_DISPLAY WAYLAND_SOCKET AT_SPI_BUS_ADDRESS AT_SPI_DISPLAY SESSION_MANAGER DBUS_SESSION_BUS_ADDRESS
-Xvfb -displayfd 3 -screen 0 1280x800x24 -nolisten tcp 3>"$HOME/display" & XVFB=$!
-trap 'kill "$XVFB" 2>/dev/null || true' EXIT
-for _ in $(seq 50); do [ -s "$HOME/display" ] && break; sleep 0.1; done
-DISPLAY=:$(cat "$HOME/display"); export DISPLAY
-xdpyinfo >/dev/null  # this session's own display
-dbus-run-session -- bash --noprofile --norc -euo pipefail -c '
-openbox --sm-disable & WM=$!
-for _ in $(seq 50); do xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id" && break; sleep 0.1; done
-kill -0 "$WM"; xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id"
-exec bash --noprofile --norc -o pipefail'
-)
-```
-
-On a minimal Ubuntu host, egui/eframe also needs an X keyboard library and a
-wgpu backend. Install missing packages only after the launch log identifies
-the corresponding failure. The full set `scripts/ci/release-qa/setup.sh`
-installs for a private display (minus its image-analysis libraries):
-
-```bash
-sudo apt-get install -y --no-install-recommends xvfb openbox x11-utils xdotool \
-  scrot mesa-vulkan-drivers libvulkan1 libegl1 libgl1 libxkbcommon-x11-0 \
-  libxcursor1 libxrandr2 libxi6 libx11-xcb1 at-spi2-core python3-pyatspi \
-  python3-mnemonic fonts-dejavu-core dbus-x11
-```
+This is for trusted single-user hosts: Xvfb has no access cookie, so any local
+user can connect to it.
 
 Build in the checkout under test, then ask Cargo for the effective target
 directory. This honors `CARGO_TARGET_DIR` and any `target-dir` configured in
@@ -486,106 +448,62 @@ DET_CLI="$TARGET_DIR/debug/det-cli"  # built by `cargo build --bin det-cli --fea
 test -x "$BIN"
 ```
 
-Prepare isolated state first, then launch the binary as a detached process.
-The app redirects some diagnostics into its data directory, so inspect both
-each session's launch log and `det*.log` (older builds also `det-stderr.log`)
-after a crash or panic. Every function below returns 1 on failure: stop at the first error.
+Every command below is its own process: pass the explicit session name each
+time, and run `det-cli` only while the GUI is closed.
 
 ```bash
-prepare_profile() {
-  DATADIR=$(mktemp -d) && cp .env.example "$DATADIR/.env" \
-    && return 0
-  DATADIR=; echo "data directory setup failed" >&2; return 1
-}
-prepare_profile
+S=scripts/gui-testing/session.sh
+$S check && $S start --name gate                   # private display, bus, window manager
+DATADIR=$($S prepare-profile --session gate)       # fresh data dir with .env.example
+# network and wallet setup with det-cli (gate steps 2 and 3), then:
+$S launch --session gate --bin "$BIN" --det-cli "$DET_CLI" [--a11y]
+$S run --session gate -- scrot -o "$PWD/shot.png"  # any command, inside the session
+$S stop-gui --session gate                         # Alt+F4, waits up to 70 s, never kills
+$S scan-logs --session gate                        # panic/crash markers in the data dir
+$S stop --session gate                             # refuses while the app runs
 ```
 
-Do the network and wallet setup in the gate's steps 2 and 3 now if this run
-needs them. For a gate run set `EXPECT_NET=testnet` first: the launch then
-re-checks `det network-info` immediately before starting the app. If the
-launch fails after the app started, `stop_gui` closes it gracefully; a profile
-whose app is still running must not be reused.
+- `launch` checks the active network (`--expect-net`, default `testnet`),
+  prints how many other `dash-evo-tool` processes exist (it leaves them alone),
+  writes `gui-test-launch-*.log` into the data directory, waits up to two
+  minutes for the window, sizes it to 1260x780 at 10,0 and prints its window id.
+  It refuses a second app in the same session. If it fails after the app
+  started, it closes the app like `stop-gui`; a profile whose app is still
+  running must not be reused.
+- `stop-gui` fails while the app runs and when it exits with a non-zero status.
+  A SIGKILL can corrupt the throwaway profile, so there is no kill option: close
+  a stuck app by hand. After closing the window by hand, still run `stop-gui`
+  to collect the exit status before any relaunch; only then run `det-cli` on
+  the same data directory.
+- `stop` leaves the data directory (a test wallet may still hold funds): delete
+  it by hand once the run, the refund and the log scan are done.
+- `run --session NAME [--env K=V] -- CMD` is how to reach the session's display
+  and bus (`xdotool`, `scrot`, an AT-SPI client). It refuses `--env` for
+  display, bus, `XDG_*` and similar variables. Run
+  `$S run --session gate -- xdotool windowactivate --sync "$WID"` again before
+  each click or key.
 
-```bash
-stop_gui() {  # Alt+F4 once the window exists, one 70 s deadline; never kill
-  [ -n "${APP_PID:-}" ] || return 0
-  local end=$((SECONDS + 70)) sent= pid=$APP_PID rc=0
-  while kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$end" ]; do
-    if [ -z "$sent" ]; then  # a late window is found here too
-      WID=$(xdotool search --onlyvisible --pid "$pid" | head -1)
-      [ -z "$WID" ] || { xdotool windowactivate --sync "$WID" key --clearmodifiers alt+F4; sent=1; }
-    fi
-    sleep 1
-  done
-  if kill -0 "$pid" 2>/dev/null; then
-    echo "app $pid is still running: do not reuse $DATADIR; close it by hand" >&2; return 1
-  fi
-  APP_PID=; wait "$pid" || rc=$?
-  [ "$rc" -eq 0 ] || { echo "app exited with status $rc; read $LOG and $DATADIR/det.log" >&2; return 1; }
-}
-launch_gui() {
-  [ -f "${DATADIR:-}/.env" ] || { echo "no prepared data directory" >&2; return 1; }
-  if [ -n "${EXPECT_NET:-}" ]; then
-    info=$(det network-info) || { echo "det network-info failed" >&2; return 1; }
-    printf '%s' "$info" | python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["active"] != sys.argv[1])' "$EXPECT_NET" \
-      || { echo "active network is not $EXPECT_NET" >&2; return 1; }
-  fi
-  pgrep -af dash-evo-tool  # informational
-  [ -z "${APP_PID:-}" ] || { echo "run stop_gui for the previous session first" >&2; return 1; }
-  LOG=$(mktemp "$DATADIR/gui-test-launch-XXXXXX.log") || return 1
-  DASH_EVO_DATA_DIR="$DATADIR" RUST_LOG=info,wgpu_hal=warn nohup "$BIN" >"$LOG" 2>&1 &
-  APP_PID=$!
-  WID=
-  for _ in $(seq 120); do  # a cold start can take up to two minutes
-    kill -0 "$APP_PID" 2>/dev/null || { echo "app exited early; see $LOG" >&2; return 1; }
-    WID=$(xdotool search --onlyvisible --pid "$APP_PID" | head -1)
-    [ -n "$WID" ] && break
-    sleep 1
-  done
-  [ -n "$WID" ] || { echo "no GUI window; read $LOG" >&2; stop_gui; return 1; }
-  { xdotool windowsize "$WID" 1260 780 windowmove "$WID" 10 0 windowactivate --sync "$WID" \
-    && xdotool getwindowgeometry "$WID"; } || { echo "could not place the window" >&2; stop_gui; return 1; }
-}
-trap stop_gui EXIT
-launch_gui
-```
+The app redirects some diagnostics into its data directory, so after a crash or
+panic inspect each session's launch log and `det*.log` (older builds also
+`det-stderr.log`).
 
-Run `xdotool windowactivate --sync "$WID"` again before each click or key. Close
-the app with `stop_gui`; after closing the window by hand, still run `stop_gui`
-to collect the exit status before any relaunch. Only then run `det-cli` on
-the same data directory. A SIGKILL can corrupt the throwaway profile.
+`scripts/gui-testing/selftest.sh` checks the script itself: it starts and stops
+a private session with no real app, exercises the refusals and verifies that no
+process, directory or X socket is left behind (it skips with a message when a
+tool is missing). Run it after changing the script.
 
 ### Accessibility tree
 
 Dash Evo Tool publishes its AccessKit tree over AT-SPI2 when accessibility is
-enabled. A headless Ubuntu session needs the accessibility bus and Python
-bindings:
-
-```bash
-sudo apt-get install -y at-spi2-core python3-pyatspi libglib2.0-bin  # gdbus
-```
-
-Run everything below in the private session above, so the app, `gdbus` and the
-AT-SPI client share its bus. Do not point them at a real desktop's user bus: the
-calls change that session's accessibility settings.
-
-```bash
-dbus-send --session --print-reply \
-  --dest=org.a11y.Bus /org/a11y/bus org.a11y.Bus.GetAddress
-gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
-  --method org.freedesktop.DBus.Properties.Set \
-  org.a11y.Status ScreenReaderEnabled '<true>'
-gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
-  --method org.freedesktop.DBus.Properties.Set \
-  org.a11y.Status IsEnabled '<true>'
-```
-
-Add `DASH_EVO_TOOL_ACCESSIBILITY=1` to the launch command, focus the window
-with `xdotool windowactivate "$WID"`, and inspect the tree with any AT-SPI
+enabled. `launch --a11y` (or `session.sh a11y --session NAME` beforehand) sets
+the accessibility flags on the **session's own** bus and starts the app with
+`DASH_EVO_TOOL_ACCESSIBILITY=1`; it never touches a desktop's settings. It needs
+`at-spi2-core` and `python3-pyatspi` (both in the `check` line). Focus the
+window with `xdotool windowactivate "$WID"` and inspect the tree with any AT-SPI
 client. This self-contained Python example prints roles and labels:
 
 ```bash
-python3 - <<'PY'
+$S run --session gate -- python3 - <<'PY'
 import pyatspi
 
 
@@ -605,7 +523,8 @@ An empty application list normally means the AT-SPI status flags are still
 disabled or the app window is not focused. The tree can lag during screen
 transitions and omits purely decorative visuals, so use it for semantic labels
 and structure while using screenshots for pixels, colors, and final visual
-confirmation. Capture durable screenshots with `scrot -o <path>.png`.
+confirmation. Capture durable screenshots with `$S run --session gate -- scrot
+-o <path>.png`.
 
 The complete recipe is versioned here because an installed `desktop-gui`
 automation skill is not available to every contributor. When present, that
@@ -614,10 +533,11 @@ skill may still provide convenient screenshot and input tooling.
 ## Non-negotiable safety rules
 
 1. **Always use an isolated data directory.** Never point `DASH_EVO_DATA_DIR`
-   at a real user's default location. Use a fresh `mktemp -d` per run, copy
-   `.env.example` into it, and adjust network config as the scenario requires.
-2. **Never touch an already-running instance.** Check `pgrep -af dash-evo-tool`
-   before launching; if one is already running, leave it alone and launch a
+   at a real user's default location. Use a fresh directory per run from
+   `session.sh prepare-profile` (it copies `.env.example`) and adjust network
+   config as the scenario requires.
+2. **Never touch an already-running instance.** `session.sh launch` reports
+   other `dash-evo-tool` processes (`pgrep -af dash-evo-tool` by hand); if one is already running, leave it alone and launch a
    second, separately-windowed instance for your test.
 3. **Never hardcode secrets in a scenario file.** Reference environment
    variable *names* only (matching the `tests/backend-e2e/` convention — e.g.
@@ -643,7 +563,7 @@ skill may still provide convenient screenshot and input tooling.
 7. **Check the logs, not just the screen.** A crash or panic doesn't always
    show a UI error — after every session check `det*.log` (older builds also
    `det-stderr.log`) in the test's data directory (or the default location if
-   unset) and every `gui-test-launch-*.log` for `panicked at`, `location=...rs:N` or `FATAL: SIG...` even when the UI
+   unset) and every `gui-test-launch-*.log` for `panicked at` (`session.sh scan-logs` greps for them), `location=...rs:N` or `FATAL: SIG...` even when the UI
    appeared to work.
 
 For annotated screenshots that show what changed in the UI between two builds (slides, release review), see the `visual-diff` skill in `.claude/skills/visual-diff/`.
@@ -748,7 +668,7 @@ one scenario silently invalidating another:
   sections below the fold). A fresh profile starts maximized; a profile with an
   `app.ron` restores its saved size, and the position can still be re-centered
   at start-up. Always set the size explicitly after the window appears (1260×780 at 10,0 on a 1280×800 display,
-  as the launch block does). Some settings sections are collapsible
+  as `session.sh launch` does). Some settings sections are collapsible
   *and* below the fold even after resizing: expect to expand a section, then
   scroll, before a control becomes visible — don't conclude a control doesn't
   exist from the first screenshot after expanding.

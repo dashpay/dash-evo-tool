@@ -795,8 +795,8 @@ pub enum TaskError {
         source: Box<platform_wallet::error::PlatformWalletError>,
     },
 
-    /// A top-up of an identity outside this wallet built or resumed its
-    /// funding transaction, then failed before the result was known. The
+    /// A top-up of an identity built or resumed its funding transaction, then
+    /// failed before the result was known. The
     /// funding transaction (`out_point`) stays saved for that identity, so a
     /// new one must not be built. `source` is the failure as it would have
     /// been reported alone.
@@ -812,12 +812,12 @@ pub enum TaskError {
         source: Box<TaskError>,
     },
 
-    /// An earlier top-up of this identity left a funding transaction in the
-    /// wallet that is not used up. A new top-up from the wallet balance is
-    /// refused until the saved funding is used, so the identity is not paid for
-    /// twice.
+    /// A wallet holds a funding transaction for a top-up of this identity that
+    /// is not used up: left by an unfinished top-up, or created beforehand. A
+    /// new top-up from the wallet balance is refused until the saved funding
+    /// is used, so the identity is not paid for twice.
     #[error(
-        "An earlier top-up of identity {identity_id} left its funds in a saved funding transaction, which may be in another of your wallets. Use the saved funding to finish it instead of paying again."
+        "Funds for a top-up of identity {identity_id} are already in a saved funding transaction, which may be in another of your wallets. Use the saved funding to finish the top-up instead of paying again."
     )]
     IdentityTopUpFundingExists {
         identity_id: dash_sdk::platform::Identifier,
@@ -5379,18 +5379,23 @@ pub(crate) fn ensure_existing_funding_covers_network_fee(
 /// The saved funding transaction of an earlier top-up of `identity_id` that is
 /// not used up, if the wallet holds one: it records that identity, or is bound
 /// to `owner_slot` when this is the identity's own wallet, and can still be
-/// resumed (a used one, or one recovered as used, cannot). A new funding for
-/// the same top-up must wait for it. Pure — no I/O.
+/// resumed (a used one, or one recovered as used, cannot). One below the
+/// network fee minimum `minimum_duffs` can never pay, so it is skipped; with
+/// the minimum unknown, none is. A new funding for the same top-up must wait
+/// for it. Pure — no I/O.
 pub(crate) fn unresolved_top_up_funding(
     tracked: &[TrackedAssetLock],
     identity_id: dash_sdk::platform::Identifier,
     owner_slot: Option<u32>,
+    minimum_duffs: Option<u64>,
 ) -> Option<dashcore::OutPoint> {
     use platform_wallet::AssetLockFundingType;
     tracked
         .iter()
         .find(|lock| {
             lock.status.is_resumable()
+                && minimum_duffs
+                    .is_none_or(|minimum| validate_asset_lock_minimum(lock.amount, minimum).is_ok())
                 && match lock.funding_type {
                     AssetLockFundingType::IdentityTopUpNotBound => {
                         lock.identity_recipient == Some(identity_id)
@@ -5410,10 +5415,16 @@ pub(crate) fn unresolved_top_up_funding_in(
     wallets: &[(crate::model::wallet::WalletSeedHash, Vec<TrackedAssetLock>)],
     identity_id: dash_sdk::platform::Identifier,
     owner: Option<(crate::model::wallet::WalletSeedHash, u32)>,
+    minimum_duffs: Option<u64>,
 ) -> Option<(crate::model::wallet::WalletSeedHash, dashcore::OutPoint)> {
     wallets.iter().find_map(|(wallet, tracked)| {
-        unresolved_top_up_funding(tracked, identity_id, own_identity_slot(owner, wallet))
-            .map(|out_point| (*wallet, out_point))
+        unresolved_top_up_funding(
+            tracked,
+            identity_id,
+            own_identity_slot(owner, wallet),
+            minimum_duffs,
+        )
+        .map(|out_point| (*wallet, out_point))
     })
 }
 
@@ -8946,13 +8957,14 @@ mod tests {
         saved.funding_type = AssetLockFundingType::IdentityTopUpNotBound;
         saved.identity_recipient = Some(identity);
         assert_eq!(
-            unresolved_top_up_funding(std::slice::from_ref(&saved), identity, None),
+            unresolved_top_up_funding(std::slice::from_ref(&saved), identity, None, None),
             Some(saved.out_point)
         );
         assert_eq!(
             unresolved_top_up_funding(
                 std::slice::from_ref(&saved),
                 dash_sdk::platform::Identifier::from([8; 32]),
+                None,
                 None
             ),
             None
@@ -8965,13 +8977,16 @@ mod tests {
         ] {
             saved.status = finished;
             assert_eq!(
-                unresolved_top_up_funding(&[saved.clone()], identity, None),
+                unresolved_top_up_funding(&[saved.clone()], identity, None, None),
                 None
             );
         }
         saved.status = AssetLockStatus::Built;
         saved.identity_recipient = None;
-        assert_eq!(unresolved_top_up_funding(&[saved], identity, None), None);
+        assert_eq!(
+            unresolved_top_up_funding(&[saved], identity, None, None),
+            None
+        );
     }
 
     /// An unfinished saved funding held by one wallet holds a new funding back
@@ -8989,13 +9004,14 @@ mod tests {
         let wallets = vec![(owner, Vec::new()), (holder, vec![saved.clone()])];
 
         assert_eq!(
-            unresolved_top_up_funding_in(&wallets, identity, None),
+            unresolved_top_up_funding_in(&wallets, identity, None, None),
             Some((holder, saved.out_point))
         );
         assert_eq!(
             unresolved_top_up_funding_in(
                 &wallets,
                 dash_sdk::platform::Identifier::from([8; 32]),
+                None,
                 None
             ),
             None
@@ -9022,33 +9038,76 @@ mod tests {
 
         let held = vec![(payer, Vec::new()), (owner, vec![bound.clone()])];
         assert_eq!(
-            unresolved_top_up_funding_in(&held, identity, link),
+            unresolved_top_up_funding_in(&held, identity, link, None),
             Some((owner, bound.out_point))
         );
         // The same slot in a wallet that does not hold the identity.
         let elsewhere = vec![(owner, Vec::new()), (unrelated, vec![bound.clone()])];
         assert_eq!(
-            unresolved_top_up_funding_in(&elsewhere, identity, link),
+            unresolved_top_up_funding_in(&elsewhere, identity, link, None),
             None
         );
         // An identity of no loaded wallet, or another slot of its wallet.
-        assert_eq!(unresolved_top_up_funding_in(&held, identity, None), None);
         assert_eq!(
-            unresolved_top_up_funding_in(&held, identity, Some((owner, 5))),
+            unresolved_top_up_funding_in(&held, identity, None, None),
+            None
+        );
+        assert_eq!(
+            unresolved_top_up_funding_in(&held, identity, Some((owner, 5)), None),
             None
         );
         bound.status = AssetLockStatus::Consumed;
         assert_eq!(
-            unresolved_top_up_funding(std::slice::from_ref(&bound), identity, Some(4)),
+            unresolved_top_up_funding(std::slice::from_ref(&bound), identity, Some(4), None),
             None
         );
         // A funding saved for registration at that slot is not a top-up's.
         bound.status = AssetLockStatus::Broadcast;
         bound.funding_type = AssetLockFundingType::IdentityRegistration;
         assert_eq!(
-            unresolved_top_up_funding(std::slice::from_ref(&bound), identity, Some(4)),
+            unresolved_top_up_funding(std::slice::from_ref(&bound), identity, Some(4), None),
             None
         );
+    }
+
+    /// A saved funding below the network fee minimum can never finish the
+    /// top-up, so it does not hold a new one back; one at the minimum does, and
+    /// so does any while the minimum is unknown.
+    #[test]
+    fn a_funding_below_the_network_fee_does_not_hold_back_a_new_one() {
+        use crate::model::asset_lock::confirmed_funding_for_test;
+        use platform_wallet::AssetLockFundingType;
+
+        let identity = dash_sdk::platform::Identifier::from([7; 32]);
+        let minimum = Some(50_500);
+        let bound = |amount| {
+            let mut lock = confirmed_funding_for_test(1, amount);
+            lock.identity_index = 4;
+            lock
+        };
+        let unbound = |amount| {
+            let mut lock = confirmed_funding_for_test(2, amount);
+            lock.funding_type = AssetLockFundingType::IdentityTopUpNotBound;
+            lock.identity_recipient = Some(identity);
+            lock
+        };
+        for lock in [bound(5_237), unbound(5_237)] {
+            let tracked = std::slice::from_ref(&lock);
+            assert_eq!(
+                unresolved_top_up_funding(tracked, identity, Some(4), minimum),
+                None
+            );
+            assert_eq!(
+                unresolved_top_up_funding(tracked, identity, Some(4), None),
+                Some(lock.out_point)
+            );
+        }
+        for lock in [bound(50_500), unbound(50_500)] {
+            assert_eq!(
+                unresolved_top_up_funding(std::slice::from_ref(&lock), identity, Some(4), minimum),
+                Some(lock.out_point)
+            );
+        }
     }
 
     /// Saved funding bound to wallet slot n pays only the identity at slot n of

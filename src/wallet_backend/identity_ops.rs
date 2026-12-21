@@ -8,14 +8,17 @@
 //! Upstream errors are classified into typed `TaskError` variants by the
 //! `map_identity_*` / `map_platform_address_fund_error` helpers.
 
-use crate::backend_task::error::{TaskError, unresolved_top_up_funding_in};
+use crate::backend_task::error::{
+    TaskError, unresolved_top_up_funding, unresolved_top_up_funding_in,
+};
+use crate::model::fee_estimation::identity_topup_min_funding_duffs;
 use crate::model::identity_balance::BalanceProvenance;
 use crate::model::wallet::WalletSeedHash;
 use dash_sdk::dpp::key_wallet::ChildIndex;
 use std::sync::Arc;
 
 use super::{
-    DetPlatformSigner, DetSigner, PlatformPathIndex, WalletBackend, WalletId,
+    DetPlatformSigner, DetSigner, PlatformPathIndex, WalletBackend, WalletId, funding_saved_or,
     map_external_top_up_error, map_identity_register_error, map_identity_top_up_error,
     map_platform_address_fund_error,
 };
@@ -730,10 +733,11 @@ impl WalletBackend {
         // Held until the top-up ends, and no new funding while an earlier
         // top-up of this identity still holds a saved one in any wallet.
         let _in_progress = self.begin_identity_top_up(identity_id)?;
-        if matches!(
+        let fresh = matches!(
             funding,
             platform_wallet::wallet::asset_lock::AssetLockFunding::FromWalletBalance { .. }
-        ) {
+        );
+        if fresh {
             self.ensure_no_unfinished_top_up_funding(
                 seed_hash,
                 identity_id,
@@ -768,7 +772,7 @@ impl WalletBackend {
                 let asset_lock_signer =
                     DetSigner::from_held(session.plaintext(), self.inner.network);
                 let wallet = self.resolve_wallet(seed_hash).await?;
-                let balance = wallet
+                let balance = match wallet
                     .identity()
                     .top_up_identity_with_funding(
                         &identity_id,
@@ -777,7 +781,31 @@ impl WalletBackend {
                         settings,
                     )
                     .await
-                    .map_err(|e| map_identity_top_up_error(identity_id, e))?;
+                {
+                    Ok(balance) => balance,
+                    Err(error) => {
+                        let mapped = map_identity_top_up_error(identity_id, error);
+                        // None was held before the call, so a funding now held
+                        // at the slot is the one it built: resume that one.
+                        let saved = if fresh {
+                            self.list_tracked_asset_locks(seed_hash)
+                                .await
+                                .ok()
+                                .and_then(|locks| {
+                                    unresolved_top_up_funding(
+                                        &locks,
+                                        identity_id,
+                                        Some(identity_index),
+                                        self.top_up_minimum_duffs(),
+                                    )
+                                })
+                                .map(|out_point| (*seed_hash, out_point))
+                        } else {
+                            None
+                        };
+                        return Err(funding_saved_or(identity_id, mapped, saved));
+                    }
+                };
                 let provenance =
                     Self::top_up_balance_provenance(&wallet, &identity_id, balance).await;
                 Ok((balance, provenance))
@@ -785,11 +813,18 @@ impl WalletBackend {
             .await
     }
 
+    /// The smallest funding a top-up can be paid from, if the network rules
+    /// in use give one.
+    fn top_up_minimum_duffs(&self) -> Option<u64> {
+        identity_topup_min_funding_duffs(self.sdk().version()).ok()
+    }
+
     /// Refuse a new funding for a top-up of `identity_id` while any loaded
     /// wallet holds a saved funding transaction that records that identity and
     /// can still be resumed: a retry must resume it, or the identity is paid
     /// for twice; in the identity's own wallet (`owner`, its link), also one
-    /// bound to its slot. The paying wallet's list must be readable; another
+    /// bound to its slot. One too small to pay the network fee is not waited
+    /// for. The paying wallet's list must be readable; another
     /// wallet that is not loaded cannot hold a funding to resume.
     async fn ensure_no_unfinished_top_up_funding(
         &self,
@@ -807,7 +842,7 @@ impl WalletBackend {
             }
         }
         if let Some((wallet, out_point)) =
-            unresolved_top_up_funding_in(&wallets, identity_id, owner)
+            unresolved_top_up_funding_in(&wallets, identity_id, owner, self.top_up_minimum_duffs())
         {
             return Err(TaskError::IdentityTopUpFundingExists {
                 identity_id,

@@ -4616,20 +4616,33 @@ fn map_external_top_up_error(
                 source: Arc::new(e),
             })
         }
-        error => {
-            let mapped = map_identity_top_up_error(identity_id, error);
-            match saved {
-                Some((wallet, out_point)) if !already_advises_against_funding_again(&mapped) => {
-                    TaskError::IdentityTopUpFundingSaved {
-                        identity_id,
-                        wallet,
-                        out_point,
-                        source: Box::new(mapped),
-                    }
-                }
-                _ => mapped,
+        error => funding_saved_or(
+            identity_id,
+            map_identity_top_up_error(identity_id, error),
+            saved,
+        ),
+    }
+}
+
+/// `mapped`, the failure of a top-up of `identity_id`, as
+/// [`TaskError::IdentityTopUpFundingSaved`] while its funding transaction
+/// `saved` is still held for the identity, unless it already says not to pay
+/// again.
+fn funding_saved_or(
+    identity_id: dash_sdk::platform::Identifier,
+    mapped: TaskError,
+    saved: Option<(WalletSeedHash, dash_sdk::dpp::dashcore::OutPoint)>,
+) -> TaskError {
+    match saved {
+        Some((wallet, out_point)) if !already_advises_against_funding_again(&mapped) => {
+            TaskError::IdentityTopUpFundingSaved {
+                identity_id,
+                wallet,
+                out_point,
+                source: Box::new(mapped),
             }
         }
+        _ => mapped,
     }
 }
 
@@ -6154,6 +6167,31 @@ mod tests {
 
     /// I5: the top-up façade carries the identity_id into the rejection
     /// variant so the user-facing message references the affected identity.
+    #[test]
+    fn an_own_top_up_timeout_with_its_funding_saved_says_to_use_it() {
+        let identity_id = dash_sdk::platform::Identifier::from([1; 32]);
+        let out_point = dash_sdk::dpp::dashcore::OutPoint::new(
+            dash_sdk::dpp::dashcore::Txid::from_byte_array([9; 32]),
+            0,
+        );
+        let timeout = || {
+            map_identity_top_up_error(
+                identity_id,
+                platform_wallet::error::PlatformWalletError::FinalityTimeout(out_point),
+            )
+        };
+        let saved = funding_saved_or(identity_id, timeout(), Some(([3; 32], out_point)));
+        assert!(
+            matches!(&saved, TaskError::IdentityTopUpFundingSaved { wallet, out_point: kept, .. }
+                if *wallet == [3; 32] && *kept == out_point),
+            "{saved:?}"
+        );
+        assert!(matches!(
+            funding_saved_or(identity_id, timeout(), None),
+            TaskError::AssetLockFinalityTimeout { .. }
+        ));
+    }
+
     #[test]
     fn map_identity_top_up_error_carries_identity_id() {
         let identity_id = dash_sdk::platform::Identifier::random();

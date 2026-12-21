@@ -35,8 +35,9 @@ use crate::ui::components::{
 use crate::ui::identity::funding_common::{
     FUNDING_FEE_NOT_COVERED, FundingMethod, TopUpFundingFit, WalletFundedScreenStep,
     asset_lock_amount_refusal, default_funding_state, deposit_event_outcome,
-    max_amount_after_fee_reserve, receive_deposit_ceiling_duffs, required_deposit_credits,
-    required_wallet_credits, show_network_fee_minimum, step_after_task_failure, top_up_funding_fit,
+    existing_funding_refusal, max_amount_after_fee_reserve, receive_deposit_ceiling_duffs,
+    required_deposit_credits, required_wallet_credits, show_network_fee_minimum,
+    step_after_task_failure, top_up_funding_fit,
 };
 use crate::ui::state::{AssetLockBalanceCache, PendingRequest, TrackedAssetLockCache};
 use crate::ui::theme::DashColors;
@@ -413,9 +414,11 @@ impl TopUpIdentityScreen {
         }
         let identity_id = self.identity.identity.id();
         let wallet_index = self.paying_wallet_slot(seed_hash);
+        let minimum_duffs = self.minimum_top_up_duffs();
         let usable = |lock: &&TrackedAssetLock| {
             lock.status.is_resumable()
                 && top_up_funding_fit(lock, identity_id, wallet_index) == TopUpFundingFit::Usable
+                && existing_funding_refusal(lock.amount, minimum_duffs).is_none()
         };
         if !locks.iter().any(|lock| usable(&lock)) {
             self.unresolved_funding = None;
@@ -2499,6 +2502,39 @@ mod tests {
         });
         assert!(screen.unresolved_funding.is_some());
         assert_eq!(screen.funding_asset_lock, Some(saved.out_point));
+    }
+
+    /// Saved funding below the network fee minimum cannot finish the top-up,
+    /// so it does not keep fresh funding locked.
+    #[test]
+    fn saved_funding_below_the_network_fee_does_not_hold_fresh_funding_back() {
+        use crate::model::asset_lock::confirmed_funding_for_test;
+
+        let (mut screen, context, _temp_dir) = dispatched_top_up_screen(0x47);
+        let seed_hash = screen
+            .wallet
+            .as_ref()
+            .and_then(|wallet| wallet.read().ok().map(|wallet| wallet.seed_hash()))
+            .expect("the form holds a wallet");
+        let identity_id = screen.identity.identity.id();
+        let mut small = confirmed_funding_for_test(1, 5_237);
+        small.funding_type = platform_wallet::AssetLockFundingType::IdentityTopUpNotBound;
+        small.identity_recipient = Some(identity_id);
+
+        screen.display_backend_task_error(
+            &context,
+            &TaskError::IdentityTopUpFundingExists {
+                identity_id,
+                wallet: seed_hash,
+                out_point: small.out_point,
+            },
+        );
+        assert!(screen.unresolved_funding.is_some());
+        screen.display_task_result(BackendTaskSuccessResult::TrackedAssetLocks {
+            seed_hash,
+            locks: vec![small],
+        });
+        assert!(screen.unresolved_funding.is_none());
     }
 
     /// Saved funding held by another wallet than the selected payer keeps the

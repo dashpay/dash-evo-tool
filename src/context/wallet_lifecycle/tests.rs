@@ -9174,6 +9174,78 @@ async fn existing_funding_below_the_network_fee_is_refused_by_every_task_that_ta
 /// How long a task may take to refuse a funding it must not use.
 const REFUSAL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// An unfinished top-up of an identity through its own wallet leaves funding
+/// bound to the identity's slot there, recording no identity. A new funding
+/// from a wallet balance is refused before anything is signed, whether the
+/// owner or another wallet pays, naming the holding wallet and the funding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn funding_at_the_owners_slot_holds_back_a_new_top_up_from_any_wallet() {
+    use crate::backend_task::BackendTask;
+    use crate::backend_task::identity::{
+        IdentityTask, IdentityTopUpInfo, TopUpIdentityFundingMethod,
+    };
+    use crate::backend_task::wallet::WalletTask;
+    use crate::model::asset_lock::confirmed_funding_for_test;
+    use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
+
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    let mut wallets = Vec::new();
+    for _ in 0..2 {
+        let seed = crate::test_support::keys::seed();
+        let wallet =
+            Wallet::new_from_seed(seed, Network::Testnet, None, None).expect("build wallet");
+        wallets.push(wallet.seed_hash());
+        ctx.register_wallet(wallet, &seed, WalletOrigin::Fresh)
+            .expect("register wallet");
+    }
+    let (owner, payer) = (wallets[0], wallets[1]);
+    ctx.run_backend_task(
+        BackendTask::WalletTask(WalletTask::ListTrackedAssetLocks { seed_hash: owner }),
+        sender.clone(),
+    )
+    .await
+    .expect("start the wallet backend");
+    let slot = 3;
+    let mut funding = confirmed_funding_for_test(1, 200_000);
+    funding.identity_index = slot;
+    let out_point = funding.out_point;
+    ctx.wallet_backend()
+        .expect("wallet backend")
+        .track_asset_lock_for_test(&owner, funding)
+        .await;
+    let identity = wallet_owned_qualified_identity(Some(slot));
+    let identity_id = identity.identity.id();
+    ctx.insert_local_qualified_identity(&identity, &Some((owner, slot)))
+        .expect("store the identity");
+
+    let sdk = ctx.sdk();
+    for paying in [owner, payer] {
+        let task = IdentityTask::TopUpIdentity(IdentityTopUpInfo {
+            qualified_identity: identity.clone(),
+            wallet: ctx.wallet_arc(&paying).expect("wallet"),
+            identity_funding_method: TopUpIdentityFundingMethod::FundWithWallet(200_000, slot, 0),
+        });
+        let refusal = tokio::time::timeout(
+            REFUSAL_DEADLINE,
+            ctx.run_identity_task(task, &sdk, sender.clone()),
+        )
+        .await;
+        assert!(
+            matches!(
+                &refusal,
+                Ok(Err(TaskError::IdentityTopUpFundingExists { identity_id: id, wallet, out_point: held }))
+                    if *id == identity_id && *wallet == owner && *held == out_point
+            ),
+            "paid by {}: expected IdentityTopUpFundingExists, got: {refusal:?}",
+            if paying == owner {
+                "the owner"
+            } else {
+                "another wallet"
+            }
+        );
+    }
+}
+
 /// Creating an identity with a funding too small for the fee the network takes
 /// for its keys is refused by the task itself, before the wallet backend — not
 /// started here — is asked for anything.

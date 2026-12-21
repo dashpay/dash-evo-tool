@@ -4626,9 +4626,10 @@ fn map_external_top_up_error(
 
 /// The failure of a top-up of `identity_id` from `owner`'s balance (the
 /// wallet and the identity's slot in it), as
-/// [`TaskError::IdentityTopUpFundingSaved`] when the failure names the funding
-/// transaction it built and `tracked` still holds that one for the identity.
-/// Another funding at the slot is never named as this top-up's.
+/// [`TaskError::IdentityTopUpFundingSaved`] when `tracked` still holds the
+/// funding transaction it built for the identity: the one a timeout names, or,
+/// for a failure naming none, the only one at the slot that can still pay (none
+/// was held before the top-up). With several, none is named.
 fn own_top_up_failure(
     identity_id: dash_sdk::platform::Identifier,
     error: platform_wallet::error::PlatformWalletError,
@@ -4637,21 +4638,25 @@ fn own_top_up_failure(
     minimum_duffs: Option<u64>,
 ) -> TaskError {
     let (wallet, slot) = owner;
-    let held = match &error {
-        platform_wallet::error::PlatformWalletError::FinalityTimeout(out_point) => Some(*out_point),
-        _ => None,
-    };
-    let saved = held
-        .and_then(|out_point| tracked.iter().find(|lock| lock.out_point == out_point))
-        .and_then(|lock| {
-            crate::backend_task::error::unresolved_top_up_funding(
-                std::slice::from_ref(lock),
-                identity_id,
-                Some(slot),
-                minimum_duffs,
-            )
-        })
-        .map(|out_point| (wallet, out_point));
+    let mut eligible = tracked.iter().filter(|lock| {
+        crate::backend_task::error::unresolved_top_up_funding(
+            std::slice::from_ref(*lock),
+            identity_id,
+            Some(slot),
+            minimum_duffs,
+        )
+        .is_some()
+    });
+    let saved = match &error {
+        platform_wallet::error::PlatformWalletError::FinalityTimeout(out_point) => {
+            eligible.find(|lock| lock.out_point == *out_point)
+        }
+        _ => match (eligible.next(), eligible.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        },
+    }
+    .map(|lock| (wallet, lock.out_point));
     funding_saved_or(
         identity_id,
         map_identity_top_up_error(identity_id, error),
@@ -6251,6 +6256,39 @@ mod tests {
             !matches!(unattributed, TaskError::IdentityTopUpFundingSaved { .. }),
             "{unattributed:?}"
         );
+    }
+
+    /// A failure that names no funding transaction is attributed the one
+    /// funding held at the slot only when it is the only one that can still
+    /// pay; a timeout naming a funding no longer held names none.
+    #[test]
+    fn an_own_top_up_failure_without_an_outpoint_names_the_only_funding_held() {
+        use crate::model::asset_lock::confirmed_funding_for_test;
+        use platform_wallet::error::PlatformWalletError as P;
+        use platform_wallet::wallet::asset_lock::tracked::AssetLockStatus;
+
+        let identity_id = dash_sdk::platform::Identifier::from([1; 32]);
+        let held = confirmed_funding_for_test(2, 50_500);
+        let failure = |tracked: &[_], error| {
+            own_top_up_failure(identity_id, error, tracked, ([3; 32], 0), Some(50_500))
+        };
+        let rejected = || P::TransactionBroadcast("rejected".to_string());
+        let names = |error: &TaskError| match error {
+            TaskError::IdentityTopUpFundingSaved { out_point, .. } => Some(*out_point),
+            _ => None,
+        };
+
+        let only = failure(std::slice::from_ref(&held), rejected());
+        assert_eq!(names(&only), Some(held.out_point), "{only:?}");
+
+        let small = confirmed_funding_for_test(3, 5_237);
+        let mut used = confirmed_funding_for_test(4, 50_500);
+        used.status = AssetLockStatus::Consumed;
+        for tracked in [vec![small], vec![used]] {
+            assert_eq!(names(&failure(&tracked, rejected())), None);
+        }
+        let gone = confirmed_funding_for_test(5, 50_500).out_point;
+        assert_eq!(names(&failure(&[held], P::FinalityTimeout(gone))), None);
     }
 
     /// I5: the top-up façade carries the identity_id into the rejection

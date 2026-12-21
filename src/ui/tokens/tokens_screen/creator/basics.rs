@@ -1,6 +1,6 @@
 use super::super::TokenNameLanguage;
 use super::*;
-use crate::model::token_creator::{DraftField, NameDraft, Section};
+use crate::model::token_creator::{DraftField, DraftInput, NameDraft, Section};
 use crate::ui::state::token_creator::Proposal;
 
 pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
@@ -52,32 +52,56 @@ fn names(ui: &mut Ui, state: &mut CreatorWorkspace) -> Option<egui::Response> {
     let mut first = None;
     if let Some(name) = state.draft.names.first_mut() {
         ui.columns(2, |columns| {
-            first = Some(text(
+            let singular = text(
                 &mut columns[0],
                 "Token name",
                 "name",
                 &mut name.singular,
                 &mut state.help,
-            ));
+            );
+            target(&columns[0], DraftInput::NameSingular(0), Some(&singular));
+            first = Some(singular);
             columns[0].small("Required. For example, StudioCredit.");
-            text(
+            let plural = text(
                 &mut columns[1],
                 "Plural name",
                 "plural",
                 &mut name.plural,
                 &mut state.help,
             );
+            target(&columns[1], DraftInput::NamePlural(0), Some(&plural));
             columns[1].small("Required. For example, StudioCredits.");
         });
     }
     ui.small("Use 3 to 25 UTF-8 bytes without spaces. Accented letters and other multibyte characters use more than one byte each.");
-    egui::CollapsingHeader::new("Names in other languages").show(ui, |ui| {
+    // A problem in another language opens the section; until it shows, the
+    // input is recorded as not yet drawn.
+    let hidden = state
+        .problems
+        .arrive
+        .filter(|arrive| *arrive == DraftField::TokenNames)
+        .and_then(|arrive| state.problems.input(arrive))
+        .filter(|&input| {
+            matches!(
+                input,
+                DraftInput::NameLanguage(row)
+                    | DraftInput::NameSingular(row @ 1..)
+                    | DraftInput::NamePlural(row @ 1..)
+                    if row < state.draft.names.len()
+            )
+        });
+    if let Some(input) = hidden {
+        target(ui, input, None);
+    }
+    let languages =
+        egui::CollapsingHeader::new("Names in other languages").open(hidden.map(|_| true));
+    languages.show(ui, |ui| {
         ui.label("Keep one set of names per language.");
         let mut remove = None;
         for (index, name) in state.draft.names.iter_mut().enumerate() {
             ui.push_id(index, |ui| {
                 let caption = label(ui, "Language", "localizations", &mut state.help);
-                egui::ComboBox::from_id_salt("language")
+                let language = egui::ComboBox::from_id_salt("language")
                     .selected_text(&name.language)
                     .show_ui(ui, |ui| {
                         for language in TokenNameLanguage::selection_order() {
@@ -90,21 +114,24 @@ fn names(ui: &mut Ui, state: &mut CreatorWorkspace) -> Option<egui::Response> {
                     })
                     .response
                     .labelled_by(caption.id);
+                target(ui, DraftInput::NameLanguage(index), Some(&language));
                 if index > 0 {
-                    text(
+                    let singular = text(
                         ui,
                         "Token name",
                         "name",
                         &mut name.singular,
                         &mut state.help,
                     );
-                    text(
+                    target(ui, DraftInput::NameSingular(index), Some(&singular));
+                    let plural = text(
                         ui,
                         "Plural name",
                         "plural",
                         &mut name.plural,
                         &mut state.help,
                     );
+                    target(ui, DraftInput::NamePlural(index), Some(&plural));
                     if ui.button("Remove language").clicked() {
                         remove = Some(index);
                     }

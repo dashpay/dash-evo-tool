@@ -28,7 +28,7 @@ use dash_sdk::dpp::{
             methods::DataContractCreateTransitionMethodsV0,
         },
     },
-    version::TryFromPlatformVersioned,
+    version::PlatformVersion,
 };
 use dash_sdk::platform::transition::{
     broadcast::BroadcastStateTransition, put_settings::PutSettings,
@@ -40,7 +40,31 @@ use std::collections::BTreeSet;
 #[derive(Debug, Default)]
 pub(crate) struct TokenCreationAcceptance {
     accepted: arc_swap::ArcSwapOption<RegistrationRecord>,
-    not_sent: arc_swap::ArcSwapOption<RegistrationRecord>,
+    refused: arc_swap::ArcSwapOption<RefusedRegistration>,
+}
+
+#[derive(Debug)]
+struct RefusedRegistration {
+    record: RegistrationRecord,
+    rejection: Option<Arc<TaskError>>,
+}
+
+impl RefusedRegistration {
+    fn error(&self) -> TaskError {
+        match &self.rejection {
+            Some(source) => TaskError::TokenCreatorRejected {
+                network: self.record.network,
+                owner: self.record.owner,
+                contract_id: self.record.contract_id,
+                source: source.clone(),
+            },
+            None => TaskError::TokenCreatorNotSent {
+                source: Box::new(dash_sdk::Error::DapiClientError(
+                    dash_sdk::dapi_client::DapiClientError::NoAvailableAddresses,
+                )),
+            },
+        }
+    }
 }
 
 async fn claim_after_preflight(
@@ -72,6 +96,23 @@ fn protocol(source: impl Into<Box<ProtocolError>>) -> TaskError {
     TaskError::from(dash_sdk::Error::Protocol(*source.into()))
 }
 
+pub(super) fn ensure_signed_contract_matches_review(
+    transition: &StateTransition,
+    reviewed: &DataContract,
+    version: &PlatformVersion,
+) -> Result<(), TaskError> {
+    let StateTransition::DataContractCreate(creation) = transition else {
+        return Err(TaskError::TokenCreatorChanged);
+    };
+    let expected =
+        DataContractInSerializationFormat::try_from_data_contract_for_transition(reviewed, version)
+            .map_err(protocol)?;
+    if creation.data_contract() != &expected {
+        return Err(TaskError::TokenCreatorChanged);
+    }
+    Ok(())
+}
+
 async fn reserve_reviewed_nonce(
     sdk: &Sdk,
     owner: Identifier,
@@ -95,7 +136,7 @@ async fn validate_creator_group_members(
     contract: &DataContract,
     owner: &Identity,
 ) -> Result<(), TaskError> {
-    use crate::model::token_creator::{DraftError, DraftIssue, Section};
+    use crate::model::token_creator::{DraftError, DraftField, DraftIssue, Section};
 
     let members: BTreeSet<_> = contract
         .groups()
@@ -124,7 +165,7 @@ async fn validate_creator_group_members(
                 return Err(TaskError::InvalidTokenDraft {
                     source: Box::new(DraftError::new(
                         Section::Groups,
-                        "Group member identity",
+                        DraftField::GroupMemberIdentity,
                         DraftIssue::GroupMemberNotFound { identity },
                     )),
                 });
@@ -314,11 +355,6 @@ impl AppContext {
         if version.protocol_version != prepared.protocol_version {
             return Err(TaskError::TokenCreatorChanged);
         }
-        let expected = DataContractInSerializationFormat::try_from_platform_versioned(
-            &prepared.contract,
-            version,
-        )
-        .map_err(protocol)?;
         let partial = PartialIdentity {
             id: owner,
             loaded_public_keys: BTreeMap::from([(prepared.key.id(), prepared.key.clone())]),
@@ -338,12 +374,7 @@ impl AppContext {
         )
         .await
         .map_err(protocol)?;
-        let StateTransition::DataContractCreate(creation) = &transition else {
-            return Err(TaskError::TokenCreatorChanged);
-        };
-        if creation.data_contract() != &expected {
-            return Err(TaskError::TokenCreatorChanged);
-        }
+        ensure_signed_contract_matches_review(&transition, &prepared.contract, version)?;
         let contract_bytes = prepared
             .contract
             .serialize_to_bytes_with_platform_version(version)
@@ -377,7 +408,7 @@ impl AppContext {
                 .map_err(|source| TaskError::InvalidTokenDraft {
                     source: Box::new(crate::model::token_creator::DraftError::protocol(
                         crate::model::token_creator::Section::Review,
-                        "Contract size",
+                        crate::model::token_creator::DraftField::ContractSize,
                         source,
                     )),
                 })?;
@@ -397,8 +428,8 @@ impl AppContext {
             || chrono::Utc::now().timestamp_millis().max(0) as u64,
         )
         .await?;
-        // A corrected retry may reuse the immutable record; its previous no-send proof is spent.
-        self.token_creation_acceptance.not_sent.store(None);
+        // A corrected retry may reuse the immutable record. The previous refusal no longer applies.
+        self.token_creation_acceptance.refused.store(None);
         if let Err(error) = transition.broadcast(sdk, settings()).await {
             return self.creator_broadcast_error(&journal, record, error);
         }
@@ -419,23 +450,54 @@ impl AppContext {
     ) -> Result<BackendTaskSuccessResult, TaskError> {
         // With retries=0 the bare variant occurs before transport initialization. The
         // NoAvailableAddressesToRetry wrapper can follow a send and is deliberately excluded.
-        if matches!(
+        let rejection = if matches!(
             source,
             dash_sdk::Error::DapiClientError(
                 dash_sdk::dapi_client::DapiClientError::NoAvailableAddresses
             )
         ) {
             record.status = RegistrationStatus::NotSubmitted;
-            self.token_creation_acceptance
-                .not_sent
-                .store(Some(Arc::new(record.clone())));
-            journal.update(&record)?;
-            self.token_creation_acceptance.not_sent.store(None);
-            return Err(TaskError::TokenCreatorNotSent {
-                source: Box::new(source),
-            });
-        }
-        self.creator_unknown(journal, record, source)
+            None
+        } else if let dash_sdk::Error::Protocol(ProtocolError::ConsensusError(cause)) = &source {
+            // A bare CheckTx refusal precedes acceptance. An existing contract still needs a read.
+            let report = RegistrationStatus::reported(Some(cause));
+            if report == RegistrationStatus::ReportedExistingContract {
+                return self.creator_unknown(journal, record, source);
+            }
+            record.status = RegistrationStatus::Rejected;
+            let rejection =
+                if let RegistrationStatus::ReportedMissingGroupMember(member_id) = report {
+                    TaskError::RegistrationGroupMemberNotFound {
+                        member_id,
+                        source: Box::new(source),
+                    }
+                } else {
+                    match TaskError::from(source) {
+                        TaskError::SdkError { source_error } => {
+                            TaskError::PlatformRejected { source_error }
+                        }
+                        classified => classified,
+                    }
+                };
+            Some(Arc::new(rejection))
+        } else {
+            return self.creator_unknown(journal, record, source);
+        };
+        let refused = Arc::new(RefusedRegistration { record, rejection });
+        self.token_creation_acceptance
+            .refused
+            .store(Some(refused.clone()));
+        self.settle_creator_refusal(journal, &refused)
+    }
+
+    fn settle_creator_refusal(
+        &self,
+        journal: &TokenRegistrationJournal,
+        refused: &RefusedRegistration,
+    ) -> Result<BackendTaskSuccessResult, TaskError> {
+        journal.update(&refused.record)?;
+        self.token_creation_acceptance.refused.store(None);
+        Err(refused.error())
     }
 
     fn creator_unknown(
@@ -444,7 +506,7 @@ impl AppContext {
         mut record: RegistrationRecord,
         source: dash_sdk::Error,
     ) -> Result<BackendTaskSuccessResult, TaskError> {
-        record.status = RegistrationStatus::Unknown;
+        record.status = RegistrationStatus::reported(source.consensus_error());
         if let Err(error) = journal.update(&record) {
             tracing::warn!(
                 ?error,
@@ -452,6 +514,7 @@ impl AppContext {
             );
         }
         Err(TaskError::TokenCreatorUnconfirmed {
+            network: record.network,
             contract_id: record.contract_id,
             source: Box::new(source),
         })
@@ -467,6 +530,7 @@ impl AppContext {
             record.status = RegistrationStatus::Conflict;
             journal.update(&record)?;
             return Err(TaskError::TokenCreatorConflict {
+                network: record.network,
                 contract_id: record.contract_id,
             });
         }
@@ -575,20 +639,14 @@ impl AppContext {
             let accepted = record.contract().map_err(protocol)?;
             return self.creator_accept(&journal, record, accepted);
         }
-        if let Some(proven) = self.token_creation_acceptance.not_sent.load_full() {
+        if let Some(refused) = self.token_creation_acceptance.refused.load_full() {
             let mut expected = record.clone();
-            expected.status = RegistrationStatus::NotSubmitted;
-            if expected == *proven {
-                journal.update(&proven)?;
-                self.token_creation_acceptance.not_sent.store(None);
-                return Err(TaskError::TokenCreatorNotSent {
-                    source: Box::new(dash_sdk::Error::DapiClientError(
-                        dash_sdk::dapi_client::DapiClientError::NoAvailableAddresses,
-                    )),
-                });
+            expected.status = refused.record.status;
+            if expected == refused.record {
+                return self.settle_creator_refusal(&journal, &refused);
             }
         }
-        if record.status == RegistrationStatus::NotSubmitted {
+        if record.status.can_retry() {
             return Err(TaskError::TokenCreatorChanged);
         }
         match await_network_request_with_timeout(
@@ -600,7 +658,12 @@ impl AppContext {
         {
             Some(contract) => self.creator_accept(&journal, record, contract),
             None => {
-                record.status = RegistrationStatus::Unknown;
+                if matches!(
+                    record.status,
+                    RegistrationStatus::Submitted | RegistrationStatus::Conflict
+                ) {
+                    record.status = RegistrationStatus::Unknown;
+                }
                 journal.update(&record)?;
                 Ok(BackendTaskSuccessResult::TokenCreationOutcome(Box::new(
                     RegistrationOutcome {
@@ -642,7 +705,60 @@ mod tests {
         };
         (record, contract)
     }
-    use dash_sdk::dpp::version::PlatformVersion;
+
+    #[tokio::test]
+    async fn token_contract_recovery_accepts_the_signed_document_definition() {
+        use dash_sdk::dpp::data_contract::accessors::v1::DataContractV1Setters;
+
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let (mut record, _) = fixture(&context);
+        let version = PlatformVersion::get(16).unwrap();
+        let mut draft = TokenDraft::example(false);
+        draft.documents = serde_json::json!({
+            "note": {
+                "type": "object",
+                "properties": {"author": {"type": "identifier", "position": 0}},
+                "required": ["author"],
+                "additionalProperties": false
+            }
+        })
+        .to_string();
+        let params = draft
+            .parse(record.owner, context.network, version, 0)
+            .unwrap();
+        let reviewed = canonical_contract(record.owner, record.nonce, params, version).unwrap();
+        record.contract_bytes = reviewed
+            .serialize_to_bytes_with_platform_version(version)
+            .unwrap();
+        let signed = DataContractInSerializationFormat::try_from_data_contract_for_transition(
+            &reviewed, version,
+        )
+        .unwrap();
+        let mut accepted =
+            DataContract::try_from_platform_versioned(signed, false, &mut vec![], version).unwrap();
+        accepted.set_created_at(Some(1234));
+        context
+            .token_registration_journal()
+            .unwrap()
+            .claim(&record)
+            .unwrap();
+        let mut sdk = mock_sdk();
+        sdk.mock()
+            .expect_fetch(record.contract_id, Some(accepted))
+            .await
+            .unwrap();
+        let result = context.check_token_creation(&sdk).await;
+        assert!(
+            matches!(result, Ok(BackendTaskSuccessResult::TokenCreationOutcome(ref outcome))
+            if outcome.record.status == RegistrationStatus::Confirmed),
+            "{result:?}"
+        );
+        assert_eq!(
+            context.token_registration_record().unwrap().unwrap().status,
+            RegistrationStatus::Confirmed
+        );
+    }
 
     #[tokio::test]
     async fn allocation_expiring_during_preflight_never_claims_or_broadcasts() {
@@ -843,7 +959,7 @@ mod tests {
             assert!(
                 context
                     .token_creation_acceptance
-                    .not_sent
+                    .refused
                     .load_full()
                     .is_none()
             );
@@ -956,7 +1072,7 @@ mod tests {
                 assert!(
                     context
                         .token_creation_acceptance
-                        .not_sent
+                        .refused
                         .load_full()
                         .is_none()
                 );
@@ -970,6 +1086,291 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn creator_review_feedback_rejection_survives_a_transient_journal_failure() {
+        use dash_sdk::dpp::consensus::state::group::IdentityMemberOfGroupNotFoundError;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::wallet_backend::kv_test_support::FailingKv::default());
+        let context = crate::context::test_support::test_app_context_with_kv(
+            dir.path(),
+            Arc::new(crate::wallet_backend::DetKv::from_store(store.clone())),
+        );
+        let (mut record, _) = fixture(&context);
+        record.status = RegistrationStatus::Submitted;
+        let journal = context.token_registration_journal().unwrap();
+        journal.claim(&record).unwrap();
+        store.fail_next_puts_containing("token-registration", 1);
+        let member = Identifier::from([5; 32]);
+        let cause = IdentityMemberOfGroupNotFoundError::new(record.contract_id, 0, member).into();
+        let source = dash_sdk::Error::Protocol(ProtocolError::ConsensusError(Box::new(cause)));
+        assert!(matches!(
+            context.creator_broadcast_error(&journal, record.clone(), source),
+            Err(TaskError::TokenCreatorJournal { .. })
+        ));
+        assert!(matches!(
+            journal.claim(&record),
+            Err(TaskError::TokenCreatorBusy)
+        ));
+        drop(journal);
+        let mut sdk = mock_sdk();
+        sdk.mock()
+            .expect_fetch::<DataContract, _>(record.contract_id, None)
+            .await
+            .unwrap();
+        let error = context.check_token_creation(&sdk).await.unwrap_err();
+        assert!(error.to_string().contains(&format!("{member}")), "{error}");
+        assert_eq!(
+            context.token_registration_record().unwrap().unwrap().status,
+            RegistrationStatus::Rejected
+        );
+    }
+
+    #[tokio::test]
+    async fn registration_feedback_wait_rejection_retains_safe_cause_across_status_checks() {
+        use crate::model::fee_estimation::format_credits_as_dash;
+        use dash_sdk::dpp::consensus::{
+            ConsensusError,
+            basic::data_contract::{
+                DecimalsOverLimitError, InvalidTokenBaseSupplyError, InvalidTokenLanguageCodeError,
+                InvalidTokenNameCharacterError, InvalidTokenNameLengthError,
+            },
+            state::identity::IdentityInsufficientBalanceError,
+        };
+        use dash_sdk::dpp::consensus::basic::{
+            contract_moderation::DocumentActionFeesWithoutModerationError,
+            data_contract::{NonTransferableTokenTradeableError, PreProgrammedDistributionAmountOverLimitError},
+            token::InvalidTokenOncePerIdentityDistributionAmountError,
+        };
+        use dash_sdk::dpp::consensus::state::document::referenced_document_type_not_deletable_error::ReferencedDocumentTypeNotDeletableError;
+        let cases: [(ConsensusError, Vec<String>); 11] = [
+            (
+                NonTransferableTokenTradeableError::new(0).into(),
+                vec!["transfer".into(), "trading".into()],
+            ),
+            (
+                DocumentActionFeesWithoutModerationError::new("opaque".into()).into(),
+                vec!["moderator".into(), "fee".into()],
+            ),
+            (
+                InvalidTokenOncePerIdentityDistributionAmountError::new(0, 100).into(),
+                vec!["claim".into(), "100".into()],
+            ),
+            (
+                PreProgrammedDistributionAmountOverLimitError::new(0, 1_758_140_722_000).into(),
+                vec!["scheduled".into(), "reduce".into()],
+            ),
+            (
+                ReferencedDocumentTypeNotDeletableError::new(
+                    Identifier::from([5; 32]),
+                    "opaque".into(),
+                    "opaque".into(),
+                )
+                .into(),
+                vec!["permanent".into(), "reference".into()],
+            ),
+            (
+                IdentityInsufficientBalanceError::new(
+                    Identifier::from([5; 32]),
+                    100_000_000_000,
+                    300_000_000_000,
+                )
+                .into(),
+                vec![
+                    format_credits_as_dash(100_000_000_000),
+                    format_credits_as_dash(300_000_000_000),
+                    "top up".into(),
+                ],
+            ),
+            (
+                DecimalsOverLimitError::new(20, 8).into(),
+                vec!["decimal".into(), "8".into()],
+            ),
+            (
+                InvalidTokenBaseSupplyError::new(u64::MAX).into(),
+                vec!["supply".into()],
+            ),
+            (
+                InvalidTokenLanguageCodeError::new("opaque".into()).into(),
+                vec!["language code".into()],
+            ),
+            (
+                InvalidTokenNameCharacterError::new("singular form".into(), "opaque".into()).into(),
+                vec!["name".into(), "character".into()],
+            ),
+            (
+                InvalidTokenNameLengthError::new(30, 3, 24, "singular form").into(),
+                vec!["name".into(), "24".into()],
+            ),
+        ];
+        for (cause, expected) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let context = crate::context::test_support::test_app_context(dir.path());
+            let (mut record, _) = fixture(&context);
+            record.status = RegistrationStatus::Submitted;
+            let journal = context.token_registration_journal().unwrap();
+            journal.claim(&record).unwrap();
+            let error = context
+                .creator_unknown(
+                    &journal,
+                    record.clone(),
+                    dash_sdk::error::StateTransitionBroadcastError {
+                        code: 12345,
+                        message: "opaque".into(),
+                        cause: Some(cause),
+                    }
+                    .into(),
+                )
+                .unwrap_err();
+            assert!(format!("{error:?}").contains("opaque"));
+            let message = error.to_string();
+            for expected in expected {
+                assert!(
+                    message.to_lowercase().contains(&expected.to_lowercase()),
+                    "{message} lacks {expected}"
+                );
+            }
+            assert!(!message.contains("opaque"));
+            assert!(message.contains("status"));
+            drop(journal);
+            let mut sdk = mock_sdk();
+            sdk.mock()
+                .expect_fetch::<DataContract, _>(record.contract_id, None)
+                .await
+                .unwrap();
+            context.check_token_creation(&sdk).await.unwrap();
+            let saved = context.token_registration_record().unwrap().unwrap();
+            assert_eq!(
+                saved
+                    .status
+                    .pending_message(saved.network, saved.contract_id),
+                message
+            );
+            assert!(saved.blocks_registration());
+            assert!(matches!(
+                context.token_registration_journal().unwrap().claim(&record),
+                Err(TaskError::TokenCreatorBusy)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn creator_feedback_distinguishes_checktx_refusal_from_a_wait_stream_report() {
+        use dash_sdk::dpp::consensus::state::group::IdentityMemberOfGroupNotFoundError;
+        for checktx in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let context = crate::context::test_support::test_app_context(dir.path());
+            let (mut record, _) = fixture(&context);
+            record.status = RegistrationStatus::Submitted;
+            let journal = context.token_registration_journal().unwrap();
+            journal.claim(&record).unwrap();
+            let member = Identifier::from([5; 32]);
+            let cause =
+                IdentityMemberOfGroupNotFoundError::new(record.contract_id, 0, member).into();
+            let result = if checktx {
+                context.creator_broadcast_error(
+                    &journal,
+                    record.clone(),
+                    dash_sdk::Error::Protocol(ProtocolError::ConsensusError(Box::new(cause))),
+                )
+            } else {
+                context.creator_unknown(
+                    &journal,
+                    record.clone(),
+                    dash_sdk::error::StateTransitionBroadcastError {
+                        code: 40007,
+                        message: "opaque".into(),
+                        cause: Some(cause),
+                    }
+                    .into(),
+                )
+            };
+            let error = result.unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("{member}")) && message.contains("group"),
+                "{message}"
+            );
+            let saved = journal.read().unwrap().unwrap();
+            assert!(!message.contains("40007"));
+            if checktx {
+                assert_eq!(saved.status, RegistrationStatus::Rejected);
+                journal
+                    .claim(&record)
+                    .expect("a new, explicitly approved attempt is allowed");
+            } else {
+                assert!(format!("{error:?}").contains("40007"));
+                assert!(saved.blocks_registration());
+                drop(journal);
+                let mut sdk = mock_sdk();
+                sdk.mock()
+                    .expect_fetch::<DataContract, _>(record.contract_id, None)
+                    .await
+                    .unwrap();
+                let BackendTaskSuccessResult::TokenCreationOutcome(checked) =
+                    context.check_token_creation(&sdk).await.unwrap()
+                else {
+                    panic!("expected receipt")
+                };
+                assert_eq!(
+                    checked.record.status,
+                    RegistrationStatus::ReportedMissingGroupMember(member)
+                );
+                assert_eq!(
+                    context.token_registration_record().unwrap(),
+                    Some(checked.record.clone())
+                );
+                assert!(checked.record.blocks_registration());
+            }
+        }
+    }
+
+    #[test]
+    fn creator_feedback_an_uncertain_broadcast_cannot_be_overruled_by_a_later_rejection() {
+        use dash_sdk::dpp::consensus::state::group::IdentityMemberOfGroupNotFoundError;
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let (record, _) = fixture(&context);
+        let journal = context.token_registration_journal().unwrap();
+        journal.claim(&record).unwrap();
+        let cause =
+            IdentityMemberOfGroupNotFoundError::new(record.contract_id, 0, record.owner).into();
+        let source = dash_sdk::Error::Protocol(ProtocolError::ConsensusError(Box::new(cause)));
+        let wrapped = dash_sdk::Error::StateTransitionResultUnconfirmed(Box::new(source));
+        assert!(matches!(
+            context.creator_broadcast_error(&journal, record.clone(), wrapped),
+            Err(TaskError::TokenCreatorUnconfirmed { .. })
+        ));
+        assert_eq!(
+            journal.read().unwrap().unwrap().status,
+            RegistrationStatus::Unknown
+        );
+        assert!(matches!(
+            journal.claim(&record),
+            Err(TaskError::TokenCreatorBusy)
+        ));
+    }
+
+    #[test]
+    fn creator_feedback_an_existing_contract_requires_reconciliation_before_another_payment() {
+        use dash_sdk::dpp::consensus::state::data_contract::data_contract_already_present_error::DataContractAlreadyPresentError;
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let (record, _) = fixture(&context);
+        let journal = context.token_registration_journal().unwrap();
+        journal.claim(&record).unwrap();
+        let cause = DataContractAlreadyPresentError::new(record.contract_id).into();
+        let source = dash_sdk::Error::Protocol(ProtocolError::ConsensusError(Box::new(cause)));
+        assert!(
+            context
+                .creator_broadcast_error(&journal, record.clone(), source)
+                .is_err()
+        );
+        assert!(matches!(
+            journal.claim(&record),
+            Err(TaskError::TokenCreatorBusy)
+        ));
     }
 
     #[test]

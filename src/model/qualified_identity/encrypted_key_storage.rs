@@ -9,8 +9,7 @@ use bincode::{BorrowDecode, Decode, Encode};
 use dash_sdk::dashcore_rpc::dashcore::Network;
 use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeyGettersV0;
 use dash_sdk::dpp::identity::{KeyID, Purpose, SecurityLevel};
-use dash_sdk::dpp::key_wallet::bip32::ChildNumber;
-use dash_sdk::dpp::key_wallet::bip32::DerivationPath;
+use dash_sdk::dpp::key_wallet::bip32::{ChildIndex, ChildNumber, DerivationPath};
 use dash_sdk::platform::IdentityPublicKey;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -151,19 +150,19 @@ impl Encode for WalletDerivationPath {
         // Encode each `ChildNumber` in the `DerivationPath`
         for child in &self.derivation_path {
             match child {
-                ChildNumber::Normal { index } => {
+                ChildNumber::Normal(index) => {
                     0u8.encode(encoder)?; // Discriminant for Normal
-                    index.encode(encoder)?;
+                    index.get().encode(encoder)?;
                 }
-                ChildNumber::Hardened { index } => {
+                ChildNumber::Hardened(index) => {
                     1u8.encode(encoder)?; // Discriminant for Hardened
-                    index.encode(encoder)?;
+                    index.get().encode(encoder)?;
                 }
-                ChildNumber::Normal256 { index } => {
+                ChildNumber::Normal256(index) => {
                     2u8.encode(encoder)?; // Discriminant for Normal256
                     index.encode(encoder)?;
                 }
-                ChildNumber::Hardened256 { index } => {
+                ChildNumber::Hardened256(index) => {
                     3u8.encode(encoder)?; // Discriminant for Hardened256
                     index.encode(encoder)?;
                 }
@@ -187,18 +186,13 @@ impl<C> Decode<C> for WalletDerivationPath {
         for _ in 0..path_len {
             let discriminant = u8::decode(decoder)?;
             let child_number = match discriminant {
-                0 => ChildNumber::Normal {
-                    index: u32::decode(decoder)?,
-                },
-                1 => ChildNumber::Hardened {
-                    index: u32::decode(decoder)?,
-                },
-                2 => ChildNumber::Normal256 {
-                    index: <[u8; 32]>::decode(decoder)?,
-                },
-                3 => ChildNumber::Hardened256 {
-                    index: <[u8; 32]>::decode(decoder)?,
-                },
+                0 | 1 => {
+                    let index = ChildIndex::new(u32::decode(decoder)?)
+                        .map_err(|error| DecodeError::OtherString(error.to_string()))?;
+                    ChildNumber::from_idx(index, discriminant == 1)
+                }
+                2 => ChildNumber::Normal256(<[u8; 32]>::decode(decoder)?),
+                3 => ChildNumber::Hardened256(<[u8; 32]>::decode(decoder)?),
                 _ => return Err(DecodeError::OtherString("Invalid ChildNumber type".into())),
             };
             path.push(child_number);
@@ -1005,6 +999,47 @@ mod tests {
     use std::collections::BTreeMap;
 
     use crate::wallet_backend::leak_test_support::{assert_no_leak_bytes, distinctive_secret_32};
+
+    #[test]
+    fn wallet_derivation_path_preserves_legacy_bytes_and_rejects_invalid_indices() {
+        let config = bincode::config::standard();
+        let seed_hash = [0u8; 32];
+        let index = (1u32 << 31) - 1;
+        let wide = [0xfeu8; 32];
+        let bytes = bincode::encode_to_vec(
+            (
+                seed_hash,
+                4usize,
+                (0u8, index),
+                (1u8, index),
+                (2u8, wide),
+                (3u8, wide),
+            ),
+            config,
+        )
+        .unwrap();
+        let (stored, consumed): (WalletDerivationPath, _) =
+            bincode::decode_from_slice(&bytes, config).unwrap();
+        assert_eq!(consumed, bytes.len());
+        assert_eq!(
+            stored.derivation_path.as_ref(),
+            &[
+                ChildNumber::Normal(ChildIndex::new(index).unwrap()),
+                ChildNumber::Hardened(ChildIndex::new(index).unwrap()),
+                ChildNumber::Normal256(wide),
+                ChildNumber::Hardened256(wide),
+            ]
+        );
+        assert_eq!(bincode::encode_to_vec(stored, config).unwrap(), bytes);
+
+        for tag in [0u8, 1] {
+            let malformed =
+                bincode::encode_to_vec((seed_hash, 1usize, tag, 1u32 << 31), config).unwrap();
+            assert!(
+                bincode::decode_from_slice::<WalletDerivationPath, _>(&malformed, config).is_err()
+            );
+        }
+    }
 
     #[test]
     fn legacy_hash160_normalization_preserves_key_identity_and_is_idempotent() {

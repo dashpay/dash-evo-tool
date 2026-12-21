@@ -132,9 +132,9 @@ mod tests {
     use super::*;
     use crate::context::test_support::identity_public_key;
     use dash_sdk::dpp::identity::{Purpose, SecurityLevel};
-    use dash_sdk::dpp::key_wallet::bip32::{DerivationPath, KeyDerivationType};
+    use dash_sdk::dpp::key_wallet::bip32::{ChildIndex, DerivationPath, KeyDerivationType};
     use dash_sdk::dpp::platform_value::BinaryData;
-    use dash_sdk::dpp::secp256k1::SecretKey;
+    use secp256k1::SecretKey;
 
     /// A real curve public key keyed off `n`, so its p2pkh address is a valid
     /// point (not a fabricated hash).
@@ -183,10 +183,9 @@ mod tests {
         DerivationPath::identity_authentication_path(
             Network::Testnet,
             KeyDerivationType::ECDSA,
-            identity_index,
-            key_index,
+            ChildIndex::new(identity_index).unwrap(),
+            ChildIndex::new(key_index).unwrap(),
         )
-        .unwrap()
     }
 
     /// The signing-critical case: a User identity's ECDSA authentication key

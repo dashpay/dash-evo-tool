@@ -38,7 +38,7 @@ use dash_sdk::dpp::dashcore::Network;
 use dash_sdk::dpp::dashcore::ecdsa::{EcdsaError, EcdsaPublicKey, EcdsaSecretKey, EcdsaSignature};
 use dash_sdk::dpp::key_wallet::bip32::{DerivationPath, ExtendedPrivKey, ExtendedPubKey};
 use dash_sdk::dpp::key_wallet::signer::{ExtendedPubKeySigner, Signer, SignerMethod};
-use dash_sdk::dpp::secp256k1::ecdsa;
+use secp256k1::ecdsa;
 use zeroize::Zeroizing;
 
 use crate::wallet_backend::secret_access::SecretPlaintext;
@@ -203,7 +203,7 @@ mod tests {
     use crate::wallet_backend::secret_prompt::test_support::{ScriptedAnswer, TestPrompt};
     use crate::wallet_backend::single_key::open_secret_store;
     use crate::wallet_backend::wallet_seed_store::WalletSeedView;
-    use dash_sdk::dpp::secp256k1::{self, Message, PublicKey};
+    use secp256k1::{self, Message, PublicKey};
     use std::sync::Arc;
 
     const SENTINEL_PASSPHRASE: &str = "correct-horse-battery-staple-SENTINEL";

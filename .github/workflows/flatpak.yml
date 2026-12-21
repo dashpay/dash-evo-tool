@@ -44,7 +44,7 @@ jobs:
           - arch: x86_64
             runs-on: ubuntu-latest
           - arch: aarch64
-            runs-on: ubuntu-24.04-arm
+            runs-on: ubuntu-26.04-arm
 
     runs-on: ${{ matrix.runs-on }}
     # Sized for a COLD build, not a cache hit. The Cargo cache key below is
@@ -177,9 +177,35 @@ jobs:
           restore-keys: |
             flatpak-builder-${{ matrix.arch }}-
 
+      # The aarch64 build dies late in the app crate's compile (fat LTO) on a
+      # 16 GB runner; the x86_64 one has the same size and passes. Memory
+      # pressure is the hypothesis and the sender of the SIGTERM is unverified.
+      # Swap is a best-effort headroom that leaves the release profile alone;
+      # the report step after the build records memory pressure and OOM events.
+      - name: Add swap (aarch64)
+        if: matrix.arch == 'aarch64'
+        run: |
+          df -hT /
+          if ! { sudo fallocate -l 16G /swapfile-build && sudo chmod 600 /swapfile-build \
+                 && sudo mkswap /swapfile-build && sudo swapon /swapfile-build; }; then
+            echo "::warning::Swap setup failed; building without swap"
+          fi
+          free -m
+
       - name: Build Flatpak
         run: |
           flatpak-builder --force-clean --repo=flatpak-repo build-dir flatpak/org.dash.DashEvoTool.yml
+
+      - name: Report memory use (aarch64)
+        if: always() && matrix.arch == 'aarch64'
+        run: |
+          echo "=== memory pressure and cgroup events ==="
+          cat /proc/pressure/memory || true
+          cat "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.events" || true
+          free -m || true
+          echo "=== kernel and userspace OOM records ==="
+          sudo dmesg 2>&1 | grep -iE 'out of memory|oom|killed process' | tail -n 20 || true
+          sudo journalctl --no-pager -n 20 -u systemd-oomd -u earlyoom 2>&1 || true
 
 
       - name: Verify Flatpak binary dependencies

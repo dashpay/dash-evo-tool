@@ -18,6 +18,7 @@ use crate::framework::harness;
 use crate::framework::wait;
 use dash_evo_tool::app_dir::ENV_FILE;
 use dash_evo_tool::database::test_helpers::create_database_at_path;
+use dash_sdk::dpp::key_wallet::ChildIndex;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -250,9 +251,9 @@ async fn run_cold_boot(workdir: &Path) {
     let epk = {
         let master = ExtendedPrivKey::new_master(network, &seed).expect("master key");
         let path = DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 44 },
-            ChildNumber::Hardened { index: 1 },
-            ChildNumber::Hardened { index: 0 },
+            ChildNumber::Hardened(ChildIndex::new_const(44)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Hardened(ChildIndex::ZERO),
         ]);
         let account = master.derive_priv(&path).expect("derive account");
         ExtendedPubKey::from_priv(&account).encode().to_vec()

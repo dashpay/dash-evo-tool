@@ -1,4 +1,5 @@
 use crate::backend_task::BackendTaskSuccessResult;
+use crate::backend_task::error::TaskError;
 use crate::context::AppContext;
 use crate::model::wallet::WalletSeedHash;
 use dash_sdk::dpp::address_funds::PlatformAddress;
@@ -17,7 +18,7 @@ impl AppContext {
         output_script: CoreScript,
         core_fee_per_byte: u32,
         fee_payer_index: u16,
-    ) -> Result<BackendTaskSuccessResult, crate::backend_task::error::TaskError> {
+    ) -> Result<BackendTaskSuccessResult, TaskError> {
         use crate::wallet_backend::{DetPlatformSigner, PlatformPathIndex};
         use dash_sdk::dpp::address_funds::AddressFundsFeeStrategyStep;
         use dash_sdk::dpp::withdrawal::Pooling;
@@ -37,8 +38,12 @@ impl AppContext {
         // Core-address form of each spent input, for signer-path reconciliation.
         let input_addresses: Vec<Address> = inputs
             .keys()
-            .map(|pa| pa.to_address_with_network(network))
-            .collect();
+            .map(|address| {
+                address
+                    .to_address_with_network(network)
+                    .ok_or(TaskError::PlatformAddressInputUnsupported)
+            })
+            .collect::<Result<_, _>>()?;
 
         // Sign each withdrawal input through a JIT platform signer that borrows
         // the HD seed only for the duration of the SDK call. The seed zeroizes

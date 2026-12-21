@@ -5,6 +5,7 @@ use crate::model::dashpay_derivation::{derive_dashpay_incoming_xpub, derive_paym
 use crate::model::qualified_identity::QualifiedIdentity;
 use dash_sdk::dpp::dashcore::{Address, Network};
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
+use dash_sdk::dpp::key_wallet::ChildIndex;
 use dash_sdk::dpp::platform_value::string_encoding::Encoding;
 use dash_sdk::platform::Identifier;
 use std::collections::BTreeMap;
@@ -270,21 +271,16 @@ fn register_dashpay_address(
     // m/9'/coin'/15'/0'/<owner_hash>/<contact_hash>/<index>
     // Note: We use a simplified representation since full 256-bit paths don't fit in standard BIP32
     let coin_type = coin_type_for_network(app_context.network);
-    // Every index below is a valid BIP32 child index (< 2^31): the hardened
-    // constants (9, 15, 0) and the small per-network coin type are in range,
-    // and `hash_identifier_to_u32` masks its output with `& 0x7FFFFFFF`, so the
-    // identity indices are non-hardened by construction. `address_index` is a
-    // non-hardened receiving index, also below 2^31 by invariant.
-    let idx = "invariant: BIP32 child index is below 2^31";
+    let child_index = |index| ChildIndex::new(index).map_err(|error| error.to_string());
     let path = DerivationPath::from(vec![
-        ChildNumber::from_hardened_idx(9).expect(idx), // Feature purpose
-        ChildNumber::from_hardened_idx(coin_type).expect(idx), // Coin type (per network)
-        ChildNumber::from_hardened_idx(15).expect(idx), // DashPay feature
-        ChildNumber::from_hardened_idx(0).expect(idx), // Account
+        ChildNumber::Hardened(ChildIndex::new_const(9)), // Feature purpose
+        ChildNumber::Hardened(child_index(coin_type)?),  // Coin type (per network)
+        ChildNumber::Hardened(ChildIndex::new_const(15)), // DashPay feature
+        ChildNumber::Hardened(ChildIndex::ZERO),         // Account
         // For the identity indices, we use a hash to fit in u32
-        ChildNumber::from_normal_idx(hash_identifier_to_u32(owner_id)).expect(idx),
-        ChildNumber::from_normal_idx(hash_identifier_to_u32(contact_id)).expect(idx),
-        ChildNumber::from_normal_idx(address_index).expect(idx),
+        ChildNumber::Normal(child_index(hash_identifier_to_u32(owner_id))?),
+        ChildNumber::Normal(child_index(hash_identifier_to_u32(contact_id))?),
+        ChildNumber::Normal(child_index(address_index)?),
     ]);
 
     // Store the DashPay address mapping in the k/v sidecar so the

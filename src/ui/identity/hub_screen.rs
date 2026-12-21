@@ -24,6 +24,7 @@ use crate::ui::components::styled::island_central_panel;
 use crate::ui::components::top_panel::add_top_panel_with_breadcrumb;
 use crate::ui::components::wallet_unlock_popup::{WalletUnlockPopup, WalletUnlockResult};
 use crate::ui::state::hub_selection::{HubSelection, HubView, effective_view};
+use crate::ui::state::identity_tokens::IdentityTokensState;
 use crate::ui::state::locked_wallet_hint::{
     LockedWallet, LockedWalletHint, UNLOCK_LINK_LABEL, locked_wallet_hint,
 };
@@ -65,6 +66,9 @@ pub struct IdentityHubScreen {
     /// Settings-tab state. Held on the hub so edit fields, unsaved drafts,
     /// and modal state persist across frames.
     settings_tab: SettingsTab,
+    /// Tokens-tab state: the selected identity's token rows, the balance
+    /// refresh it waits on, and the list controls.
+    tokens_state: IdentityTokensState,
     /// When a username status refresh was last dispatched (Unix ms). The cadence
     /// keys off dispatch time, so a result routed elsewhere never stalls it.
     usernames_refreshed_at: Option<u64>,
@@ -181,6 +185,7 @@ impl IdentityHubScreen {
             last_good_landing: HubLanding::Onboarding,
             home_state: HomeState::default(),
             settings_tab: SettingsTab::new(),
+            tokens_state: IdentityTokensState::default(),
             usernames_refreshed_at: None,
             usernames_arriving: true,
             pending_unloads: BTreeSet::new(),
@@ -325,6 +330,7 @@ impl IdentityHubScreen {
             ),
         );
         self.home_state = HomeState::default();
+        self.tokens_state.reset_for_identity_change();
         self.contacts_state.reset_for_identity_change();
         // A write still running keeps its guard across the change, so it keeps
         // the records its outcome is matched against too.
@@ -385,6 +391,7 @@ impl IdentityHubScreen {
             self.avatar_cache.invalidate();
         }
         self.home_state.refresh_payments();
+        self.tokens_state.invalidate_rows();
         self.selection.clear_searches();
         self.pending_avatars.clear();
     }
@@ -395,6 +402,7 @@ impl IdentityHubScreen {
     pub(crate) fn reset_for_context_change(&mut self) {
         self.reset_contacts_for_identity_change();
         self.settings_tab = SettingsTab::new();
+        self.tokens_state = IdentityTokensState::default();
         self.profile_cache.reset();
         self.selection.clear_picker_override();
         self.selection.clear_searches();
@@ -444,6 +452,9 @@ impl IdentityHubScreen {
 
     /// Select a different tab (used by tab-bar click handling + in-screen deep links).
     pub fn select_tab(&mut self, tab: IdentityHubTab) {
+        if tab == IdentityHubTab::Tokens && self.selected_tab != tab {
+            self.tokens_state.arrive();
+        }
         self.selected_tab = tab;
     }
 
@@ -617,7 +628,10 @@ impl ScreenLike for IdentityHubScreen {
             | BackendTaskSuccessResult::DashPayContactInfoUpdated { .. }
             // An identity removed from another screen may be the one the hub
             // shows, in view or not.
-            | BackendTaskSuccessResult::RemovedIdentities { .. } => true,
+            | BackendTaskSuccessResult::RemovedIdentities { .. }
+            // The completion decides from the context whether this was a full
+            // refresh, which settles a failure the hub still shows.
+            | BackendTaskSuccessResult::FetchedTokenBalances { .. } => true,
             BackendTaskSuccessResult::DashPayAvatar { url, .. } => self.is_waiting_for_avatar(url),
             _ => false,
         };
@@ -628,7 +642,11 @@ impl ScreenLike for IdentityHubScreen {
         }
     }
 
-    fn observe_backend_error(&mut self, _context: &BackendTaskContext, error: &TaskError) {
+    fn observe_backend_error(&mut self, context: &BackendTaskContext, error: &TaskError) {
+        if matches!(error, TaskError::TokenBalancesNotChecked { .. }) {
+            self.tokens_state
+                .record_error(context, error, crate::utils::time::now_ms());
+        }
         self.handle_contact_request_error(error);
     }
     fn cached_data_changed(&mut self, update: crate::backend_task::CacheUpdate) {
@@ -648,6 +666,9 @@ impl ScreenLike for IdentityHubScreen {
         {
             self.home_state.refresh_payments();
         }
+        if update.network == self.app_context.network {
+            self.tokens_state.cached_data_changed(update.domain);
+        }
         // Identity selection and balances are read from AppContext each frame.
     }
     fn refresh(&mut self) {
@@ -659,6 +680,7 @@ impl ScreenLike for IdentityHubScreen {
     fn refresh_on_arrival(&mut self) {
         self.reload(true);
         self.usernames_arriving = true;
+        self.tokens_state.arrive();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui) -> AppAction {
@@ -803,7 +825,7 @@ impl ScreenLike for IdentityHubScreen {
                         if let Some(tab) =
                             super::home::apply_outcome(&mut self.home_state, header_outcome)
                         {
-                            self.selected_tab = tab;
+                            self.select_tab(tab);
                             self.settings_tab.focus_section(header_outcome);
                         }
                         ui.add_space(16.0);
@@ -816,7 +838,7 @@ impl ScreenLike for IdentityHubScreen {
                                 // so the incoming tab re-dispatches once.
                                 self.contacts_state.reset();
                             }
-                            self.selected_tab = clicked;
+                            self.select_tab(clicked);
                         }
                         ui.add_space(16.0);
                         rendered_tab = Some(self.selected_tab);
@@ -845,7 +867,7 @@ impl ScreenLike for IdentityHubScreen {
                                     } else if next_tab != self.selected_tab {
                                         self.contacts_state.reset();
                                     }
-                                    self.selected_tab = next_tab;
+                                    self.select_tab(next_tab);
                                     self.settings_tab.focus_section(outcome);
                                 }
                                 home_action
@@ -858,6 +880,13 @@ impl ScreenLike for IdentityHubScreen {
                                 &mut self.profile_cache,
                                 &mut self.avatar_cache,
                                 &mut self.pending_avatars,
+                            ),
+                            IdentityHubTab::Tokens => super::tokens_tab::render(
+                                ui,
+                                &self.app_context,
+                                selected.as_ref(),
+                                &mut self.tokens_state,
+                                &mut self.home_state,
                             ),
                             IdentityHubTab::Activity => {
                                 super::activity::render(ui, &self.app_context)
@@ -964,6 +993,9 @@ impl ScreenLike for IdentityHubScreen {
                     &mut self.contacts_state,
                     &mut self.profile_cache,
                 ),
+                Some(IdentityHubTab::Tokens) => {
+                    super::tokens_tab::load_action(&self.app_context, &mut self.tokens_state)
+                }
                 _ => AppAction::None,
             };
         }
@@ -1006,6 +1038,29 @@ impl ScreenLike for IdentityHubScreen {
         if let Some((network, identity_id, _)) = context.contacts_load()
             && !self.contacts_state.owns_load((network, identity_id))
         {
+            return;
+        }
+        if self
+            .tokens_state
+            .record_result(context, &result, crate::utils::time::now_ms())
+        {
+            return;
+        }
+        // Another screen's token task changed the balances the hub shows. Pair
+        // checks and Stop tracking answer like a full refresh but read less, so
+        // only a full refresh ends a failure and satisfies the arrival rule.
+        if let BackendTaskSuccessResult::FetchedTokenBalances { read_identities } = result {
+            if matches!(
+                context.operation(),
+                BackendTaskContext::TokenBalanceRefresh
+                    | BackendTaskContext::TokenBalanceRefreshAfterOperation
+            ) {
+                self.tokens_state
+                    .balances_refreshed_elsewhere(crate::utils::time::now_ms(), read_identities);
+            } else {
+                self.tokens_state
+                    .cached_data_changed(crate::backend_task::CacheDomain::Tokens);
+            }
             return;
         }
         self.home_state.record_payments(context, &result);
@@ -1081,7 +1136,6 @@ impl ScreenLike for IdentityHubScreen {
             }
             return;
         }
-
         if self.handle_contact_request_result(&result) {
             return;
         }
@@ -1170,6 +1224,8 @@ impl ScreenLike for IdentityHubScreen {
     }
 
     fn display_backend_task_error(&mut self, context: &BackendTaskContext, error: &TaskError) {
+        self.tokens_state
+            .record_error(context, error, crate::utils::time::now_ms());
         self.foreign_contact_info_error = context.dashpay_contact_info_target().is_some()
             && !self.is_own_contact_info_dispatch(context);
         // Wrapped errors retain the unreadable-details confirmation flow.
@@ -1216,6 +1272,14 @@ impl ScreenLike for IdentityHubScreen {
         if let Some(offer) = self.settings_tab.usernames_card_mut().recovery_mut() {
             offer.absorb_error(context);
         }
+    }
+
+    fn should_suppress_backend_task_error(
+        &self,
+        context: &BackendTaskContext,
+        error: &TaskError,
+    ) -> bool {
+        self.tokens_state.should_suppress_error(context, error)
     }
 
     fn display_task_error(&mut self, error: &TaskError) -> bool {
@@ -1633,6 +1697,219 @@ mod tests {
             .insert_local_qualified_identity(&qualified_identity, &None)
             .expect("seed identity");
         identity_id
+    }
+
+    // A real backend refresh against a mocked balance read. The caller controls when
+    // the completed task is delivered, independently of changes to the local roster.
+    async fn completed_balance_refresh() -> (
+        tempfile::TempDir,
+        Arc<AppContext>,
+        Identifier,
+        BackendTaskSuccessResult,
+    ) {
+        use dash_sdk::dpp::balances::credits::TokenAmount;
+        use dash_sdk::dpp::data_contract::associated_token::token_configuration::{
+            TokenConfiguration, v0::TokenConfigurationV0,
+        };
+        use dash_sdk::platform::tokens::identity_token_balances::{
+            IdentityTokenBalances, IdentityTokenBalancesQuery,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(dir.path());
+        let first = id(7);
+        let token = id(8);
+        let mut sdk = dash_sdk::SdkBuilder::new_mock()
+            .with_version(PlatformVersion::latest())
+            .build()
+            .unwrap();
+        sdk.mock()
+            .expect_fetch_many::<Identifier, TokenAmount, _, IdentityTokenBalances>(
+                IdentityTokenBalancesQuery {
+                    identity_id: first,
+                    token_ids: vec![token],
+                },
+                Some([(token, Some(10))].into_iter().collect()),
+            )
+            .await
+            .unwrap();
+        context.sdk.store(Arc::new(sdk));
+        let (tx, _rx) = tokio::sync::mpsc::channel::<TaskResult>(32);
+        let sender = SenderAsync::new(tx, context.egui_ctx().clone());
+        context.ensure_wallet_backend(sender.clone()).await.unwrap();
+        context
+            .wallet_backend()
+            .unwrap()
+            .mark_quorum_keys_ready_for_test();
+        context
+            .connection_status()
+            .set_spv_status(crate::model::spv_status::SpvStatus::Running);
+        context.connection_status().set_masternodes_ready(true);
+        assert_eq!(seed_user_identity(&context, 7), first);
+        context
+            .insert_token(
+                &token,
+                "Token",
+                TokenConfiguration::V0(TokenConfigurationV0::default_most_restrictive()),
+                &id(9),
+                0,
+            )
+            .unwrap();
+        let result = context.query_my_token_balances(sender).await.unwrap();
+        (dir, context, first, result)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tokens_review_external_refresh_covers_only_the_identities_it_read() {
+        let (_dir, context, first, result) = completed_balance_refresh().await;
+        let late = seed_user_identity(&context, 10);
+        let mut hub = IdentityHubScreen::new(&context);
+        hub.observe_backend_result(&BackendTaskContext::TokenBalanceRefresh, &result);
+        for (identity, due) in [(first, false), (late, true)] {
+            context.set_selected_identity(Some(identity));
+            hub.tokens_state
+                .rows(&context, &context.resolve_selected_identity().unwrap());
+            hub.tokens_state.arrive();
+            assert_eq!(hub.tokens_state.last_refreshed_at_ms().is_some(), !due);
+            let action = hub
+                .tokens_state
+                .load_action(&context, crate::utils::time::now_ms());
+            assert_eq!(
+                matches!(action, AppAction::BackendTaskWithContext { .. }),
+                due
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tokens_review_external_partial_refresh_updates_only_its_full_read_coverage() {
+        let (_dir, context, read, _) = completed_balance_refresh().await;
+        let unread = seed_user_identity(&context, 10);
+        let mut hub = IdentityHubScreen::new(&context);
+        let partial = TaskError::TokenBalancesNotChecked {
+            identities: vec![unread],
+            read_identities: vec![read],
+        };
+        context.set_selected_identity(Some(read));
+        hub.tokens_state
+            .rows(&context, &context.resolve_selected_identity().unwrap());
+        hub.observe_backend_error(&BackendTaskContext::Other, &partial);
+        assert!(hub.tokens_state.last_refreshed_at_ms().is_none());
+        hub.observe_backend_error(
+            &BackendTaskContext::TokenBalanceRefreshAfterOperation,
+            &partial,
+        );
+        assert!(hub.tokens_state.last_refreshed_at_ms().is_some());
+        assert!(hub.tokens_state.refresh_failure().is_none());
+        context.set_selected_identity(Some(unread));
+        hub.tokens_state
+            .rows(&context, &context.resolve_selected_identity().unwrap());
+        assert!(hub.tokens_state.last_refreshed_at_ms().is_none());
+        assert!(hub.tokens_state.refresh_failure().is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tokens_review_post_operation_refresh_clears_the_hidden_hubs_failure() {
+        let (_dir, context, first, result) = completed_balance_refresh().await;
+        let mut hub = IdentityHubScreen::new(&context);
+        context.set_selected_identity(Some(first));
+        hub.tokens_state
+            .rows(&context, &context.resolve_selected_identity().unwrap());
+        let AppAction::BackendTaskWithContext {
+            context: request, ..
+        } = hub.tokens_state.refresh_action(&context)
+        else {
+            panic!("refresh was not dispatched");
+        };
+        hub.tokens_state
+            .record_error(&request, &TaskError::TokenBalanceRefreshDisconnected, 1);
+        assert!(hub.tokens_state.refresh_failure().is_some());
+        hub.observe_backend_result(
+            &BackendTaskContext::TokenBalanceRefreshAfterOperation,
+            &result,
+        );
+        assert!(hub.tokens_state.refresh_failure().is_none());
+        hub.tokens_state.arrive();
+        assert!(matches!(
+            hub.tokens_state
+                .load_action(&context, crate::utils::time::now_ms()),
+            AppAction::None
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tokens_review_returning_to_the_tab_rechecks_its_age() {
+        let (_dir, context, owner, _) = completed_balance_refresh().await;
+        context.set_selected_identity(Some(owner));
+        let mut hub = IdentityHubScreen::new(&context);
+        hub.select_tab(IdentityHubTab::Tokens);
+        hub.tokens_state
+            .rows(&context, &context.resolve_selected_identity().unwrap());
+        hub.tokens_state
+            .balances_refreshed_elsewhere(1, vec![owner]);
+        assert!(matches!(
+            hub.tokens_state.load_action(&context, 2),
+            AppAction::None
+        ));
+        hub.select_tab(IdentityHubTab::Home);
+        hub.select_tab(IdentityHubTab::Tokens);
+        hub.tokens_state
+            .rows(&context, &context.resolve_selected_identity().unwrap());
+        assert!(matches!(
+            hub.tokens_state.load_action(&context, 180_001),
+            AppAction::BackendTaskWithContext { .. }
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tokens_review_clicking_back_to_tokens_dispatches_an_overdue_refresh() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+
+        let (_dir, context, owner, _) = completed_balance_refresh().await;
+        context.set_selected_identity(Some(owner));
+        let mut hub = IdentityHubScreen::new(&context);
+        hub.select_tab(IdentityHubTab::Tokens);
+        let mut harness = crate::test_support::harness_builder_with_app_fonts()
+            .with_size(egui::vec2(1280.0, 1000.0))
+            .build_ui_state(
+                |ui, (hub, refreshes): &mut (IdentityHubScreen, Vec<BackendTaskContext>)| {
+                    if let AppAction::BackendTaskWithContext {
+                        task: BackendTask::TokenTask(task),
+                        context,
+                    } = hub.ui(ui)
+                        && matches!(
+                            *task,
+                            crate::backend_task::tokens::TokenTask::QueryMyTokenBalances
+                        )
+                    {
+                        refreshes.push(context);
+                    }
+                },
+                (hub, Vec::new()),
+            );
+        harness.run_steps(3);
+        let (hub, refreshes) = harness.state_mut();
+        let first = refreshes
+            .pop()
+            .expect("the first visit dispatched a refresh");
+        hub.tokens_state
+            .record_error(&first, &TaskError::TokenBalanceRefreshDisconnected, 1);
+        hub.select_tab(IdentityHubTab::Home);
+        harness.run_steps(3);
+        let row = harness
+            .get_by_role_and_label(Role::Button, "Home")
+            .rect()
+            .center()
+            .y;
+        harness
+            .get_all_by_role_and_label(Role::Button, "Tokens")
+            .find(|button| (button.rect().center().y - row).abs() < 2.0)
+            .expect("Tokens button in the tab strip")
+            .click();
+        harness.run_steps(4);
+        assert_eq!(harness.state().0.selected_tab(), IdentityHubTab::Tokens);
+        assert_eq!(harness.state().1.len(), 1);
     }
 
     /// The locked-wallet hint is built every frame, after the hub listed its

@@ -1,6 +1,6 @@
 //! Token authorities, independent of form visibility or template selection.
 
-use super::{DraftError, DraftIssue, Section};
+use super::{DraftError, DraftField, DraftIssue, Section};
 use dash_sdk::dpp::data_contract::associated_token::token_configuration::v0::{
     TokenConfigurationPreset, TokenConfigurationPresetFeatures,
 };
@@ -296,12 +296,21 @@ impl RuleBundle {
         let mut result =
             std::array::from_fn(|_| ChangeControlRules::V0(ChangeControlRulesV0::default()));
         for kind in RuleKind::ALL {
-            result[kind as usize] = self
-                .get(kind)
-                .parse(groups, main)
-                .map_err(|issue| DraftError::new(Section::Supply, kind.label(), issue))?;
+            result[kind as usize] = self.parse_rule(kind, groups, main)?;
         }
         Ok(result)
+    }
+
+    /// Validates one rule.
+    pub fn parse_rule(
+        &self,
+        kind: RuleKind,
+        groups: &BTreeSet<u16>,
+        main: Option<u16>,
+    ) -> Result<ChangeControlRules, DraftError> {
+        self.get(kind)
+            .parse(groups, main)
+            .map_err(|issue| DraftError::new(Section::Supply, DraftField::Rule(kind), issue))
     }
 
     /// Lists rules whose performer or administrator references a group.

@@ -7,6 +7,7 @@
 
 use crate::support::{mount_app, with_isolated_data_dir};
 use dash_evo_tool::app::{AppState, TaskResult};
+use dash_evo_tool::backend_task::contract::ContractTask;
 use dash_evo_tool::backend_task::dashpay::DashPayTask;
 use dash_evo_tool::backend_task::error::TaskError;
 use dash_evo_tool::backend_task::{BackendTask, BackendTaskContext, BackendTaskSuccessResult};
@@ -710,7 +711,9 @@ fn token_balance_refresh_settles_on_its_dispatched_result() {
             &mut harness,
             TaskResult::Success {
                 context: refreshes[0].clone(),
-                result: Box::new(BackendTaskSuccessResult::FetchedTokenBalances),
+                result: Box::new(BackendTaskSuccessResult::FetchedTokenBalances {
+                    read_identities: vec![],
+                }),
             },
         );
         assert!(
@@ -927,13 +930,34 @@ fn contract_breadcrumb_returns_to_the_same_token_receipt() {
         let BackendTaskSuccessResult::TokenCreationOutcome(outcome) = outcome.as_ref() else {
             unreachable!()
         };
-        let receipt_id = format!("Contract ID: {}", outcome.record.contract_id);
+        let contract_id = outcome.record.contract_id;
+        let receipt_id = format!("Contract ID: {contract_id}");
         deliver(&mut h, result);
         h.get_by_label(&receipt_id);
 
+        // The opened screen's contract fetch must not reach the network.
+        h.state_mut().test_capture_dispatches();
         h.get_by_label("Open contract").click();
         h.run_steps(3);
         assert_eq!(h.state().screen_stack.len(), 1);
+        let fetched = h
+            .state()
+            .test_captured_dispatches()
+            .iter()
+            .filter_map(|(task, _)| match task {
+                BackendTask::ContractTask(task) => match task.as_ref() {
+                    ContractTask::FetchContracts(ids)
+                    | ContractTask::FetchContractsWithDescriptions(ids) => Some(ids.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            fetched,
+            vec![vec![contract_id]],
+            "opening the contract fetches exactly the receipt's contract"
+        );
         // Select the button in the same row as the contract breadcrumb, even
         // when the sidebar also offers a Token Creator destination.
         let prefix = receipt_id
@@ -1579,16 +1603,120 @@ fn add_existing(
 /// Open the Load Identity form and start its wallet search, recorded as the
 /// form's dispatch. Returns the dispatch.
 fn searching_form(harness: &mut App) -> BackendTaskContext {
+    let (wallet, _) = open_wallet_search(harness);
+    start_identity_search(
+        harness,
+        dash_evo_tool::backend_task::identity::IdentityTask::SearchIdentitiesUpToIndex(wallet, 5),
+    )
+}
+
+fn open_wallet_search(
+    harness: &mut App,
+) -> (dash_evo_tool::model::wallet::WalletArcRef, WalletSeedHash) {
     let app_context = harness.state().current_app_context().clone();
+    let hash = insert_wallet(&app_context, dash_evo_tool::test_support::keys::seed());
+    let wallet = app_context.wallet_context().hd_wallet(&hash).unwrap();
     harness
         .state_mut()
         .screen_stack
         .push(ScreenType::AddExistingIdentity.create_screen(&app_context));
-    add_existing(harness).begin_wallet_search_for_test();
-    let request = BackendTaskContext::for_dispatch_for_test(&BackendTask::None);
+    (wallet.into(), hash)
+}
+
+fn start_identity_search(
+    harness: &mut App,
+    task: dash_evo_tool::backend_task::identity::IdentityTask,
+) -> BackendTaskContext {
+    let request = add_existing(harness).begin_search_for_test(task);
     harness.state_mut().test_record_visible_dispatch(&request);
     harness.run_steps(3);
     request
+}
+
+#[test]
+fn superseded_wallet_search_cannot_replace_the_new_search_on_the_same_wallet() {
+    use dash_evo_tool::backend_task::identity::IdentityTask;
+    in_app(|| {
+        let mut harness = mount_app(RootScreenType::RootScreenIdentityHub);
+        let network = harness.state().current_app_context().network();
+        let (wallet, hash) = open_wallet_search(&mut harness);
+        let index = start_identity_search(
+            &mut harness,
+            IdentityTask::SearchIdentityFromWallet(wallet.clone(), 4),
+        );
+        let found = start_identity_search(
+            &mut harness,
+            IdentityTask::SearchIdentitiesUpToIndex(wallet.clone(), 3),
+        );
+        let scan = start_identity_search(
+            &mut harness,
+            IdentityTask::SearchIdentitiesUpToIndex(wallet.clone(), 5),
+        );
+        let current = start_identity_search(
+            &mut harness,
+            IdentityTask::SearchIdentityFromWallet(wallet, 9),
+        );
+        let current_progress = add_existing(&mut harness)
+            .search_banner_text_for_test()
+            .unwrap();
+        let index_error = TaskError::WalletIdentityNotFound {
+            identity_index: 4,
+            auth_key_count: 5,
+            wallet_seed_hash: hash,
+        };
+        let old_index_message = index_error.to_string();
+        for stale in [
+            search_progress(&scan, network, 3),
+            TaskResult::Error {
+                context: scan,
+                error: TaskError::NoWalletIdentitiesFound {
+                    wallet_seed_hash: hash,
+                    max_index: 5,
+                },
+            },
+            TaskResult::Error {
+                context: index,
+                error: index_error,
+            },
+            search_found(found),
+        ] {
+            deliver(&mut harness, stale);
+            assert!(
+                add_existing(&mut harness).is_searching_for_test(),
+                "a superseded result ended the current search"
+            );
+            assert_eq!(
+                add_existing(&mut harness)
+                    .search_banner_text_for_test()
+                    .as_deref(),
+                Some(current_progress.as_str()),
+                "the current search must keep its own progress"
+            );
+        }
+        assert!(
+            harness
+                .query_by_label_contains(&old_index_message)
+                .is_none()
+        );
+        let error = TaskError::WalletIdentityNotFound {
+            identity_index: 9,
+            auth_key_count: 5,
+            wallet_seed_hash: hash,
+        };
+        let message = error.to_string();
+        deliver(
+            &mut harness,
+            TaskResult::Error {
+                context: current,
+                error,
+            },
+        );
+        assert!(!add_existing(&mut harness).is_searching_for_test());
+        assert!(
+            harness.query_by_label_contains(&message).is_none(),
+            "an empty index search raised a global error"
+        );
+    });
 }
 
 /// A progress report the search `request` sends from `network` at `step`.

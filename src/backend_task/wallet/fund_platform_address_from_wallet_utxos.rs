@@ -4,8 +4,9 @@ use crate::context::AppContext;
 use crate::model::wallet::WalletSeedHash;
 use dash_sdk::dpp::address_funds::AddressFundsFeeStrategy;
 use dash_sdk::dpp::address_funds::AddressFundsFeeStrategyStep;
-use dash_sdk::dpp::address_funds::PlatformAddress;
+use dash_sdk::dpp::address_funds::{PlatformAddress, validate_credited_address_types};
 use dash_sdk::dpp::balances::credits::CREDITS_PER_DUFF;
+use dash_sdk::dpp::version::PlatformVersion;
 use dash_sdk::platform::transition::top_up_address::TopUpAddress;
 use platform_wallet::AssetLockFundingType;
 use std::collections::BTreeMap;
@@ -49,6 +50,25 @@ fn build_fee_from_wallet_outputs(
         outputs,
         vec![AddressFundsFeeStrategyStep::ReduceOutput(change_index)],
     ))
+}
+
+/// Refuse before creating a Core lock if either the transaction builder or the
+/// live network would reject the output. The wallet also derives legacy change.
+async fn ensure_manual_funding_creditable(
+    sdk: &dash_sdk::Sdk,
+    destination: &PlatformAddress,
+) -> Result<(), TaskError> {
+    let verified = sdk.network_protocol_version_now().await?;
+    let network_version =
+        PlatformVersion::get(verified).map_err(|error| dash_sdk::Error::Protocol(error.into()))?;
+    for version in [sdk.version(), network_version] {
+        if destination.initial_protocol_version() > version.protocol_version
+            || !validate_credited_address_types([destination], version).is_valid()
+        {
+            return Err(TaskError::PlatformFundingAddressUnsupported);
+        }
+    }
+    Ok(())
 }
 
 impl AppContext {
@@ -209,6 +229,7 @@ impl AppContext {
                 AssetLockFunding::FromWalletBalance {
                     amount_duffs: amount,
                     account_index: 0,
+                    max_fee_duffs: None,
                 },
                 0,
                 outputs,
@@ -267,6 +288,7 @@ impl AppContext {
                 AssetLockFunding::FromWalletBalance {
                     amount_duffs: asset_lock_amount,
                     account_index: 0,
+                    max_fee_duffs: None,
                 },
                 0,
                 outputs,
@@ -296,6 +318,14 @@ impl AppContext {
     ) -> Result<BackendTaskSuccessResult, TaskError> {
         use crate::wallet_backend::{DetPlatformSigner, PlatformPathIndex};
 
+        // DET's manual path has no post-quantum address support.
+        if !matches!(
+            destination,
+            PlatformAddress::P2pkh(_) | PlatformAddress::P2sh(_)
+        ) {
+            return Err(TaskError::PlatformFundingAddressUnsupported);
+        }
+
         // When fees are paid from the wallet (not the output), the asset lock
         // must be large enough to also cover the estimated Platform fee.
         let asset_lock_amount = if fee_deduct_from_output {
@@ -308,6 +338,8 @@ impl AppContext {
         };
 
         let backend = self.wallet_backend()?;
+        let sdk = backend.sdk().clone();
+        ensure_manual_funding_creditable(&sdk, &destination).await?;
         let (asset_lock_proof, asset_lock_private_key, _tx_id) = backend
             .create_asset_lock_proof(
                 &seed_hash,
@@ -318,7 +350,6 @@ impl AppContext {
             .await?;
 
         let wallet_arc = self.wallet_arc(&seed_hash)?;
-        let sdk = backend.sdk().clone();
 
         // Derive the change address, build the outputs, and sign — all inside
         // one held-seed scope so the operation prompts at most once and the
@@ -384,6 +415,52 @@ impl AppContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn manual_funding_rejects_post_quantum_destinations_before_wallet_access() {
+        let directory = tempfile::tempdir().unwrap();
+        let context = crate::context::test_support::test_app_context(directory.path());
+        for destination in [
+            PlatformAddress::P2pqkh([1; 32]),
+            PlatformAddress::P2pqsh([2; 32]),
+        ] {
+            let result = context
+                .fund_platform_address_from_wallet_utxos_manual([0; 32], 100_000, destination, true)
+                .await;
+            assert!(
+                matches!(result, Err(TaskError::PlatformFundingAddressUnsupported)),
+                "manual funding proceeded to wallet access: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_funding_checks_the_builder_and_verified_network_before_locking() {
+        for (builder, network, allowed) in [
+            (15, Some(15), true),
+            (15, Some(16), false),
+            (16, Some(15), false),
+            (15, Some(u32::MAX), false),
+            (15, None, false),
+        ] {
+            let sdk = dash_sdk::SdkBuilder::new_mock()
+                .with_version(PlatformVersion::get(builder).unwrap())
+                .build()
+                .unwrap();
+            if let Some(version) = network {
+                sdk.mock_verified_protocol_version(version).unwrap();
+            }
+            for address in [p2pkh(1), PlatformAddress::P2sh([2; 20])] {
+                assert_eq!(
+                    ensure_manual_funding_creditable(&sdk, &address)
+                        .await
+                        .is_ok(),
+                    allowed,
+                    "builder {builder}, verified network {network:?}, address {address}"
+                );
+            }
+        }
+    }
 
     fn p2pkh(byte: u8) -> PlatformAddress {
         PlatformAddress::P2pkh([byte; 20])

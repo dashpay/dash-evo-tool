@@ -102,8 +102,7 @@ async fn ts_sign_e2e_01_in_vault_identity_signs_and_broadcasts() {
     let new_public_key_data = {
         use dash_sdk::dpp::dashcore::PrivateKey;
         let secret_key =
-            dash_sdk::dpp::secp256k1::SecretKey::from_secret_bytes(new_private_key_bytes)
-                .expect("valid secret");
+            secp256k1::SecretKey::from_secret_bytes(new_private_key_bytes).expect("valid secret");
         PrivateKey::from_byte_array(secret_key.as_secret_bytes(), e2e_network())
             .expect("valid secret key")
             .public_key()
@@ -220,7 +219,7 @@ async fn materialize_master_key_as_clear(
 ) {
     use dash_evo_tool::model::qualified_identity::PrivateKeyTarget;
     use dash_evo_tool::wallet_backend::SecretScope;
-    use dash_sdk::dpp::key_wallet::bip32::{DerivationPath, KeyDerivationType};
+    use dash_sdk::dpp::key_wallet::bip32::{ChildIndex, DerivationPath, KeyDerivationType};
 
     let network = ctx.app_context.network();
 
@@ -237,9 +236,12 @@ async fn materialize_master_key_as_clear(
         .expect("qualified identity must carry a MASTER AUTHENTICATION key");
 
     // Production registers the MASTER key at identity index 0, key index 0.
-    let master_path =
-        DerivationPath::identity_authentication_path(network, KeyDerivationType::ECDSA, 0, 0)
-            .expect("identity authentication path");
+    let master_path = DerivationPath::identity_authentication_path(
+        network,
+        KeyDerivationType::ECDSA,
+        ChildIndex::ZERO,
+        ChildIndex::ZERO,
+    );
 
     let master_bytes = ctx
         .app_context

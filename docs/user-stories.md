@@ -1383,7 +1383,7 @@ As a user, I want to stop tracking a token balance for one of my identities so t
 - "Stop Tracking Balance" removes the chosen identity-token pair from the list.
 - The balance is un-watched so the background sync stops fetching it and the row does not reappear.
 - The dismissal is remembered: "Refresh My Tokens" leaves the row gone, and only that identity-token pair is affected — other identities keep tracking the same token.
-- The row comes back when the user asks for it again: re-importing the token restores it for every identity that dismissed it, and checking that one balance restores just that pair.
+- The row comes back when the user asks for it again: re-importing the token by ID or from search, even while it is still in this device's token list, restores it for every identity that dismissed it, and checking that one balance restores just that pair.
 
 ---
 
@@ -1417,6 +1417,21 @@ As a user, I want token transactions to use the wallet that holds my identity, a
 - An identity that no wallet in this app holds (masternode, evonode and key-only identities) sends them signed with its own keys; it needs no wallet.
 - When the identity's wallet is known but not loaded yet, My Tokens marks the identity "View only" with its transaction buttons disabled, and token action screens show the reason (unlock the wallet or wait for it to load) instead of the form.
 - Token action and direct purchase confirmations identify the signing key and its wallet when applicable, even with Advanced Options off; after a signer change closes a confirmation, the next prompt identifies the replacement.
+
+### TOK-022: See and use my identity's tokens in the Identity Hub [Implemented]
+**Persona:** Alex, Priya
+
+As an identity owner, I want to see the tokens this identity holds — with balances and information about rewards I can claim — inside the Identities hub, so that I don't have to find them in a token-first table that also shows issuer actions.
+
+- The hub has a Tokens tab (`Home · Contacts · Tokens · Profile`) listing this identity's tracked tokens with the balance in the token's decimals, a short ID, "Issued by you" and "Can't be sent" badges, and one plain-words status line per row: "Checking balance…" before a successful check or while refreshing, "No balance found." when a successful check leaves the balance absent (never shown as zero), "Rewards may be waiting for you in Tokens › My Tokens.", "You can claim {amount} once in Tokens › My Tokens." / "Claimed on {date}." for once-per-identity distributions, and "Add a key to this identity to send or claim tokens." for a view-only identity.
+- The Tokens tab has no count badge.
+- The hub offers no Send, Claim or administrative action; the status lines say where to claim. Dedicated hub sending and claiming flows are follow-up work; Tokens › My Tokens keeps these operations.
+- Balances refresh on arrival (older than two minutes) and on demand; a refresh already running elsewhere is never an error. A failed refresh is explained inline with "Try again" while known balances stay on screen with "Showing balances from {time}."
+- A fetched zero renders as a normal row; "Hide tokens with zero balance" (always visible, remembered per device) never hides a row still being checked.
+- Empty states distinguish no tokens on this device from every token dismissed for this identity ("Track tokens again", one request). Adding a token (by name or ID) sits in the header; checking a balance now, copying the ID and stop tracking (with confirmation) are in the row menu; the Receive dialog explains how a received token appears. Every network read waits for the masternode list, and for a disconnect to finish, and says so.
+- Token names from the chain are shown without control, direction-override or invisible characters; a name with nothing visible left shows the short token ID.
+- After a failed refresh every unchecked balance says "Couldn't check this balance." with Try again; a check refused because a refresh is already running is retried when it ends.
+- Design: `docs/ai-design/2026-10-28-identity-tokens/`.
 
 ## Contracts and Documents (DOC)
 
@@ -1526,6 +1541,22 @@ As a contract owner or moderator, I want to see what my contract's document fees
 - Only an identity that receives a pot can claim it; the owner pot goes to the owner, the moderators pot to the whole moderation team.
 - A pot can be claimed once per epoch. The app shows the last payout's epoch but does not block a claim on it; a second claim in the same epoch is refused by the network, and the message says to try again once the next epoch starts.
 - After a claim, the pot and the claimant's new balance are shown.
+
+---
+
+### DOC-013: Delete an entry of an indexOnly document type [Implemented]
+**Persona:** Jordan
+
+As a developer working with a contract whose document type keeps only index entries (`indexOnly`, protocol version 14), I want to see that its entries are read-only and delete one by the values it was created with, so that I can clean up test data without paying for actions the network will refuse.
+
+- Query results for such a type say that its entries are rebuilt from the network's indexes, read-only, and carry computed IDs.
+- Replace, transfer, purchase and set price are not offered for such a type.
+- Selecting a fetched entry prefills its values as editable JSON. Before sending, the form explains invalid JSON, unknown fields, missing required values and missing or invalid `$createdAt` when required by the index.
+- The confirmation explains that the network deletes the entry matching the supplied values and still charges the fee when no entry matches.
+- Deletion is available for a type that permits it once the app verifies a network version it supports with deletion by values (introduced in protocol 14). The form asks the user to wait for verification, update the app for a newer network, or wait for a network upgrade when an older version lacks deletion.
+- The user's entries can be fetched, and so deleted, only when the type has an index that starts with the owner (`$ownerId`). Otherwise the form says so; without a selected identity it asks the user to select one.
+
+---
 
 ## Developer and Power Tools (DEV)
 

@@ -156,7 +156,7 @@ impl std::fmt::Debug for AuthPubkeyCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dash_sdk::dpp::secp256k1::{PublicKey as Secp256k1PublicKey, SecretKey};
+    use secp256k1::{PublicKey as Secp256k1PublicKey, SecretKey};
 
     /// A test public key, distinct per `seed` and stable within the test
     /// process.

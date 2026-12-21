@@ -40,7 +40,7 @@ permissions: {}
 jobs:
   gate:
     name: Determine whether to release
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     permissions:
       contents: read
       actions: read
@@ -174,7 +174,7 @@ jobs:
     name: Push weekly tag
     needs: gate
     if: needs.gate.outputs.should_release == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     permissions:
       contents: write
     outputs:
@@ -311,7 +311,7 @@ jobs:
   seal:
     name: Seal draft before GUI QA
     needs: [gate, release, flatpak, fixture]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     permissions:
       contents: write
       actions: read
@@ -348,7 +348,7 @@ jobs:
     name: Record QA verdict and publish eligible weekly
     needs: [gate, seal, qa]
     if: always() && !cancelled() && needs.seal.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     permissions:
       contents: write
     outputs:
@@ -416,7 +416,7 @@ jobs:
     name: Delete new draft and tag on build or fixture failure
     needs: [gate, tag, release, flatpak, fixture]
     if: always() && needs.gate.outputs.should_release == 'true' && needs.tag.result == 'success' && needs.tag.outputs.created == 'true' && (needs.release.result != 'success' || needs.flatpak.result != 'success' || needs.fixture.result != 'success')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     permissions:
       contents: write
     env:
@@ -436,7 +436,7 @@ jobs:
     name: Slack notification
     needs: [gate, tag, release, flatpak, fixture, seal, qa, finalize, cleanup]
     if: always() && (needs.gate.outputs.should_release == 'true' || needs.gate.outputs.ci_red == 'true')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     permissions:
       contents: read
     steps:

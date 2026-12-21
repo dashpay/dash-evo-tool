@@ -244,7 +244,9 @@ mod backend_task_join_tests {
 
         let result = TaskResult::from_backend_task_result(
             BackendTaskContext::from(&task),
-            Ok(BackendTaskSuccessResult::FetchedTokenBalances),
+            Ok(BackendTaskSuccessResult::FetchedTokenBalances {
+                read_identities: vec![],
+            }),
         );
 
         let TaskResult::Success { context, result } = result else {
@@ -253,7 +255,7 @@ mod backend_task_join_tests {
         assert_eq!(context, BackendTaskContext::TokenBalanceRefresh);
         assert!(matches!(
             *result,
-            BackendTaskSuccessResult::FetchedTokenBalances
+            BackendTaskSuccessResult::FetchedTokenBalances { .. }
         ));
     }
 
@@ -2785,6 +2787,13 @@ impl App for AppState {
             }
         }
         self.drain_overlay_actions(ctx);
+        // A banner action no screen in view claimed opens the screen it names.
+        if let Some(route) = MessageBanner::settle_typed_actions(ctx)
+            && !self.network_selection_required
+        {
+            self.set_main_screen(route);
+            self.screen_stack.clear();
+        }
 
         #[cfg(feature = "testing")]
         actions.extend(self.test_actions.drain(..).map(|action| (None, action)));

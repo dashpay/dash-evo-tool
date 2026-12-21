@@ -34,6 +34,13 @@ const TOKEN_BALANCE_REFRESH_JOIN_LIMIT: Duration = NETWORK_REQUEST_TIMEOUT;
 /// How often a waiting refresh checks whether the running one has finished.
 const TOKEN_BALANCE_REFRESH_JOIN_POLL: Duration = Duration::from_millis(100);
 
+/// The rows a balance request is checking while it owns the shared refresh slot.
+#[derive(Debug)]
+pub(crate) enum TokenBalanceRefreshScope {
+    All,
+    Pairs(BTreeSet<IdentityTokenIdentifier>),
+}
+
 struct TokenBalanceRefreshLease {
     context: Arc<AppContext>,
     released: AtomicBool,
@@ -45,9 +52,7 @@ impl TokenBalanceRefreshLease {
         if self.released.swap(true, Ordering::AcqRel) {
             return false;
         }
-        self.context
-            .token_balance_refresh_in_flight
-            .store(false, Ordering::Release);
+        self.context.active_token_balance_refresh.store(None);
         self.released_signal.cancel();
         true
     }
@@ -77,7 +82,10 @@ impl AppContext {
             let result = async {
                 context.ensure_token_balance_reads_allowed()?;
                 let guard = context
-                    .begin_token_balance_refresh_after(TOKEN_BALANCE_REFRESH_MAX_LIFETIME)
+                    .begin_token_balance_refresh_after(
+                        TOKEN_BALANCE_REFRESH_MAX_LIFETIME,
+                        TokenBalanceRefreshScope::All,
+                    )
                     .await?;
                 context.ensure_token_balance_reads_allowed()?;
                 let watch_sets = context.all_token_watch_sets()?;
@@ -107,7 +115,9 @@ impl AppContext {
     ) -> Result<BackendTaskSuccessResult, TaskError> {
         self.ensure_token_balance_reads_allowed()?;
         let watch_sets = self.all_token_watch_sets()?;
-        let refresh_guard = self.begin_token_balance_refresh().await?;
+        let refresh_guard = self
+            .begin_token_balance_refresh(TokenBalanceRefreshScope::All)
+            .await?;
         self.run_token_balance_refresh(refresh_guard, watch_sets, sender, None)
             .await
     }
@@ -132,11 +142,17 @@ impl AppContext {
         sender: crate::utils::egui_mpsc::SenderAsync<TaskResult>,
     ) -> Result<BackendTaskSuccessResult, TaskError> {
         let Some((first, remaining)) = pairs.split_first() else {
-            return Ok(BackendTaskSuccessResult::FetchedTokenBalances);
+            return Ok(BackendTaskSuccessResult::FetchedTokenBalances {
+                read_identities: vec![],
+            });
         };
         // Refusing admission must leave every dismissal in place.
         self.ensure_token_balance_reads_allowed()?;
-        let refresh_guard = self.begin_token_balance_refresh().await?;
+        let refresh_guard = self
+            .begin_token_balance_refresh(TokenBalanceRefreshScope::Pairs(
+                pairs.iter().copied().collect(),
+            ))
+            .await?;
         self.clear_untracked_token_balance(*first)?;
 
         let result = async {
@@ -191,7 +207,9 @@ impl AppContext {
             self.notify_cache_changed(crate::backend_task::CacheDomain::Tokens, &sender)
                 .await;
         }
-        refreshed.map(|()| BackendTaskSuccessResult::FetchedTokenBalances)
+        refreshed.map(
+            |read_identities| BackendTaskSuccessResult::FetchedTokenBalances { read_identities },
+        )
     }
 
     /// Stop tracking one identity-token balance. Un-watches the pair in the
@@ -213,7 +231,9 @@ impl AppContext {
         self.remove_token_balance(pair)?;
         self.notify_cache_changed(crate::backend_task::CacheDomain::Tokens, &sender)
             .await;
-        Ok(BackendTaskSuccessResult::FetchedTokenBalances)
+        Ok(BackendTaskSuccessResult::FetchedTokenBalances {
+            read_identities: vec![],
+        })
     }
 
     /// The tokens DET watches upstream for each identity: every token in the
@@ -251,13 +271,25 @@ impl AppContext {
     /// Whether a token balance refresh is running anywhere in the app. The
     /// guard is app-wide, so a second surface asking now waits for it.
     pub fn token_balance_refresh_in_flight(&self) -> bool {
-        self.token_balance_refresh_in_flight.load(Ordering::Acquire)
+        self.active_token_balance_refresh.load().is_some()
+    }
+
+    /// Whether the active request is checking this row, including requests from other screens.
+    pub(crate) fn token_balance_refresh_covers(&self, pair: &IdentityTokenIdentifier) -> bool {
+        self.active_token_balance_refresh
+            .load()
+            .as_deref()
+            .is_some_and(|scope| match scope {
+                TokenBalanceRefreshScope::All => true,
+                TokenBalanceRefreshScope::Pairs(pairs) => pairs.contains(pair),
+            })
     }
 
     async fn begin_token_balance_refresh(
         self: &Arc<Self>,
+        scope: TokenBalanceRefreshScope,
     ) -> Result<TokenBalanceRefreshGuard, TaskError> {
-        self.begin_token_balance_refresh_after(TOKEN_BALANCE_REFRESH_JOIN_LIMIT)
+        self.begin_token_balance_refresh_after(TOKEN_BALANCE_REFRESH_JOIN_LIMIT, scope)
             .await
     }
 
@@ -267,11 +299,15 @@ impl AppContext {
     async fn begin_token_balance_refresh_after(
         self: &Arc<Self>,
         join_limit: Duration,
+        scope: TokenBalanceRefreshScope,
     ) -> Result<TokenBalanceRefreshGuard, TaskError> {
+        let scope = Arc::new(scope);
         let deadline = tokio::time::Instant::now() + join_limit;
         loop {
-            match self.begin_token_balance_refresh_with_timeout(TOKEN_BALANCE_REFRESH_MAX_LIFETIME)
-            {
+            match self.begin_token_balance_refresh_with_timeout(
+                TOKEN_BALANCE_REFRESH_MAX_LIFETIME,
+                &scope,
+            ) {
                 Err(TaskError::TokenBalanceRefreshInProgress)
                     if tokio::time::Instant::now() < deadline =>
                 {
@@ -285,10 +321,15 @@ impl AppContext {
     fn begin_token_balance_refresh_with_timeout(
         self: &Arc<Self>,
         max_lifetime: Duration,
+        scope: &Arc<TokenBalanceRefreshScope>,
     ) -> Result<TokenBalanceRefreshGuard, TaskError> {
-        self.token_balance_refresh_in_flight
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| TaskError::TokenBalanceRefreshInProgress)?;
+        let previous = self.active_token_balance_refresh.compare_and_swap(
+            &None::<Arc<TokenBalanceRefreshScope>>,
+            Some(Arc::clone(scope)),
+        );
+        if previous.is_some() {
+            return Err(TaskError::TokenBalanceRefreshInProgress);
+        }
 
         let lease = Arc::new(TokenBalanceRefreshLease {
             context: Arc::clone(self),
@@ -321,7 +362,7 @@ impl AppContext {
         &self,
         watch_sets: Vec<(Identifier, Vec<Identifier>)>,
         wait_until: Option<tokio::time::Instant>,
-    ) -> Result<(), TaskError> {
+    ) -> Result<Vec<Identifier>, TaskError> {
         let backend = self.wallet_backend()?;
         let sync = backend.sync_token_balances_now(watch_sets, wait_until);
         let result = if let Some(deadline) = wait_until {
@@ -349,9 +390,10 @@ fn token_balance_sync_task_error(error: TokenBalanceSyncError) -> TaskError {
         TokenBalanceSyncError::UpstreamPassStillRunning => {
             TaskError::TokenBalanceRefreshTookTooLong
         }
-        TokenBalanceSyncError::NotRead(identities) => {
-            TaskError::TokenBalancesNotChecked { identities }
-        }
+        TokenBalanceSyncError::NotRead { unread, read } => TaskError::TokenBalancesNotChecked {
+            identities: unread,
+            read_identities: read,
+        },
     }
 }
 
@@ -587,7 +629,11 @@ mod tests {
             .wallet_backend()
             .unwrap()
             .mark_quorum_keys_ready_for_test();
-        let guard = f.ctx.begin_token_balance_refresh().await.unwrap();
+        let guard = f
+            .ctx
+            .begin_token_balance_refresh(TokenBalanceRefreshScope::All)
+            .await
+            .unwrap();
         let before = store.read_count();
         f.ctx.spawn_token_creation_balance_refresh(f.sender.clone());
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -609,13 +655,41 @@ mod tests {
             .wallet_backend()
             .unwrap()
             .mark_quorum_keys_ready_for_test();
-        let _guard = f.ctx.begin_token_balance_refresh().await.unwrap();
+        let _guard = f
+            .ctx
+            .begin_token_balance_refresh(TokenBalanceRefreshScope::All)
+            .await
+            .unwrap();
         let before = store.read_count();
         f.ctx.spawn_token_creation_balance_refresh(f.sender.clone());
         tokio::task::yield_now().await;
         f.ctx.subtasks.cancellation_token.cancel();
         wait_for_creator(&f).await;
         assert_eq!(store.read_count(), before);
+    }
+
+    #[tokio::test]
+    async fn tokens_review_the_active_balance_request_reports_only_its_own_pairs() {
+        let f = fixture().await;
+        let target = pair(ident(1), ident(2));
+        let other = pair(ident(1), ident(3));
+        let guard = f
+            .ctx
+            .begin_token_balance_refresh(TokenBalanceRefreshScope::Pairs([target].into()))
+            .await
+            .unwrap();
+        assert!(f.ctx.token_balance_refresh_in_flight());
+        assert!(f.ctx.token_balance_refresh_covers(&target));
+        assert!(!f.ctx.token_balance_refresh_covers(&other));
+        drop(guard);
+        assert!(!f.ctx.token_balance_refresh_covers(&target));
+        let _full = f
+            .ctx
+            .begin_token_balance_refresh(TokenBalanceRefreshScope::All)
+            .await
+            .unwrap();
+        assert!(f.ctx.token_balance_refresh_covers(&target));
+        assert!(f.ctx.token_balance_refresh_covers(&other));
     }
 
     /// A refresh that meets another one waits for it and then runs, so a
@@ -625,12 +699,16 @@ mod tests {
         let f = fixture().await;
         let first_refresh = f
             .ctx
-            .begin_token_balance_refresh()
+            .begin_token_balance_refresh(TokenBalanceRefreshScope::All)
             .await
             .expect("first refresh must acquire the single-flight guard");
 
         let ctx = Arc::clone(&f.ctx);
-        let second = tokio::spawn(async move { ctx.begin_token_balance_refresh().await.is_ok() });
+        let second = tokio::spawn(async move {
+            ctx.begin_token_balance_refresh(TokenBalanceRefreshScope::All)
+                .await
+                .is_ok()
+        });
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert!(!second.is_finished(), "the second refresh waits");
         drop(first_refresh);
@@ -647,12 +725,15 @@ mod tests {
         let f = fixture().await;
         let _first_refresh = f
             .ctx
-            .begin_token_balance_refresh()
+            .begin_token_balance_refresh(TokenBalanceRefreshScope::All)
             .await
             .expect("first refresh must acquire the single-flight guard");
         assert!(matches!(
             f.ctx
-                .begin_token_balance_refresh_after(std::time::Duration::from_millis(200))
+                .begin_token_balance_refresh_after(
+                    std::time::Duration::from_millis(200),
+                    TokenBalanceRefreshScope::All
+                )
                 .await,
             Err(TaskError::TokenBalanceRefreshInProgress)
         ));
@@ -663,7 +744,10 @@ mod tests {
         let f = fixture().await;
         let refresh_guard = f
             .ctx
-            .begin_token_balance_refresh_with_timeout(std::time::Duration::from_millis(10))
+            .begin_token_balance_refresh_with_timeout(
+                std::time::Duration::from_millis(10),
+                &Arc::new(TokenBalanceRefreshScope::All),
+            )
             .expect("hung refresh must acquire the single-flight guard");
 
         let result = await_managed_network_request_with_timeout(
@@ -684,10 +768,10 @@ mod tests {
 
         let reacquired_guard = tokio::time::timeout(std::time::Duration::from_secs(1), async {
             loop {
-                match f
-                    .ctx
-                    .begin_token_balance_refresh_with_timeout(TOKEN_BALANCE_REFRESH_MAX_LIFETIME)
-                {
+                match f.ctx.begin_token_balance_refresh_with_timeout(
+                    TOKEN_BALANCE_REFRESH_MAX_LIFETIME,
+                    &Arc::new(TokenBalanceRefreshScope::All),
+                ) {
                     Ok(guard) => break guard,
                     Err(TaskError::TokenBalanceRefreshInProgress) => {
                         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
@@ -890,11 +974,28 @@ mod tests {
             directory.path(),
             Network::Regtest,
         );
-        // No expected query: every balance read fails.
-        let sdk = dash_sdk::SdkBuilder::new_mock()
+        use dash_sdk::dpp::balances::credits::TokenAmount;
+        use dash_sdk::platform::tokens::identity_token_balances::{
+            IdentityTokenBalances, IdentityTokenBalancesQuery,
+        };
+        let read = ident(1);
+        let unread = ident(3);
+        let token = ident(2);
+        // Only the first identity has a successful response.
+        let mut sdk = dash_sdk::SdkBuilder::new_mock()
             .with_network(Network::Regtest)
             .build()
             .expect("mock Platform SDK");
+        sdk.mock()
+            .expect_fetch_many::<Identifier, TokenAmount, _, IdentityTokenBalances>(
+                IdentityTokenBalancesQuery {
+                    identity_id: read,
+                    token_ids: vec![token],
+                },
+                Some([(token, Some(10))].into_iter().collect()),
+            )
+            .await
+            .expect("mock the successful identity read");
         ctx.sdk.store(Arc::new(sdk));
         let (tx, mut rx) = tokio::sync::mpsc::channel::<TaskResult>(64);
         let sender = SenderAsync::new(tx, ctx.egui_ctx().clone());
@@ -904,15 +1005,19 @@ mod tests {
         let backend = ctx.wallet_backend().expect("wired wallet backend");
         backend.mark_started_for_test();
         backend.mark_quorum_keys_ready_for_test();
-        let token = ident(2);
         register_token(&ctx, token, "Coffee");
 
         let outcome = ctx
-            .track_token_balances_again(&ctx.sdk(), vec![pair(ident(1), token)], sender)
+            .track_token_balances_again(
+                &ctx.sdk(),
+                vec![pair(read, token), pair(unread, token)],
+                sender,
+            )
             .await;
         backend.shutdown().await;
         assert!(
-            matches!(outcome, Err(TaskError::TokenBalancesNotChecked { .. })),
+            matches!(&outcome, Err(TaskError::TokenBalancesNotChecked { identities, read_identities })
+                if identities == &[unread] && read_identities == &[read]),
             "{outcome:?}"
         );
         assert_eq!(token_cache_updates(&mut rx), 1);

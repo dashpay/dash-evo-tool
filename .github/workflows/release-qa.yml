@@ -57,7 +57,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       startsWith(github.workflow_ref, format('{0}/.github/workflows/release-qa.yml@', github.repository))
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     outputs:
@@ -196,7 +196,7 @@ jobs:
       !cancelled() && inputs.tag == '' && github.event_name != 'pull_request' &&
       (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/v1.0-dev') &&
       !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -330,7 +330,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PY'
-          import hashlib, json, os, pathlib
+          import hashlib, json, os, pathlib, re
           verdict = 'INCOMPLETE'
           warning = False
           try:
@@ -341,8 +341,11 @@ jobs:
               files = manifest['files']
               required = {'result.json', 'report.json', 'report.md'}
               if value in ('PASS', 'NOTE'):
-                  required |= {'verified-changelog.md', 'scenarios.md', 'story-checklist.md', 'meta.json', 'spec.json', 'index.html', 'visual-changelog.html'}
+                  required |= {'verified-changelog.md', 'scenarios.md', 'story-checklist.md', 'meta.json', 'spec.json', 'index.html', 'approved-plan.json', 'chunks/sources.json'}
               complete = manifest.get('complete') is True and isinstance(files, dict) and required <= files.keys()
+              if complete and value in ('PASS', 'NOTE'):
+                  page = pathlib.Path('report/index.html').read_text()
+                  complete = all(src in files for src in re.findall(r'<img src="([^"]+)"', page))
               for name, digest in files.items():
                   path = pathlib.Path('report') / name
                   if not path.resolve().is_relative_to(pathlib.Path('report').resolve()) or hashlib.sha256(path.read_bytes()).hexdigest() != digest:

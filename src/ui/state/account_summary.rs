@@ -309,7 +309,7 @@ pub fn collect_account_summaries(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dash_sdk::dpp::key_wallet::bip32::ChildNumber;
+    use dash_sdk::dpp::key_wallet::bip32::{ChildIndex, ChildNumber};
 
     #[test]
     fn bip44_without_account_index_is_not_dash_core() {
@@ -319,9 +319,9 @@ mod tests {
     #[test]
     fn legacy_path_overrides_incorrect_bip44_reference() {
         let path = DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 0 },
-            ChildNumber::Normal { index: 1 },
-            ChildNumber::Normal { index: 3 },
+            ChildNumber::Hardened(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::new_const(1)),
+            ChildNumber::Normal(ChildIndex::new_const(3)),
         ]);
 
         let (category, index) =
@@ -333,11 +333,11 @@ mod tests {
     #[test]
     fn bip44_path_overrides_incorrect_bip32_reference() {
         let path = DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 44 },
-            ChildNumber::Hardened { index: 1 },
-            ChildNumber::Hardened { index: 0 },
-            ChildNumber::Normal { index: 0 },
-            ChildNumber::Normal { index: 1 },
+            ChildNumber::Hardened(ChildIndex::new_const(44)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Hardened(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::new_const(1)),
         ]);
 
         let (category, index) =
@@ -349,11 +349,11 @@ mod tests {
     #[test]
     fn bip44_requires_matching_coin_type_for_network() {
         let path = DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 44 },
-            ChildNumber::Hardened { index: 5 },
-            ChildNumber::Hardened { index: 0 },
-            ChildNumber::Normal { index: 0 },
-            ChildNumber::Normal { index: 1 },
+            ChildNumber::Hardened(ChildIndex::new_const(44)),
+            ChildNumber::Hardened(ChildIndex::new_const(5)),
+            ChildNumber::Hardened(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::new_const(1)),
         ]);
 
         let (category, _) =
@@ -365,7 +365,7 @@ mod tests {
     /// valid address to stand in for a funded-but-unindexed chain address.
     fn addr_from_byte(b: u8) -> Address {
         use dash_sdk::dpp::dashcore::PublicKey;
-        use dash_sdk::dpp::secp256k1::{PublicKey as SecpPublicKey, SecretKey};
+        use secp256k1::{PublicKey as SecpPublicKey, SecretKey};
 
         let sk_bytes = crate::test_support::keys::labelled_secret(
             "ui::state::account_summary::addr_from_byte",
@@ -382,7 +382,7 @@ mod tests {
         use crate::model::wallet::DerivationPathHelpers;
         // Snapshot-sourced paths carry no DET reference — the DIP-17 shape alone
         // must categorize them, or a Core-funded platform address buckets wrong.
-        let path = DerivationPath::platform_payment_path(Network::Testnet, 0, 0, 3);
+        let path = DerivationPath::platform_payment_path(Network::Testnet, 0, 0, 3).unwrap();
         let (category, index) =
             categorize_account_path(&path, Network::Testnet, DerivationPathReference::Unknown);
         assert_eq!(category, AccountCategory::PlatformPayment);
@@ -392,11 +392,11 @@ mod tests {
     /// A BIP-44 external path `m/44'/1'/0'/0/idx` on testnet.
     fn bip44_path(idx: u32) -> DerivationPath {
         DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 44 },
-            ChildNumber::Hardened { index: 1 },
-            ChildNumber::Hardened { index: 0 },
-            ChildNumber::Normal { index: 0 },
-            ChildNumber::Normal { index: idx },
+            ChildNumber::Hardened(ChildIndex::new_const(44)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Hardened(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::new(idx).unwrap()),
         ])
     }
 
@@ -483,11 +483,11 @@ mod tests {
         // Account #1: one address holding 0.5 DASH.
         let b0 = addr_from_byte(82);
         let acct1_path = DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 44 },
-            ChildNumber::Hardened { index: 1 },
-            ChildNumber::Hardened { index: 1 },
-            ChildNumber::Normal { index: 0 },
-            ChildNumber::Normal { index: 0 },
+            ChildNumber::Hardened(ChildIndex::new_const(44)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Normal(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::ZERO),
         ]);
 
         let mut address_paths = BTreeMap::new();
@@ -536,11 +536,11 @@ mod tests {
         // A generated but unfunded BIP-44 account #1 must still surface a tab.
         let acct1_addr = addr_from_byte(70);
         let acct1_path = DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 44 },
-            ChildNumber::Hardened { index: 1 },
-            ChildNumber::Hardened { index: 1 },
-            ChildNumber::Normal { index: 0 },
-            ChildNumber::Normal { index: 0 },
+            ChildNumber::Hardened(ChildIndex::new_const(44)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Normal(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::ZERO),
         ]);
 
         let mut address_paths = BTreeMap::new();

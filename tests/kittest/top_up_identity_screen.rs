@@ -556,7 +556,7 @@ fn prepare_top_up(harness: &mut App, identity: &QualifiedIdentity) -> Result<App
     let secret_31 = dash_evo_tool::test_support::keys::secret_bytes();
     let core = Address::p2pkh(
         &PublicKey::new(
-            dash_sdk::dpp::secp256k1::SecretKey::from_secret_bytes(secret_31)
+            secp256k1::SecretKey::from_secret_bytes(secret_31)
                 .expect("secret key")
                 .public_key(),
         ),

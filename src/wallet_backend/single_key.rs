@@ -14,13 +14,13 @@
 use std::sync::Arc;
 
 use dash_sdk::dpp::dashcore::{Address, Network, PrivateKey, PublicKey};
-#[cfg(test)]
-use dash_sdk::dpp::secp256k1::Message;
-#[cfg(test)]
-use dash_sdk::dpp::secp256k1::ecdsa::Signature;
 use platform_wallet_storage::secrets::{
     SecretBytes, SecretStore, SecretStoreError, SecretString, WalletId as SecretWalletId,
 };
+#[cfg(test)]
+use secp256k1::Message;
+#[cfg(test)]
+use secp256k1::ecdsa::Signature;
 use zeroize::Zeroizing;
 
 use crate::backend_task::error::TaskError;
@@ -410,7 +410,9 @@ impl<'a> SingleKeyView<'a> {
     /// object-password envelope under the same password (protection KEPT;
     /// `has_passphrase` stays true) — so there is no downgrade to surface and no
     /// notice to show. An already-Tier-2 entry is verified by unsealing and
-    /// needs no re-wrap.
+    /// needs no re-wrap. Callers hold the Clear Database admission
+    /// (`WalletBackend::try_admit_wallet_unlock`) so a re-wrap never lands
+    /// after Clear deleted the entry.
     pub fn verify_passphrase(&self, address: &str, passphrase: &str) -> Result<(), TaskError> {
         let label = label_for_address(address);
         match SecretSeam::new(self.secret_store).scheme(&single_key_namespace_id(), &label)? {
@@ -446,6 +448,8 @@ impl<'a> SingleKeyView<'a> {
                 // Decrypt to verify, then drop immediately — the binding is wiped
                 // on drop, so the plaintext never crosses back out of this method.
                 let verified: Zeroizing<[u8; 32]> = entry.decrypt(Some(passphrase))?;
+                #[cfg(test)]
+                self.context.single_key_verify_test_pause_point();
                 if entry.has_passphrase {
                     let pw = SecretString::new(passphrase);
                     SecretSeam::new(self.secret_store).put_secret_protected(
@@ -859,7 +863,7 @@ fn parse_locked_address_and_pubkey(
         );
         return None;
     }
-    let inner = match dash_sdk::dpp::secp256k1::PublicKey::from_slice(public_key_bytes) {
+    let inner = match secp256k1::PublicKey::from_slice(public_key_bytes) {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(
@@ -1021,10 +1025,10 @@ impl<'a> SingleKeyView<'a> {
 /// [`DetSigner`](crate::wallet_backend::det_signer::DetSigner).
 #[cfg(test)]
 fn sign_message_with_raw_key(bytes: &[u8; 32], msg: &[u8; 32]) -> Result<Signature, TaskError> {
-    let sk = dash_sdk::dpp::secp256k1::SecretKey::from_secret_bytes(*bytes)
+    let sk = secp256k1::SecretKey::from_secret_bytes(*bytes)
         .map_err(|_| TaskError::ImportedKeyNotFound)?;
     let message = Message::from_digest(*msg);
-    Ok(dash_sdk::dpp::secp256k1::ecdsa::sign(message, &sk))
+    Ok(secp256k1::ecdsa::sign(message, &sk))
 }
 
 #[cfg(test)]
@@ -1311,8 +1315,8 @@ mod tests {
         // the signer hit the imported-key path (not some other key the
         // backend might fall back to) without referencing BIP-32 at all.
         let priv_key = PrivateKey::from_wif(known_wif()).expect("wif");
-        let pk = dash_sdk::dpp::secp256k1::PublicKey::from(priv_key.inner.public_key());
-        dash_sdk::dpp::secp256k1::ecdsa::verify(&sig, Message::from_digest(msg), &pk)
+        let pk = secp256k1::PublicKey::from(priv_key.inner.public_key());
+        secp256k1::ecdsa::verify(&sig, Message::from_digest(msg), &pk)
             .expect("signature verifies against WIF-derived pubkey");
 
         // Forgetting the key removes both the index entry and the
@@ -1964,8 +1968,8 @@ mod tests {
             .expect("chokepoint signs after the right passphrase");
 
         let priv_key = PrivateKey::from_wif(known_wif()).unwrap();
-        let pk = dash_sdk::dpp::secp256k1::PublicKey::from(priv_key.inner.public_key());
-        dash_sdk::dpp::secp256k1::ecdsa::verify(&sig, Message::from_digest(msg), &pk)
+        let pk = secp256k1::PublicKey::from(priv_key.inner.public_key());
+        secp256k1::ecdsa::verify(&sig, Message::from_digest(msg), &pk)
             .expect("chokepoint signature verifies");
         assert_eq!(prompt.ask_count(), 2, "one wrong + one right passphrase");
     }

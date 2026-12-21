@@ -67,9 +67,9 @@ const POST_SHIELD_ADDRESS_SYNC_WAIT: std::time::Duration = std::time::Duration::
 pub(super) fn shielded_operations_unavailable_error(ctx: &AppContext) -> Option<TaskError> {
     match FeatureGate::ShieldedOperations.first_unmet_check(ctx) {
         None => None,
-        Some(Check::MinRole(_) | Check::Experimental(_)) => {
-            Some(TaskError::ShieldedOperationsRoleUnavailable)
-        }
+        Some(
+            Check::MinRole(_) | Check::Experimental(_) | Check::IndexOnlyDocumentDeleteSupported,
+        ) => Some(TaskError::ShieldedOperationsRoleUnavailable),
     }
 }
 
@@ -131,6 +131,7 @@ impl AppContext {
                         let funding = AssetLockFunding::FromWalletBalance {
                             amount_duffs: shield.lock_duffs,
                             account_index: 0,
+                            max_fee_duffs: None,
                         };
 
                         backend

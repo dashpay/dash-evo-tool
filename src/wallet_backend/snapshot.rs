@@ -29,6 +29,7 @@
 //! read, so the headline balance and the per-address breakdown a snapshot
 //! publishes are one consistent generation (see [`SnapshotStore::recompute`]).
 
+use dash_sdk::dpp::key_wallet::ChildIndex;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -54,7 +55,7 @@ use dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::coin_selection::{
 };
 use dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::fee::FeeRate;
 use dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::transaction_builder::{
-    BuilderError, TransactionBuilder,
+    BuilderError, MAX_STANDARD_ASSET_LOCK_INPUTS, TransactionBuilder,
 };
 use dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface;
 use platform_wallet::PlatformWallet;
@@ -72,10 +73,6 @@ use crate::model::wallet::{
 /// DET's `WalletSeedHash`. Mirrors the alias in [`super`].
 type WalletId = [u8; 32];
 
-/// Mirrors upstream's private `MAX_STANDARD_TX_INPUTS` (key-wallet
-/// `transaction_builder.rs`). If upstream ever lowers its cap below this, every
-/// full observation batch fails fatally with `TooManyInputs` — re-align then.
-const ASSET_LOCK_INPUT_OBSERVATION_BATCH_SIZE: usize = 500;
 static ASSET_LOCK_INPUT_OBSERVATION_LOCK: Mutex<()> = Mutex::new(());
 
 /// Exact final, unreserved input composition observed by an asset-lock builder.
@@ -291,7 +288,7 @@ fn observe_asset_lock_inputs_locked<'a>(
         // anyway.
         let mut dry_run_account = managed_account.clone();
 
-        for batch in candidates.chunks(ASSET_LOCK_INPUT_OBSERVATION_BATCH_SIZE) {
+        for batch in candidates.chunks(MAX_STANDARD_ASSET_LOCK_INPUTS) {
             if deadline.expired() {
                 return Ok(None);
             }
@@ -536,7 +533,7 @@ fn external_addresses_from_info(
     use dash_sdk::dpp::key_wallet::account::{AccountType, StandardAccountType};
 
     let standard = AccountType::Standard {
-        index: 0,
+        index: ChildIndex::ZERO,
         standard_account_type: StandardAccountType::BIP44Account,
     };
     info.accounts
@@ -1147,7 +1144,7 @@ mod tests {
     };
     use dash_sdk::dpp::key_wallet::transaction_checking::BlockInfo;
     use dash_sdk::dpp::key_wallet::transaction_checking::transaction_router::TransactionType;
-    use dash_sdk::dpp::secp256k1::SecretKey;
+    use secp256k1::SecretKey;
 
     fn seed(n: u8) -> WalletSeedHash {
         [n; 32]
@@ -1172,7 +1169,7 @@ mod tests {
         TransactionRecord::new(
             tx_with(n),
             AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             },
             TransactionContext::Mempool,
@@ -1655,11 +1652,13 @@ mod tests {
         )
         .expect("upstream wallet");
         let mut info = ManagedWalletInfo::from_wallet(&wallet, CURRENT_HEIGHT);
-        let account = wallet.get_bip44_account(0).expect("BIP44 account");
+        let account = wallet
+            .get_bip44_account(ChildIndex::ZERO)
+            .expect("BIP44 account");
         let managed_account = info
             .accounts
             .standard_bip44_accounts
-            .get_mut(&0)
+            .get_mut(&ChildIndex::ZERO)
             .expect("managed account");
         for (tag, value) in [(0x61, 1_000_000), (0x62, 250_000)] {
             let address = managed_account
@@ -1723,12 +1722,14 @@ mod tests {
             WalletAccountCreationOptions::Default,
         )
         .expect("upstream wallet");
-        let account = wallet.get_bip44_account(0).expect("BIP44 account");
+        let account = wallet
+            .get_bip44_account(ChildIndex::ZERO)
+            .expect("BIP44 account");
         let mut info = ManagedWalletInfo::from_wallet(&wallet, CURRENT_HEIGHT);
         let managed_account = info
             .accounts
             .standard_bip44_accounts
-            .get_mut(&0)
+            .get_mut(&ChildIndex::ZERO)
             .expect("managed account");
         let funding_address = managed_account
             .next_receive_address(Some(&account.account_xpub))
@@ -1840,10 +1841,12 @@ mod tests {
             .expect("upstream wallet");
         let mut info = ManagedWalletInfo::from_wallet(&wallet, CURRENT_HEIGHT);
         let address = {
-            let account = wallet.get_bip44_account(0).expect("BIP44 account");
+            let account = wallet
+                .get_bip44_account(ChildIndex::ZERO)
+                .expect("BIP44 account");
             info.accounts
                 .standard_bip44_accounts
-                .get_mut(&0)
+                .get_mut(&ChildIndex::ZERO)
                 .expect("managed BIP44 account")
                 .next_receive_address(Some(&account.account_xpub))
                 .expect("receive address")
@@ -1863,10 +1866,10 @@ mod tests {
             utxo.is_confirmed = true;
             (outpoint, utxo)
         };
-        let insert = |accounts: &mut BTreeMap<u32, ManagedCoreFundsAccount>, n: u8| {
+        let insert = |accounts: &mut BTreeMap<ChildIndex, ManagedCoreFundsAccount>, n: u8| {
             let (outpoint, utxo) = coin(n);
             accounts
-                .get_mut(&0)
+                .get_mut(&ChildIndex::ZERO)
                 .expect("managed account")
                 .utxos
                 .insert(outpoint, utxo);
@@ -1911,12 +1914,14 @@ mod tests {
             WalletAccountCreationOptions::Default,
         )
         .expect("upstream wallet");
-        let account = wallet.get_bip44_account(0).expect("BIP44 account");
+        let account = wallet
+            .get_bip44_account(ChildIndex::ZERO)
+            .expect("BIP44 account");
         let mut info = ManagedWalletInfo::from_wallet(&wallet, CURRENT_HEIGHT);
         let managed_account = info
             .accounts
             .standard_bip44_accounts
-            .get_mut(&0)
+            .get_mut(&ChildIndex::ZERO)
             .expect("managed account");
         let funding_address = managed_account
             .next_receive_address(Some(&account.account_xpub))
@@ -1982,12 +1987,14 @@ mod tests {
             WalletAccountCreationOptions::Default,
         )
         .expect("upstream wallet");
-        let account = wallet.get_bip44_account(0).expect("BIP44 account");
+        let account = wallet
+            .get_bip44_account(ChildIndex::ZERO)
+            .expect("BIP44 account");
         let mut info = ManagedWalletInfo::from_wallet(&wallet, CURRENT_HEIGHT);
         let managed_account = info
             .accounts
             .standard_bip44_accounts
-            .get_mut(&0)
+            .get_mut(&ChildIndex::ZERO)
             .expect("managed account");
         let funding_address = managed_account
             .next_receive_address(Some(&account.account_xpub))
@@ -2069,7 +2076,7 @@ mod tests {
             let mut manager = platform_wallet.wallet_manager().write().await;
             let account = manager
                 .get_wallet_and_info(&wallet_id)
-                .and_then(|(key_wallet, _)| key_wallet.get_bip44_account(0))
+                .and_then(|(key_wallet, _)| key_wallet.get_bip44_account(ChildIndex::ZERO))
                 .expect("BIP44 account")
                 .clone();
             let info = manager
@@ -2080,7 +2087,7 @@ mod tests {
                 .core_wallet
                 .accounts
                 .standard_bip44_accounts
-                .get_mut(&0)
+                .get_mut(&ChildIndex::ZERO)
                 .expect("managed account");
             let funding_address = managed_account
                 .next_receive_address(Some(&account.account_xpub))
@@ -2179,7 +2186,7 @@ mod tests {
         let record = TransactionRecord::new(
             tx,
             AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             },
             TransactionContext::Mempool,
@@ -2581,7 +2588,7 @@ mod tests {
         TransactionRecord::new(
             tx,
             AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             },
             TransactionContext::Mempool,
@@ -2725,11 +2732,11 @@ mod tests {
     fn bip44_account_path(acct: u32) -> DerivationPath {
         use dash_sdk::dpp::key_wallet::bip32::ChildNumber;
         DerivationPath::from(vec![
-            ChildNumber::Hardened { index: 44 },
-            ChildNumber::Hardened { index: 1 },
-            ChildNumber::Hardened { index: acct },
-            ChildNumber::Normal { index: 0 },
-            ChildNumber::Normal { index: 0 },
+            ChildNumber::Hardened(ChildIndex::new_const(44)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Hardened(ChildIndex::new(acct).unwrap()),
+            ChildNumber::Normal(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::ZERO),
         ])
     }
 
@@ -2874,13 +2881,13 @@ mod tests {
         info.accounts = Default::default();
         info.accounts.dashpay_external_accounts.insert(
             dash_sdk::dpp::key_wallet::account::account_collection::DashpayAccountKey {
-                index: 0,
+                index: ChildIndex::ZERO,
                 user_identity_id: [1; 32],
                 friend_identity_id: [2; 32],
             },
             ManagedCoreFundsAccount::new(
                 ManagedAccountType::DashpayExternalAccount {
-                    index: 0,
+                    index: ChildIndex::ZERO,
                     user_identity_id: [1; 32],
                     friend_identity_id: [2; 32],
                     addresses: pool,

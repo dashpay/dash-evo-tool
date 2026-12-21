@@ -17,6 +17,7 @@ use dash_evo_tool::ui::components::Component;
 use dash_evo_tool::ui::components::address_input::{AddressInput, WalletWithSnapshot};
 use dash_sdk::dpp::dashcore::Network;
 use dash_sdk::dpp::identity::Identity;
+use dash_sdk::dpp::key_wallet::ChildIndex;
 use dash_sdk::dpp::version::PlatformVersion;
 use dash_sdk::platform::Identifier;
 use egui_kittest::Harness;
@@ -48,18 +49,17 @@ fn wallet(seed: u8, alias: &str) -> WalletWithSnapshot {
         "kittest::address_input::wallet",
         seed.into(),
     );
-    let sk =
-        dash_sdk::dpp::secp256k1::SecretKey::from_secret_bytes(sk_bytes).expect("valid secret key");
+    let sk = secp256k1::SecretKey::from_secret_bytes(sk_bytes).expect("valid secret key");
     let address = Address::p2pkh(&PublicKey::new(sk.public_key()), Network::Testnet);
 
     // m/44'/1'/0'/0/0 — a BIP-44 external receive path.
     let path = DerivationPath::from(
         [
-            ChildNumber::Hardened { index: 44 },
-            ChildNumber::Hardened { index: 1 },
-            ChildNumber::Hardened { index: 0 },
-            ChildNumber::Normal { index: 0 },
-            ChildNumber::Normal { index: 0 },
+            ChildNumber::Hardened(ChildIndex::new_const(44)),
+            ChildNumber::Hardened(ChildIndex::new_const(1)),
+            ChildNumber::Hardened(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::ZERO),
+            ChildNumber::Normal(ChildIndex::ZERO),
         ]
         .as_slice(),
     );

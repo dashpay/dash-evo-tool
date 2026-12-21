@@ -400,20 +400,13 @@ mod fee_claim_tests {
                 .version(),
             saved.version() + 1
         );
-        assert_eq!(
-            *original
+        // A stored contract may hold JSON schemas while the fetched contract holds typed definitions.
+        for provider in [original.clone(), original.for_fee_claim(saved.id())] {
+            let from_store = provider
                 .get_data_contract(&saved.id(), version)
                 .unwrap()
-                .unwrap(),
-            saved
-        );
-        assert_eq!(
-            *original
-                .for_fee_claim(saved.id())
-                .get_data_contract(&saved.id(), version)
-                .unwrap()
-                .unwrap(),
-            saved
-        );
+                .unwrap();
+            assert!(from_store.declares_the_same_as(&saved, version));
+        }
     }
 }

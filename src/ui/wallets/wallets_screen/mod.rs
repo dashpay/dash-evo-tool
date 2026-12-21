@@ -2997,6 +2997,7 @@ impl ScreenLike for WalletsBalancesScreen {
                     );
                     return;
                 }
+                let mut unsupported_address = false;
                 // Update wallet's platform_address_info if this is for the selected wallet
                 if let Some(selected) = &self.selected_wallet
                     && let Ok(mut wallet) = selected.write()
@@ -3004,15 +3005,25 @@ impl ScreenLike for WalletsBalancesScreen {
                 {
                     // Convert PlatformAddress back to Core Address for wallet storage
                     for (platform_addr, (balance, nonce)) in balances {
-                        let core_addr = platform_addr.to_address_with_network(network);
-                        wallet.set_platform_address_info(core_addr, balance, nonce);
+                        if let Some(core_addr) = platform_addr.to_address_with_network(network) {
+                            wallet.set_platform_address_info(core_addr, balance, nonce);
+                        } else {
+                            unsupported_address = true;
+                        }
                     }
                 }
-                MessageBanner::set_global(
-                    self.app_context.egui_ctx(),
-                    "Successfully synced Platform balances",
-                    MessageType::Success,
-                );
+                let (message, kind) = if unsupported_address {
+                    (
+                        "Some synced addresses are unsupported. Use a compatible wallet to view their balances.",
+                        MessageType::Warning,
+                    )
+                } else {
+                    (
+                        "Successfully synced Platform balances",
+                        MessageType::Success,
+                    )
+                };
+                MessageBanner::set_global(self.app_context.egui_ctx(), message, kind);
             }
             crate::ui::BackendTaskSuccessResult::Message(msg) => {
                 self.refreshing = false;

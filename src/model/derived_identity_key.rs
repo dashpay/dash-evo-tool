@@ -5,7 +5,9 @@ use dash_sdk::dpp::dashcore::Network;
 use dash_sdk::dpp::identity::KeyType;
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
 use dash_sdk::dpp::identity::hash::IdentityPublicKeyHashMethodsV0;
-use dash_sdk::dpp::key_wallet::bip32::{ChildNumber, DerivationPath, KeyDerivationType};
+use dash_sdk::dpp::key_wallet::bip32::{
+    ChildIndex, ChildNumber, DerivationPath, KeyDerivationType,
+};
 use std::collections::BTreeSet;
 
 /// Key indices every seed-recovery scan derives past an identity's highest key
@@ -77,31 +79,28 @@ pub fn derivation_wallet(
         let children = path.derivation_path.as_ref();
         let [
             ..,
-            ChildNumber::Hardened {
-                index: identity_index,
-            },
-            ChildNumber::Hardened { index: key_index },
+            ChildNumber::Hardened(identity_index),
+            ChildNumber::Hardened(key_index),
         ] = children
         else {
             continue;
         };
-        if !DerivationPath::identity_authentication_path(
+        if DerivationPath::identity_authentication_path(
             network,
             KeyDerivationType::ECDSA,
             *identity_index,
             *key_index,
-        )
-        .is_ok_and(|expected| expected == path.derivation_path)
+        ) != path.derivation_path
         {
             continue;
         }
         if identity
             .wallet_index
-            .is_some_and(|index| index != *identity_index)
+            .is_some_and(|index| index != identity_index.get())
         {
             return None;
         }
-        let coordinate = (path.wallet_seed_hash, *identity_index);
+        let coordinate = (path.wallet_seed_hash, identity_index.get());
         if found.is_some_and(|previous| previous != coordinate) {
             return None;
         }
@@ -122,16 +121,16 @@ pub fn occupied_indices(
     for (_, key) in identity.private_keys.identity_public_keys() {
         if let Some(path) = &key.in_wallet_at_derivation_path
             && path.wallet_seed_hash == seed_hash
-            && let Some(ChildNumber::Hardened { index }) = path.derivation_path.as_ref().last()
+            && let Some(ChildNumber::Hardened(index)) = path.derivation_path.as_ref().last()
+            && let Ok(identity_child) = ChildIndex::new(identity_index)
             && DerivationPath::identity_authentication_path(
                 network,
                 KeyDerivationType::ECDSA,
-                identity_index,
+                identity_child,
                 *index,
-            )
-            .is_ok_and(|expected| expected == path.derivation_path)
+            ) == path.derivation_path
         {
-            occupied.insert(*index);
+            occupied.insert(index.get());
         }
     }
     let hashes: BTreeSet<_> = identity
@@ -215,10 +214,9 @@ pub(crate) mod test_support {
             derivation_path: DerivationPath::identity_authentication_path(
                 Network::Testnet,
                 KeyDerivationType::ECDSA,
-                0,
-                0,
-            )
-            .unwrap(),
+                ChildIndex::ZERO,
+                ChildIndex::ZERO,
+            ),
         };
         identity.private_keys.insert_if_absent(
             (PrivateKeyTarget::PrivateKeyOnMainIdentity, 0),

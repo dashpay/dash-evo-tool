@@ -162,15 +162,15 @@ pub fn legacy_master_epk_bytes(
 ) -> Vec<u8> {
     use dash_sdk::dpp::dashcore::Network;
     use dash_sdk::dpp::key_wallet::bip32::{
-        ChildNumber, DerivationPath, ExtendedPrivKey, ExtendedPubKey,
+        ChildIndex, ChildNumber, DerivationPath, ExtendedPrivKey, ExtendedPubKey,
     };
 
     let coin_type = if network == Network::Mainnet { 5 } else { 1 };
     let master = ExtendedPrivKey::new_master(network, seed).expect("master key");
     let path = DerivationPath::from(vec![
-        ChildNumber::Hardened { index: 44 },
-        ChildNumber::Hardened { index: coin_type },
-        ChildNumber::Hardened { index: 0 },
+        ChildNumber::Hardened(ChildIndex::new_const(44)),
+        ChildNumber::Hardened(ChildIndex::new_const(coin_type)),
+        ChildNumber::Hardened(ChildIndex::ZERO),
     ]);
     let account = master.derive_priv(&path).expect("derive account");
     ExtendedPubKey::from_priv(&account).encode().to_vec()

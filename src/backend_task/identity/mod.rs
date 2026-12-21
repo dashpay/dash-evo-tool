@@ -41,6 +41,7 @@ use dash_sdk::dpp::identity::identity_public_key::accessors::v0::{
 use dash_sdk::dpp::identity::identity_public_key::contract_bounds::ContractBounds;
 use dash_sdk::dpp::identity::identity_public_key::v0::IdentityPublicKeyV0;
 use dash_sdk::dpp::identity::{KeyID, KeyType, Purpose, SecurityLevel};
+use dash_sdk::dpp::key_wallet::ChildIndex;
 use dash_sdk::dpp::key_wallet::bip32::{DerivationPath, Error as Bip32Error, KeyDerivationType};
 use dash_sdk::dpp::version::PlatformVersion;
 use dash_sdk::platform::{Identifier, Identity, IdentityPublicKey};
@@ -137,9 +138,9 @@ impl IdentityKeyEntry {
         let derivation_path = DerivationPath::identity_authentication_path(
             network,
             KeyDerivationType::ECDSA,
-            identity_index,
-            key_index,
-        )?;
+            ChildIndex::new(identity_index)?,
+            ChildIndex::new(key_index)?,
+        );
         Ok(Self {
             public_key,
             derivation_path,
@@ -1704,7 +1705,7 @@ mod tests {
             .expect("resolve master")
             .expect("master present");
         // The resolved private key's public key must match the spec's public key.
-        let resolved_pub = dash_sdk::dpp::secp256k1::SecretKey::from_secret_bytes(*stored.1)
+        let resolved_pub = secp256k1::SecretKey::from_secret_bytes(*stored.1)
             .expect("secret")
             .public_key();
         assert_eq!(

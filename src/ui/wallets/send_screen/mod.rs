@@ -6636,6 +6636,30 @@ mod tests {
         assert!(private_max_banner_shown(&harness), "the user is told why");
     }
 
+    /// Another payment from the private balance closes an open private Max
+    /// confirmation on the next frame, before the user clicks anything.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn another_private_payment_closes_a_private_max_confirmation_without_a_click() {
+        let (mut harness, _temp_dir, seed_hash, _form_shown) = shielded_payment_harness(true).await;
+        open_confirmation(&mut harness);
+        let backend = harness
+            .state()
+            .app_context
+            .wallet_backend()
+            .expect("wallet backend");
+
+        drop(backend.begin_private_spend(&seed_hash));
+        harness.step();
+
+        let screen = harness.state();
+        assert!(
+            screen.send_confirmation.is_none(),
+            "the confirmation closes"
+        );
+        assert!(!screen.awaits_own_send(), "nothing is sent");
+        assert!(private_max_banner_shown(&harness), "the user is told why");
+    }
+
     /// With no confirmation open, a cleared private Max raises no banner.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_private_max_cleared_without_a_confirmation_raises_no_banner() {

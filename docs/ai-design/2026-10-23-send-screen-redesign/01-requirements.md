@@ -90,7 +90,7 @@ Problems found (`P-NN`, severity per the `severity` skill):
 - **SR-12** `[U10]` From = the current wallet + Auto. To = **Someone else** with an empty, focused field (D-07). When the user switches to *My wallets*: the To wallet is the From wallet. The To option is the kind holding the most funds in the From wallet when the wallets differ (literal U10). When they are the same wallet, it is the other kind, so Auto pays from the larger balance and never sends to itself (D-07).
 
 ### Amount, Max, fees
-- **SR-13** Max works on the resolved source. With source Auto, Max takes the largest single-source maximum among the candidates for the destination and fixes Auto on that source. Max is an *intent* ("everything in Core"). It stays Max until the amount is edited (compatible with #1106).
+- **SR-13** Max works on the resolved source. With source Auto, Max takes the largest single-source maximum among the candidates for the destination and fixes Auto on that source. Max is an *intent* ("everything in Core"). It stays Max until the amount is edited (compatible with #1106). A Max from the private balance is also cleared, with its amount, when another payment from that balance runs (#1197).
 - **SR-14** There is one **Summary** card with all fee information: amount, estimated fee, total debited from the named source, and "Recipient gets" when the fee comes out of the amount. Address-level detail is behind "Details" (Expert view). This replaces the amount caption, the "Transaction type" hint and the breakdown box (D-08).
 - **SR-15** When no source can cover amount + fee, an inline error under Amount names the largest amount that one payment can send and offers it in one click.
 

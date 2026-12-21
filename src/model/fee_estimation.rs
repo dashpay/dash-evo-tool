@@ -13,7 +13,7 @@
 //! endpoint (when available).
 
 use crate::model::amount::{Amount, DASH_DECIMAL_PLACES};
-use crate::model::spend_limit::{CoreDestinationScript, CoreSendQuoteFee};
+use crate::model::spend_limit::{CoreDestinationScript, CoreSendQuoteFee, ShieldedSpendFee};
 use dash_sdk::dashcore_rpc::dashcore::Address;
 use dash_sdk::dpp::ProtocolError;
 use dash_sdk::dpp::address_funds::{AddressFundsFeeStrategyStep, PlatformAddress};
@@ -1535,6 +1535,79 @@ pub fn shielded_fee_for_actions(
 ) -> Result<u64, Box<dash_sdk::dpp::ProtocolError>> {
     use dash_sdk::dpp::shielded::compute_minimum_shielded_fee;
     compute_minimum_shielded_fee(num_actions, platform_version).map_err(Box::new)
+}
+
+/// The fewest Orchard actions a private-balance payment builds: upstream
+/// note selection's own minimum, which it never prices below.
+pub const SHIELDED_SPEND_MIN_ACTIONS: usize =
+    platform_wallet::wallet::shielded::note_selection::SPEND_MIN_ACTIONS;
+
+/// Fee, in credits, a private-balance payment of kind `fee` charges for
+/// `num_actions` Orchard actions: the formula upstream note selection
+/// reserves against for that kind.
+pub fn shielded_spend_fee(
+    fee: ShieldedSpendFee,
+    num_actions: usize,
+    platform_version: &PlatformVersion,
+) -> Result<Credits, Box<ProtocolError>> {
+    use dash_sdk::dpp::shielded::{
+        compute_minimum_shielded_fee, compute_shielded_unshield_fee,
+        compute_shielded_withdrawal_fee,
+    };
+    match fee {
+        ShieldedSpendFee::Transfer => compute_minimum_shielded_fee(num_actions, platform_version),
+        ShieldedSpendFee::Unshield => compute_shielded_unshield_fee(num_actions, platform_version),
+        ShieldedSpendFee::Withdrawal => {
+            compute_shielded_withdrawal_fee(num_actions, platform_version)
+        }
+    }
+    .map_err(Box::new)
+}
+
+/// The most notes one private-balance payment can spend at
+/// `platform_version`, one action each: dpp's bound from
+/// `max_shielded_transition_actions` and `max_state_transition_size`, the
+/// same bound upstream note selection refuses more notes with.
+pub fn shielded_spend_max_notes(platform_version: &PlatformVersion) -> usize {
+    usize::from(dash_sdk::dpp::shielded::max_shielded_actions_per_transition(platform_version))
+}
+
+/// The largest amount a private-balance payment of kind `fee` can pay from
+/// notes worth `note_values`, in credits. Note selection spends the largest
+/// notes first and takes the fee for their actions on top of the amount, so
+/// this is the most any largest-first set of notes, no more than one
+/// transition fits ([`shielded_spend_max_notes`]), leaves once its fee is
+/// paid; a note worth less than the fee its action adds is left out. A
+/// withdrawal stops at the network's per-withdrawal limit. Zero when no set
+/// pays the payment's minimum ([`ShieldedSpendFee::min_amount_credits`]).
+pub fn shielded_spend_max_credits(
+    note_values: &[Credits],
+    fee: ShieldedSpendFee,
+    platform_version: &PlatformVersion,
+) -> Result<Credits, Box<ProtocolError>> {
+    let mut values = note_values.to_vec();
+    values.sort_unstable_by(|a, b| b.cmp(a));
+    let max_notes = shielded_spend_max_notes(platform_version);
+    let mut total: Credits = 0;
+    let mut max = 0;
+    for (index, value) in values.into_iter().take(max_notes).enumerate() {
+        total = total.saturating_add(value);
+        let actions = (index + 1).max(SHIELDED_SPEND_MIN_ACTIONS);
+        let fee_credits = shielded_spend_fee(fee, actions, platform_version)?;
+        max = max.max(total.saturating_sub(fee_credits));
+    }
+    let max = match fee {
+        // A withdrawal pays out at most the network's per-withdrawal limit.
+        ShieldedSpendFee::Withdrawal => {
+            max.min(platform_version.system_limits.max_withdrawal_amount)
+        }
+        ShieldedSpendFee::Transfer | ShieldedSpendFee::Unshield => max,
+    };
+    Ok(if max < fee.min_amount_credits(platform_version) {
+        0
+    } else {
+        max
+    })
 }
 
 /// Fee (credits) shielding from Platform is estimated to cost: the
@@ -3260,5 +3333,149 @@ mod tests {
         let two_outputs = estimate_platform_fee(&estimator, 1, 2);
 
         assert!(two_outputs > one_output);
+    }
+
+    /// The fee consensus charges each private payment, read straight from
+    /// dpp, so the expectations do not reuse the function under test.
+    fn consensus_shielded_fee(
+        fee: ShieldedSpendFee,
+        actions: usize,
+        pv: &PlatformVersion,
+    ) -> Credits {
+        use dash_sdk::dpp::shielded::{
+            compute_minimum_shielded_fee, compute_shielded_unshield_fee,
+            compute_shielded_withdrawal_fee,
+        };
+        match fee {
+            ShieldedSpendFee::Transfer => compute_minimum_shielded_fee(actions, pv),
+            ShieldedSpendFee::Unshield => compute_shielded_unshield_fee(actions, pv),
+            ShieldedSpendFee::Withdrawal => compute_shielded_withdrawal_fee(actions, pv),
+        }
+        .expect("fee formula")
+    }
+
+    /// A private-balance Max spends every note and pays the fee for their
+    /// actions, never fewer than the minimum, on top.
+    #[test]
+    fn shielded_spend_max_takes_the_fee_for_the_notes_spent() {
+        let pv = PlatformVersion::latest();
+        for fee in [
+            ShieldedSpendFee::Transfer,
+            ShieldedSpendFee::Unshield,
+            ShieldedSpendFee::Withdrawal,
+        ] {
+            let fee_for = |actions| consensus_shielded_fee(fee, actions, pv);
+            let notes = [2_000_000_000, 5_000_000_000, 3_000_000_000];
+            assert_eq!(
+                shielded_spend_max_credits(&notes, fee, pv).ok(),
+                Some(10_000_000_000 - fee_for(3)),
+                "{fee:?}"
+            );
+            assert_eq!(
+                shielded_spend_max_credits(&[5_000_000_000], fee, pv).ok(),
+                Some(5_000_000_000 - fee_for(SHIELDED_SPEND_MIN_ACTIONS)),
+                "{fee:?}: one note still pays for the minimum actions"
+            );
+        }
+    }
+
+    /// A note worth less than the fee its action adds is left out of the Max.
+    #[test]
+    fn shielded_spend_max_leaves_out_a_note_worth_less_than_its_action() {
+        let pv = PlatformVersion::latest();
+        let fee = ShieldedSpendFee::Transfer;
+        let fee_for = |actions| consensus_shielded_fee(fee, actions, pv);
+        let notes = [5_000_000_000, 1, 4_000_000_000];
+        assert!(
+            fee_for(3) - fee_for(2) > 1,
+            "precondition: an action costs more"
+        );
+        assert_eq!(
+            shielded_spend_max_credits(&notes, fee, pv).ok(),
+            Some(9_000_000_000 - fee_for(2))
+        );
+    }
+
+    /// No Max is offered when the fee takes the whole balance.
+    #[test]
+    fn shielded_spend_max_is_zero_when_the_fee_takes_everything() {
+        let pv = PlatformVersion::latest();
+        let fee = ShieldedSpendFee::Unshield;
+        let minimum_fee = consensus_shielded_fee(fee, SHIELDED_SPEND_MIN_ACTIONS, pv);
+        assert_eq!(
+            shielded_spend_max_credits(&[minimum_fee], fee, pv).ok(),
+            Some(0)
+        );
+        assert_eq!(shielded_spend_max_credits(&[], fee, pv).ok(), Some(0));
+    }
+
+    /// A withdrawal pays out at most the network's per-withdrawal limit, so
+    /// its Max stops there; other private payments have no such limit.
+    #[test]
+    fn shielded_withdrawal_max_stops_at_the_withdrawal_limit() {
+        let pv = PlatformVersion::latest();
+        let limit = pv.system_limits.max_withdrawal_amount;
+        let notes = [limit.saturating_mul(2)];
+        assert_eq!(
+            shielded_spend_max_credits(&notes, ShieldedSpendFee::Withdrawal, pv).ok(),
+            Some(limit)
+        );
+        let fee = ShieldedSpendFee::Transfer;
+        assert_eq!(
+            shielded_spend_max_credits(&notes, fee, pv).ok(),
+            Some(limit * 2 - consensus_shielded_fee(fee, SHIELDED_SPEND_MIN_ACTIONS, pv))
+        );
+    }
+
+    /// One private payment spends at most as many notes as one transition
+    /// carries: six through protocol 15, where a seven-note unshield is over
+    /// the 20,480-byte limit (dashpay/platform#5573), and the 16-action cap
+    /// from protocol 16. Max from more notes is what that many largest notes
+    /// pay, never a payment the network refuses.
+    #[test]
+    fn shielded_spend_max_spends_no_more_notes_than_one_transition_fits() {
+        const NOTE: Credits = 10_000_000_000;
+        for (protocol_version, notes_per_transition) in [(14, 6), (16, 16)] {
+            let pv = PlatformVersion::get(protocol_version).expect("protocol version");
+            for fee in [
+                ShieldedSpendFee::Transfer,
+                ShieldedSpendFee::Unshield,
+                ShieldedSpendFee::Withdrawal,
+            ] {
+                let all = NOTE * notes_per_transition as Credits
+                    - consensus_shielded_fee(fee, notes_per_transition, pv);
+                let expected = match fee {
+                    ShieldedSpendFee::Withdrawal => all.min(pv.system_limits.max_withdrawal_amount),
+                    _ => all,
+                };
+                assert_eq!(
+                    shielded_spend_max_credits(&[NOTE; 20], fee, pv).ok(),
+                    Some(expected),
+                    "protocol {protocol_version} {fee:?}"
+                );
+            }
+        }
+    }
+
+    /// A withdrawal Max below the network's withdrawal minimum is not
+    /// offered; one at the minimum is.
+    #[test]
+    fn shielded_withdrawal_max_is_offered_only_from_the_withdrawal_minimum() {
+        let pv = PlatformVersion::latest();
+        let fee = ShieldedSpendFee::Withdrawal;
+        let minimum = dash_sdk::dpp::withdrawal::min_withdrawal_amount_with_core_fee(
+            crate::model::validation::SHIELDED_WITHDRAWAL_CORE_FEE_PER_BYTE,
+            pv,
+        );
+        let note = minimum + consensus_shielded_fee(fee, SHIELDED_SPEND_MIN_ACTIONS, pv);
+        assert_eq!(
+            shielded_spend_max_credits(&[note], fee, pv).ok(),
+            Some(minimum)
+        );
+        assert_eq!(
+            shielded_spend_max_credits(&[note - 1], fee, pv).ok(),
+            Some(0),
+            "one credit short of the minimum offers no Max"
+        );
     }
 }

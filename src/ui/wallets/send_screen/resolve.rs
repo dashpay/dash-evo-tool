@@ -86,8 +86,8 @@ pub(super) struct RouteView {
     pub auto: Option<AutoSource>,
     /// Max-with-Auto's outcome, when Pay from is Auto and Max is on.
     pub auto_max: Option<AutoMax>,
-    /// Why the wallet said Core can send nothing, when it did.
-    pub auto_shortfall: Option<CoreSendShortfall>,
+    /// Why a balance Auto may use cannot pay, when that is known.
+    pub auto_shortfall: Option<&'static str>,
     /// The destination Auto resolved against.
     pub destination: Option<AutoDestination>,
     pub destination_status: DestinationStatus,
@@ -166,6 +166,7 @@ impl WalletSendScreen {
         let fee_estimator = self.app_context.fee_estimator();
         let dest_kind = destination.map(ValidatedAddress::kind);
         let mut quote = QuoteState::Ready;
+        let mut private_fee_not_covered = false;
         let (max_credits, hint) = match source {
             SourceSelection::CoreWallet => {
                 let seed_hash = self.selected_wallet_seed_hash;
@@ -391,10 +392,38 @@ impl WalletSendScreen {
                 };
                 (Some(total.saturating_sub(max_fee)), Some(hint))
             }
-            SourceSelection::Shielded(_, balance) => (
-                Some(*balance),
-                Some("The maximum is based on your private balance.".to_string()),
-            ),
+            SourceSelection::Shielded(..) => {
+                // Note selection takes the fee on top of the amount, so only
+                // the wallet's quote is a Max it funds. Nothing is offered
+                // until that quote arrives.
+                let max = self
+                    .spend_limit_target_for(source, dest_kind)
+                    .and_then(|(_, kind, _)| self.spend_limit_for(source, dest_kind, kind));
+                match max {
+                    // No amount covers the fee: no Max, and no fee to reserve.
+                    Some(0) => {
+                        private_fee_not_covered = true;
+                        (None, None)
+                    }
+                    max => {
+                        // The quote depends on where the payment goes, so Max
+                        // waits for the recipient.
+                        if max.is_none() {
+                            quote = match dest_kind {
+                                None => QuoteState::Pending,
+                                Some(_) => self.spend_limit_quote_state(source, dest_kind),
+                            };
+                        }
+                        (
+                            max,
+                            Some(
+                                "The network fee is reserved from your private balance."
+                                    .to_string(),
+                            ),
+                        )
+                    }
+                }
+            }
             SourceSelection::Identity(qi) => {
                 let estimated_fee = self.identity_source_fee_reserve_for(dest_kind);
                 let available = max_spendable_credits(qi.identity.balance(), estimated_fee);
@@ -419,12 +448,13 @@ impl WalletSendScreen {
         let min_credits = self.min_output_amount(input_kind, dest_kind);
         // No amount the wallet can fund covers the network fee, so Max must
         // not propose one the network would refuse.
-        let fee_not_covered = input_kind == Some(AddressKind::Core)
-            && matches!(
-                dest_kind,
-                Some(AddressKind::Platform | AddressKind::Identity | AddressKind::Shielded)
-            )
-            && matches!((max_credits, min_credits), (Some(max), Some(min))
+        let fee_not_covered = private_fee_not_covered
+            || input_kind == Some(AddressKind::Core)
+                && matches!(
+                    dest_kind,
+                    Some(AddressKind::Platform | AddressKind::Identity | AddressKind::Shielded)
+                )
+                && matches!((max_credits, min_credits), (Some(max), Some(min))
                 if asset_lock_user_amount_range(max, 0, min).is_none());
         AmountLimits {
             max_credits,
@@ -936,7 +966,7 @@ impl WalletSendScreen {
     fn candidate_maxima(
         &self,
         destination: &AutoDestination,
-    ) -> (CandidateMaxima, Option<CoreSendShortfall>) {
+    ) -> (CandidateMaxima, Option<&'static str>) {
         if self.selected_wallet.is_none() {
             return (CandidateMaxima::default(), None);
         }
@@ -952,11 +982,22 @@ impl WalletSendScreen {
         }
         let several = self.form.has_several_recipients();
         let destination_value = self.validated_destination.as_ref();
+        let usable = crate::model::send_route::usable_candidates(destination);
         let shortfall = std::cell::Cell::new(None);
         let max_of = |source: &SourceSelection| {
             let limits = self.amount_limits_for(source, destination_value);
-            if let QuoteState::Shortfall(reason) = limits.quote {
-                shortfall.set(Some(reason));
+            match (&limits.quote, source) {
+                (QuoteState::Shortfall(reason), _) => shortfall.set(Some(reason.message())),
+                // A private balance that holds something but cannot pay.
+                (_, SourceSelection::Shielded(_, balance))
+                    if limits.fee_not_covered
+                        && *balance > 0
+                        && usable.contains(&PayFromKind::Shielded)
+                        && shortfall.get().is_none() =>
+                {
+                    shortfall.set(Some(PRIVATE_PAYMENT_TOO_SMALL))
+                }
+                _ => {}
             }
             limits.candidate_max()
         };

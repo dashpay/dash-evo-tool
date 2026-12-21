@@ -179,7 +179,7 @@ pub fn candidate_order(destination: &AutoDestination) -> Vec<PayFromKind> {
 /// Candidates Auto may actually use: [`candidate_order`] without the
 /// destination account itself and without a balance this destination cannot
 /// accept.
-fn usable_candidates(destination: &AutoDestination) -> Vec<PayFromKind> {
+pub(crate) fn usable_candidates(destination: &AutoDestination) -> Vec<PayFromKind> {
     candidate_order(destination)
         .into_iter()
         .filter(|kind| Some(*kind) != destination.same_account)

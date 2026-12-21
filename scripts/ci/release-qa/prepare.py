@@ -176,20 +176,13 @@ def main():
     (context / "changes.diff").write_text(
         run("git", "diff", "--no-ext-diff", old_sha, new_sha)
     )
-    prs = []
+    prs = {}
     for sha in (line.split()[0] for line in commits.splitlines()):
-        prs.extend(json.loads(run("gh", "api", f"repos/{repo}/commits/{sha}/pulls")))
-    (context / "pull-requests.json").write_text(
-        json.dumps(
-            {
-                p["number"]: {
-                    k: p.get(k)
-                    for k in ("number", "title", "body", "html_url", "merged_at")
-                }
-                for p in prs
-            }
-        )
-    )
+        for pr in json.loads(run("gh", "api", f"repos/{repo}/commits/{sha}/pulls")):
+            fields = ("number", "title", "body", "html_url", "merged_at")
+            entry = prs.setdefault(pr["number"], {k: pr.get(k) for k in fields})
+            entry.setdefault("commits", []).append(sha)
+    (context / "pull-requests.json").write_text(json.dumps(prs, indent=2))
     (context / "inputs.json").write_text(
         json.dumps(
             {

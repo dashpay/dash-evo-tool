@@ -191,7 +191,9 @@ writes and the fixed `qa-ui` helper only. The hook uses `onFailure: block`;
 controller receipts, wallet status and smoke evidence are not agent-writable.
 An empty working directory and explicit context/report/source directories avoid
 repository startup instructions. Do not add `--bare`: it disables explicit hooks
-and OAuth ([Claude automation documentation](https://code.claude.com/docs/en/headless)). No general shell, WebFetch, MCP servers or subagents.
+and OAuth ([Claude automation documentation](https://code.claude.com/docs/en/headless)). The release reviewer may delegate public source chunks to read-only
+`release-change-reviewer` agents. A complete read records a controller receipt for
+that chunk. General shell access, WebFetch and MCP servers remain disabled.
 Xvfb/lavapipe follow the render-spike setup; the helper provides xdotool/scrot
 and AT-SPI labels/rectangles. Its fixed `insight addr ADDRESS` / `insight tx TXID`
 commands allow read-only UI cross-checks against testnet Insight (GET only, no
@@ -215,11 +217,13 @@ uploads replace the previous artifact for this run. A weekly rerun still obeys i
 use a new forced manual dispatch when rebuilding an existing draft. Standalone reruns never publish; a maintainer can
 publish the retained draft after inspecting the new report.
 
-Download `release-qa-report` for `report.json`, Markdown, verified
-changelog, scenarios/checklist, spotlight gallery, embedded visual changelog,
-screenshots and GUI logs. `result.json` is the controller's effective verdict;
-`report.json.summary` also records it. The controller validates report fields, gallery images and coverage of every
-supplied non-merge commit. The report job also requires a successful finish step
+Download and extract `release-qa-report` for `report.json`, Markdown, the verified
+changelog, the approved scenario plan, the chunk source map (`chunks/sources.json`: chunk IDs to
+source and line range), checklists, screenshots and GUI logs.
+Open `index.html` in the extracted directory to view the spotlight gallery.
+`result.json` is the controller's effective verdict, also recorded in
+`report.json.summary`. The controller validates the planned scenario results,
+gallery images and coverage of every supplied non-merge commit. The report job also requires a successful finish step
 and a complete export manifest whose file hashes match the downloaded artifacts.
 Credential-like text (BIP39, extended private keys, Dash/Bitcoin mainnet/testnet
 WIFs and Anthropic tokens) suppresses export; screenshots are checked by the agent.
@@ -242,6 +246,12 @@ bash scripts/ci/test-weekly-jobs.sh
 actionlint .github/workflows/release-qa.yml .github/workflows/release-qa-tests.yml .github/workflows/weekly-build.yml .github/workflows/tests.yml
 shellcheck scripts/ci/release-qa/setup.sh
 ```
+
+For the coverage-plan rollout, preparation sends the four original public inputs.
+The controller generates the chunk index during initialization. A controller
+predating plan approval cannot produce the evidence required by the new report
+step. TODO: confirm the full hosted coverage plan and gallery with the new
+controller on the trusted development branch.
 
 The first hosted dispatch remains required to validate OAuth, AT-SPI, typed-input
 delivery, turn usage, live sync,

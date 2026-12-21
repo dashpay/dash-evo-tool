@@ -11,6 +11,9 @@ use crate::logging::{
     install_panic_hook, report_startup_failure,
 };
 
+#[cfg(any(target_os = "windows", test))]
+mod windows;
+
 /// How long the process may outlive the closed window for blocking work that
 /// is still running. See the call site in [`main`].
 const POST_CLOSE_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -150,6 +153,13 @@ async fn start(
         // issues, e.g. NSOpenGLContext idle/sleep crashes on macOS (#629)
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
+    };
+
+    #[cfg(target_os = "windows")]
+    let native_options = {
+        let mut options = native_options;
+        windows::configure_wgpu(&mut options.wgpu_options).await;
+        options
     };
 
     eframe::run_native(

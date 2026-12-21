@@ -407,6 +407,9 @@ impl BackendTask {
                 DocumentTask::BroadcastDocument {
                     qualified_identity, ..
                 }
+                | DocumentTask::DeleteIndexOnlyDocument {
+                    qualified_identity, ..
+                }
                 | DocumentTask::DeleteDocument {
                     qualified_identity, ..
                 }
@@ -488,6 +491,10 @@ pub enum BackendTaskContext {
     TokenBalanceRefresh,
     /// A refresh of all tracked token balances after a token operation.
     TokenBalanceRefreshAfterOperation,
+    /// A specific issuer’s draft may outlive its form.
+    TokenCreatorDraft { network: Network, owner: Identifier },
+    /// A status check or local save of the creator's registration attempt.
+    TokenCreatorRegistration { network: Network },
     /// A DashPay social-profile update for one identity.
     DashPayProfileUpdate(Identifier),
     /// A direct contact-details write, including failures before its handler runs.
@@ -501,6 +508,8 @@ pub enum BackendTaskContext {
         identity_id: Identifier,
         kind: crate::model::dashpay::ContactsLoadKind,
     },
+    /// A Load Identity form's search or import.
+    IdentityLoad,
     /// A top-up of one identity's balance.
     IdentityTopUp(Identifier),
     /// A perpetual-reward estimate for one identity-token pair.
@@ -641,6 +650,23 @@ impl BackendTaskContext {
             {
                 Self::WalletPaymentBroadcast { network }
             }
+            BackendTask::TokenTask(token) => match token.as_ref() {
+                TokenTask::PrepareTokenCreation { owner, .. } => Self::TokenCreatorDraft {
+                    network,
+                    owner: *owner,
+                },
+                TokenTask::SubmitTokenCreation { prepared } => {
+                    use dash_sdk::dpp::data_contract::accessors::v0::DataContractV0Getters;
+                    Self::TokenCreatorDraft {
+                        network,
+                        owner: prepared.contract.owner_id(),
+                    }
+                }
+                TokenTask::CheckTokenCreation | TokenTask::SaveConfirmedTokenCreation { .. } => {
+                    Self::TokenCreatorRegistration { network }
+                }
+                _ => Self::from(task),
+            },
             other => Self::from(other),
         }
     }
@@ -969,6 +995,12 @@ impl From<&BackendTask> for BackendTaskContext {
                 },
                 _ => Self::Other,
             },
+            BackendTask::IdentityTask(
+                IdentityTask::LoadIdentity(_)
+                | IdentityTask::SearchIdentityFromWallet(..)
+                | IdentityTask::SearchIdentitiesUpToIndex(..)
+                | IdentityTask::SearchIdentityByDpnsName(..),
+            ) => Self::IdentityLoad,
             BackendTask::IdentityTask(IdentityTask::CheckLegacyRecovery { identity_id }) => {
                 Self::LegacyRecoveryCheck(*identity_id)
             }
@@ -2473,7 +2505,11 @@ mod tests {
         use dash_sdk::dapi_client::DapiClientError;
         use dash_sdk::dapi_client::transport::TransportError;
 
-        let status = dash_sdk::dapi_grpc::tonic::Status::unavailable("tcp connect error");
+        let status = dash_sdk::dapi_grpc::tonic::Status::from_error(Box::new(
+            dash_sdk::dapi_grpc::tonic::ConnectError(Box::new(std::io::Error::from(
+                std::io::ErrorKind::ConnectionRefused,
+            ))),
+        ));
         TaskError::from(SdkError::DapiClientError(DapiClientError::Transport(
             TransportError::Grpc(status),
         )))
@@ -3300,6 +3336,17 @@ mod tests {
             }),
             document_task(DocumentTask::DeleteDocument {
                 document_id: other,
+                action_fee_agreement: None,
+                document_type: document_type.clone(),
+                data_contract: contract.clone(),
+                qualified_identity: payer.clone(),
+                identity_key: key.clone(),
+                token_payment_info: None,
+            }),
+            document_task(DocumentTask::DeleteIndexOnlyDocument {
+                entry_owner_id: payer_id,
+                document_id: other,
+                values: Default::default(),
                 action_fee_agreement: None,
                 document_type: document_type.clone(),
                 data_contract: contract.clone(),

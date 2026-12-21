@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::token_creator::DraftField;
 use crate::model::token_creator::groups::GroupDraft;
 use crate::model::token_creator::rules::parse_identity;
 use crate::ui::state::token_creator::RuleFilter;
@@ -7,14 +8,16 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
     card(ui, |ui| {
         heading(ui, "Supply & permissions", "policy", &mut state.help);
         ui.label("Enter amounts in tokens or base units. Changing precision preserves the displayed token amount.");
-        amount(
-            ui,
-            "Initial supply",
-            "initial",
-            &mut state.draft.initial,
-            state.draft.decimals,
-            &mut state.help,
-        );
+        field(ui, state, &[DraftField::InitialSupply], |ui, state| {
+            Some(amount(
+                ui,
+                "Initial supply",
+                "initial",
+                &mut state.draft.initial,
+                state.draft.decimals,
+                &mut state.help,
+            ))
+        });
         checkbox(
             ui,
             "No maximum supply",
@@ -22,15 +25,19 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
             &mut state.draft.no_maximum,
             &mut state.help,
         );
-        ui.add_enabled_ui(!state.draft.no_maximum, |ui| {
-            amount(
-                ui,
-                "Maximum outstanding supply",
-                "maximum",
-                &mut state.draft.maximum,
-                state.draft.decimals,
-                &mut state.help,
-            )
+        field(ui, state, &[DraftField::MaximumSupply], |ui, state| {
+            ui.add_enabled_ui(!state.draft.no_maximum, |ui| {
+                amount(
+                    ui,
+                    "Maximum outstanding supply",
+                    "maximum",
+                    &mut state.draft.maximum,
+                    state.draft.decimals,
+                    &mut state.help,
+                )
+            })
+            .inner
+            .into()
         });
         ui.small("Burning tokens can free capacity for future mints; this is not a lifetime minting limit.");
         ui.horizontal(|ui| {
@@ -49,18 +56,25 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
         ui.label(cap_consequence(&state.draft));
         heading(ui, "Mint recipients", "mintRecipient", &mut state.help);
         ui.label("The default new-token recipient also receives the initial supply. Choosing a different recipient on a future mint is a separate permission.");
-        label(
+        field(
             ui,
-            "Default recipient for newly created tokens",
-            "mintRecipient",
-            &mut state.help,
-        );
-        recipient(
-            ui,
-            &mut state.draft.mint_recipient,
-            false,
-            true,
-            &mut state.help,
+            state,
+            &[DraftField::DefaultMintRecipient],
+            |ui, state| {
+                label(
+                    ui,
+                    "Default recipient for newly created tokens",
+                    "mintRecipient",
+                    &mut state.help,
+                );
+                recipient(
+                    ui,
+                    &mut state.draft.mint_recipient,
+                    false,
+                    true,
+                    &mut state.help,
+                )
+            },
         );
         ui.small(format!(
             "Initial allocation: {}",
@@ -131,28 +145,36 @@ pub(super) fn show(ui: &mut Ui, state: &mut CreatorWorkspace) {
                 RuleFilter::Enabled => rule.performer != ActorDraft::NoOne,
                 RuleFilter::Changeable => rule.administrator != ActorDraft::NoOne,
             };
-            if !visible {
+            if !visible && state.problems.problem(&[DraftField::Rule(kind)]).is_none() {
                 continue;
             }
             ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(kind.label());
-                help(ui, &mut state.help, kind.help_key());
-                if ui.button("Edit rule").clicked() {
-                    state.rule_editor = Some(kind);
+            field(ui, state, &[DraftField::Rule(kind)], |ui, state| {
+                let rule = state.draft.permissions.get(kind);
+                let edit = ui
+                    .horizontal_wrapped(|ui| {
+                        ui.strong(kind.label());
+                        help(ui, &mut state.help, kind.help_key());
+                        let edit = ui.button("Edit rule");
+                        if edit.clicked() {
+                            state.rule_editor = Some(kind);
+                        }
+                        edit
+                    })
+                    .inner;
+                ui.label(format!("Performer: {}", rule.performer.label()));
+                ui.label(format!("Administrator: {}", rule.administrator.label()));
+                ui.small(format!(
+                    "Disable action: {} · Remove administrator: {} · Replace administrator: {}",
+                    yes(rule.allow_disable_action),
+                    yes(rule.allows_removing_administrators()),
+                    yes(rule.allow_replace_administrator)
+                ));
+                if rule.is_fixed() {
+                    ui.small("Permanently disabled by this configuration.");
                 }
+                Some(edit)
             });
-            ui.label(format!("Performer: {}", rule.performer.label()));
-            ui.label(format!("Administrator: {}", rule.administrator.label()));
-            ui.small(format!(
-                "Disable action: {} · Remove administrator: {} · Replace administrator: {}",
-                yes(rule.allow_disable_action),
-                yes(rule.allows_removing_administrators()),
-                yes(rule.allow_replace_administrator)
-            ));
-            if rule.is_fixed() {
-                ui.small("Permanently disabled by this configuration.");
-            }
         }
     });
     card(ui, |ui| {
@@ -227,9 +249,7 @@ pub(super) fn actor(
                         "Valid ID format. Ownership and network existence are not asserted here.",
                     );
                 }
-                Err(error) => {
-                    ui.colored_label(ui.visuals().error_fg_color, error.to_string());
-                }
+                Err(error) => live_error(ui, error),
             }
         }
     }
@@ -241,14 +261,16 @@ pub(super) fn actor(
     }
 }
 
+/// The recipient chooser; returns its identity input when one is shown,
+/// otherwise the chooser.
 pub(super) fn recipient(
     ui: &mut Ui,
     value: &mut Recipient,
     evonodes: bool,
     none: bool,
     topic: &mut Option<String>,
-) {
-    egui::ComboBox::from_label("Recipient")
+) -> Option<egui::Response> {
+    let chooser = egui::ComboBox::from_label("Recipient")
         .selected_text(recipient_label(value))
         .show_ui(ui, |ui| {
             ui.selectable_value(value, Recipient::Owner, "Contract owner");
@@ -265,18 +287,19 @@ pub(super) fn recipient(
             if none {
                 ui.selectable_value(value, Recipient::None, "No fixed destination");
             }
-        });
-    if let Recipient::Identity(identity) = value {
-        text(ui, "Recipient identity ID", "mintIdentity", identity, topic);
-        if !identity.is_empty() {
-            match parse_identity(identity) {
-                Ok(_) => {
-                    ui.small("Valid ID format; network existence has not been checked.");
-                }
-                Err(error) => {
-                    ui.colored_label(ui.visuals().error_fg_color, error.to_string());
-                }
+        })
+        .response;
+    let Recipient::Identity(identity) = value else {
+        return Some(chooser);
+    };
+    let input = text(ui, "Recipient identity ID", "mintIdentity", identity, topic);
+    if !identity.is_empty() {
+        match parse_identity(identity) {
+            Ok(_) => {
+                ui.small("Valid ID format; network existence has not been checked.");
             }
+            Err(error) => live_error(ui, error),
         }
     }
+    Some(input)
 }

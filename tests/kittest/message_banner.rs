@@ -521,3 +521,36 @@ fn test_banner_details_can_be_copied() {
         matches!(command, egui::OutputCommand::CopyText(text) if text == "TechnicalCause { code: 7 }")
     }));
 }
+
+/// A banner action naming a root screen opens that screen when no screen in
+/// view claims it, and is dropped if it still goes unclaimed there.
+#[test]
+fn a_typed_banner_action_opens_its_route() {
+    use crate::support::{mount_app, with_isolated_data_dir};
+    use dash_evo_tool::ui::RootScreenType;
+
+    #[derive(Clone)]
+    struct Unhandled;
+
+    with_isolated_data_dir(|| {
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let _guard = rt.enter();
+        let mut harness = mount_app(RootScreenType::RootScreenMyTokenBalances);
+        harness.set_size(egui::vec2(1260.0, 780.0));
+        harness.run_steps(3);
+        MessageBanner::set_global(&harness.ctx, "Open the creator.", MessageType::Error)
+            .with_typed_action(
+                "Open the creator",
+                Unhandled,
+                Some(RootScreenType::RootScreenTokenCreator),
+            );
+        harness.run_steps(2);
+        harness.get_by_label("Open the creator").click();
+        harness.run_steps(3);
+        assert_eq!(
+            harness.state().selected_main_screen,
+            RootScreenType::RootScreenTokenCreator
+        );
+        assert!(MessageBanner::take_typed_action::<Unhandled>(&harness.ctx).is_none());
+    });
+}

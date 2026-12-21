@@ -228,6 +228,8 @@ struct FeePreview {
 struct PendingSendConfirmation {
     dialog: ConfirmationDialog,
     action: Box<AppAction>,
+    /// The wallet and private-spend revision a private Max was quoted under.
+    private_max: Option<(WalletSeedHash, u64)>,
 }
 
 impl FeePreview {
@@ -448,7 +450,7 @@ const PRIVATE_PAYMENT_TOO_SMALL: &str = "Your private balance cannot cover the m
 
 /// Another payment from the private balance cleared a private Max that was
 /// waiting for confirmation.
-const PRIVATE_MAX_CHANGED: &str = "Another payment from your private balance changed how much Max can send, so this payment was not sent. Choose Max again to send the new amount.";
+const PRIVATE_MAX_CHANGED: &str = "Another payment used your private balance, so Max was cleared and this payment was not sent. Choose Max again to check the available amount.";
 
 /// Refusal of several recipients while a row lacks its address or amount.
 const RECIPIENT_ROWS_INCOMPLETE: &str =
@@ -3508,7 +3510,37 @@ impl WalletSendScreen {
                 .danger_mode(true)
                 .blocks_input(true),
             action: Box::new(action),
+            private_max: self.private_max_key(),
         });
+    }
+
+    /// The wallet and private-spend revision the amount was quoted under,
+    /// while it is a Max from the private balance.
+    fn private_max_key(&self) -> Option<(WalletSeedHash, u64)> {
+        let Some(SourceSelection::Shielded(seed_hash, _)) = &self.selected_source else {
+            return None;
+        };
+        self.form.max_intent().then(|| {
+            self.private_max_revision
+                .filter(|(recorded, _)| recorded == seed_hash)
+                .unwrap_or_else(|| {
+                    (
+                        *seed_hash,
+                        self.app_context.private_spend_quote_revision(seed_hash),
+                    )
+                })
+        })
+    }
+
+    /// Clears a private Max, with its amount, that another payment from the
+    /// private balance made stale, so the user chooses Max again.
+    fn clear_stale_private_max(&mut self) {
+        self.private_max_revision = None;
+        if self.form.max_intent() {
+            self.form.amount_edited();
+            self.amount = None;
+            self.amount_input = None;
+        }
     }
 
     fn render_send_confirmation(&mut self, ui: &mut Ui) -> AppAction {
@@ -3522,6 +3554,13 @@ impl WalletSendScreen {
                 let Some(pending) = self.send_confirmation.take() else {
                     return AppAction::None;
                 };
+                if pending.private_max.is_some_and(|(seed_hash, revision)| {
+                    self.app_context.private_spend_quote_revision(&seed_hash) != revision
+                }) {
+                    self.clear_stale_private_max();
+                    MessageBanner::set_global(ui.ctx(), PRIVATE_MAX_CHANGED, MessageType::Info);
+                    return AppAction::None;
+                }
                 self.confirm_send(ui.ctx(), *pending.action)
             }
             Some(ConfirmationStatus::Canceled) => {
@@ -6444,104 +6483,277 @@ mod tests {
         );
     }
 
-    /// Another payment from the private balance while the Send confirmation
-    /// for a private Max is open dismisses that confirmation, which then
-    /// sends nothing, and says why; a typed amount's confirmation stays open.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn another_private_payment_dismisses_an_open_private_max_confirmation() {
+    const PRIVATE_BALANCE_CREDITS: u64 = 100_000_000 * CREDITS_PER_DUFF;
+    const PRIVATE_QUOTE_CREDITS: u64 = 99_000_000 * CREDITS_PER_DUFF;
+
+    /// A send screen that may pay only from a private balance of
+    /// [`PRIVATE_BALANCE_CREDITS`], to `destination`, with its wallet backend
+    /// running.
+    async fn private_balance_screen(
+        destination: ValidatedAddress,
+    ) -> (WalletSendScreen, tempfile::TempDir, WalletSeedHash) {
+        use crate::context::migration_status::MigrationState;
+        use dash_sdk::dpp::version::feature_initial_protocol_versions::SHIELDED_POOL_INITIAL_PROTOCOL_VERSION;
+        let (mut screen, temp_dir) = funded_send_screen();
+        screen.app_context.set_user_role(UserRole::Power);
+        screen
+            .app_context
+            .migration_status()
+            .set_state(MigrationState::Success);
+        crate::context::test_support::prove_protocol_version(
+            &screen.app_context,
+            SHIELDED_POOL_INITIAL_PROTOCOL_VERSION,
+        );
+        screen.set_balances_for_test(SendBalances {
+            core_duffs: 0,
+            core_addresses: vec![],
+            platform: vec![],
+            shielded_credits: PRIVATE_BALANCE_CREDITS,
+        });
+        let (sender, _receiver) = tokio::sync::mpsc::channel::<crate::app::TaskResult>(16);
+        screen
+            .app_context
+            .ensure_wallet_backend(crate::utils::egui_mpsc::SenderAsync::new(
+                sender,
+                egui::Context::default(),
+            ))
+            .await
+            .expect("wallet backend");
+        let seed_hash = screen
+            .selected_wallet_seed_hash
+            .expect("selected wallet seed hash");
+        screen.typed_destination = Some(destination);
+        (screen, temp_dir, seed_hash)
+    }
+
+    /// Renders the whole screen through `ScreenLike::ui`, or only the Send
+    /// confirmation while `form_shown` is false.
+    fn whole_screen_harness(
+        screen: WalletSendScreen,
+        form_shown: Rc<std::cell::Cell<bool>>,
+    ) -> Harness<'static, WalletSendScreen> {
+        crate::test_support::harness_builder_with_app_fonts()
+            .with_size(egui::vec2(1200.0, 1000.0))
+            .build_ui_state(
+                move |ui, screen: &mut WalletSendScreen| {
+                    let _ = if form_shown.get() {
+                        screen.ui(ui)
+                    } else {
+                        screen.render_send_confirmation(ui)
+                    };
+                },
+                screen,
+            )
+    }
+
+    /// Opens the Send confirmation for what the form holds now.
+    fn open_confirmation(harness: &mut Harness<'_, WalletSendScreen>) {
+        let screen = harness.state_mut();
+        let (action, message) = screen.prepare_send().expect("the payment is prepared");
+        screen.open_send_confirmation(action, message);
+        harness.run();
+        assert!(
+            harness.state().send_confirmation.is_some(),
+            "precondition: the confirmation is open"
+        );
+    }
+
+    fn private_max_banner_shown(harness: &Harness<'_, WalletSendScreen>) -> bool {
+        crate::ui::components::message_banner::global_banner_texts(&harness.ctx)
+            .iter()
+            .any(|text| text == PRIVATE_MAX_CHANGED)
+    }
+
+    /// Pay from Shielded with Max filled from the wallet's quote, or with a
+    /// typed amount, rendered through the whole screen.
+    async fn shielded_payment_harness(
+        max: bool,
+    ) -> (
+        Harness<'static, WalletSendScreen>,
+        tempfile::TempDir,
+        WalletSeedHash,
+        Rc<std::cell::Cell<bool>>,
+    ) {
         use crate::model::send_route::PayFromKind;
-        use crate::ui::components::message_banner::global_banner_texts;
-        const BALANCE_CREDITS: u64 = 300_000_000_000;
-        const QUOTE_CREDITS: u64 = 299_000_000_000;
-        for max in [true, false] {
-            let (mut screen, _temp_dir) = send_screen();
-            let seed_hash = screen
-                .selected_wallet_seed_hash
-                .expect("selected wallet seed hash");
-            screen
-                .form
-                .choose_pay_from(PayFrom::Shielded, PayFromKind::Shielded);
-            screen.selected_source = Some(SourceSelection::Shielded(seed_hash, BALANCE_CREDITS));
-            screen.validated_destination = Some(ValidatedAddress::Core(testnet_core_address(47)));
-            let (sender, _receiver) = tokio::sync::mpsc::channel::<crate::app::TaskResult>(16);
-            screen
-                .app_context
-                .ensure_wallet_backend(crate::utils::egui_mpsc::SenderAsync::new(
-                    sender,
-                    egui::Context::default(),
-                ))
-                .await
-                .expect("wallet backend");
-            let backend = screen.app_context.wallet_backend().expect("wallet backend");
-            let request = screen.request_spend_limit();
-            reply_to_private_quote(&mut screen, request, QUOTE_CREDITS);
-            if max {
-                screen.form.press_max();
-            } else {
-                screen.amount = Some(Amount::new_dash(1.0));
-                let mut amount_input = WalletSendScreen::new_amount_input();
-                amount_input.set_value(Amount::new_dash(1.0));
-                screen.amount_input = Some(amount_input);
-            }
-            let observed_action = Rc::new(RefCell::new(AppAction::None));
-            let captured_action = observed_action.clone();
-            let mut harness = crate::test_support::harness_builder_with_app_fonts()
-                .with_size(egui::vec2(900.0, 900.0))
-                .build_ui_state(
-                    move |ui, screen: &mut WalletSendScreen| {
-                        let form_enabled = screen.send_confirmation.is_none();
-                        ui.add_enabled_ui(form_enabled, |ui| screen.render_amount_input(ui));
-                        let action = screen.render_send_confirmation(ui);
-                        if !matches!(action, AppAction::None) {
-                            *captured_action.borrow_mut() = action;
-                        }
-                    },
-                    screen,
-                );
-            harness.run();
-            let screen = harness.state_mut();
-            let (action, message) = screen.prepare_send().expect("the payment is prepared");
-            screen.open_send_confirmation(action, message);
-            harness.run();
-            assert!(
-                harness.state().send_confirmation.is_some(),
-                "max {max}: precondition: the confirmation is open"
-            );
-
-            drop(backend.begin_private_spend(&seed_hash));
-            harness.run();
-
-            if max {
-                assert!(
-                    harness.state().send_confirmation.is_none(),
-                    "the private Max confirmation is dismissed"
-                );
-                assert!(!harness.state().form.max_intent(), "Max is cleared");
-                let banners = global_banner_texts(&harness.ctx);
-                assert!(
-                    banners.iter().any(|text| text == PRIVATE_MAX_CHANGED),
-                    "the user is told why, got {banners:?}"
-                );
-                assert!(
-                    matches!(*observed_action.borrow(), AppAction::None),
-                    "nothing is sent"
-                );
-            } else {
-                assert!(
-                    harness.state().send_confirmation.is_some(),
-                    "a typed amount's confirmation stays open"
-                );
-                click_confirm(&mut harness);
-                harness.step();
-                assert!(
-                    matches!(
-                        *observed_action.borrow(),
-                        AppAction::BackendTaskWithContext { .. }
-                    ),
-                    "the typed amount is sent once confirmed"
-                );
-            }
+        let (mut screen, temp_dir, seed_hash) =
+            private_balance_screen(ValidatedAddress::Core(testnet_core_address(47))).await;
+        screen
+            .form
+            .choose_pay_from(PayFrom::Shielded, PayFromKind::Shielded);
+        if max {
+            screen.form.press_max();
+        } else {
+            screen.amount = Some(Amount::new_dash(0.5));
+            let mut amount_input = WalletSendScreen::new_amount_input();
+            amount_input.set_value(Amount::new_dash(0.5));
+            screen.amount_input = Some(amount_input);
         }
+        screen.sync_route();
+        let requests = screen.route_requests();
+        reply_to_private_quote(&mut screen, requests, PRIVATE_QUOTE_CREDITS);
+        let form_shown = Rc::new(std::cell::Cell::new(true));
+        let mut harness = whole_screen_harness(screen, form_shown.clone());
+        harness.run();
+        let expected = if max {
+            PRIVATE_QUOTE_CREDITS
+        } else {
+            Amount::new_dash(0.5).value()
+        };
+        assert_eq!(
+            harness.state().amount.as_ref().map(Amount::value),
+            Some(expected),
+            "precondition: the amount is filled in"
+        );
+        (harness, temp_dir, seed_hash, form_shown)
+    }
+
+    /// Another payment from the private balance in the frame Confirm is
+    /// clicked for a private Max closes the confirmation: nothing is sent,
+    /// Max and its amount are cleared and the user is told why.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn another_private_payment_closes_an_open_private_max_confirmation() {
+        let (mut harness, _temp_dir, seed_hash, _form_shown) = shielded_payment_harness(true).await;
+        open_confirmation(&mut harness);
+        let backend = harness
+            .state()
+            .app_context
+            .wallet_backend()
+            .expect("wallet backend");
+
+        click_confirm(&mut harness);
+        drop(backend.begin_private_spend(&seed_hash));
+        harness.step();
+        harness.step();
+
+        let screen = harness.state();
+        assert!(!screen.awaits_own_send(), "nothing is sent");
+        assert!(
+            screen.send_confirmation.is_none(),
+            "the confirmation closes"
+        );
+        assert!(!screen.form.max_intent(), "Max is cleared");
+        assert_eq!(screen.amount, None, "the amount is cleared");
+        assert!(private_max_banner_shown(&harness), "the user is told why");
+    }
+
+    /// With no confirmation open, a cleared private Max raises no banner.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_private_max_cleared_without_a_confirmation_raises_no_banner() {
+        let (mut harness, _temp_dir, seed_hash, _form_shown) = shielded_payment_harness(true).await;
+        let backend = harness
+            .state()
+            .app_context
+            .wallet_backend()
+            .expect("wallet backend");
+
+        drop(backend.begin_private_spend(&seed_hash));
+        harness.run();
+
+        assert!(!harness.state().form.max_intent(), "Max is cleared");
+        assert!(!private_max_banner_shown(&harness), "no banner");
+    }
+
+    /// Another payment from the private balance leaves a typed amount's
+    /// confirmation open, and Confirm sends it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn another_private_payment_keeps_a_typed_amount_confirmation() {
+        let (mut harness, _temp_dir, seed_hash, _form_shown) =
+            shielded_payment_harness(false).await;
+        open_confirmation(&mut harness);
+        let backend = harness
+            .state()
+            .app_context
+            .wallet_backend()
+            .expect("wallet backend");
+
+        drop(backend.begin_private_spend(&seed_hash));
+        harness.run();
+        assert!(
+            harness.state().send_confirmation.is_some(),
+            "the confirmation stays open"
+        );
+        click_confirm(&mut harness);
+        harness.step();
+
+        assert!(
+            harness.state().awaits_own_send(),
+            "the typed amount is sent"
+        );
+        assert!(!private_max_banner_shown(&harness), "no banner");
+    }
+
+    /// A private Max confirmation checks, when confirmed, that no other
+    /// payment from the private balance ran since its Max was quoted, even
+    /// when the form did not see that payment.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn confirming_a_private_max_after_another_private_payment_sends_nothing() {
+        let (mut harness, _temp_dir, seed_hash, form_shown) = shielded_payment_harness(true).await;
+        open_confirmation(&mut harness);
+        let backend = harness
+            .state()
+            .app_context
+            .wallet_backend()
+            .expect("wallet backend");
+
+        form_shown.set(false);
+        drop(backend.begin_private_spend(&seed_hash));
+        click_confirm(&mut harness);
+        harness.step();
+
+        let screen = harness.state();
+        assert!(!screen.awaits_own_send(), "nothing is sent");
+        assert!(
+            screen.send_confirmation.is_none(),
+            "the confirmation closes"
+        );
+        assert!(!screen.form.max_intent(), "Max is cleared");
+        assert_eq!(screen.amount, None, "the amount is cleared");
+        assert!(private_max_banner_shown(&harness), "the user is told why");
+    }
+
+    /// With Pay from Auto, another payment that empties the private balance
+    /// in the frame Confirm is clicked for a private Max sends nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_emptying_the_private_balance_under_a_private_max_confirmation_sends_nothing() {
+        let (mut screen, _temp_dir, seed_hash) =
+            private_balance_screen(ValidatedAddress::Shielded(testnet_shielded_address(7))).await;
+        screen.form.press_max();
+        screen.sync_route();
+        let requests = screen.route_requests();
+        reply_to_private_quote(&mut screen, requests, PRIVATE_QUOTE_CREDITS);
+        let mut harness = whole_screen_harness(screen, Rc::new(std::cell::Cell::new(true)));
+        harness.run();
+        assert!(
+            matches!(
+                harness.state().selected_source,
+                Some(SourceSelection::Shielded(..))
+            ),
+            "precondition: Auto pays from the private balance"
+        );
+        open_confirmation(&mut harness);
+        let backend = harness
+            .state()
+            .app_context
+            .wallet_backend()
+            .expect("wallet backend");
+
+        click_confirm(&mut harness);
+        let screen = harness.state_mut();
+        let mut balances = screen.balances_override.clone().expect("test balances");
+        balances.shielded_credits = 0;
+        screen.set_balances_for_test(balances);
+        drop(backend.begin_private_spend(&seed_hash));
+        harness.step();
+        harness.step();
+
+        let screen = harness.state();
+        assert!(!screen.awaits_own_send(), "nothing is sent");
+        assert!(
+            screen.send_confirmation.is_none(),
+            "the confirmation closes"
+        );
+        assert!(!screen.form.max_intent(), "Max is cleared");
+        assert!(private_max_banner_shown(&harness), "the user is told why");
     }
 
     /// A private payment by another window or tool that opens and settles

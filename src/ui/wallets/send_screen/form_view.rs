@@ -1315,16 +1315,11 @@ impl WalletSendScreen {
             && (!self.form.max_intent()
                 || self.app_context.private_spend_quote_revision(&seed_hash) != revision)
         {
-            self.private_max_revision = None;
-            if self.form.max_intent() {
-                self.form.amount_edited();
-                self.amount = None;
-                self.amount_input = None;
-                // An open confirmation would still send the old Max.
-                if self.send_confirmation.take().is_some() {
-                    MessageBanner::set_global(ui.ctx(), PRIVATE_MAX_CHANGED, MessageType::Info);
-                }
+            // An open confirmation would still send the old Max.
+            if self.form.max_intent() && self.send_confirmation.take().is_some() {
+                MessageBanner::set_global(ui.ctx(), PRIVATE_MAX_CHANGED, MessageType::Info);
             }
+            self.clear_stale_private_max();
         }
         let amount_input = self.amount_input.get_or_insert_with(Self::new_amount_input);
         amount_input.set_max_amount(max_credits);

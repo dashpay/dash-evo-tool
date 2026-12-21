@@ -4,7 +4,7 @@ use crate::ui::RootScreenType;
 use crate::ui::identity::funding_common::FundingMethod;
 use crate::ui::identity::top_up_identity_screen::TopUpIdentityScreen;
 use crate::ui::theme::DashColors;
-use egui::{Color32, Frame, Margin, RichText, Ui};
+use egui::{Color32, RichText, Ui};
 
 impl TopUpIdentityScreen {
     fn show_wallet_balance(&self, ui: &mut egui::Ui) {
@@ -58,8 +58,8 @@ impl TopUpIdentityScreen {
             DashColors::WARNING,
             format!(
                 "Your wallet does not have enough Dash to top up this identity yet. \
-                 Add at least {amount} to continue.",
-                amount = format_credits_as_dash(self.required_wallet_credits())
+                 A deposit of {amount} in one payment can cover the funding and its Core fee.",
+                amount = format_credits_as_dash(self.deposit_minimum_credits())
             ),
         );
         ui.add_space(8.0);
@@ -99,7 +99,7 @@ impl TopUpIdentityScreen {
         let failed = self.asset_lock_balance.is_failed(&seed_hash);
         let loading = self.asset_lock_quote_is_loading(&seed_hash);
         if self.asset_lock_balance.is_busy(&seed_hash) {
-            // Only Max is withheld: the form stays usable for an explicit amount.
+            // The amount stays editable; the fee check below waits for that transaction.
             ui.label(crate::model::spend_limit::SPEND_IN_PROGRESS_MESSAGE);
         } else if failed || loading {
             ui.label(if failed {
@@ -135,30 +135,7 @@ impl TopUpIdentityScreen {
             return action;
         }
 
-        // Fee estimation display
-        let fee_estimator = self.app_context.fee_estimator();
-        let estimated_fee = fee_estimator.estimate_identity_topup();
-
-        let dark_mode = ui.style().visuals.dark_mode;
-        Frame::new()
-            .fill(DashColors::surface(dark_mode))
-            .inner_margin(Margin::symmetric(10, 8))
-            .corner_radius(5.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Estimated fee:")
-                            .color(DashColors::text_secondary(dark_mode))
-                            .size(14.0),
-                    );
-                    ui.label(
-                        RichText::new(format_credits_as_dash(estimated_fee))
-                            .color(DashColors::text_primary(dark_mode))
-                            .size(14.0),
-                    );
-                });
-            });
-
+        let fee_ready = self.show_funding_fees(ui, seed_hash);
         ui.add_space(10.0);
 
         // Add funds button
@@ -169,7 +146,7 @@ impl TopUpIdentityScreen {
             .fill(DashColors::DASH_BLUE)
             .frame(true)
             .corner_radius(3.0);
-        if ui.add(button).clicked() {
+        if ui.add_enabled(fee_ready, button).clicked() {
             action = self.top_up_identity_clicked(FundingMethod::UseWalletBalance);
         }
 

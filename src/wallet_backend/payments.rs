@@ -10,15 +10,17 @@
 //! `resume_unbound_topup_asset_lock` does the same for one already broadcast.
 
 use crate::backend_task::error::TaskError;
+use crate::model::fee_estimation::{
+    asset_lock_input_fee_duffs, asset_lock_quote_payload as credit_output_payload,
+    estimate_asset_lock_core_fee_duffs,
+};
 use crate::model::spend_limit::{
     CoreDestinationScript, CoreSendQuoteFee, CoreSendShortfall, SpendLimitKind, SpendLimitQuote,
 };
 use crate::model::wallet::WalletSeedHash;
 use dash_sdk::dpp::balances::credits::CREDITS_PER_DUFF;
+use dash_sdk::dpp::dashcore::Txid;
 use dash_sdk::dpp::dashcore::blockdata::constants::MAX_MONEY;
-use dash_sdk::dpp::dashcore::blockdata::transaction::special_transaction::TransactionPayload;
-use dash_sdk::dpp::dashcore::blockdata::transaction::special_transaction::asset_lock::AssetLockPayload;
-use dash_sdk::dpp::dashcore::{ScriptBuf, TxOut, Txid};
 use dash_sdk::dpp::key_wallet::ChildIndex;
 use dash_sdk::dpp::key_wallet::Utxo;
 use dash_sdk::dpp::key_wallet::account::{Account, AccountType};
@@ -31,7 +33,7 @@ use dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::coin_selection::{
 };
 use dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::fee::FeeRate;
 use dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::transaction_builder::{
-    BuilderError, TransactionBuilder,
+    BuilderError, MAX_STANDARD_ASSET_LOCK_INPUTS, TransactionBuilder,
 };
 use dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::transaction_building::AccountTypePreference;
 use dash_sdk::dpp::version::PlatformVersion;
@@ -44,10 +46,6 @@ use super::{
     AssetLockInputState, DEFAULT_BIP44_ACCOUNT, DetSigner, SecretPlaintext, WalletBackend,
 };
 
-// `AssetLockManager` passes its private `DEFAULT_FEE_PER_KB` explicitly to key-wallet, so DET
-// cannot reuse the real path's source.
-// TODO(upstream): export that default or expose an asset-lock ceiling quote primitive.
-const ASSET_LOCK_FEE_PER_KB: u64 = 1_000;
 /// Budget for the probe's builder work — composition observation plus quote
 /// search — measured from when the blocking task starts running, so total
 /// exclusive wallet access is bounded by this plus setup overhead.
@@ -56,11 +54,9 @@ const ASSET_LOCK_PROBE_LOCK_HOLD_DEADLINE: Duration = Duration::from_secs(5);
 /// when reserved inputs make upstream's quote unbuildable.
 const CORE_SEND_MAX_PROBE_LOCK_HOLD_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_DRAIN_SEARCH_DOUBLINGS: u32 = 40;
-const P2PKH_CREDIT_OUTPUT_SCRIPT_LEN: usize = 25;
-const P2PKH_INPUT_SIZE: usize = 148;
 
 enum AssetLockDryRun {
-    Builds,
+    Builds(u64),
     Rejected {
         available: u64,
         required: u64,
@@ -75,6 +71,30 @@ enum AssetLockDryRun {
     AwaitingFinality {
         waiting: u64,
     },
+}
+
+impl AssetLockDryRun {
+    fn fee_duffs(self) -> Result<u64, TaskError> {
+        match self {
+            Self::Builds(fee) => Ok(fee),
+            Self::TooManyInputs { count, max } => {
+                Err(TaskError::AssetLockTooManyInputs { count, max })
+            }
+            Self::Rejected {
+                available,
+                required,
+            } => Err(TaskError::InsufficientFunds {
+                available,
+                required,
+            }),
+            Self::AwaitingFinality { waiting } => {
+                Err(TaskError::AssetLockFundsAwaitingConfirmation {
+                    waiting,
+                    source: None,
+                })
+            }
+        }
+    }
 }
 
 enum AssetLockDrainSeed {
@@ -350,38 +370,58 @@ impl AssetLockFundingPool {
     fn dry_build(
         &self,
         builder: TransactionBuilder,
-    ) -> Result<dash_sdk::dpp::dashcore::Transaction, BuilderError> {
+    ) -> Result<(dash_sdk::dpp::dashcore::Transaction, u64), BuilderError> {
         let mut accounts = self.accounts.clone();
         let mut builder = builder
-            .set_fee_rate(FeeRate::new(ASSET_LOCK_FEE_PER_KB))
+            .set_fee_rate(platform_wallet::core_fee_rate())
             .set_current_height(self.current_height);
         for (managed, account) in accounts.iter_mut() {
             builder = builder.add_funding(managed, account);
         }
-        let (transaction, _, reservation) =
+        let (transaction, fee, reservation) =
             builder.require_final_inputs().build_unsigned_reserved()?;
         if let Some(token) = reservation {
             for (managed, _) in &accounts {
                 managed.release_reservation_if_owner(&transaction, token);
             }
         }
-        Ok(transaction)
+        Ok((transaction, fee))
     }
-}
 
-fn credit_output_payload(value: u64) -> TransactionPayload {
-    TransactionPayload::AssetLockPayloadType(AssetLockPayload::new(vec![TxOut {
-        value,
-        // Credit-output script length affects the serialized payload fee.
-        script_pubkey: ScriptBuf::from_bytes(vec![0; P2PKH_CREDIT_OUTPUT_SCRIPT_LEN]),
-    }]))
+    fn quote_fee_duffs(&self, amount_duffs: u64) -> Result<u64, BuilderError> {
+        self.amount_fee_with_strategy(amount_duffs, None)
+    }
+
+    fn amount_fee_with_strategy(
+        &self,
+        amount_duffs: u64,
+        strategy: Option<SelectionStrategy>,
+    ) -> Result<u64, BuilderError> {
+        let mut builder =
+            TransactionBuilder::new().set_special_payload(credit_output_payload(amount_duffs));
+        if let Some(strategy) = strategy {
+            builder = builder.set_selection_strategy(strategy);
+        }
+        let (transaction, fee) = self.dry_build(builder)?;
+        if transaction.input.len() > self.max_inputs {
+            return Err(BuilderError::TooManyInputs {
+                count: transaction.input.len(),
+                max: self.max_inputs,
+            });
+        }
+        Ok(fee)
+    }
 }
 
 fn dry_run_asset_lock_amount(
     pool: &AssetLockFundingPool,
     amount_duffs: u64,
 ) -> Result<AssetLockDryRun, BuilderError> {
-    dry_run_asset_lock_amount_with_strategy(pool, amount_duffs, None)
+    classify_asset_lock_trial(
+        pool.quote_fee_duffs(amount_duffs),
+        amount_duffs,
+        pool.max_inputs,
+    )
 }
 
 // INTENTIONAL(upstream-bnb-dos): default `BranchAndBound` is algorithmically
@@ -403,20 +443,20 @@ fn dry_run_asset_lock_amount_with_strategy(
     amount_duffs: u64,
     selection_strategy: Option<SelectionStrategy>,
 ) -> Result<AssetLockDryRun, BuilderError> {
-    let mut builder =
-        TransactionBuilder::new().set_special_payload(credit_output_payload(amount_duffs));
-    if let Some(strategy) = selection_strategy {
-        builder = builder.set_selection_strategy(strategy);
-    }
+    classify_asset_lock_trial(
+        pool.amount_fee_with_strategy(amount_duffs, selection_strategy),
+        amount_duffs,
+        pool.max_inputs,
+    )
+}
 
-    match pool.dry_build(builder) {
-        Ok(transaction) if transaction.input.len() > pool.max_inputs => {
-            Ok(AssetLockDryRun::TooManyInputs {
-                count: transaction.input.len(),
-                max: pool.max_inputs,
-            })
-        }
-        Ok(_) => Ok(AssetLockDryRun::Builds),
+fn classify_asset_lock_trial(
+    outcome: Result<u64, BuilderError>,
+    amount_duffs: u64,
+    max_inputs: usize,
+) -> Result<AssetLockDryRun, BuilderError> {
+    match outcome {
+        Ok(fee) => Ok(AssetLockDryRun::Builds(fee)),
         Err(BuilderError::CoinSelection(SelectionError::NoUtxosAvailable)) => {
             Ok(AssetLockDryRun::Rejected {
                 available: 0,
@@ -436,7 +476,7 @@ fn dry_run_asset_lock_amount_with_strategy(
         }),
         Err(BuilderError::TooManyInputs { count, max }) => Ok(AssetLockDryRun::TooManyInputs {
             count,
-            max: max.min(pool.max_inputs),
+            max: max.min(max_inputs),
         }),
         Err(BuilderError::FundsAwaitingFinality { waiting }) => {
             Ok(AssetLockDryRun::AwaitingFinality { waiting })
@@ -457,12 +497,12 @@ fn asset_lock_drain_ceiling(
         .set_special_payload(credit_output_payload(1));
 
     match pool.dry_build(builder) {
-        Ok(transaction) if transaction.input.len() > pool.max_inputs => {
+        Ok((transaction, _)) if transaction.input.len() > pool.max_inputs => {
             Ok(AssetLockDrainSeed::TooManyInputs {
                 max: pool.max_inputs,
             })
         }
-        Ok(transaction) => transaction
+        Ok((transaction, _)) => transaction
             .output
             .first()
             .map(|output| AssetLockDrainSeed::Ceiling(output.value))
@@ -483,12 +523,20 @@ fn asset_lock_drain_ceiling(
 }
 
 fn asset_lock_input_cap_upper_bound(pool: &AssetLockFundingPool, max_inputs: usize) -> u64 {
-    let mut values: Vec<u64> = pool.final_input_values().collect();
+    // A coin worth less than its input fee lowers a drain, but the exact-amount
+    // selector can leave it behind. No permitted subset beats the best net inputs.
+    let input_fee = asset_lock_input_fee_duffs();
+    let mut values: Vec<_> = pool
+        .final_input_values()
+        .filter(|value| *value > input_fee)
+        .collect();
     values.sort_unstable_by(|left, right| right.cmp(left));
+    values.truncate(max_inputs.min(MAX_STANDARD_ASSET_LOCK_INPUTS));
+    let no_change_fee = estimate_asset_lock_core_fee_duffs(values.len());
     values
         .into_iter()
-        .take(max_inputs)
         .fold(0_u64, u64::saturating_add)
+        .saturating_sub(no_change_fee)
 }
 
 fn largest_first_asset_lock_max_below(
@@ -508,7 +556,7 @@ fn largest_first_asset_lock_max_below(
             candidate,
             Some(SelectionStrategy::LargestFirst),
         )? {
-            AssetLockDryRun::Builds => low = candidate,
+            AssetLockDryRun::Builds(_) => low = candidate,
             AssetLockDryRun::Rejected { .. }
             | AssetLockDryRun::TooManyInputs { .. }
             | AssetLockDryRun::AwaitingFinality { .. } => high = candidate - 1,
@@ -528,7 +576,7 @@ fn default_strategy_max_from_seed(
     }
     if !matches!(
         dry_run_asset_lock_amount(pool, seed)?,
-        AssetLockDryRun::Builds
+        AssetLockDryRun::Builds(_)
     ) {
         return asset_lock_max_below_upper_bound(pool, seed, deadline);
     }
@@ -541,8 +589,8 @@ fn default_strategy_max_from_seed(
         }
         let candidate = seed.saturating_add(step).min(upper_bound);
         match dry_run_asset_lock_amount(pool, candidate)? {
-            AssetLockDryRun::Builds if candidate == upper_bound => return Ok(candidate),
-            AssetLockDryRun::Builds => {
+            AssetLockDryRun::Builds(_) if candidate == upper_bound => return Ok(candidate),
+            AssetLockDryRun::Builds(_) => {
                 low = candidate;
                 step = step.saturating_mul(2);
             }
@@ -556,7 +604,7 @@ fn default_strategy_max_from_seed(
                     }
                     let midpoint = low + (high - low).div_ceil(2);
                     match dry_run_asset_lock_amount(pool, midpoint)? {
-                        AssetLockDryRun::Builds => low = midpoint,
+                        AssetLockDryRun::Builds(_) => low = midpoint,
                         AssetLockDryRun::Rejected { .. }
                         | AssetLockDryRun::TooManyInputs { .. }
                         | AssetLockDryRun::AwaitingFinality { .. } => high = midpoint - 1,
@@ -578,11 +626,21 @@ fn asset_lock_max_with_input_cap(
         return Ok(0);
     }
     let upper_bound = asset_lock_input_cap_upper_bound(pool, max_inputs);
+    if deadline.expired() {
+        return Ok(0);
+    }
+    if upper_bound == 0
+        || matches!(
+            dry_run_asset_lock_amount(pool, upper_bound)?,
+            AssetLockDryRun::Builds(_)
+        )
+    {
+        return Ok(upper_bound);
+    }
     let largest_first_seed = largest_first_asset_lock_max_below(pool, upper_bound, deadline)?;
     // Branch-and-bound's exact-match sizing looks one P2PKH input ahead; this
     // is only a starting point, and default-strategy probes remain authoritative.
-    let seed = largest_first_seed
-        .saturating_sub(FeeRate::new(ASSET_LOCK_FEE_PER_KB).calculate_fee(P2PKH_INPUT_SIZE));
+    let seed = largest_first_seed.saturating_sub(asset_lock_input_fee_duffs());
     default_strategy_max_from_seed(pool, seed, upper_bound, deadline)
 }
 
@@ -599,7 +657,7 @@ fn asset_lock_max_below_upper_bound(
         }
         let candidate = upper_bound.saturating_sub(step);
         match dry_run_asset_lock_amount(pool, candidate)? {
-            AssetLockDryRun::Builds => {
+            AssetLockDryRun::Builds(_) => {
                 let mut low = candidate;
                 while low < high {
                     if deadline.expired() {
@@ -607,7 +665,7 @@ fn asset_lock_max_below_upper_bound(
                     }
                     let midpoint = low + (high - low).div_ceil(2);
                     match dry_run_asset_lock_amount(pool, midpoint)? {
-                        AssetLockDryRun::Builds => low = midpoint,
+                        AssetLockDryRun::Builds(_) => low = midpoint,
                         AssetLockDryRun::Rejected { .. }
                         | AssetLockDryRun::TooManyInputs { .. }
                         | AssetLockDryRun::AwaitingFinality { .. } => high = midpoint - 1,
@@ -653,7 +711,7 @@ fn full_range_asset_lock_max_amount(
         AssetLockDryRun::AwaitingFinality { .. } => {
             pool.final_input_values().fold(0_u64, u64::saturating_add)
         }
-        AssetLockDryRun::Builds => MAX_MONEY,
+        AssetLockDryRun::Builds(_) => MAX_MONEY,
         AssetLockDryRun::TooManyInputs { max, .. } => {
             return asset_lock_max_with_input_cap(pool, max, deadline);
         }
@@ -666,7 +724,7 @@ fn full_range_asset_lock_max_amount(
         }
         let candidate = low + (high - low).div_ceil(2);
         match dry_run_asset_lock_amount(pool, candidate)? {
-            AssetLockDryRun::Builds => low = candidate,
+            AssetLockDryRun::Builds(_) => low = candidate,
             AssetLockDryRun::Rejected { .. }
             | AssetLockDryRun::TooManyInputs { .. }
             | AssetLockDryRun::AwaitingFinality { .. } => high = candidate - 1,
@@ -679,12 +737,17 @@ fn full_range_asset_lock_max_amount(
 /// Return the largest credit-output amount the real asset-lock builder accepts
 /// within the asset-lock input cap.
 ///
-/// A drain build supplies a tight upper bound, then default-strategy probes find
-/// the exact boundary without reproducing the selector's internal fee model.
+/// A full drain bounds wallets with economical inputs. If including every coin
+/// would lose value or exceed the cap, start with the best economical inputs.
+/// The exact selector verifies the resulting ceiling.
 fn asset_lock_max_amount_from_pool_until(
     pool: &AssetLockFundingPool,
     deadline: &ProbeDeadline,
 ) -> Result<u64, BuilderError> {
+    let input_fee = asset_lock_input_fee_duffs();
+    if pool.final_input_values().any(|value| value <= input_fee) {
+        return asset_lock_max_with_input_cap(pool, pool.max_inputs, deadline);
+    }
     let drain_ceiling = match asset_lock_drain_ceiling(pool, deadline)? {
         AssetLockDrainSeed::Ceiling(ceiling) => ceiling,
         AssetLockDrainSeed::Unavailable => return Ok(0),
@@ -724,42 +787,25 @@ impl WalletBackend {
         seed_hash: &WalletSeedHash,
         timeout: Duration,
     ) -> Result<AssetLockMaxAmountQuote, TaskError> {
-        let wallet = self.resolve_wallet(seed_hash).await?;
-        let wallet_id = wallet.wallet_id();
-        let max_inputs = self.asset_lock_input_cap();
-        // Read before the lock: an operation starting meanwhile leaves this
-        // quote stale rather than current.
         let spend_key = self.spend_quote_key(seed_hash)?;
-        // Every dry run performs one reservation read→reserve→release cycle.
-        // Keep them all under the same exclusive boundary as real builds.
-        let wallet_manager = Arc::clone(wallet.wallet_manager()).write_owned().await;
-        let pool = {
-            let (key_wallet, info) = wallet_manager
-                .get_wallet_and_info(&wallet_id)
-                .ok_or(TaskError::WalletStateInconsistent)?;
-            AssetLockFundingPool::from_wallet(key_wallet, &info.core_wallet, max_inputs)
-        };
-
-        tokio::task::spawn_blocking(move || {
+        self.with_asset_lock_pool(seed_hash, None, move |pool| {
             // Started here — not on the async side — so blocking-pool queueing
             // delay is not charged against the builder-work budget.
             let deadline = ProbeDeadline::after(timeout);
-            let Some(observed_inputs) = asset_lock_final_input_state(&pool, &deadline)? else {
+            let Some(observed_inputs) = asset_lock_final_input_state(pool, &deadline)? else {
                 // The budget ran out before the composition was fully
                 // observed: return the provably-safe empty quote instead of
                 // continuing to hold the wallet-manager lock. The default
                 // (empty) key only matches a genuinely-empty composition, so
                 // validation stays fail-closed.
-                drop(wallet_manager);
                 return Ok(AssetLockMaxAmountQuote {
                     amount_duffs: 0,
                     observed_inputs: AssetLockInputState::default(),
                     is_partial: true,
                 });
             };
-            let amount_duffs = asset_lock_max_amount_from_pool_until(&pool, &deadline)?;
+            let amount_duffs = asset_lock_max_amount_from_pool_until(pool, &deadline)?;
             let is_partial = deadline.timed_out();
-            drop(wallet_manager);
             Ok(AssetLockMaxAmountQuote {
                 amount_duffs,
                 observed_inputs: observed_inputs.with_spend_key(spend_key),
@@ -995,47 +1041,75 @@ impl WalletBackend {
         seed_hash: &WalletSeedHash,
         amount_duffs: u64,
     ) -> Result<(), TaskError> {
+        match self
+            .with_asset_lock_pool(seed_hash, None, move |pool| {
+                dry_run_asset_lock_amount(pool, amount_duffs)
+            })
+            .await?
+        {
+            Ok(outcome) => outcome.fee_duffs().map(drop),
+            // Preserve the real builder's error for unexpected build failures.
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// The miner fee charged by the real input selection for an exact credit output.
+    pub async fn asset_lock_fee_duffs(
+        &self,
+        seed_hash: &WalletSeedHash,
+        lock_amount_duffs: u64,
+    ) -> Result<(u64, AssetLockInputState), TaskError> {
+        let spend_key = self.spend_quote_key(seed_hash)?;
+        let budget = ASSET_LOCK_PROBE_LOCK_HOLD_DEADLINE;
+        let deadline = ProbeDeadline::after(budget);
+        self.with_asset_lock_pool(seed_hash, Some(budget), move |pool| {
+            let map_failure = |source| TaskError::AssetLockBalanceQueryFailed {
+                source: Box::new(source),
+            };
+            if deadline.expired() {
+                return Err(TaskError::AssetLockFeeQuoteTimedOut);
+            }
+            let observed = asset_lock_final_input_state(pool, &deadline)
+                .map_err(map_failure)?
+                .ok_or(TaskError::AssetLockFeeQuoteTimedOut)?;
+            let fee = dry_run_asset_lock_amount(pool, lock_amount_duffs)
+                .map_err(map_failure)?
+                .fee_duffs()?;
+            Ok((fee, observed.with_spend_key(spend_key)))
+        })
+        .await?
+    }
+
+    /// Keep all dry-run reservations under the same exclusive boundary as real builds.
+    async fn with_asset_lock_pool<T: Send + 'static>(
+        &self,
+        seed_hash: &WalletSeedHash,
+        lock_timeout: Option<Duration>,
+        probe: impl FnOnce(&AssetLockFundingPool) -> T + Send + 'static,
+    ) -> Result<T, TaskError> {
         let wallet = self.resolve_wallet(seed_hash).await?;
         let wallet_id = wallet.wallet_id();
         let max_inputs = self.asset_lock_input_cap();
-        let wallet_manager = Arc::clone(wallet.wallet_manager()).write_owned().await;
+        let acquire = Arc::clone(wallet.wallet_manager()).write_owned();
+        let wallet_manager = match lock_timeout {
+            Some(wait) => tokio::time::timeout(wait, acquire)
+                .await
+                .map_err(|_| TaskError::AssetLockFeeQuoteTimedOut)?,
+            None => acquire.await,
+        };
         let pool = {
             let (key_wallet, info) = wallet_manager
                 .get_wallet_and_info(&wallet_id)
                 .ok_or(TaskError::WalletStateInconsistent)?;
             AssetLockFundingPool::from_wallet(key_wallet, &info.core_wallet, max_inputs)
         };
-        let outcome = tokio::task::spawn_blocking(move || {
-            let outcome = dry_run_asset_lock_amount(&pool, amount_duffs);
+        tokio::task::spawn_blocking(move || {
+            let outcome = probe(&pool);
             drop(wallet_manager);
             outcome
         })
-        .await?;
-        match outcome {
-            Ok(AssetLockDryRun::TooManyInputs { count, max }) => {
-                Err(TaskError::AssetLockTooManyInputs { count, max })
-            }
-            // The pool shares the live reservations, so a shortfall here is
-            // one the real build would hit too — refuse it before the unlock.
-            Ok(AssetLockDryRun::Rejected {
-                available,
-                required,
-            }) => Err(TaskError::InsufficientFunds {
-                available,
-                required,
-            }),
-            // The real build refuses this too, so say so before the unlock
-            // prompt rather than after it.
-            Ok(AssetLockDryRun::AwaitingFinality { waiting }) => {
-                Err(TaskError::AssetLockFundsAwaitingConfirmation {
-                    waiting,
-                    source: None,
-                })
-            }
-            // Any other build failure is the real build's to report, with the
-            // error it already maps.
-            Ok(AssetLockDryRun::Builds) | Err(_) => Ok(()),
-        }
+        .await
+        .map_err(TaskError::from)
     }
 
     /// Derive the secp256k1 [`PrivateKey`](dash_sdk::dpp::dashcore::PrivateKey) at `path` from a held HD seed.
@@ -1743,12 +1817,15 @@ pub(super) fn map_core_broadcast_error(
 }
 
 #[cfg(test)]
+mod asset_lock_quote_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
-        ASSET_LOCK_FEE_PER_KB, AssetLockDryRun, AssetLockFundingPool, ChildIndex, MAX_MONEY,
-        ProbeDeadline, asset_lock_builder_height, asset_lock_max_amount_from_pool,
-        asset_lock_max_with_input_cap, dry_run_asset_lock_amount, map_core_broadcast_error,
-        map_core_finalize_error, unbound_topup_lock_eligible,
+        AssetLockDryRun, AssetLockFundingPool, ChildIndex, MAX_MONEY, ProbeDeadline,
+        asset_lock_builder_height, asset_lock_max_amount_from_pool, asset_lock_max_with_input_cap,
+        dry_run_asset_lock_amount, map_core_broadcast_error, map_core_finalize_error,
+        unbound_topup_lock_eligible,
     };
     use crate::backend_task::error::TaskError;
     use crate::model::fee_estimation::estimate_core_send_fee_duffs;
@@ -1763,7 +1840,6 @@ mod tests {
     use dash_sdk::dpp::key_wallet::wallet::initialization::WalletAccountCreationOptions;
     use dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::ManagedWalletInfo;
     use dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::coin_selection::SelectionStrategy;
-    use dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::fee::FeeRate;
     use dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::transaction_builder::TransactionBuilder;
     use dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface;
 
@@ -1809,17 +1885,15 @@ mod tests {
         assert_eq!(fee, BALANCE_DUFFS - max_amount);
     }
 
-    /// A wallet's payments spent whole into a funding lose the Core fee. The
-    /// model's estimate of that fee sizes deposit requests, so it must never be
-    /// below what the builder charges.
+    /// A minimum deposit must cover the exact no-change fee, even when split
+    /// across several payments.
     #[test]
     fn asset_lock_core_fee_estimate_covers_what_the_builder_charges() {
         use crate::model::fee_estimation::estimate_asset_lock_core_fee_duffs;
         const PAYMENT_DUFFS: u64 = 430_000;
         const CURRENT_HEIGHT: u32 = 200;
 
-        // (payments spent whole, what the builder is known to charge for them)
-        for (payments, known_charge) in [(1usize, Some(229)), (2, Some(377)), (5, None)] {
+        for payments in [1, 2, 5] {
             let wallet =
                 Wallet::new_random(Network::Testnet, WalletAccountCreationOptions::Default)
                     .expect("test wallet");
@@ -1861,13 +1935,7 @@ mod tests {
             .expect("asset-lock maximum");
             let charged = PAYMENT_DUFFS * payments as u64 - ceiling;
             let estimate = estimate_asset_lock_core_fee_duffs(payments);
-            if let Some(known_charge) = known_charge {
-                assert_eq!(charged, known_charge, "{payments} payments");
-            }
-            assert!(
-                charged <= estimate,
-                "{payments} payments: the builder charges {charged} duffs, the estimate is {estimate}"
-            );
+            assert_eq!(charged, estimate, "{payments} payments");
         }
     }
 
@@ -2377,7 +2445,7 @@ mod tests {
     /// actual credit outputs, so a shorter script would make the fee cheaper
     /// than in production and let a larger amount build.
     fn credit_output_script() -> ScriptBuf {
-        ScriptBuf::from_bytes(vec![0; super::P2PKH_CREDIT_OUTPUT_SCRIPT_LEN])
+        ScriptBuf::from_bytes(vec![0; 25])
     }
 
     #[test]
@@ -2445,7 +2513,7 @@ mod tests {
 
         let mut dry_run_account = managed_account.clone();
         let (transaction, _, reservation) = TransactionBuilder::new()
-            .set_fee_rate(FeeRate::new(ASSET_LOCK_FEE_PER_KB))
+            .set_fee_rate(platform_wallet::core_fee_rate())
             .set_current_height(CURRENT_HEIGHT)
             .set_special_payload(TransactionPayload::AssetLockPayloadType(
                 AssetLockPayload::new(vec![TxOut {
@@ -2463,7 +2531,7 @@ mod tests {
 
         let mut one_over_account = managed_account.clone();
         let one_over = TransactionBuilder::new()
-            .set_fee_rate(FeeRate::new(ASSET_LOCK_FEE_PER_KB))
+            .set_fee_rate(platform_wallet::core_fee_rate())
             .set_current_height(CURRENT_HEIGHT)
             .set_special_payload(TransactionPayload::AssetLockPayloadType(
                 AssetLockPayload::new(vec![TxOut {
@@ -2481,7 +2549,7 @@ mod tests {
 
         let mut overshoot_account = managed_account.clone();
         let overshoot = TransactionBuilder::new()
-            .set_fee_rate(FeeRate::new(ASSET_LOCK_FEE_PER_KB))
+            .set_fee_rate(platform_wallet::core_fee_rate())
             .set_current_height(CURRENT_HEIGHT)
             .set_special_payload(TransactionPayload::AssetLockPayloadType(
                 AssetLockPayload::new(vec![TxOut {
@@ -2540,7 +2608,7 @@ mod tests {
 
         // Match upstream exact-match sizing so the MAX+1 seed deterministically
         // selects every UTXO and returns `TooManyInputs`.
-        let seed_probe_fee = FeeRate::new(ASSET_LOCK_FEE_PER_KB)
+        let seed_probe_fee = platform_wallet::core_fee_rate()
             .calculate_fee(ASSET_LOCK_BASE_SIZE + 148 * (UTXO_COUNT + 1));
         let total_value = MAX_MONEY + 1 + seed_probe_fee;
         let small_values: Vec<u64> = (0..SMALL_UTXO_COUNT)
@@ -2601,7 +2669,7 @@ mod tests {
 
         let mut dry_run_account = managed_account.clone();
         let (transaction, _, reservation) = TransactionBuilder::new()
-            .set_fee_rate(FeeRate::new(ASSET_LOCK_FEE_PER_KB))
+            .set_fee_rate(platform_wallet::core_fee_rate())
             .set_current_height(CURRENT_HEIGHT)
             .set_special_payload(TransactionPayload::AssetLockPayloadType(
                 AssetLockPayload::new(vec![TxOut {
@@ -2623,7 +2691,7 @@ mod tests {
 
         let mut one_over_account = managed_account.clone();
         let one_over = TransactionBuilder::new()
-            .set_fee_rate(FeeRate::new(ASSET_LOCK_FEE_PER_KB))
+            .set_fee_rate(platform_wallet::core_fee_rate())
             .set_current_height(CURRENT_HEIGHT)
             .set_special_payload(TransactionPayload::AssetLockPayloadType(
                 AssetLockPayload::new(vec![TxOut {
@@ -3033,7 +3101,7 @@ mod tests {
     }
 
     /// A test backend with no wallet registered yet.
-    async fn backend_without_wallets() -> (
+    pub(super) async fn backend_without_wallets() -> (
         tempfile::TempDir,
         std::sync::Arc<crate::context::AppContext>,
         std::sync::Arc<crate::wallet_backend::WalletBackend>,
@@ -3119,8 +3187,26 @@ mod tests {
         assert!(super::first_occurrences([]).is_empty());
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exact_asset_lock_fee_stops_waiting_for_a_busy_wallet() {
+        let (_dir, _ctx, backend, seed_hash, wallet) = backend_with_registered_wallet().await;
+        let read_guard = wallet.wallet_manager().read().await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            backend.asset_lock_fee_duffs(&seed_hash, 100_000),
+        )
+        .await
+        .expect("the fee request must finish before the form's timeout");
+        assert!(matches!(result, Err(TaskError::AssetLockFeeQuoteTimedOut)));
+        drop(read_guard);
+        assert!(
+            wallet.wallet_manager().try_write().is_ok(),
+            "a refused fee request must leave no queued build"
+        );
+    }
+
     /// Give `account_type` one confirmed UTXO per value, at height 200.
-    async fn fund_account(
+    pub(super) async fn fund_account(
         platform_wallet: &platform_wallet::PlatformWallet,
         account_type: dash_sdk::dpp::key_wallet::account::AccountType,
         txid_byte: u8,
@@ -3186,11 +3272,23 @@ mod tests {
             .await
             .expect("asset-lock maximum");
 
-        assert!(
-            quote.amount_duffs > 990_000 && quote.amount_duffs < 1_000_000,
-            "the BIP-32 funds must be lockable, less the network fee: {}",
-            quote.amount_duffs
+        assert_eq!(
+            quote.amount_duffs,
+            1_000_000 - crate::model::fee_estimation::estimate_asset_lock_core_fee_duffs(1),
+            "the BIP-32 funds can pay the whole amount less the miner fee"
         );
+        let (fee, observed_inputs) = backend
+            .asset_lock_fee_duffs(&seed_hash, quote.amount_duffs)
+            .await
+            .expect("exact fee for the quoted maximum");
+        assert_eq!(quote.amount_duffs + fee, 1_000_000);
+        assert_eq!(observed_inputs, quote.observed_inputs);
+        assert!(matches!(
+            backend
+                .asset_lock_fee_duffs(&seed_hash, quote.amount_duffs + 1)
+                .await,
+            Err(TaskError::InsufficientFunds { .. })
+        ));
         assert_eq!(
             quote.observed_inputs.final_funds_duffs, 1_000_000,
             "the composition key must cover the pooled account too"
@@ -3223,15 +3321,11 @@ mod tests {
             .await
             .expect("asset-lock maximum");
 
-        assert!(
-            quote.amount_duffs <= CAP * UTXO_DUFFS,
-            "Max must fit in {CAP} inputs: {}",
-            quote.amount_duffs
-        );
-        assert!(
-            quote.amount_duffs > (CAP - 1) * UTXO_DUFFS,
-            "Max must still use the full cap: {}",
-            quote.amount_duffs
+        assert_eq!(
+            quote.amount_duffs,
+            CAP * UTXO_DUFFS
+                - crate::model::fee_estimation::estimate_asset_lock_core_fee_duffs(CAP as usize),
+            "Max must spend exactly the allowed inputs and pay their miner fee"
         );
     }
 

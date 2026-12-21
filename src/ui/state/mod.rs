@@ -7,6 +7,7 @@
 
 pub mod account_summary;
 pub mod asset_lock_balance;
+pub mod asset_lock_fee;
 pub mod avatar_cache;
 pub mod contact_detail_view;
 pub mod contacts_view;
@@ -30,6 +31,7 @@ pub mod token_creator;
 pub mod tracked_asset_lock_cache;
 
 pub use asset_lock_balance::AssetLockBalanceCache;
+pub use asset_lock_fee::{AssetLockFeeCache, AssetLockFeeKey};
 pub use avatar_cache::AvatarCache;
 pub use pending_request::PendingRequest;
 pub use spend_limit::SpendLimitCache;

@@ -110,6 +110,17 @@ impl AssetLockInputState {
     }
 }
 
+/// The received outputs at a deposit address and the inputs the funding wallet
+/// could spend in the same published snapshot.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AssetLockDepositSnapshot {
+    pub(crate) received_duffs: u64,
+    pub(crate) final_duffs: u64,
+    pub(crate) has_unconfirmed: bool,
+    pub(crate) has_input_capacity: bool,
+    pub(crate) inputs: AssetLockInputState,
+}
+
 /// Confirmed / unconfirmed / total balance in duffs. DET-shaped — no upstream
 /// `WalletBalance` / `WalletCoreBalance` crosses the seam
 /// (rust-best-practices M-DONT-LEAK-TYPES).
@@ -138,6 +149,8 @@ impl DetWalletBalance {
 /// One unspent output. DET-shaped — no upstream `Utxo` crosses the seam.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetUtxo {
+    /// Whether this output is confirmed or has an InstantSend lock.
+    pub is_final: bool,
     pub outpoint: OutPoint,
     pub value: u64,
     pub script_pubkey: ScriptBuf,
@@ -225,6 +238,102 @@ impl TransactionHistoryStatus {
             Self::Complete => None,
             Self::Partial { error, .. } | Self::Unavailable { error } => Some(error),
         }
+    }
+}
+
+impl WalletSnapshot {
+    fn asset_lock_deposit(
+        &self,
+        address: &Address,
+        spend_key: u64,
+        max_inputs: usize,
+    ) -> AssetLockDepositSnapshot {
+        let inputs = self.asset_lock_inputs.clone().with_spend_key(spend_key);
+        let received_duffs = self
+            .address_balances
+            .get(address)
+            .copied()
+            .unwrap_or_default();
+        let mut final_duffs = 0u64;
+        let mut has_unconfirmed = false;
+        if received_duffs > 0 {
+            for utxo in self.utxos.iter().filter(|utxo| utxo.address == *address) {
+                has_unconfirmed |= !utxo.is_final;
+                if utxo.is_final
+                    && inputs
+                        .inputs
+                        .binary_search(&(utxo.outpoint, utxo.value))
+                        .is_ok()
+                {
+                    final_duffs = final_duffs.saturating_add(utxo.value);
+                }
+            }
+        }
+        AssetLockDepositSnapshot {
+            received_duffs,
+            final_duffs,
+            has_unconfirmed,
+            has_input_capacity: inputs.inputs.len()
+                < max_inputs.min(MAX_STANDARD_ASSET_LOCK_INPUTS),
+            inputs,
+        }
+    }
+}
+
+impl super::WalletBackend {
+    pub(crate) fn asset_lock_deposit_snapshot(
+        &self,
+        seed_hash: &WalletSeedHash,
+        address: &Address,
+    ) -> AssetLockDepositSnapshot {
+        let snapshot = self.inner.snapshots.snapshot(seed_hash);
+        let spend_key = self.inner.spend_activity.quote_state(seed_hash).key;
+        snapshot.asset_lock_deposit(
+            address,
+            spend_key,
+            super::payments::asset_lock_input_cap(self.sdk().version()),
+        )
+    }
+
+    /// Publish this address's payments with their finality for offline form tests.
+    #[cfg(test)]
+    pub(crate) fn set_asset_lock_deposit_for_test(
+        &self,
+        seed_hash: WalletSeedHash,
+        address: Address,
+        payments: &[(u64, bool)],
+    ) {
+        let store = &self.inner.snapshots;
+        let mut state = carried_forward_state(&store.snapshot(&seed_hash));
+        state.utxos.retain(|utxo| utxo.address != address);
+        let txid = Txid::from_byte_array(rand::random());
+        for (index, &(value, is_final)) in payments.iter().enumerate() {
+            state.utxos.push(DetUtxo {
+                is_final,
+                outpoint: OutPoint::new(txid, index.try_into().expect("fixture output index")),
+                value,
+                script_pubkey: address.script_pubkey(),
+                address: address.clone(),
+            });
+        }
+        state
+            .address_balances
+            .insert(address, payments.iter().map(|(value, _)| value).sum());
+        state.asset_lock_inputs = AssetLockInputState::from_inputs(
+            state
+                .utxos
+                .iter()
+                .filter(|u| u.is_final)
+                .map(|u| (u.outpoint, u.value)),
+        );
+        let confirmed = state.asset_lock_inputs.final_funds_duffs;
+        let total = state.address_balances.values().sum::<u64>();
+        state.balance = DetWalletBalance {
+            confirmed,
+            unconfirmed: total - confirmed,
+            total,
+        };
+        store.publish(&seed_hash, &seed_hash, state);
     }
 }
 
@@ -1042,6 +1151,7 @@ impl SnapshotStore {
                 for u in state.utxos() {
                     *address_balances.entry(u.address.clone()).or_insert(0) += u.txout.value;
                     utxos.push(DetUtxo {
+                        is_final: u.is_confirmed || u.is_instantlocked,
                         outpoint: u.outpoint,
                         value: u.txout.value,
                         script_pubkey: u.txout.script_pubkey.clone(),
@@ -1215,6 +1325,50 @@ mod tests {
         assert!(snap.monitored_receive_addresses.is_empty());
     }
 
+    #[test]
+    fn asset_lock_deposit_distinguishes_confirmations_from_available_wallet_inputs() {
+        let deposit = addr(1);
+        let other = addr(2);
+        let txid = Txid::from_byte_array([7; 32]);
+        let output = |index, address: &Address, value, is_final| DetUtxo {
+            outpoint: OutPoint::new(txid, index),
+            value,
+            is_final,
+            script_pubkey: address.script_pubkey(),
+            address: address.clone(),
+        };
+        let utxos = vec![
+            output(0, &deposit, 300, true),
+            output(1, &deposit, 400, true), // Confirmed but reserved.
+            output(2, &deposit, 500, false),
+            output(3, &other, 1000, true),
+        ];
+        let snapshot = WalletSnapshot {
+            address_balances: BTreeMap::from([(deposit.clone(), 1200), (other.clone(), 1000)]),
+            asset_lock_inputs: AssetLockInputState::from_inputs([
+                (utxos[0].outpoint, 300),
+                (utxos[3].outpoint, 1000),
+            ]),
+            utxos,
+            ..Default::default()
+        };
+        let state = snapshot.asset_lock_deposit(&deposit, 42, 2);
+        assert_eq!((state.received_duffs, state.final_duffs), (1200, 300));
+        assert!(state.has_unconfirmed);
+        assert!(!state.has_input_capacity);
+        assert_eq!(
+            state.inputs,
+            snapshot.asset_lock_inputs.clone().with_spend_key(42)
+        );
+        let only_final = snapshot.asset_lock_deposit(&other, 42, 3);
+        assert_eq!(
+            (only_final.received_duffs, only_final.final_duffs),
+            (1000, 1000)
+        );
+        assert!(!only_final.has_unconfirmed);
+        assert!(only_final.has_input_capacity);
+    }
+
     /// The in-place count agrees with the published output list, and a wallet
     /// with no snapshot counts as empty.
     #[test]
@@ -1224,6 +1378,7 @@ mod tests {
             .map(|n| {
                 let address = addr(n);
                 DetUtxo {
+                    is_final: true,
                     outpoint: OutPoint::null(),
                     value: 1_000 * u64::from(n),
                     script_pubkey: address.script_pubkey(),
@@ -2476,6 +2631,7 @@ mod tests {
             },
             transactions: Vec::new(),
             utxos: vec![DetUtxo {
+                is_final: true,
                 outpoint: OutPoint::null(),
                 value: 1_000,
                 script_pubkey: a.script_pubkey(),

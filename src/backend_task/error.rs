@@ -835,6 +835,22 @@ pub enum TaskError {
         identity_id: dash_sdk::platform::Identifier,
     },
 
+    /// The saved funding of a wallet could not be read, so whether funds for a
+    /// top-up of this identity are already saved is unknown: a new funding is
+    /// not built, and a failed top-up is not reported as safe to repeat.
+    #[error(
+        "The app could not check whether funds for a top-up of identity {identity_id} are saved in one of your wallets. Wait a moment, then open the identity's top-up again and use any saved funding it lists instead of paying again."
+    )]
+    IdentityTopUpFundingUnchecked {
+        identity_id: dash_sdk::platform::Identifier,
+        /// The wallet whose saved funding could not be read.
+        wallet: crate::model::wallet::WalletSeedHash,
+        #[source]
+        source: Box<TaskError>,
+        /// The top-up's own failure, when the check followed one.
+        top_up_failure: Option<Box<TaskError>>,
+    },
+
     /// A funding transaction was requested for a top-up without the identity
     /// it pays; nothing was built.
     #[error(

@@ -3595,6 +3595,43 @@ mod tests {
         );
     }
 
+    /// A loaded wallet whose saved funding cannot be read may hold an
+    /// unfinished top-up's funding, so a new funding is refused, naming it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unreadable_loaded_wallet_holds_back_a_new_top_up_funding() {
+        let (_dir, _ctx, backend, seed_hash, _platform_wallet) =
+            backend_with_registered_wallet().await;
+        let identity_id = dash_sdk::platform::Identifier::from([5; 32]);
+        // Loaded, but gone from the wallet manager.
+        let unreadable = [9u8; 32];
+        backend
+            .inner
+            .id_map
+            .write()
+            .expect("id map")
+            .insert(unreadable, [8u8; 32]);
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            backend.top_up_external_identity(
+                &seed_hash,
+                identity_id,
+                None,
+                platform_wallet::wallet::asset_lock::AssetLockFunding::FromWalletBalance {
+                    amount_duffs: 200_000,
+                    account_index: 0,
+                    max_fee_duffs: None,
+                },
+            ),
+        )
+        .await
+        .expect("refused at once");
+        assert!(
+            matches!(&refused, Err(TaskError::IdentityTopUpFundingUnchecked { identity_id: id, wallet, top_up_failure: None, .. })
+                if *id == identity_id && *wallet == unreadable),
+            "{refused:?}"
+        );
+    }
+
     /// Two overlapping top-ups of one identity from another wallet's funding
     /// cannot both start: the second is refused until the first ends.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

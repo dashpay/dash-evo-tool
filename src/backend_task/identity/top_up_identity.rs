@@ -178,6 +178,8 @@ impl AppContext {
                 // identity's index, so the op index must equal the identity's
                 // recorded `wallet_index`. Reject before any funds move.
                 validate_topup_index(identity_id, qualified_identity.wallet_index, identity_index)?;
+                // The form's copy of the identity may predate its stored slot.
+                validate_topup_index(identity_id, link.map(|(_, slot)| slot), identity_index)?;
                 self.wallet_backend()?
                     .top_up_identity(
                         &seed_hash,

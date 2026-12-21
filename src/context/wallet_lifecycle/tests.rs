@@ -9244,6 +9244,29 @@ async fn funding_at_the_owners_slot_holds_back_a_new_top_up_from_any_wallet() {
             }
         );
     }
+
+    // A form still holding an older slot of the identity is refused against
+    // the slot the identity is stored with.
+    let mut stale = identity.clone();
+    stale.wallet_index = Some(2);
+    let task = IdentityTask::TopUpIdentity(IdentityTopUpInfo {
+        qualified_identity: stale,
+        wallet: ctx.wallet_arc(&owner).expect("wallet"),
+        identity_funding_method: TopUpIdentityFundingMethod::FundWithWallet(200_000, 2, 0),
+    });
+    let refusal =
+        tokio::time::timeout(REFUSAL_DEADLINE, ctx.run_identity_task(task, &sdk, sender)).await;
+    assert!(
+        matches!(
+            refusal,
+            Ok(Err(TaskError::IdentityIndexMismatch {
+                requested_index: 2,
+                wallet_index: 3,
+                ..
+            }))
+        ),
+        "expected IdentityIndexMismatch, got: {refusal:?}"
+    );
 }
 
 /// Creating an identity with a funding too small for the fee the network takes

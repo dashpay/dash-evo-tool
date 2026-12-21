@@ -1191,6 +1191,7 @@ impl ScreenLike for TopUpIdentityScreen {
                 error,
                 TaskError::IdentityTopUpFundingSaved { .. }
                     | TaskError::IdentityTopUpFundingExists { .. }
+                    | TaskError::IdentityTopUpFundingUnchecked { .. }
                     | TaskError::TransactionConfirmationUnknown { .. }
                     | TaskError::PlatformResultUnconfirmed { .. }
             ) {
@@ -1207,6 +1208,9 @@ impl ScreenLike for TopUpIdentityScreen {
                     | TaskError::IdentityTopUpFundingExists {
                         wallet, out_point, ..
                     } => Some((*wallet, Some(*out_point))),
+                    TaskError::IdentityTopUpFundingUnchecked { wallet, .. } => {
+                        Some((*wallet, None))
+                    }
                     _ => self.selected_seed_hash().map(|wallet| (wallet, None)),
                 };
                 if let Some((wallet, out_point)) = holding {

@@ -783,16 +783,14 @@ impl WalletBackend {
                     Ok(balance) => balance,
                     Err(error) => {
                         let tracked = if fresh {
-                            self.list_tracked_asset_locks(seed_hash)
-                                .await
-                                .unwrap_or_default()
+                            self.list_tracked_asset_locks(seed_hash).await
                         } else {
-                            Vec::new()
+                            Ok(Vec::new())
                         };
                         return Err(own_top_up_failure(
                             identity_id,
                             error,
-                            &tracked,
+                            tracked,
                             (*seed_hash, identity_index),
                             self.top_up_minimum_duffs(),
                         ));
@@ -816,8 +814,8 @@ impl WalletBackend {
     /// can still be resumed: a retry must resume it, or the identity is paid
     /// for twice; in the identity's own wallet (`owner`, its link), also one
     /// bound to its slot. One too small to pay the network fee is not waited
-    /// for. The paying wallet's list must be readable; another
-    /// wallet that is not loaded cannot hold a funding to resume.
+    /// for. Every loaded wallet's list must be readable; a wallet that is not
+    /// loaded cannot hold a funding to resume.
     async fn ensure_no_unfinished_top_up_funding(
         &self,
         paying: &WalletSeedHash,
@@ -830,7 +828,14 @@ impl WalletBackend {
             match self.list_tracked_asset_locks(&wallet).await {
                 Ok(tracked) => wallets.push((wallet, tracked)),
                 Err(error) if wallet == *paying => return Err(error),
-                Err(_) => {}
+                Err(source) => {
+                    return Err(TaskError::IdentityTopUpFundingUnchecked {
+                        identity_id,
+                        wallet,
+                        source: Box::new(source),
+                        top_up_failure: None,
+                    });
+                }
             }
         }
         if let Some((wallet, out_point)) =

@@ -4629,15 +4629,27 @@ fn map_external_top_up_error(
 /// [`TaskError::IdentityTopUpFundingSaved`] when `tracked` still holds the
 /// funding transaction it built for the identity: the one a timeout names, or,
 /// for a failure naming none, the only one at the slot that can still pay (none
-/// was held before the top-up). With several, none is named.
+/// was held before the top-up). With several, none is named; with `tracked`
+/// unreadable, [`TaskError::IdentityTopUpFundingUnchecked`].
 fn own_top_up_failure(
     identity_id: dash_sdk::platform::Identifier,
     error: platform_wallet::error::PlatformWalletError,
-    tracked: &[platform_wallet::wallet::asset_lock::tracked::TrackedAssetLock],
+    tracked: Result<Vec<platform_wallet::wallet::asset_lock::tracked::TrackedAssetLock>, TaskError>,
     owner: (WalletSeedHash, u32),
     minimum_duffs: Option<u64>,
 ) -> TaskError {
     let (wallet, slot) = owner;
+    let tracked = match tracked {
+        Ok(tracked) => tracked,
+        Err(source) => {
+            return TaskError::IdentityTopUpFundingUnchecked {
+                identity_id,
+                wallet,
+                source: Box::new(source),
+                top_up_failure: Some(Box::new(map_identity_top_up_error(identity_id, error))),
+            };
+        }
+    };
     let mut eligible = tracked.iter().filter(|lock| {
         crate::backend_task::error::unresolved_top_up_funding(
             std::slice::from_ref(*lock),
@@ -6243,7 +6255,15 @@ mod tests {
         let other = confirmed_funding_for_test(1, 50_500);
         let held = confirmed_funding_for_test(2, 50_500);
         let tracked = [other, held.clone()];
-        let failure = |error| own_top_up_failure(identity_id, error, &tracked, owner, Some(50_500));
+        let failure = |error| {
+            own_top_up_failure(
+                identity_id,
+                error,
+                Ok(tracked.to_vec()),
+                owner,
+                Some(50_500),
+            )
+        };
 
         let timeout = failure(P::FinalityTimeout(held.out_point));
         assert!(
@@ -6270,7 +6290,13 @@ mod tests {
         let identity_id = dash_sdk::platform::Identifier::from([1; 32]);
         let held = confirmed_funding_for_test(2, 50_500);
         let failure = |tracked: &[_], error| {
-            own_top_up_failure(identity_id, error, tracked, ([3; 32], 0), Some(50_500))
+            own_top_up_failure(
+                identity_id,
+                error,
+                Ok(tracked.to_vec()),
+                ([3; 32], 0),
+                Some(50_500),
+            )
         };
         let rejected = || P::TransactionBroadcast("rejected".to_string());
         let names = |error: &TaskError| match error {
@@ -6289,6 +6315,20 @@ mod tests {
         }
         let gone = confirmed_funding_for_test(5, 50_500).out_point;
         assert_eq!(names(&failure(&[held], P::FinalityTimeout(gone))), None);
+
+        // Saved funding that cannot be read is not reported as none.
+        let unchecked = own_top_up_failure(
+            identity_id,
+            rejected(),
+            Err(TaskError::WalletStateInconsistent),
+            ([3; 32], 0),
+            Some(50_500),
+        );
+        assert!(
+            matches!(&unchecked, TaskError::IdentityTopUpFundingUnchecked { wallet, top_up_failure: Some(_), .. }
+                if *wallet == [3; 32]),
+            "{unchecked:?}"
+        );
     }
 
     /// I5: the top-up façade carries the identity_id into the rejection

@@ -3750,6 +3750,7 @@ mod tests {
             contract_version: Some(2),
             moderated_at: Some(19),
             moderated_by: Some(Identifier::new([5; 32])),
+            editor_id: None,
         };
         screen.original_doc = Some(original.clone().into());
         screen.field_inputs.insert("value".into(), "changed".into());

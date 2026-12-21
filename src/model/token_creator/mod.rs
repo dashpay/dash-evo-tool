@@ -927,7 +927,7 @@ mod policy_tests {
 #[cfg(test)]
 mod private_document_guidance_tests {
     use super::*;
-    use dash_sdk::dpp::{dashcore::Network, version::PlatformVersion};
+    use dash_sdk::dpp::dashcore::Network;
     use dash_sdk::platform::Identifier;
 
     fn private_draft(max_items: Option<u32>) -> TokenDraft {
@@ -951,7 +951,7 @@ mod private_document_guidance_tests {
     }
 
     fn refusal(max_items: Option<u32>) -> DraftError {
-        let version = PlatformVersion::latest();
+        let version = crate::sdk_wrapper::MIN_PLATFORM_VERSION;
         let owner = Identifier::from([18; 32]);
         let draft = private_draft(max_items);
         let contract = contract::canonical_contract(
@@ -987,7 +987,12 @@ mod private_document_guidance_tests {
     #[test]
     fn validate_refuses_an_oversized_private_document_offline() {
         let error = private_draft(Some(5000))
-            .validate(None, Network::Testnet, PlatformVersion::latest(), 0)
+            .validate(
+                None,
+                Network::Testnet,
+                crate::sdk_wrapper::MIN_PLATFORM_VERSION,
+                0,
+            )
             .unwrap_err();
         assert_eq!(
             (error.section, error.field),

@@ -432,8 +432,8 @@ As a developer, I want to shield DASH directly from my Core wallet so that I can
 - System creates an asset lock, waits for proof, and shields the credits.
 - The amount entered is the amount shielded: the fee the network takes is paid on top, shown before sending, and reserved by Max. When the wallet cannot cover that fee, the form says so instead of offering an amount.
 - Progress banner shows multi-step operation status.
-- On a network confirmed to run a Platform protocol older than 14, shielding is refused before any funds are locked, with a message to wait for the upgrade or choose another network.
-- Available when Expert view or Developer view is selected (DET requires Platform protocol 14 or newer).
+- On a network confirmed to run a Platform protocol older than 15, shielding is refused before any funds are locked, with a message to wait for the upgrade or choose another network.
+- Available when Expert view or Developer view is selected (DET requires Platform protocol 15 or newer).
 
 ### SND-008: Top up identity from Send screen [Implemented]
 **Persona:** Priya, Jordan
@@ -452,7 +452,7 @@ As a developer, I want to shield credits from a Platform address into the shield
 
 - Select Platform Addresses as source and enter a shielded address as destination. Platform funds can only shield into your own private balance; sending to someone else's private address is refused with a message to choose Shielded Balance as the source (see SND-016). Your own address is also refused until the app knows it, and only your default private address counts as your own.
 - System auto-selects the highest-balance Platform address.
-- Available when Expert view or Developer view is selected (DET requires Platform protocol 14 or newer).
+- Available when Expert view or Developer view is selected (DET requires Platform protocol 15 or newer).
 
 ### SND-010: Withdraw from shielded pool to Core address [Implemented]
 **Persona:** Jordan
@@ -460,7 +460,7 @@ As a developer, I want to shield credits from a Platform address into the shield
 As a developer, I want to withdraw from the shielded pool directly to a Core address so that I can convert shielded credits back to spendable DASH.
 
 - Select Shielded Balance as source and enter a Core address as destination.
-- Available when Expert view or Developer view is selected (DET requires Platform protocol 14 or newer).
+- Available when Expert view or Developer view is selected (DET requires Platform protocol 15 or newer).
 
 ### SND-011: Transfer identity credits to another identity [Implemented]
 **Persona:** Priya, Jordan
@@ -505,7 +505,7 @@ As a developer, I want to move credits out of the shielded pool to one of my Pla
 - Select Shielded Balance as source and enter a Platform address as destination.
 - Reachable from the Shielded tab's "Unshield" button, which opens the unified Send screen preset for this flow.
 - The shielded balance decreases and the Platform address balance increases after the operation completes.
-- Available when Expert view or Developer view is selected (DET requires Platform protocol 14 or newer).
+- Available when Expert view or Developer view is selected (DET requires Platform protocol 15 or newer).
 
 ### SND-016: Send privately within the shielded pool [Implemented]
 **Persona:** Jordan
@@ -515,7 +515,7 @@ As a developer, I want to transfer credits privately from my shielded pool to an
 - Select Shielded Balance as source and enter a shielded address as destination.
 - Reachable from the Shielded tab's "Send (Private)" button, which opens the unified Send screen preset for this flow.
 - Spending is paused until the shielded balance is verified, and the button is disabled with a clear reason while verification is in progress.
-- Available when Expert view or Developer view is selected (DET requires Platform protocol 14 or newer).
+- Available when Expert view or Developer view is selected (DET requires Platform protocol 15 or newer).
 
 ### SND-017: "Max" is verified against what the wallet can actually build [Implemented]
 **Persona:** Alex, Priya, Jordan
@@ -889,9 +889,9 @@ As a user whose limited key is running out, I want to add to its spending limit 
 
 As a user, I want the app to sign with a key that can actually sign the action, so that my actions are not refused because of an expired, used-up or out-of-scope key.
 
-- On supported Platform networks (protocol 14 and newer), automatic key choice skips disabled and expired keys, keys limited to other contracts or document types, and keys bound to a contract group.
+- On supported Platform networks (protocol 15 and newer), automatic key choice skips disabled and expired keys, keys limited to other contracts or document types, and keys bound to a contract group.
 - Only keys this device holds the private key of are chosen; among those, one without limits is preferred over a limited one.
-- Creating or updating a contract (including registering a token contract) accepts a key with a spending limit or future expiry on verified protocol 14. On protocol 15, or before the network version is verified, both automatic and manual selection require a key without either restriction. Open forms follow newly verified network rules; the backend confirms them again before signing and sending.
+- Creating or updating a contract (including registering a token contract) requires a key without a spending limit or future expiry in both automatic and manual selection (DET requires protocol 15, where the network refuses limited keys for contracts). The runtime still accepts such a key on a network verified at protocol 14, which DET no longer supports. When the identity has no such key, the form says to add one instead of waiting. Open forms follow newly verified network rules; the backend confirms them again before signing and sending.
 - Signing eligibility never hides imported identities, keys, contracts, documents, token prices or configuration. Disabled voting keys remain importable for history and key management but cannot cast votes.
 - For other actions where the user picks the key, limited and expired keys stay selectable, the key list marks them, and the key chooser shows a warning explaining the limit. Keys bound to another contract or document type are not offered.
 
@@ -1596,7 +1596,7 @@ As a developer, I want to see raw JSON representations of documents and contract
 As a user, I want to see Platform status (epoch info, total credits, validators, version voting) so that I can understand the current state of the network.
 
 - Displays epoch info, validator list, withdrawal queue, and version voting status.
-- DET supports Platform protocol 14 or newer on every network. On connection or reconnection, a verified older version shows a persistent warning to wait for the network upgrade or choose another network in Settings. A failed version check is logged without blocking operations; incompatible operations use normal server-error handling.
+- DET supports Platform protocol 15 or newer on every network. On connection or reconnection, a verified older version shows a persistent warning to wait for the network upgrade or choose another network in Settings. A failed version check is logged without blocking operations; incompatible operations use normal server-error handling.
 - When the network runs a newer version than this build knows, the current-epoch report advises updating the app.
 - The recent withdrawal history, when it lists a failed withdrawal, notes that its amount is not returned to the identity, because it was too small to ever be paid out. Expired withdrawals are refunded and carry no note.
 

@@ -2573,8 +2573,7 @@ impl WalletBackend {
     ///
     /// The spawned SPV background task holds `Arc<SpvRuntime>`, which
     /// transitively keeps `Arc<SqlitePersister>` alive via the chain
-    /// `SpvRuntime → event_manager → BalanceUpdateHandler → wallets →
-    /// Arc<PlatformWallet> → WalletPersister::inner`.  The upstream
+    /// `SpvRuntime → event_manager → DashPayPaymentHandler → persister`.  The upstream
     /// `platform-wallet-storage` crate uses a process-global `REGISTRY`
     /// (`OnceLock<Mutex<HashSet<PathBuf>>>`) to enforce a single open per
     /// path; a path is removed from the registry only in
@@ -4165,7 +4164,7 @@ fn map_shielded_op_error(e: platform_wallet::error::PlatformWalletError) -> Task
             source: Box::new(other),
         },
 
-        other @ (P::AssetLockTooManyInputs { .. } | P::AssetLockFundsAwaitingFinality { .. } | P::RefusedBeforeDispatch { .. } | P::PaymentAlreadyDispatched { .. }) => {
+        other @ (P::AssetLockTooManyInputs { .. } | P::AssetLockFundsAwaitingFinality { .. } | P::AssetLockAbandonedBeforeSend { .. } | P::RefusedBeforeDispatch { .. } | P::PaymentAlreadyDispatched { .. }) => {
             payments::map_asset_lock_refusal_or(other, |other| TaskError::WalletBackend {
                 source: Arc::new(other),
             })
@@ -4378,6 +4377,42 @@ fn map_shielded_op_error(e: platform_wallet::error::PlatformWalletError) -> Task
         | P::TokenShieldedInsufficientBalance { .. }
         | P::TokenShieldedPoolSpendPending { .. }
         | P::ShieldedOperationInProgress
+        // Variants introduced by Platform `v5.2-dev` e6456e49: identity
+        // registration and shielded token minting, neither served by this map.
+        | P::IdentityKeysNeedNewerSdkVersion { .. }
+        | P::IdentityFundingBelowMinimum { .. }
+        | P::WalletRemovedBeforeKeysStored(_)
+        | P::TokenMintToPoolNotPermitted { .. }
+        // Variants introduced by Platform `v5.2-dev` de5371a3. None is a
+        // pending outcome DET can watch or a refusal a shielded operation
+        // raises, and DET uses neither key exchanges nor post-quantum
+        // addresses, so they take the generic envelope too.
+        | P::CoreFundsAwaitingFinality { .. }
+        | P::P2pqkhAddressStorageUnsupported
+        | P::AssetLockConsumptionUnknown(_)
+        | P::AssetLockRecipientUnknown(_)
+        | P::AssetLockIdentityRecipientMismatch { .. }
+        | P::AssetLockIdentityNotLoaded { .. }
+        | P::IdentityUpdateKeysAlreadyHeld { .. }
+        | P::NewIdentityClassicalDashPayKeys { .. }
+        | P::TokenBurnFromPoolNotPermitted { .. }
+        | P::KeyExchangeNoShieldedFunds { .. }
+        | P::KeyExchangeSecretNotReopened { .. }
+        | P::KeyExchangeSecretNotYetReopened { .. }
+        | P::KeyExchangeNotKept { .. }
+        | P::KeyExchangeSigningKeyMissing { .. }
+        | P::KeyExchangeRecipientKeyMissing { .. }
+        | P::KeyExchangeRecipientNotFound { .. }
+        | P::KeyExchangeRecipientKeysUnsettled { .. }
+        | P::KeyExchangeProofStale { .. }
+        | P::KeyExchangeSameIdentity
+        | P::KeyExchangePending { .. }
+        | P::KeyExchangeAlreadyEstablished { .. }
+        | P::KeyExchangeScanBehind { .. }
+        | P::KeyExchangeNotSealed(_)
+        | P::KeyExchangeSigningKeyNotHeld { .. }
+        | P::KeyExchangeShieldedBalanceNotKnown { .. }
+        | P::KeyExchangeKeyNoLongerInForce { .. }
         ) => TaskError::WalletBackend {
             source: Arc::new(other),
         },
@@ -4440,6 +4475,17 @@ fn map_identity_register_error(e: platform_wallet::error::PlatformWalletError) -
             return classify_sdk_error_or(sdk_error, |e| TaskError::IdentityCreateRejected {
                 source: Box::new(e),
             });
+        }
+        // A new lock below the wallet's estimate for these keys, refused before
+        // it was built; the same refusal as DET's own pre-check.
+        platform_wallet::error::PlatformWalletError::IdentityFundingBelowMinimum {
+            funding_duffs,
+            minimum_duffs,
+        } => {
+            return TaskError::AssetLockAmountBelowNetworkFee {
+                amount_duffs: funding_duffs,
+                minimum_duffs,
+            };
         }
         other => other,
     };
@@ -4639,6 +4685,9 @@ fn identity_op_error_kind(e: &platform_wallet::error::PlatformWalletError) -> Id
         P::AssetLockTooManyInputs { .. }
         | P::RefusedBeforeDispatch { .. }
         | P::AssetLockFundsAwaitingFinality { .. }
+        | P::AssetLockAbandonedBeforeSend { .. }
+        | P::AssetLockRecipientUnknown(_)
+        | P::AssetLockIdentityRecipientMismatch { .. }
         | P::WalletCreation(_)
         | P::StaleReservation
         | P::InputMidBroadcast { .. }
@@ -4791,6 +4840,45 @@ fn identity_op_error_kind(e: &platform_wallet::error::PlatformWalletError) -> Id
         | P::TokenShieldedInsufficientBalance { .. }
         | P::TokenShieldedPoolSpendPending { .. }
         | P::ShieldedOperationInProgress
+        // Variants introduced by Platform `v5.2-dev` e6456e49. All are refusals
+        // before anything was sent; registration maps the funding minimum
+        // itself (`map_identity_register_error`). DET registers only secp256k1
+        // keys, so the SDK-version refusal and the key-storing removal do not
+        // arise, and it does not mint into a shielded pool.
+        | P::IdentityKeysNeedNewerSdkVersion { .. }
+        | P::IdentityFundingBelowMinimum { .. }
+        | P::WalletRemovedBeforeKeysStored(_)
+        | P::TokenMintToPoolNotPermitted { .. }
+        // Variants introduced by Platform `v5.2-dev` de5371a3. Each is a
+        // refusal before anything was sent that no identity or funding flow of
+        // DET raises (a Core send, assigning a recipient to a lock, resuming a
+        // top-up to its recorded recipient, an identity update, a shielded
+        // token burn), or a rule of protocol 16, of key exchanges or of
+        // post-quantum addresses, which DET does not use.
+        | P::CoreFundsAwaitingFinality { .. }
+        | P::P2pqkhAddressStorageUnsupported
+        | P::AssetLockConsumptionUnknown(_)
+        | P::AssetLockIdentityNotLoaded { .. }
+        | P::IdentityUpdateKeysAlreadyHeld { .. }
+        | P::NewIdentityClassicalDashPayKeys { .. }
+        | P::TokenBurnFromPoolNotPermitted { .. }
+        | P::KeyExchangeNoShieldedFunds { .. }
+        | P::KeyExchangeSecretNotReopened { .. }
+        | P::KeyExchangeSecretNotYetReopened { .. }
+        | P::KeyExchangeNotKept { .. }
+        | P::KeyExchangeSigningKeyMissing { .. }
+        | P::KeyExchangeRecipientKeyMissing { .. }
+        | P::KeyExchangeRecipientNotFound { .. }
+        | P::KeyExchangeRecipientKeysUnsettled { .. }
+        | P::KeyExchangeProofStale { .. }
+        | P::KeyExchangeSameIdentity
+        | P::KeyExchangePending { .. }
+        | P::KeyExchangeAlreadyEstablished { .. }
+        | P::KeyExchangeScanBehind { .. }
+        | P::KeyExchangeNotSealed(_)
+        | P::KeyExchangeSigningKeyNotHeld { .. }
+        | P::KeyExchangeShieldedBalanceNotKnown { .. }
+        | P::KeyExchangeKeyNoLongerInForce { .. }
         => IdentityOpErrorKind::Other,
     }
 }
@@ -5033,6 +5121,104 @@ mod tests {
                 mapped.to_string(),
                 "This amount would use 0.0025 DASH of your funds that are still waiting to be confirmed. Wait a few minutes for the confirmation, then try again."
             );
+        }
+    }
+
+    /// The asset-lock refusals new in this Platform revision keep their source
+    /// and tell the user what happened and what to do, in every flow that
+    /// builds or resumes a lock, instead of the generic envelope's "retry".
+    #[test]
+    fn upstream_asset_lock_refusals_are_typed_for_every_lock_flow() {
+        use platform_wallet::error::PlatformWalletError as P;
+
+        let identity_id = dash_sdk::platform::Identifier::from([1; 32]);
+        let out_point = dash_sdk::dpp::dashcore::OutPoint::null();
+        let not_sent = || P::AssetLockAbandonedBeforeSend {
+            out_point,
+            reason: "store refused the row".to_string(),
+            retryable: true,
+        };
+        let no_identity = || P::AssetLockRecipientUnknown(out_point);
+        let other_identity = || P::AssetLockIdentityRecipientMismatch {
+            out_point,
+            recorded: dash_sdk::platform::Identifier::from([2; 32]),
+            requested: identity_id,
+        };
+        type Check = fn(&TaskError) -> bool;
+        let cases: [(&dyn Fn() -> P, Check, &str); 3] = [
+            (
+                &not_sent,
+                |e| matches!(e, TaskError::AssetLockNotSent { .. }),
+                "Your wallet could not save this funding transaction, so nothing was sent and your funds are unchanged. Wait a moment, then try again; if it keeps failing, restart the app.",
+            ),
+            (
+                &no_identity,
+                |e| matches!(e, TaskError::AssetLockWithoutIdentity { .. }),
+                "This saved funding transaction does not say which identity it was meant for, so it was not used. Fund the top-up from your wallet balance instead.",
+            ),
+            (
+                &other_identity,
+                |e| matches!(e, TaskError::AssetLockForAnotherIdentity { .. }),
+                "This saved funding transaction was prepared for a different identity, so it was not used. Choose a different one, or fund the top-up from your wallet balance instead.",
+            ),
+        ];
+        for (error, is_expected, text) in cases {
+            for mapped in [
+                payments::map_asset_lock_error(error()),
+                map_identity_register_error(error()),
+                map_identity_top_up_error(identity_id, error()),
+                map_platform_address_fund_error(error()),
+            ] {
+                assert!(is_expected(&mapped), "{mapped:?}");
+                assert_eq!(mapped.to_string(), text);
+                assert!(
+                    std::error::Error::source(&mapped).is_some(),
+                    "the wallet's refusal stays in the error chain: {mapped:?}"
+                );
+            }
+        }
+        // A shielded funding builds a lock too, so a lock that was never sent
+        // is reported the same way there.
+        assert!(matches!(
+            map_shielded_op_error(not_sent()),
+            TaskError::AssetLockNotSent { .. }
+        ));
+    }
+
+    /// DET never assigns a recipient to a lock or resumes a top-up to its
+    /// recorded one, and never uses key exchanges: those upstream errors take
+    /// the generic envelope in every mapper, which keeps the source.
+    #[test]
+    fn upstream_errors_of_unused_wallet_features_take_the_generic_envelope() {
+        use platform_wallet::error::PlatformWalletError as P;
+
+        let identity_id = dash_sdk::platform::Identifier::from([1; 32]);
+        let out_point = dash_sdk::dpp::dashcore::OutPoint::null();
+        let errors: [&dyn Fn() -> P; 5] = [
+            &|| P::AssetLockConsumptionUnknown(out_point),
+            &|| P::AssetLockIdentityNotLoaded {
+                out_point,
+                identity_index: 3,
+            },
+            &|| P::KeyExchangePending {
+                recipient: identity_id,
+            },
+            &|| P::KeyExchangeSameIdentity,
+            &|| P::KeyExchangeScanBehind { entries_left: 9 },
+        ];
+        for error in errors {
+            for mapped in [
+                payments::map_asset_lock_error(error()),
+                map_identity_register_error(error()),
+                map_identity_top_up_error(identity_id, error()),
+                map_platform_address_fund_error(error()),
+                map_shielded_op_error(error()),
+            ] {
+                assert!(
+                    matches!(mapped, TaskError::WalletBackend { .. }),
+                    "{mapped:?}"
+                );
+            }
         }
     }
 
@@ -5644,6 +5830,29 @@ mod tests {
         assert!(
             matches!(mapped, TaskError::IdentityCreateRejected { .. }),
             "Expected IdentityCreateRejected, got: {mapped:?}"
+        );
+    }
+
+    /// The wallet refuses a new lock below its estimate of what the identity's
+    /// keys need before anything is built. The user is told the minimum to
+    /// enter, as for DET's own pre-check, not the generic retry envelope.
+    #[test]
+    fn map_identity_register_error_reports_funding_below_the_keys_minimum() {
+        let mapped = map_identity_register_error(
+            platform_wallet::error::PlatformWalletError::IdentityFundingBelowMinimum {
+                funding_duffs: 40_000,
+                minimum_duffs: 52_000,
+            },
+        );
+        assert!(
+            matches!(
+                mapped,
+                TaskError::AssetLockAmountBelowNetworkFee {
+                    amount_duffs: 40_000,
+                    minimum_duffs: 52_000,
+                }
+            ),
+            "Expected AssetLockAmountBelowNetworkFee, got: {mapped:?}"
         );
     }
 

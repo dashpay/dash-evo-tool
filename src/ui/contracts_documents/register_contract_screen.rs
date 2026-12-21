@@ -543,11 +543,7 @@ impl ScreenLike for RegisterDataContractScreen {
                 if self.selected_key.is_none() && self.selected_qualified_identity.is_some() {
                     let dark_mode = ui.style().visuals.dark_mode;
                     ui.label(
-                        RichText::new(crate::ui::helpers::contract_signing_key_notice(
-                            &self.app_context,
-                            self.selected_qualified_identity.as_ref(),
-&[SecurityLevel::HIGH, SecurityLevel::CRITICAL],
-                        ))
+                        RichText::new(crate::ui::helpers::contract_signing_key_notice())
                         .color(DashColors::warning_color(dark_mode)),
                     );
                 }
@@ -862,7 +858,7 @@ mod tests {
         harness.run();
         assert!(
             harness
-                .query_by_label(super::super::document_action_screen::NO_SIGNING_KEY_NOTICE)
+                .query_by_label(crate::ui::helpers::contract_signing_key_notice())
                 .is_some()
         );
     }

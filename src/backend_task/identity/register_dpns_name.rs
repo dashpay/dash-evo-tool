@@ -785,6 +785,21 @@ mod tests {
         );
     }
 
+    /// The smallest balance a first registration of `label` is accepted with:
+    /// both documents' fees plus what Platform holds back for the name document.
+    fn smallest_accepted_balance(ctx: &AppContext, sdk: &Sdk, label: &str) -> u64 {
+        let contract = ctx.dpns_contract();
+        let reserve = username_name_admission_reserve_credits(
+            contract
+                .document_type_for_name("domain")
+                .expect("DPNS domain document type"),
+            sdk.version(),
+        );
+        ctx.fee_estimator()
+            .estimate_username_registration(label.len(), false)
+            + reserve
+    }
+
     /// The date saved for a newly registered name is the one on the name
     /// document the network confirmed, carried there by the registration itself.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -797,14 +812,13 @@ mod tests {
             std::sync::Arc::new(crate::wallet_backend::kv_test_support::InMemoryKv::default()),
         ));
         let mut identity = identity_with_signing_key(3);
+        let mut sdk = Sdk::new_mock();
         // Exactly what the registration needs: the smallest balance that is accepted.
-        identity.identity.set_balance(
-            ctx.fee_estimator()
-                .estimate_username_registration("alice-123".len(), false),
-        );
+        identity
+            .identity
+            .set_balance(smallest_accepted_balance(&ctx, &sdk, "alice-123"));
         let id = identity.identity.id();
         ctx.update_local_qualified_identity(&identity).unwrap();
-        let mut sdk = Sdk::new_mock();
         expect_domain_lookup(&mut sdk, &ctx, "alice-123", false).await;
         expect_live_balance(
             &mut sdk,
@@ -906,14 +920,12 @@ mod tests {
             std::sync::Arc::new(crate::wallet_backend::kv_test_support::InMemoryKv::default()),
         ));
         let mut identity = identity_with_signing_key(8);
-        let required = ctx
-            .fee_estimator()
-            .estimate_username_registration("alice-123".len(), false);
+        let mut sdk = Sdk::new_mock();
+        let required = smallest_accepted_balance(&ctx, &sdk, "alice-123");
         identity.identity.set_balance(required);
         let id = identity.identity.id();
         ctx.update_local_qualified_identity(&identity).unwrap();
         // No identity expectation: a read-back would fail.
-        let mut sdk = Sdk::new_mock();
         expect_domain_lookup(&mut sdk, &ctx, "alice-123", false).await;
         expect_live_balance(
             &mut sdk,
@@ -1395,6 +1407,7 @@ mod tests {
         Document::V0(DocumentV0 {
             moderated_at: None,
             moderated_by: None,
+            editor_id: None,
             id: Identifier::from([0x5D; 32]),
             owner_id: owner,
             creator_id: None,

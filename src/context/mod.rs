@@ -1241,6 +1241,9 @@ impl AppContext {
                 // per transition: `backend_task::document` adds it after these
                 // options, from the contract the user was shown.
                 action_fee_agreement: None,
+                // DET signs every document action as the document's owner;
+                // acting for another owner needs protocol 16 permissions.
+                signer_identity_id: None,
             })
         } else {
             None
@@ -2079,14 +2082,15 @@ mod tests {
 
     fn seed_app_database_with_pending_migration(data_dir: &Path) {
         drop(AppContext::open_app_kv(data_dir).expect("create the app database"));
-        // Rewind the additive Platform V025 migration to leave a valid V024 schema.
+        // Rewind the additive Platform V027 migration to leave a valid V026 schema.
         rusqlite::Connection::open(app_database_path(data_dir))
             .expect("open the app database")
             .execute_batch(
-                "DROP TABLE platform_p2pqkh_addresses;
-                 DELETE FROM refinery_schema_history WHERE version = 25;",
+                "DROP TRIGGER asset_locks_identity_recipient_immutable;
+                 ALTER TABLE asset_locks DROP COLUMN identity_recipient;
+                 DELETE FROM refinery_schema_history WHERE version = 27;",
             )
-            .expect("rewind migration V025");
+            .expect("rewind migration V027");
     }
 
     fn seed_current_network_store(store: &Path) {
@@ -2129,12 +2133,12 @@ mod tests {
         let version: i64 = rusqlite::Connection::open(app_database_path(dir.path()))
             .expect("open the migrated database")
             .query_row(
-                "SELECT version FROM refinery_schema_history WHERE version = 25",
+                "SELECT version FROM refinery_schema_history WHERE version = 27",
                 [],
                 |row| row.get(0),
             )
-            .expect("migration V025 was applied");
-        assert_eq!(version, 25);
+            .expect("migration V027 was applied");
+        assert_eq!(version, 27);
     }
 
     #[test]
@@ -2699,7 +2703,7 @@ mod tests {
 
     /// Every network starts at DET's minimum, without claiming it was verified.
     #[test]
-    fn minimum_protocol_14_seeds_every_network() {
+    fn minimum_protocol_15_seeds_every_network() {
         use crate::context::test_support::test_app_context_for_network;
         for network in [
             Network::Mainnet,
@@ -2709,7 +2713,7 @@ mod tests {
         ] {
             let tmp = tempfile::tempdir().expect("tempdir");
             let ctx = test_app_context_for_network(tmp.path(), network);
-            assert_eq!(ctx.platform_version().protocol_version, 14, "{network:?}");
+            assert_eq!(ctx.platform_version().protocol_version, 15, "{network:?}");
             assert_eq!(ctx.protocol_version_info().verified_version, None);
         }
     }
@@ -2766,9 +2770,9 @@ mod tests {
         let ctx = test_app_context(temp_dir.path());
         assert_eq!(ctx.protocol_version_info().verified_version, None, "boot");
 
-        prove_protocol_version(&ctx, 14);
+        prove_protocol_version(&ctx, 15);
         let info = ctx.protocol_version_info();
-        assert_eq!(info.verified_version, Some(14));
+        assert_eq!(info.verified_version, Some(15));
         assert!(!info.newer_protocol_available);
 
         ctx.sdk.store(Arc::new(dash_sdk::Sdk::new_mock()));

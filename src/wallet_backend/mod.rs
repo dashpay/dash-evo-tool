@@ -4720,7 +4720,8 @@ fn already_advises_against_funding_again(error: &TaskError) -> bool {
 }
 
 /// Whether the wallet refused the funding transaction before sending it, so
-/// the failure left no funds behind to reuse.
+/// the failure left no funds behind to reuse. Holds for a fresh funding only:
+/// a resumed one may already be on the network.
 fn nothing_was_sent(error: &TaskError) -> bool {
     matches!(
         error,

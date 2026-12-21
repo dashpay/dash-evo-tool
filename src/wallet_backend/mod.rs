@@ -4624,6 +4624,41 @@ fn map_external_top_up_error(
     }
 }
 
+/// The failure of a top-up of `identity_id` from `owner`'s balance (the
+/// wallet and the identity's slot in it), as
+/// [`TaskError::IdentityTopUpFundingSaved`] when the failure names the funding
+/// transaction it built and `tracked` still holds that one for the identity.
+/// Another funding at the slot is never named as this top-up's.
+fn own_top_up_failure(
+    identity_id: dash_sdk::platform::Identifier,
+    error: platform_wallet::error::PlatformWalletError,
+    tracked: &[platform_wallet::wallet::asset_lock::tracked::TrackedAssetLock],
+    owner: (WalletSeedHash, u32),
+    minimum_duffs: Option<u64>,
+) -> TaskError {
+    let (wallet, slot) = owner;
+    let held = match &error {
+        platform_wallet::error::PlatformWalletError::FinalityTimeout(out_point) => Some(*out_point),
+        _ => None,
+    };
+    let saved = held
+        .and_then(|out_point| tracked.iter().find(|lock| lock.out_point == out_point))
+        .and_then(|lock| {
+            crate::backend_task::error::unresolved_top_up_funding(
+                std::slice::from_ref(lock),
+                identity_id,
+                Some(slot),
+                minimum_duffs,
+            )
+        })
+        .map(|out_point| (wallet, out_point));
+    funding_saved_or(
+        identity_id,
+        map_identity_top_up_error(identity_id, error),
+        saved,
+    )
+}
+
 /// `mapped`, the failure of a top-up of `identity_id`, as
 /// [`TaskError::IdentityTopUpFundingSaved`] while its funding transaction
 /// `saved` is still held for the identity, unless it already says not to pay
@@ -6165,8 +6200,6 @@ mod tests {
         );
     }
 
-    /// I5: the top-up façade carries the identity_id into the rejection
-    /// variant so the user-facing message references the affected identity.
     #[test]
     fn an_own_top_up_timeout_with_its_funding_saved_says_to_use_it() {
         let identity_id = dash_sdk::platform::Identifier::from([1; 32]);
@@ -6192,6 +6225,36 @@ mod tests {
         ));
     }
 
+    /// A failed own top-up names as saved only the funding transaction it
+    /// held: the one its timeout reports, never another at the same slot, and
+    /// none when the failure reports none.
+    #[test]
+    fn an_own_top_up_failure_names_only_the_funding_it_held() {
+        use crate::model::asset_lock::confirmed_funding_for_test;
+        use platform_wallet::error::PlatformWalletError as P;
+
+        let identity_id = dash_sdk::platform::Identifier::from([1; 32]);
+        let owner = ([3; 32], 0);
+        let other = confirmed_funding_for_test(1, 50_500);
+        let held = confirmed_funding_for_test(2, 50_500);
+        let tracked = [other, held.clone()];
+        let failure = |error| own_top_up_failure(identity_id, error, &tracked, owner, Some(50_500));
+
+        let timeout = failure(P::FinalityTimeout(held.out_point));
+        assert!(
+            matches!(&timeout, TaskError::IdentityTopUpFundingSaved { out_point, .. }
+                if *out_point == held.out_point),
+            "{timeout:?}"
+        );
+        let unattributed = failure(P::TransactionBroadcast("rejected".to_string()));
+        assert!(
+            !matches!(unattributed, TaskError::IdentityTopUpFundingSaved { .. }),
+            "{unattributed:?}"
+        );
+    }
+
+    /// I5: the top-up façade carries the identity_id into the rejection
+    /// variant so the user-facing message references the affected identity.
     #[test]
     fn map_identity_top_up_error_carries_identity_id() {
         let identity_id = dash_sdk::platform::Identifier::random();

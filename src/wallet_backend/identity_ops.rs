@@ -8,9 +8,7 @@
 //! Upstream errors are classified into typed `TaskError` variants by the
 //! `map_identity_*` / `map_platform_address_fund_error` helpers.
 
-use crate::backend_task::error::{
-    TaskError, unresolved_top_up_funding, unresolved_top_up_funding_in,
-};
+use crate::backend_task::error::{TaskError, unresolved_top_up_funding_in};
 use crate::model::fee_estimation::identity_topup_min_funding_duffs;
 use crate::model::identity_balance::BalanceProvenance;
 use crate::model::wallet::WalletSeedHash;
@@ -18,9 +16,9 @@ use dash_sdk::dpp::key_wallet::ChildIndex;
 use std::sync::Arc;
 
 use super::{
-    DetPlatformSigner, DetSigner, PlatformPathIndex, WalletBackend, WalletId, funding_saved_or,
-    map_external_top_up_error, map_identity_register_error, map_identity_top_up_error,
-    map_platform_address_fund_error,
+    DetPlatformSigner, DetSigner, PlatformPathIndex, WalletBackend, WalletId,
+    map_external_top_up_error, map_identity_register_error, map_platform_address_fund_error,
+    own_top_up_failure,
 };
 
 use dash_sdk::dpp::key_wallet::account::Account;
@@ -784,26 +782,20 @@ impl WalletBackend {
                 {
                     Ok(balance) => balance,
                     Err(error) => {
-                        let mapped = map_identity_top_up_error(identity_id, error);
-                        // None was held before the call, so a funding now held
-                        // at the slot is the one it built: resume that one.
-                        let saved = if fresh {
+                        let tracked = if fresh {
                             self.list_tracked_asset_locks(seed_hash)
                                 .await
-                                .ok()
-                                .and_then(|locks| {
-                                    unresolved_top_up_funding(
-                                        &locks,
-                                        identity_id,
-                                        Some(identity_index),
-                                        self.top_up_minimum_duffs(),
-                                    )
-                                })
-                                .map(|out_point| (*seed_hash, out_point))
+                                .unwrap_or_default()
                         } else {
-                            None
+                            Vec::new()
                         };
-                        return Err(funding_saved_or(identity_id, mapped, saved));
+                        return Err(own_top_up_failure(
+                            identity_id,
+                            error,
+                            &tracked,
+                            (*seed_hash, identity_index),
+                            self.top_up_minimum_duffs(),
+                        ));
                     }
                 };
                 let provenance =

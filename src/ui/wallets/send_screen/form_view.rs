@@ -1353,6 +1353,13 @@ impl WalletSendScreen {
         let response = amount_input.show(ui);
         if response.inner.max_clicked {
             self.form.press_max();
+            // The click fills a private Max now: record what it was quoted under.
+            if let (Some(SourceSelection::Shielded(seed_hash, _)), Some(_)) =
+                (&self.selected_source, max_credits)
+            {
+                let revision = self.app_context.private_spend_quote_revision(seed_hash);
+                self.private_max_revision = Some((*seed_hash, revision));
+            }
         } else if response.inner.response.changed() {
             self.form.amount_edited();
         }

@@ -450,7 +450,7 @@ const PRIVATE_PAYMENT_TOO_SMALL: &str = "Your private balance cannot cover the m
 
 /// Another payment from the private balance cleared a private Max that was
 /// waiting for confirmation.
-const PRIVATE_MAX_CHANGED: &str = "Another payment used your private balance, so Max was cleared and this payment was not sent. Choose Max again to check the available amount.";
+const PRIVATE_MAX_CHANGED: &str = "Another payment from your private balance started, so Max was cleared and this payment was not sent. Choose Max again to check the available amount.";
 
 /// Refusal of several recipients while a row lacks its address or amount.
 const RECIPIENT_ROWS_INCOMPLETE: &str =
@@ -6735,10 +6735,12 @@ mod tests {
         assert!(private_max_banner_shown(&harness), "the user is told why");
     }
 
-    /// With Pay from Auto, another payment that empties the private balance
-    /// in the frame Confirm is clicked for a private Max sends nothing.
+    /// With Pay from Auto paying someone else's private address, another
+    /// payment that empties the private balance in the frame Confirm is
+    /// clicked leaves Auto no source: the private Max confirmation closes and
+    /// sends nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn auto_emptying_the_private_balance_under_a_private_max_confirmation_sends_nothing() {
+    async fn auto_left_without_a_source_by_an_emptied_private_balance_sends_nothing() {
         let (mut screen, _temp_dir, seed_hash) =
             private_balance_screen(ValidatedAddress::Shielded(testnet_shielded_address(7))).await;
         screen.form.press_max();
@@ -6771,6 +6773,7 @@ mod tests {
         harness.step();
 
         let screen = harness.state();
+        assert_eq!(screen.selected_source, None, "Auto has no source left");
         assert!(!screen.awaits_own_send(), "nothing is sent");
         assert!(
             screen.send_confirmation.is_none(),
@@ -6778,6 +6781,57 @@ mod tests {
         );
         assert!(!screen.form.max_intent(), "Max is cleared");
         assert!(private_max_banner_shown(&harness), "the user is told why");
+    }
+
+    /// A private Max clicked in the frame before another payment from the
+    /// private balance starts is cleared with its amount, even when the
+    /// wallet already answered that a payment is in progress.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_private_max_clicked_just_before_another_private_payment_is_cleared_with_its_amount()
+    {
+        use crate::model::send_route::PayFromKind;
+        let (mut screen, _temp_dir, seed_hash) =
+            private_balance_screen(ValidatedAddress::Core(testnet_core_address(47))).await;
+        screen
+            .form
+            .choose_pay_from(PayFrom::Shielded, PayFromKind::Shielded);
+        screen.sync_route();
+        let requests = screen.route_requests();
+        reply_to_private_quote(&mut screen, requests, PRIVATE_QUOTE_CREDITS);
+        let mut harness = whole_screen_harness(screen, Rc::new(std::cell::Cell::new(true)));
+        harness.run();
+        // A frame egui does not repeat: the click must record what Max was
+        // quoted under by itself.
+        harness
+            .ctx
+            .options_mut(|options| options.max_passes = std::num::NonZeroUsize::MIN);
+        harness.get_by_label("Max").click_accesskit();
+        harness.step();
+        assert!(harness.state().form.max_intent(), "precondition: Max is on");
+        assert_eq!(
+            harness.state().amount.as_ref().map(Amount::value),
+            Some(PRIVATE_QUOTE_CREDITS),
+            "precondition: Max fills the quote"
+        );
+        let backend = harness
+            .state()
+            .app_context
+            .wallet_backend()
+            .expect("wallet backend");
+
+        let paying = backend.begin_private_spend(&seed_hash);
+        let screen = harness.state_mut();
+        let task = screen
+            .request_spend_limit()
+            .expect("the payment re-keys the private quote");
+        let context = BackendTaskContext::for_dispatch_on(&task, Network::Testnet);
+        screen.display_backend_task_error(&context, &TaskError::SpendInProgress);
+        harness.step();
+        harness.step();
+
+        assert!(!harness.state().form.max_intent(), "Max is cleared");
+        assert_eq!(harness.state().amount, None, "the amount is cleared");
+        drop(paying);
     }
 
     /// A private payment by another window or tool that opens and settles

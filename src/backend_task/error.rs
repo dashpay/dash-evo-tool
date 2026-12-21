@@ -2253,6 +2253,18 @@ pub enum TaskError {
     )]
     OwnerKeyWithdrawalNotAllowed,
 
+    #[error("The withdrawal was stopped because a single payout address could not be verified. Wait for your node to sync and try again, or send to a Dash address you control with an available payout key.")]
+    OwnerKeyPayoutUnverified,
+
+    #[error("The owner key would send this withdrawal to an address that differs from the registered payout address. Use an available payout key to send to a Dash address you control, or wait for a network update and try again.")]
+    OwnerKeyPayoutMismatch,
+
+    #[error("The withdrawal was stopped because the payout registration could not be loaded. Check your Dash connection and try again.")]
+    OwnerKeyPayoutRegistrationFetch {
+        #[source]
+        source: Box<SdkError>,
+    },
+
     /// No active key this app can sign with was available for the withdrawal —
     /// the chosen key may have been disabled, or no suitable transfer key is
     /// loaded for this identity.

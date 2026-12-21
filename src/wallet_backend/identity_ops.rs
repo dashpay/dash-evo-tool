@@ -364,6 +364,7 @@ impl WalletBackend {
                         keys_map,
                         identity_signer,
                         &asset_lock_signer,
+                        None,
                         settings,
                     )
                     .await

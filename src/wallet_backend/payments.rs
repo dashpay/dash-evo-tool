@@ -3373,6 +3373,7 @@ mod tests {
             backend.top_up_external_identity(
                 &seed_hash,
                 identity_id,
+                None,
                 AssetLockFunding::FromWalletBalance {
                     amount_duffs: 200_000,
                     account_index: 0,
@@ -3611,7 +3612,7 @@ mod tests {
             .begin_identity_top_up(identity_id)
             .expect("the first top-up starts");
         let overlapping = backend
-            .top_up_external_identity(&seed_hash, identity_id, funding())
+            .top_up_external_identity(&seed_hash, identity_id, None, funding())
             .await;
         assert!(
             matches!(overlapping, Err(TaskError::IdentityTopUpAlreadyRunning { identity_id: id }) if id == identity_id),

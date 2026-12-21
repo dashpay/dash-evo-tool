@@ -5377,33 +5377,43 @@ pub(crate) fn ensure_existing_funding_covers_network_fee(
 }
 
 /// The saved funding transaction of an earlier top-up of `identity_id` that is
-/// not used up, if the wallet holds one: it records that identity and can still
-/// be resumed (a used one, or one recovered as used, cannot). A new funding for
+/// not used up, if the wallet holds one: it records that identity, or is bound
+/// to `owner_slot` when this is the identity's own wallet, and can still be
+/// resumed (a used one, or one recovered as used, cannot). A new funding for
 /// the same top-up must wait for it. Pure — no I/O.
 pub(crate) fn unresolved_top_up_funding(
     tracked: &[TrackedAssetLock],
     identity_id: dash_sdk::platform::Identifier,
+    owner_slot: Option<u32>,
 ) -> Option<dashcore::OutPoint> {
     use platform_wallet::AssetLockFundingType;
     tracked
         .iter()
         .find(|lock| {
-            lock.funding_type == AssetLockFundingType::IdentityTopUpNotBound
-                && lock.identity_recipient == Some(identity_id)
-                && lock.status.is_resumable()
+            lock.status.is_resumable()
+                && match lock.funding_type {
+                    AssetLockFundingType::IdentityTopUpNotBound => {
+                        lock.identity_recipient == Some(identity_id)
+                    }
+                    AssetLockFundingType::IdentityTopUp => owner_slot == Some(lock.identity_index),
+                    _ => false,
+                }
         })
         .map(|lock| lock.out_point)
 }
 
 /// The first wallet among `wallets` (each with its tracked locks) that holds an
-/// unfinished saved funding for `identity_id`, with its outpoint. Whoever pays,
-/// the funding is the one to resume. Pure — no I/O.
+/// unfinished saved funding for `identity_id`, with its outpoint; `owner` is
+/// the identity's wallet link, whose slot only its own wallet's bound funding
+/// can match. Whoever pays, the funding is the one to resume. Pure — no I/O.
 pub(crate) fn unresolved_top_up_funding_in(
     wallets: &[(crate::model::wallet::WalletSeedHash, Vec<TrackedAssetLock>)],
     identity_id: dash_sdk::platform::Identifier,
+    owner: Option<(crate::model::wallet::WalletSeedHash, u32)>,
 ) -> Option<(crate::model::wallet::WalletSeedHash, dashcore::OutPoint)> {
     wallets.iter().find_map(|(wallet, tracked)| {
-        unresolved_top_up_funding(tracked, identity_id).map(|out_point| (*wallet, out_point))
+        unresolved_top_up_funding(tracked, identity_id, own_identity_slot(owner, wallet))
+            .map(|out_point| (*wallet, out_point))
     })
 }
 
@@ -8936,13 +8946,14 @@ mod tests {
         saved.funding_type = AssetLockFundingType::IdentityTopUpNotBound;
         saved.identity_recipient = Some(identity);
         assert_eq!(
-            unresolved_top_up_funding(std::slice::from_ref(&saved), identity),
+            unresolved_top_up_funding(std::slice::from_ref(&saved), identity, None),
             Some(saved.out_point)
         );
         assert_eq!(
             unresolved_top_up_funding(
                 std::slice::from_ref(&saved),
-                dash_sdk::platform::Identifier::from([8; 32])
+                dash_sdk::platform::Identifier::from([8; 32]),
+                None
             ),
             None
         );
@@ -8953,11 +8964,14 @@ mod tests {
             AssetLockStatus::RecoveredFromChain,
         ] {
             saved.status = finished;
-            assert_eq!(unresolved_top_up_funding(&[saved.clone()], identity), None);
+            assert_eq!(
+                unresolved_top_up_funding(&[saved.clone()], identity, None),
+                None
+            );
         }
         saved.status = AssetLockStatus::Built;
         saved.identity_recipient = None;
-        assert_eq!(unresolved_top_up_funding(&[saved], identity), None);
+        assert_eq!(unresolved_top_up_funding(&[saved], identity, None), None);
     }
 
     /// An unfinished saved funding held by one wallet holds a new funding back
@@ -8975,11 +8989,64 @@ mod tests {
         let wallets = vec![(owner, Vec::new()), (holder, vec![saved.clone()])];
 
         assert_eq!(
-            unresolved_top_up_funding_in(&wallets, identity),
+            unresolved_top_up_funding_in(&wallets, identity, None),
             Some((holder, saved.out_point))
         );
         assert_eq!(
-            unresolved_top_up_funding_in(&wallets, dash_sdk::platform::Identifier::from([8; 32])),
+            unresolved_top_up_funding_in(
+                &wallets,
+                dash_sdk::platform::Identifier::from([8; 32]),
+                None
+            ),
+            None
+        );
+    }
+
+    /// An unfinished top-up of an identity through its own wallet leaves a
+    /// funding bound to the identity's slot, recording no identity. It holds
+    /// back a new funding whichever wallet pays; a funding at the same slot of
+    /// an unrelated wallet, another slot, or a used one does not.
+    #[test]
+    fn a_bound_funding_at_the_owners_slot_holds_back_a_new_one() {
+        use crate::model::asset_lock::confirmed_funding_for_test;
+        use platform_wallet::AssetLockFundingType;
+        use platform_wallet::wallet::asset_lock::tracked::AssetLockStatus;
+
+        let (owner, payer, unrelated) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        let identity = dash_sdk::platform::Identifier::from([7; 32]);
+        let mut bound = confirmed_funding_for_test(1, 50_500);
+        assert_eq!(bound.funding_type, AssetLockFundingType::IdentityTopUp);
+        bound.identity_index = 4;
+        bound.status = AssetLockStatus::Broadcast;
+        let link = Some((owner, 4));
+
+        let held = vec![(payer, Vec::new()), (owner, vec![bound.clone()])];
+        assert_eq!(
+            unresolved_top_up_funding_in(&held, identity, link),
+            Some((owner, bound.out_point))
+        );
+        // The same slot in a wallet that does not hold the identity.
+        let elsewhere = vec![(owner, Vec::new()), (unrelated, vec![bound.clone()])];
+        assert_eq!(
+            unresolved_top_up_funding_in(&elsewhere, identity, link),
+            None
+        );
+        // An identity of no loaded wallet, or another slot of its wallet.
+        assert_eq!(unresolved_top_up_funding_in(&held, identity, None), None);
+        assert_eq!(
+            unresolved_top_up_funding_in(&held, identity, Some((owner, 5))),
+            None
+        );
+        bound.status = AssetLockStatus::Consumed;
+        assert_eq!(
+            unresolved_top_up_funding(std::slice::from_ref(&bound), identity, Some(4)),
+            None
+        );
+        // A funding saved for registration at that slot is not a top-up's.
+        bound.status = AssetLockStatus::Broadcast;
+        bound.funding_type = AssetLockFundingType::IdentityRegistration;
+        assert_eq!(
+            unresolved_top_up_funding(std::slice::from_ref(&bound), identity, Some(4)),
             None
         );
     }

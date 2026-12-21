@@ -168,9 +168,8 @@ impl AppContext {
 
         let seed_hash = wallet.read().map_err(TaskError::from)?.seed_hash();
         let identity_id = qualified_identity.identity.id();
-        let linked_wallet = self
-            .stored_identity_wallet_link(&identity_id)?
-            .map(|(owner, _)| owner);
+        let link = self.stored_identity_wallet_link(&identity_id)?;
+        let linked_wallet = link.map(|(owner, _)| owner);
         let route = resolve_top_up_route(identity_id, linked_wallet, &seed_hash)?;
         let (new_balance, provenance) = match route {
             TopUpRoute::OwnIdentity => {
@@ -193,7 +192,7 @@ impl AppContext {
                 // The balance comes without the response height.
                 let balance = self
                     .wallet_backend()?
-                    .top_up_external_identity(&seed_hash, identity_id, funding)
+                    .top_up_external_identity(&seed_hash, identity_id, link, funding)
                     .await?;
                 (balance, BalanceProvenance::ConfirmedUnordered)
             }

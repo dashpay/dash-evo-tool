@@ -734,8 +734,12 @@ impl WalletBackend {
             funding,
             platform_wallet::wallet::asset_lock::AssetLockFunding::FromWalletBalance { .. }
         ) {
-            self.ensure_no_unfinished_top_up_funding(seed_hash, identity_id)
-                .await?;
+            self.ensure_no_unfinished_top_up_funding(
+                seed_hash,
+                identity_id,
+                Some((*seed_hash, identity_index)),
+            )
+            .await?;
         }
         let _spend = self.begin_core_spend(seed_hash);
         self.ensure_asset_lock_within_input_cap(seed_hash, &funding)
@@ -784,12 +788,14 @@ impl WalletBackend {
     /// Refuse a new funding for a top-up of `identity_id` while any loaded
     /// wallet holds a saved funding transaction that records that identity and
     /// can still be resumed: a retry must resume it, or the identity is paid
-    /// for twice. The paying wallet's list must be readable; another wallet
-    /// that is not loaded cannot hold a funding to resume.
+    /// for twice; in the identity's own wallet (`owner`, its link), also one
+    /// bound to its slot. The paying wallet's list must be readable; another
+    /// wallet that is not loaded cannot hold a funding to resume.
     async fn ensure_no_unfinished_top_up_funding(
         &self,
         paying: &WalletSeedHash,
         identity_id: dash_sdk::platform::Identifier,
+        owner: Option<(WalletSeedHash, u32)>,
     ) -> Result<(), TaskError> {
         let loaded: Vec<WalletSeedHash> = self.inner.id_map.read()?.keys().copied().collect();
         let mut wallets = Vec::with_capacity(loaded.len());
@@ -800,7 +806,9 @@ impl WalletBackend {
                 Err(_) => {}
             }
         }
-        if let Some((wallet, out_point)) = unresolved_top_up_funding_in(&wallets, identity_id) {
+        if let Some((wallet, out_point)) =
+            unresolved_top_up_funding_in(&wallets, identity_id, owner)
+        {
             return Err(TaskError::IdentityTopUpFundingExists {
                 identity_id,
                 wallet,
@@ -825,11 +833,13 @@ impl WalletBackend {
     /// tracked unspent reports it as saved for the identity
     /// ([`TaskError::IdentityTopUpFundingSaved`], with its outpoint), so a
     /// second funding transaction is not built for it; outcomes that already
-    /// say not to pay again keep their own advice.
+    /// say not to pay again keep their own advice. `owner` is the identity's
+    /// wallet link, if it has one.
     pub async fn top_up_external_identity(
         &self,
         seed_hash: &WalletSeedHash,
         identity_id: dash_sdk::platform::Identifier,
+        owner: Option<(WalletSeedHash, u32)>,
         funding: platform_wallet::wallet::asset_lock::AssetLockFunding,
     ) -> Result<u64, TaskError> {
         // Held until the top-up ends: an overlapping request for the same
@@ -858,7 +868,7 @@ impl WalletBackend {
             funding,
             platform_wallet::wallet::asset_lock::AssetLockFunding::FromWalletBalance { .. }
         ) {
-            self.ensure_no_unfinished_top_up_funding(seed_hash, identity_id)
+            self.ensure_no_unfinished_top_up_funding(seed_hash, identity_id, owner)
                 .await?;
         }
         let _spend = self.begin_core_spend(seed_hash);

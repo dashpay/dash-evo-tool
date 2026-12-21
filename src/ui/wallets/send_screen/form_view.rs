@@ -1320,6 +1320,10 @@ impl WalletSendScreen {
                 self.form.amount_edited();
                 self.amount = None;
                 self.amount_input = None;
+                // An open confirmation would still send the old Max.
+                if self.send_confirmation.take().is_some() {
+                    MessageBanner::set_global(ui.ctx(), PRIVATE_MAX_CHANGED, MessageType::Info);
+                }
             }
         }
         let amount_input = self.amount_input.get_or_insert_with(Self::new_amount_input);

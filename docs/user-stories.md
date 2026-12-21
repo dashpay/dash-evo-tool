@@ -593,8 +593,8 @@ As a developer, I want "Max" on a payment from my private balance to fill in the
 - "Max" is the wallet's quote for the payment after its fee. A private transfer, an unshield to a Platform address and a withdrawal to a Core address each pay their own fee. Nothing is offered until the quote arrives, and an amount above the private balance is refused at once.
 - One payment spends at most the notes one transaction can carry (six up to Platform protocol 15, sixteen from protocol 16), so with more notes Max sends what the largest of them pay.
 - A withdrawal Max stays within the network's withdrawal minimum and maximum, and the form asks for the same minimum. When the balance cannot cover the minimum payment and the fee, no Max is offered and a calm message says so, also when Pay from is Auto.
-- Max pressed before the recipient is known waits for the recipient.
-- While another payment from the private balance runs, no Max is offered. A Max already chosen is cleared with its amount when another payment from the private balance runs, so the user chooses Max again.
+- With Pay from Shielded, Max pressed before the recipient is known waits for the recipient.
+- While another payment from the private balance runs, no Max is offered. A Max already chosen is cleared with its amount when another payment from the private balance runs, so the user chooses Max again; an open confirmation for that Max closes without sending.
 
 ---
 

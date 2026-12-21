@@ -4631,7 +4631,7 @@ fn map_external_top_up_error(
 /// for a failure naming none, the only one at the slot that can still pay (none
 /// was held before the top-up). With several, none is named; with `tracked`
 /// unreadable, [`TaskError::IdentityTopUpFundingUnchecked`], unless the failure
-/// already says not to pay again.
+/// already says not to pay again or that nothing was sent.
 fn own_top_up_failure(
     identity_id: dash_sdk::platform::Identifier,
     error: platform_wallet::error::PlatformWalletError,
@@ -4644,7 +4644,7 @@ fn own_top_up_failure(
         Ok(tracked) => tracked,
         Err(source) => {
             let mapped = map_identity_top_up_error(identity_id, error);
-            if already_advises_against_funding_again(&mapped) {
+            if already_advises_against_funding_again(&mapped) || nothing_was_sent(&mapped) {
                 return mapped;
             }
             return TaskError::IdentityTopUpFundingUnchecked {
@@ -4716,6 +4716,19 @@ fn already_advises_against_funding_again(error: &TaskError) -> bool {
             | TaskError::AssetLockCompletionUnconfirmed { .. }
             | TaskError::AssetLockWithoutIdentity { .. }
             | TaskError::AssetLockForAnotherIdentity { .. }
+    )
+}
+
+/// Whether the wallet refused the funding transaction before sending it, so
+/// the failure left no funds behind to reuse.
+fn nothing_was_sent(error: &TaskError) -> bool {
+    matches!(
+        error,
+        TaskError::AssetLockNotSent { .. }
+            | TaskError::AssetLockNotSentPermanently { .. }
+            | TaskError::WalletPaymentRefusedBeforeDispatch { .. }
+            | TaskError::AssetLockTransferTooManyInputs { .. }
+            | TaskError::AssetLockFundsAwaitingConfirmation { .. }
     )
 }
 
@@ -6348,6 +6361,28 @@ mod tests {
             matches!(unknown, TaskError::TransactionConfirmationUnknown { .. }),
             "{unknown:?}"
         );
+        // A failure that sent nothing keeps its own advice.
+        for retryable in [false, true] {
+            let not_sent = own_top_up_failure(
+                identity_id,
+                P::AssetLockAbandonedBeforeSend {
+                    out_point: gone,
+                    reason: "store refused the row".to_string(),
+                    retryable,
+                },
+                Err(TaskError::WalletStateInconsistent),
+                ([3; 32], 0),
+                Some(50_500),
+            );
+            assert!(
+                matches!(
+                    not_sent,
+                    TaskError::AssetLockNotSent { .. }
+                        | TaskError::AssetLockNotSentPermanently { .. }
+                ),
+                "{not_sent:?}"
+            );
+        }
     }
 
     /// I5: the top-up façade carries the identity_id into the rejection

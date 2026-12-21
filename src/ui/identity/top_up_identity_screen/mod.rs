@@ -2508,6 +2508,34 @@ mod tests {
         assert_eq!(screen.funding_asset_lock, Some(saved.out_point));
     }
 
+    /// A top-up refused because saved funding could not be checked offers only
+    /// saved funding, from the wallet it names, as when funding exists.
+    #[test]
+    fn unchecked_saved_funding_offers_only_saved_funding() {
+        let (mut screen, context, _temp_dir) = dispatched_top_up_screen(0x48);
+        let seed_hash = screen
+            .wallet
+            .as_ref()
+            .and_then(|wallet| wallet.read().ok().map(|wallet| wallet.seed_hash()))
+            .expect("the form holds a wallet");
+        screen.display_backend_task_error(
+            &context,
+            &TaskError::IdentityTopUpFundingUnchecked {
+                identity_id: screen.identity.identity.id(),
+                wallet: seed_hash,
+                source: Box::new(TaskError::WalletStateInconsistent),
+                top_up_failure: None,
+            },
+        );
+        assert!(
+            matches!(&screen.unresolved_funding, Some(UnresolvedFunding { wallet, out_point: None }) if *wallet == seed_hash)
+        );
+        assert_eq!(
+            screen.current_funding_method(),
+            FundingMethod::UseUnusedAssetLock
+        );
+    }
+
     /// Saved funding below the network fee minimum cannot finish the top-up,
     /// so it does not keep fresh funding locked.
     #[test]

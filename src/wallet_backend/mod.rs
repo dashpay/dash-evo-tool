@@ -4630,7 +4630,8 @@ fn map_external_top_up_error(
 /// funding transaction it built for the identity: the one a timeout names, or,
 /// for a failure naming none, the only one at the slot that can still pay (none
 /// was held before the top-up). With several, none is named; with `tracked`
-/// unreadable, [`TaskError::IdentityTopUpFundingUnchecked`].
+/// unreadable, [`TaskError::IdentityTopUpFundingUnchecked`], unless the failure
+/// already says not to pay again.
 fn own_top_up_failure(
     identity_id: dash_sdk::platform::Identifier,
     error: platform_wallet::error::PlatformWalletError,
@@ -4642,11 +4643,15 @@ fn own_top_up_failure(
     let tracked = match tracked {
         Ok(tracked) => tracked,
         Err(source) => {
+            let mapped = map_identity_top_up_error(identity_id, error);
+            if already_advises_against_funding_again(&mapped) {
+                return mapped;
+            }
             return TaskError::IdentityTopUpFundingUnchecked {
                 identity_id,
                 wallet,
                 source: Box::new(source),
-                top_up_failure: Some(Box::new(map_identity_top_up_error(identity_id, error))),
+                top_up_failure: Some(Box::new(mapped)),
             };
         }
     };
@@ -6325,9 +6330,23 @@ mod tests {
             Some(50_500),
         );
         assert!(
-            matches!(&unchecked, TaskError::IdentityTopUpFundingUnchecked { wallet, top_up_failure: Some(_), .. }
-                if *wallet == [3; 32]),
+            matches!(&unchecked, TaskError::IdentityTopUpFundingUnchecked { wallet, source, top_up_failure: Some(failure), .. }
+                if *wallet == [3; 32]
+                    && matches!(**source, TaskError::WalletStateInconsistent)
+                    && matches!(**failure, TaskError::IdentityTopUpRejected { .. })),
             "{unchecked:?}"
+        );
+        // An unknown outcome keeps its advice to check the balance first.
+        let unknown = own_top_up_failure(
+            identity_id,
+            broadcast_unconfirmed(),
+            Err(TaskError::WalletStateInconsistent),
+            ([3; 32], 0),
+            Some(50_500),
+        );
+        assert!(
+            matches!(unknown, TaskError::TransactionConfirmationUnknown { .. }),
+            "{unknown:?}"
         );
     }
 

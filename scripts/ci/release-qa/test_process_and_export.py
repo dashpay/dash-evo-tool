@@ -73,7 +73,11 @@ class ProcessAndExportTests(unittest.TestCase):
         report = copy.deepcopy(REPORT)
         report["scenarios"] = [{"id": "G1", "status": "NOT_REACHED"}]
         report["not_reached"] = [
-            {"id": "G1", "category": "ci_no_identity", "reason": "No identity."}
+            {
+                "id": "G1",
+                "category": "ci_no_secrets",
+                "reason": "Private key entry required.",
+            }
         ]
         self.assertEqual(logic.verdict(report, smoke=True, agent_ok=True), "NOTE")
         report["scenarios"].append({"id": "navigation", "status": "PASS"})
@@ -259,8 +263,9 @@ class ProcessAndExportTests(unittest.TestCase):
 
     def test_scope_limits_and_actual_failures(self):
         for category, expected in (
-            ("ci_no_identity", "PASS"),
-            ("ci_no_broadcast", "PASS"),
+            ("ci_no_identity", "INCOMPLETE"),
+            ("fixture_unavailable", "NOTE"),
+            ("ci_no_broadcast", "INCOMPLETE"),
             ("ci_no_secrets", "PASS"),
             ("ci_new_only", "PASS"),
             ("ci_fixed_viewport", "PASS"),

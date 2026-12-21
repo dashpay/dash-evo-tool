@@ -124,6 +124,8 @@ Perform on the launch from step 9, while chain sync is still running.
 17. Seed a new profile with a legacy `data.db` before the first `det-cli` call in Setup,
     then launch. Whether the drain runs during the CLI preparation or at the GUI start
     depends on the saved network (see the coverage limit): record which one it was.
+    `det()` sets `RUST_LOG=off`, so run the first `network-switch` with `RUST_LOG=info`
+    and `2>"$DATADIR/det-cli-migration.log"`; `scan-logs` covers that file.
 18. Record the outcome: the data migrated once, where the migration was reported (CLI
     preparation or the GUI start), whether any banner is raised about it, and whether the
     gate still releases without intervention.

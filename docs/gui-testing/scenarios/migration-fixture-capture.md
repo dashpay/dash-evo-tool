@@ -105,6 +105,10 @@ windowactivate --sync "$WID" key alt+F4`), wait until `kill -0 "$APP_PID"` fails
 only then run `$S stop --session "$NAME"`. Never `kill` it (a half-written WAL sidecar
 is not a valid fixture).
 
+If no window appeared but `kill -0 "$APP_PID"` still succeeds, `$WID` is empty and the
+capture is void: send `kill -TERM "$APP_PID"`, wait until `kill -0` fails, discard
+`$SCRATCH`, then run `$S stop --session "$NAME"`.
+
 Confirm before touching anything: `ls "$DATADIR"` shows `.env`, and `data.db`
 and `det.log` appear as the app starts. If the data directory stayed empty, the
 app resolved a *different* directory — stop, do not continue, and check

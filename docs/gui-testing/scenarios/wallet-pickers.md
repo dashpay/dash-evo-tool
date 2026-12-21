@@ -56,11 +56,12 @@ The setup selects Testnet before the first start (a fresh profile defaults to
 Mainnet) and `launch` refuses to start otherwise; confirm the **Testnet**
 indicator on screen. Drive the window through `$S run --session "$NAME" -- ...`
 and close it with `$S stop-gui --session "$NAME"` (README, "How to run a
-scenario"); end the session with `$S stop --session "$NAME"`. For an A/B
-comparison give each build its own session and profile.
+scenario"); then run `$S scan-logs --session "$NAME"` and end the session with
+`$S stop --session "$NAME"`. For an A/B comparison give each build its own
+session and profile.
 
 Resize the window (see the README's "Known UI/environment quirks") before
-judging layout. Run `$S scan-logs --session "$NAME"` after each run.
+judging layout.
 
 ## Procedure
 

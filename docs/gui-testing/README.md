@@ -740,6 +740,12 @@ selected for the current campaign. Both are roles, not specific versions —
 record the two exact commit SHAs in that campaign's own artifacts, never in a
 scenario file, so the library stays valid for the next campaign too.
 
+Both builds must ship `det-cli`, because `launch` checks Testnet through it. A
+baseline without it (such as v0.9.3) cannot be A/B-run through `launch`; it runs
+only through the `run` path of
+[`migration-fixture-capture.md`](scenarios/migration-fixture-capture.md), with
+Testnet selected by hand.
+
 **Judge by observation, not by expectation.** Record what each build actually
 does at every step before classifying anything. Never assume which build is
 "correct", which behavior a given change was meant to introduce, or which

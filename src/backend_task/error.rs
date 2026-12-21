@@ -2249,17 +2249,23 @@ pub enum TaskError {
     /// An owner-key withdrawal was directed at an address other than the
     /// masternode's registered payout address, which the network does not allow.
     #[error(
-        "A withdrawal signed with your masternode owner key can only go to your registered payout address. To send to a different address, load your payout key and try again."
+        "The owner key can only withdraw to the default payout address. Leave the destination blank to use it. If your current payout address is P2PKH, you can import its payout key, select it, and enter a different destination address."
     )]
     OwnerKeyWithdrawalNotAllowed,
 
-    #[error("The withdrawal was stopped because a single payout address could not be verified. Try again later, or use an available payout key to send to a Dash address you control.")]
+    #[error("Dash Evo Tool could not verify a single payout address from the original registration. Check your Dash connection and try again. If your current payout address is P2PKH, import its payout key, select it, and enter a destination address.")]
     OwnerKeyPayoutUnverified,
 
-    #[error("The owner key would send this withdrawal to an address that differs from the registered payout address. Use an available payout key to send to a Dash address you control, or wait for a network update and try again.")]
+    #[error("Platform has no supported payout key for this owner-key withdrawal. Refresh the masternode and try again. If your current payout address is P2PKH, import its payout key, select it, and enter a destination address.")]
+    OwnerKeyPayoutKeyUnavailable,
+
+    #[error("Platform would pay a different address than the original P2SH payout. On Platform Protocol Version 15, the owner key would send funds to an unspendable P2PKH address if Platform treats the payout script hash as a public key hash. If your network is still on version 15, wait for version 16 to activate. To withdraw now, change the Dash Core payout to a P2PKH address with ProUpRegTx if needed. Once the P2PKH payout is active, import its payout key in Dash Evo Tool, select it, and enter a destination address.")]
+    OwnerKeyP2shPayoutMismatch,
+
+    #[error("Platform's active payout address differs from the original masternode registration. This can happen after a payout address change in Dash Core. If your current payout address is P2PKH, import its payout key, select it, and enter a destination address.")]
     OwnerKeyPayoutMismatch,
 
-    #[error("The withdrawal was stopped because the payout registration could not be loaded. Check your Dash connection and try again.")]
+    #[error("Dash Evo Tool could not load a readable payout registration. Try again when Dash network servers are reachable. If your current payout address is P2PKH, import its payout key, select it, and enter a destination address.")]
     OwnerKeyPayoutRegistrationFetch {
         #[source]
         source: Box<SdkError>,

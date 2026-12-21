@@ -23,17 +23,15 @@ use crate::model::qualified_identity::qualified_identity_public_key::QualifiedId
 use crate::model::user_role::UserRole;
 use crate::model::wallet::{Wallet, WalletSeedHash};
 use bincode::{Decode, Encode};
-use dash_sdk::dashcore_rpc::dashcore::{PubkeyHash, signer};
+use dash_sdk::dashcore_rpc::dashcore::signer;
 use dash_sdk::dpp::async_trait::async_trait;
-use dash_sdk::dpp::dashcore::address::Payload;
-use dash_sdk::dpp::dashcore::{Address, Network, ScriptHash};
+use dash_sdk::dpp::dashcore::{Address, Network};
 use dash_sdk::dpp::data_contract::DataContract;
 use dash_sdk::dpp::data_contract::accessors::v0::DataContractV0Getters;
 use dash_sdk::dpp::data_contract::document_type::DocumentTypeRef;
 use dash_sdk::dpp::ed25519_dalek::Signer as EDDSASigner;
-use dash_sdk::dpp::identity::KeyType::{BIP13_SCRIPT_HASH, ECDSA_HASH160};
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
-use dash_sdk::dpp::identity::hash::IdentityPublicKeyHashMethodsV0;
+use dash_sdk::dpp::identity::core_script::CoreScript;
 use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeyGettersV0;
 use dash_sdk::dpp::identity::signer::Signer;
 use dash_sdk::dpp::identity::{Identity, KeyID, KeyType, Purpose, SecurityLevel, TimestampMillis};
@@ -43,10 +41,48 @@ use dash_sdk::dpp::platform_value::string_encoding::Encoding;
 use dash_sdk::dpp::state_transition::errors::InvalidIdentityPublicKeyTypeError;
 use dash_sdk::dpp::{ProtocolError, bls, ed25519_dalek};
 use dash_sdk::platform::IdentityPublicKey;
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 use std::sync::{Arc, RwLock};
 use zeroize::Zeroizing;
+
+/// Resolve the implicit withdrawal output using Drive's recent transfer-key window.
+pub(crate) fn drive_payout_script(identity: &Identity) -> Option<CoreScript> {
+    let mut keys: Vec<_> = identity
+        .public_keys()
+        .values()
+        .filter(|key| key.purpose() == Purpose::TRANSFER)
+        .collect();
+    // GroveDB walks the unsigned-varint key bytes in descending lexicographic order.
+    keys.sort_by_cached_key(|key| Reverse(grove_key_id_bytes(key.id())));
+    let mut keys = keys.into_iter();
+    let newest = keys.next()?;
+    let key = if newest.is_disabled() {
+        // Drive collects the next five results by numeric ID before selecting an enabled key.
+        keys.take(5)
+            .filter(|key| !key.is_disabled())
+            .max_by_key(|key| key.id())?
+    } else {
+        newest
+    };
+    let hash = key.data().as_slice().try_into().ok()?;
+    match key.key_type() {
+        KeyType::ECDSA_HASH160 => Some(CoreScript::new_p2pkh(hash)),
+        KeyType::BIP13_SCRIPT_HASH => Some(CoreScript::new_p2sh(hash)),
+        _ => None,
+    }
+}
+
+fn grove_key_id_bytes(mut id: KeyID) -> Vec<u8> {
+    let mut encoded = Vec::with_capacity(5);
+    while id >= 0x80 {
+        encoded.push((id as u8 & 0x7f) | 0x80);
+        id >>= 7;
+    }
+    encoded.push(id as u8);
+    encoded
+}
 
 #[derive(Debug, Encode, Decode, PartialEq, Clone, Copy)]
 pub enum IdentityType {
@@ -1148,27 +1184,8 @@ impl QualifiedIdentity {
     }
 
     pub fn masternode_payout_address(&self, network: Network) -> Option<Address> {
-        self.identity
-            .get_first_public_key_matching(
-                Purpose::TRANSFER,
-                [SecurityLevel::CRITICAL].into(),
-                [ECDSA_HASH160, BIP13_SCRIPT_HASH].into(),
-                false,
-            )
-            .and_then(|identity_public_key| {
-                let key = identity_public_key.public_key_hash().ok()?;
-                if identity_public_key.key_type() == BIP13_SCRIPT_HASH {
-                    Some(Address::new(
-                        network,
-                        Payload::ScriptHash(ScriptHash::from_byte_array(key)),
-                    ))
-                } else {
-                    Some(Address::new(
-                        network,
-                        Payload::PubkeyHash(PubkeyHash::from_byte_array(key)),
-                    ))
-                }
-            })
+        let script = drive_payout_script(&self.identity)?;
+        Address::from_script(&script, network).ok()
     }
 
     /// The MASTER key to sign an identity update (adding or disabling keys)
@@ -3001,6 +3018,8 @@ mod masternode_key_presence_tests {
 pub(crate) mod withdrawal_key_tests {
     use super::*;
     use crate::model::qualified_identity::encrypted_key_storage::{KeyStorage, PrivateKeyData};
+    use dash_sdk::dpp::dashcore::PubkeyHash;
+    use dash_sdk::dpp::dashcore::address::Payload;
     use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeySettersV0;
     use dash_sdk::dpp::version::PlatformVersion;
     use dash_sdk::platform::Identifier;
@@ -3653,7 +3672,7 @@ pub(crate) mod withdrawal_key_tests {
         assert!(qi.can_attempt_withdrawal(UserRole::Everyday));
     }
 
-    fn payout_key(id: KeyID, hash: [u8; 20]) -> IdentityPublicKey {
+    pub(crate) fn payout_key(id: KeyID, hash: [u8; 20]) -> IdentityPublicKey {
         let mut k = key(id, Purpose::TRANSFER);
         k.set_key_type(KeyType::ECDSA_HASH160);
         k.set_data(BinaryData::new(hash.to_vec()));
@@ -3665,6 +3684,95 @@ pub(crate) mod withdrawal_key_tests {
             Network::Testnet,
             Payload::PubkeyHash(PubkeyHash::from_byte_array(hash)),
         )
+    }
+
+    #[test]
+    fn drive_payout_script_preserves_key_script_type() {
+        for (kind, expected) in [
+            (KeyType::ECDSA_HASH160, CoreScript::new_p2pkh([1; 20])),
+            (KeyType::BIP13_SCRIPT_HASH, CoreScript::new_p2sh([1; 20])),
+        ] {
+            let mut payout = payout_key(1, [1; 20]);
+            payout.set_key_type(kind);
+            let qi = build_identity(IdentityType::Masternode, vec![payout], vec![]);
+            assert_eq!(drive_payout_script(&qi.identity), Some(expected));
+        }
+    }
+
+    #[test]
+    fn drive_payout_script_uses_varint_order_then_numeric_order_within_five_fallback_keys() {
+        let resolve = |ids: &[(KeyID, bool)]| {
+            let keys = ids
+                .iter()
+                .map(|&(id, disabled)| {
+                    let mut key = payout_key(id, [id as u8; 20]);
+                    if disabled {
+                        key.set_disabled_at(1);
+                    }
+                    key
+                })
+                .collect();
+            let qi = build_identity(IdentityType::Masternode, keys, vec![]);
+            drive_payout_script(&qi.identity)
+        };
+        // 127 = 7f, 128 = 80 01, 255 = ff 01, 256 = 80 02.
+        assert_eq!(
+            resolve(&[(127, false), (128, false)]),
+            Some(CoreScript::new_p2pkh([128; 20]))
+        );
+        assert_eq!(
+            resolve(&[(255, false), (256, false)]),
+            Some(CoreScript::new_p2pkh([255; 20]))
+        );
+        assert_eq!(
+            resolve(&[(255, true), (254, false), (256, false)]),
+            Some(CoreScript::new_p2pkh([0; 20]))
+        );
+        let mut ids = vec![
+            (1, false),
+            (2, true),
+            (3, true),
+            (4, true),
+            (5, true),
+            (6, true),
+        ];
+        assert_eq!(resolve(&ids), Some(CoreScript::new_p2pkh([1; 20])));
+        ids.push((7, true));
+        assert_eq!(resolve(&ids), None);
+    }
+
+    #[test]
+    fn drive_payout_script_rejects_disabled_non_transfer_unsupported_and_malformed_keys() {
+        let resolve = |keys| {
+            let qi = build_identity(IdentityType::Masternode, keys, vec![]);
+            drive_payout_script(&qi.identity)
+        };
+        let mut disabled = payout_key(1, [1; 20]);
+        disabled.set_disabled_at(1);
+        assert_eq!(resolve(vec![disabled]), None);
+        let mut owner = payout_key(1, [1; 20]);
+        owner.set_purpose(Purpose::OWNER);
+        assert_eq!(resolve(vec![owner]), None);
+        assert_eq!(
+            resolve(vec![payout_key(1, [1; 20]), key(2, Purpose::TRANSFER)]),
+            None
+        );
+        let mut malformed = payout_key(1, [1; 20]);
+        malformed.set_data(BinaryData::new(vec![1; 19]));
+        assert_eq!(resolve(vec![malformed]), None);
+    }
+
+    #[test]
+    fn masternode_payout_address_follows_the_rotated_key() {
+        let qi = build_identity(
+            IdentityType::Evonode,
+            vec![payout_key(1, [1; 20]), payout_key(2, [2; 20])],
+            vec![],
+        );
+        assert_eq!(
+            qi.masternode_payout_address(Network::Testnet),
+            Some(addr([2; 20]))
+        );
     }
 
     /// Repro for the owner-key withdrawal bug: Platform rejects an owner-key

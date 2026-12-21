@@ -6230,9 +6230,9 @@ mod tests {
         ));
     }
 
-    /// A failed own top-up names as saved only the funding transaction it
-    /// held: the one its timeout reports, never another at the same slot, and
-    /// none when the failure reports none.
+    /// With several fundings at the slot that can still pay, a failed own
+    /// top-up names as saved only the one its timeout reports, never another,
+    /// and none when the failure reports none.
     #[test]
     fn an_own_top_up_failure_names_only_the_funding_it_held() {
         use crate::model::asset_lock::confirmed_funding_for_test;

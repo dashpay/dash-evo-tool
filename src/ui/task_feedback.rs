@@ -62,6 +62,7 @@ const DOMAINS: &[&dyn DomainFeedback] = &[
     &crate::ui::wallets::task_feedback::WalletsFeedback,
     &crate::ui::network_chooser_screen::task_feedback::SettingsFeedback,
     &crate::ui::dpns::task_feedback::DpnsFeedback,
+    &crate::ui::masternodes::task_feedback::MasternodesFeedback,
     &crate::ui::tokens::task_feedback::TokensFeedback,
 ];
 

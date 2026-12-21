@@ -1526,7 +1526,12 @@ pub enum BackendTaskSuccessResult {
     UpdatedContract(FeeResult),
     RemovedContract,
     FetchedNonce,
-    RegisteredContract(FeeResult),
+    RegisteredContract {
+        fee_result: FeeResult,
+        /// Set when Platform confirmed the registration but this device could
+        /// not save the contract.
+        save_warning: Option<error::ContractSaveWarning>,
+    },
     RegisteredTokenContract,
     TokenCreationPrepared(Box<crate::model::token_creator::registration::PreparedRegistration>),
     TokenCreationOutcome(Box<crate::model::token_creator::registration::RegistrationOutcome>),
@@ -1748,7 +1753,13 @@ impl AppContext {
         };
         // The inner run has dropped every guard and claim the task held, so the
         // balance read below delays neither the result nor a retry of the action.
-        if let (Ok(_), Some(payer)) = (&result, fee_payer) {
+        // Recovering an earlier paid registration still fails the current form.
+        if let Some(payer) = fee_payer
+            && matches!(
+                &result,
+                Ok(_) | Err(TaskError::ContractRegistrationReplacedByEarlier { .. })
+            )
+        {
             self.spawn_fee_payer_balance_refresh(Arc::clone(&task_sdk), payer, sender);
         }
 

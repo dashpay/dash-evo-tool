@@ -4,6 +4,7 @@ use crate::context::AppContext;
 use crate::model::identity_balance::BalanceProvenance;
 use crate::model::qualified_identity::{IdentityType, QualifiedIdentity, drive_payout_script};
 use dash_sdk::Sdk;
+use dash_sdk::dpp::dashcore::address::Payload;
 use dash_sdk::dpp::dashcore::transaction::TransactionPayload;
 use dash_sdk::dpp::dashcore::{Address, ScriptBuf, Transaction};
 use dash_sdk::dpp::fee::Credits;
@@ -33,11 +34,15 @@ async fn verify_owner_payout(
         .filter(|script| !script.is_empty())
         .ok_or(TaskError::OwnerKeyPayoutUnverified)?;
     if drive.as_bytes() != core.as_bytes() {
-        return Err(if core.is_p2sh() {
-            TaskError::OwnerKeyP2shPayoutMismatch
-        } else {
-            TaskError::OwnerKeyPayoutMismatch
-        });
+        // On protocol version 15, Drive can interpret the registered P2SH script hash
+        // as a public key hash. A different hash indicates a different destination.
+        if let (Ok(Payload::ScriptHash(registered)), Ok(Payload::PubkeyHash(resolved))) =
+            (Payload::from_script(&core), Payload::from_script(&drive))
+            && registered.as_byte_array() == resolved.as_byte_array()
+        {
+            return Err(TaskError::OwnerKeyP2shPayoutMismatch);
+        }
+        return Err(TaskError::OwnerKeyPayoutMismatch);
     }
     Ok(())
 }
@@ -224,48 +229,54 @@ mod payout_guard_tests {
 
     #[tokio::test]
     async fn owner_payout_guard_checks_the_entire_script_and_requires_both_destinations() {
+        use TaskError::{
+            OwnerKeyP2shPayoutMismatch, OwnerKeyPayoutKeyUnavailable, OwnerKeyPayoutMismatch,
+            OwnerKeyPayoutUnverified,
+        };
+
         let p2pkh = CoreScript::new_p2pkh([1; 20]);
         let p2sh = CoreScript::new_p2sh([1; 20]);
         let original_p2pkh = CoreScript::new_p2pkh([2; 20]);
+        let original_p2sh = CoreScript::new_p2sh([2; 20]);
         let empty = CoreScript::default();
-        let unusable_registration = Some([
-            "a single payout address from the original registration",
-            "import its payout key, select it, and enter a destination address",
-        ]);
-        let unusable_platform_key = Some([
-            "Platform has no supported payout key",
-            "import its payout key, select it, and enter a destination address",
-        ]);
-        for (key_type, core_script, guidance) in [
+        for (key_type, core_script, expected) in [
             (
                 Some(KeyType::ECDSA_HASH160),
                 Some(&p2sh),
-                Some([
-                    "an unspendable P2PKH address",
-                    "wait for version 16 to activate",
-                ]),
+                Some(OwnerKeyP2shPayoutMismatch),
+            ),
+            (
+                Some(KeyType::ECDSA_HASH160),
+                Some(&original_p2sh),
+                Some(OwnerKeyPayoutMismatch),
+            ),
+            (
+                Some(KeyType::BIP13_SCRIPT_HASH),
+                Some(&original_p2sh),
+                Some(OwnerKeyPayoutMismatch),
             ),
             (
                 Some(KeyType::ECDSA_HASH160),
                 Some(&original_p2pkh),
-                Some([
-                    "This can happen after a payout address change in Dash Core",
-                    "import its payout key, select it, and enter a destination address",
-                ]),
+                Some(OwnerKeyPayoutMismatch),
             ),
             (Some(KeyType::ECDSA_HASH160), Some(&p2pkh), None),
             (Some(KeyType::BIP13_SCRIPT_HASH), Some(&p2sh), None),
             (
                 Some(KeyType::ECDSA_HASH160),
                 Some(&empty),
-                unusable_registration,
+                Some(OwnerKeyPayoutUnverified),
             ),
-            (Some(KeyType::ECDSA_HASH160), None, unusable_registration),
-            (None, Some(&p2pkh), unusable_platform_key),
+            (
+                Some(KeyType::ECDSA_HASH160),
+                None,
+                Some(OwnerKeyPayoutUnverified),
+            ),
+            (None, Some(&p2pkh), Some(OwnerKeyPayoutKeyUnavailable)),
             (
                 Some(KeyType::ECDSA_SECP256K1),
                 Some(&p2pkh),
-                unusable_platform_key,
+                Some(OwnerKeyPayoutKeyUnavailable),
             ),
         ] {
             let keys = key_type
@@ -281,62 +292,92 @@ mod payout_guard_tests {
                 Ok(core_script.map(|script| ScriptBuf::from_bytes(script.to_bytes())))
             })
             .await;
-            if let Some(guidance) = guidance {
-                let message = result.unwrap_err().to_string();
-                for phrase in guidance {
-                    assert!(message.contains(phrase), "{message}");
-                }
-                if core_script == Some(&p2sh) {
-                    assert!(message.contains("ProUpRegTx"), "{message}");
-                    assert!(message.contains("import its payout key"), "{message}");
-                }
+            if let Some(expected) = expected {
+                let actual = result.unwrap_err();
+                assert_eq!(
+                    std::mem::discriminant(&actual),
+                    std::mem::discriminant(&expected),
+                    "{key_type:?} {core_script:?}: {actual:?}",
+                );
             } else {
                 result.unwrap();
             }
         }
     }
 
-    #[tokio::test]
-    async fn owner_payout_guard_explains_registration_fetch_or_decode_failure() {
-        let qi = build_identity(
-            IdentityType::Masternode,
-            vec![payout_key(1, [1; 20])],
-            vec![],
-        );
-        let decode_error = deserialize::<Transaction>(&[]).unwrap_err();
-        for source in [
-            dash_sdk::Error::TimeoutReached(
-                std::time::Duration::ZERO,
-                "fetching registration".into(),
+    #[test]
+    fn owner_payout_guard_messages_give_actions_without_protocol_terms() {
+        for (error, actions) in [
+            (
+                TaskError::OwnerKeyWithdrawalNotAllowed,
+                ["registered payout address", "destination address"],
             ),
-            dash_sdk::Error::CoreError(decode_error.into()),
+            (
+                TaskError::OwnerKeyPayoutUnverified,
+                ["try again", "destination address"],
+            ),
+            (
+                TaskError::OwnerKeyPayoutKeyUnavailable,
+                ["Refresh the masternode", "destination address"],
+            ),
+            (
+                TaskError::OwnerKeyP2shPayoutMismatch,
+                ["Wait for the network upgrade", "update your payout address"],
+            ),
+            (
+                TaskError::OwnerKeyPayoutMismatch,
+                ["current payout key", "destination address"],
+            ),
         ] {
-            let error = verify_owner_payout(&qi, Purpose::OWNER, async {
-                Err(TaskError::OwnerKeyPayoutRegistrationFetch {
-                    source: Box::new(source),
-                })
-            })
+            let message = error.to_string();
+            for term in [
+                "P2PKH",
+                "P2SH",
+                "Protocol Version",
+                "ProUpRegTx",
+                "leave the destination blank",
+            ] {
+                assert!(
+                    !message
+                        .to_ascii_lowercase()
+                        .contains(&term.to_ascii_lowercase()),
+                    "{message}"
+                );
+            }
+            for action in actions {
+                assert!(message.contains(action), "{message}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_payout_guard_requests_the_registration_in_display_order_and_maps_fetch_failure()
+    {
+        use dash_sdk::dapi_grpc::core::v0::GetTransactionRequest;
+
+        let mut sdk = dash_sdk::SdkBuilder::new_mock().build().unwrap();
+        let identity_id = Identifier::from([
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+            0x1c, 0x1d, 0x1e, 0x1f,
+        ]);
+        let request = GetTransactionRequest {
+            id: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f".into(),
+        };
+
+        // The mock has no response configured, so the actual SDK fetch returns an error.
+        let error = registered_payout_script(&sdk, identity_id)
             .await
             .unwrap_err();
-            assert!(matches!(
-                error,
-                TaskError::OwnerKeyPayoutRegistrationFetch { .. }
-            ));
-            let message = error.to_string();
-            assert!(
-                message.contains("could not load a readable payout registration"),
-                "{message}"
-            );
-            assert!(
-                message.contains("when Dash network servers are reachable"),
-                "{message}"
-            );
-            assert!(
-                message
-                    .contains("import its payout key, select it, and enter a destination address"),
-                "{message}"
-            );
-        }
+        assert_eq!(sdk.mock().request_count(&request).await, 1);
+        assert!(matches!(
+            &error,
+            TaskError::OwnerKeyPayoutRegistrationFetch { source }
+                if matches!(source.as_ref(), dash_sdk::Error::DapiClientError(_))
+        ));
+        let message = error.to_string();
+        assert!(message.contains("Try again when the Dash network is reachable"));
+        assert!(message.contains("enter a destination address"));
     }
 
     #[tokio::test]

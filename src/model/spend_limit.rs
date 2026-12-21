@@ -113,6 +113,8 @@ pub enum CoreSendShortfall {
     /// Every spendable coin is held by a transaction the wallet has not
     /// finished processing yet.
     HeldByPendingTransaction,
+    /// Every coin that is not yet spent still waits for its first confirmation.
+    AwaitingConfirmation,
 }
 
 impl CoreSendShortfall {
@@ -127,6 +129,9 @@ impl CoreSendShortfall {
             }
             Self::HeldByPendingTransaction => {
                 "Your funds are held by a recent transaction that has not finished yet. The available amount is shown again when it completes."
+            }
+            Self::AwaitingConfirmation => {
+                "Your funds are still waiting to be confirmed. Wait a few minutes, then try again."
             }
         }
     }

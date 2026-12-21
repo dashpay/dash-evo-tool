@@ -61,7 +61,7 @@ use dash_sdk::dpp::key_wallet::wallet::managed_wallet_info::wallet_info_interfac
 use platform_wallet::PlatformWallet;
 
 use super::payments::{
-    AssetLockFundingPool, ProbeDeadline, pooled_send_input_count, pooled_send_utxos,
+    AssetLockFundingPool, ProbeDeadline, is_final_coin, pooled_send_input_count, pooled_send_utxos,
 };
 use crate::backend_task::error::TaskError;
 use crate::model::dashpay::DetectedIncomingOutput;
@@ -609,10 +609,11 @@ fn address_paths_from_info(
 /// stale is exactly the split-source divergence [`SnapshotStore::recompute`]
 /// avoids.
 /// Names the coins a pooled Core send can draw on: each coin's outpoint,
-/// value and whether it is spendable at the wallet's height. A republish of
-/// the same coins (a new block, a chainlock) keeps the key; a coin arriving,
-/// leaving or maturing changes it. Reservations are keyed separately.
-fn core_send_inputs_key(coins: impl IntoIterator<Item = (OutPoint, u64, bool)>) -> u64 {
+/// value, whether it is spendable at the wallet's height and whether it is
+/// final (the build spends final coins only). A republish of the same coins
+/// (a new block, a chainlock) keeps the key; a coin arriving, leaving,
+/// maturing or becoming final changes it. Reservations are keyed separately.
+fn core_send_inputs_key(coins: impl IntoIterator<Item = (OutPoint, u64, bool, bool)>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut coins: Vec<_> = coins.into_iter().collect();
     coins.sort_unstable();
@@ -626,10 +627,14 @@ fn core_send_inputs_key(coins: impl IntoIterator<Item = (OutPoint, u64, bool)>) 
 /// cannot move the Core Max, so it must not invalidate the cached quote.
 fn pooled_send_inputs_key(wallet: &Wallet, info: &ManagedWalletInfo) -> u64 {
     let height = info.last_processed_height();
-    core_send_inputs_key(
-        pooled_send_utxos(wallet, info)
-            .map(|u| (u.outpoint, u.txout.value, u.is_spendable(height))),
-    )
+    core_send_inputs_key(pooled_send_utxos(wallet, info).map(|u| {
+        (
+            u.outpoint,
+            u.txout.value,
+            u.is_spendable(height),
+            is_final_coin(u),
+        )
+    }))
 }
 
 fn carried_forward_state(prior: &WalletSnapshot) -> SnapshotState {

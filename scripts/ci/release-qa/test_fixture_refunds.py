@@ -228,7 +228,17 @@ class FixtureRefundTests(unittest.TestCase):
                 saved = self.run_post()
                 self.assertEqual(saved["refund"], "unknown")
                 self.assertEqual(self.writes, ["core"])
-                self.assertEqual(saved.get("unlinked_identities"), [])
+                self.assertNotIn("unlinked_identities", saved)
+
+    def test_malformed_record_among_valid_ones_records_no_unlinked_count(self):
+        public = "1" * 31 + "3"
+        self.entries += [
+            {"id": public, "wallet_seed_hashes": []},
+            {"id": "0" * 32, "wallet_seed_hashes": []},
+        ]
+        saved = self.run_post()
+        self.assertEqual(saved["refund"], "unknown")
+        self.assertNotIn("unlinked_identities", saved)
 
     def test_zero_ready_balance_has_no_refund(self):
         self.core = 0

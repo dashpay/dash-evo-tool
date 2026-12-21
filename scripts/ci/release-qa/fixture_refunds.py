@@ -87,7 +87,9 @@ def submit_refunds(state, call, ready, save, deadline):
     except ERRORS:
         complete = False
 
+    classified = True
     for entry in entries:
+        valid = False
         try:
             key, links = entry["id"], entry["wallet_seed_hashes"]
             if (
@@ -102,6 +104,7 @@ def submit_refunds(state, call, ready, save, deadline):
                 or not all(isinstance(link, str) for link in links)
             ):
                 raise ValueError("Invalid identity wallet link")
+            valid = True
             if links != [wallet_id]:
                 # Public or independently keyed: the owner is unconfirmed, so never refund.
                 if key not in unlinked:
@@ -130,7 +133,8 @@ def submit_refunds(state, call, ready, save, deadline):
                 )
         except ERRORS:
             complete = False
-    if unlinked is not None:
+            classified &= valid
+    if unlinked is not None and classified:
         # Recorded only once every record was classified.
         state["unlinked_identities"] = unlinked
     return complete

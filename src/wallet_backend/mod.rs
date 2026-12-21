@@ -50,6 +50,7 @@ mod loader;
 mod payments;
 #[cfg(test)]
 pub(crate) mod persist_fault_test_support;
+mod platform_address_ops;
 pub mod platform_compatibility;
 pub(crate) mod poison;
 mod protocol_refresh;
@@ -523,8 +524,9 @@ struct Inner {
     token_sync_admission: TokenSyncAdmission,
     /// `WalletSeedHash` → upstream `WalletId`. See [`WalletId`].
     id_map: std::sync::RwLock<std::collections::BTreeMap<WalletSeedHash, WalletId>>,
-    /// Wallet unlocks, bootstraps, shielded binds, payments and lazy legacy
-    /// secret re-wraps (shared with [`SecretAccess`]) hold shared access.
+    /// Wallet unlocks, bootstraps, shielded binds, payments, Platform-address
+    /// spends and lazy legacy secret re-wraps (shared with [`SecretAccess`])
+    /// hold shared access.
     /// Clear Database holds exclusive access from before the shielded reset
     /// until it finishes deleting keys and wallets.
     shielded_lifecycle: Arc<tokio::sync::RwLock<()>>,
@@ -591,6 +593,10 @@ struct Inner {
     /// which leaves the withdrawn row on disk.
     #[cfg(test)]
     swallow_next_unowned_removal: std::sync::atomic::AtomicBool,
+    /// Stands in for Platform in the next Platform-address spend: the spend
+    /// skips its broadcast and records this proof as upstream does after one.
+    #[cfg(test)]
+    platform_spend_test_proof: std::sync::Mutex<Option<(dash_sdk::query_types::AddressInfos, u64)>>,
     /// Per-wallet shared-result flights for upstream registration. Every caller
     /// that joins an active flight awaits the same success or typed error.
     registration_flights:
@@ -943,6 +949,8 @@ impl WalletBackend {
                 swallow_next_unowned_write: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 swallow_next_unowned_removal: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                platform_spend_test_proof: std::sync::Mutex::new(None),
                 registration_flights: std::sync::Mutex::new(std::collections::BTreeMap::new()),
                 dashpay_request_action_locks: dashpay::ContactRequestActionLocks::default(),
                 profile_timestamps: dashpay::ProfileTimestamps::default(),
@@ -1560,9 +1568,9 @@ impl WalletBackend {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Admission for a shielded bind or payment, held for its whole run. Waits
-    /// while Clear Database runs, so an operation that started behind it finds
-    /// the wallet already gone.
+    /// Admission for a shielded bind or payment, or a Platform-address spend,
+    /// held for its whole run. Waits while Clear Database runs, so an operation
+    /// that started behind it finds the wallet already gone.
     pub(crate) async fn shielded_operation_admission(
         &self,
     ) -> tokio::sync::RwLockReadGuard<'_, ()> {
@@ -1619,8 +1627,8 @@ impl WalletBackend {
     }
 
     /// Admit Clear Database only when no wallet unlock, bootstrap, shielded
-    /// bind, payment or lazy legacy secret re-wrap holds shared access. The
-    /// clear never queues.
+    /// bind, payment, Platform-address spend or lazy legacy secret re-wrap
+    /// holds shared access. The clear never queues.
     pub(crate) fn try_exclude_shielded_operations(
         &self,
     ) -> Result<tokio::sync::RwLockWriteGuard<'_, ()>, TaskError> {

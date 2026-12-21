@@ -4,7 +4,7 @@ use crate::framework::harness::e2e_network;
 
 use crate::framework::harness;
 use crate::framework::task_runner::{
-    expect_asset_lock_broadcast, run_task, run_task_with_nonce_retry,
+    expect_asset_lock_broadcast, run_on_large_stack, run_task, run_task_with_nonce_retry,
 };
 use dash_evo_tool::backend_task::core::CoreTask;
 use dash_evo_tool::backend_task::wallet::WalletTask;
@@ -328,6 +328,602 @@ async fn step_fetch_balances(
     }
 }
 
+/// Platform-wallet's balance for `address` in its managed Platform-payment
+/// account, read before any rescan. Background sync can record a spend before
+/// the spend task's own reconciliation runs, leaving the spend's changeset
+/// empty; reading the managed account directly verifies the immediate
+/// post-spend balance without depending on coordinator dispatch to DET's copy.
+async fn managed_platform_balance(
+    ctx: &crate::framework::harness::BackendTestContext,
+    seed_hash: WalletSeedHash,
+    address: &dash_sdk::dpp::address_funds::PlatformAddress,
+) -> u64 {
+    ctx.app_context
+        .wallet_backend()
+        .expect("wallet backend wired")
+        .managed_platform_address_balance(&seed_hash, address)
+        .await
+        .expect("managed platform address balance")
+}
+
+const POST_SPEND_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+struct PostSpendPoll {
+    address: dash_sdk::dpp::address_funds::PlatformAddress,
+    pre_nonce: u32,
+    max_balance: u64,
+    timeout: Duration,
+    interval: Duration,
+}
+
+#[derive(Clone)]
+enum PollDeadline {
+    At(std::time::Instant),
+    Signal(tokio_util::sync::CancellationToken),
+}
+
+impl PollDeadline {
+    fn is_expired(&self) -> bool {
+        match self {
+            Self::At(deadline) => std::time::Instant::now() >= *deadline,
+            Self::Signal(token) => token.is_cancelled(),
+        }
+    }
+
+    async fn expired(&self) {
+        match self {
+            Self::At(deadline) => {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(*deadline)).await;
+            }
+            Self::Signal(token) => token.cancelled().await,
+        }
+    }
+
+    async fn run_until<Fut, T>(&self, fut: Fut) -> Option<T>
+    where
+        Fut: std::future::Future<Output = T>,
+    {
+        if self.is_expired() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            () = self.expired() => None,
+            value = fut => (!self.is_expired()).then_some(value),
+        }
+    }
+}
+
+/// Drive `make_fut` on the large-stack SDK runtime, cancelling it on that
+/// runtime and stopping the caller's wait at the same absolute `deadline`.
+async fn run_on_large_stack_until<Fut, T>(
+    deadline: PollDeadline,
+    make_fut: impl FnOnce() -> Fut + Send + 'static,
+) -> Option<T>
+where
+    Fut: std::future::Future<Output = T>,
+    T: Send + 'static,
+{
+    if deadline.is_expired() {
+        return None;
+    }
+    let worker_deadline = deadline.clone();
+    let worker =
+        run_on_large_stack(move || async move { worker_deadline.run_until(make_fut()).await });
+    deadline.run_until(worker).await.flatten()
+}
+
+async fn sleep_before_deadline(interval: Duration, deadline: std::time::Instant) -> bool {
+    PollDeadline::At(deadline)
+        .run_until(tokio::time::sleep(interval))
+        .await
+        .is_some()
+}
+
+async fn poll_post_spend_address_balance_with<E, Fut, SleepFut>(
+    poll: PostSpendPoll,
+    step: &str,
+    now: impl Fn() -> std::time::Instant,
+    mut fetch: impl FnMut(std::time::Instant) -> Fut,
+    mut sleep: impl FnMut(Duration, std::time::Instant) -> SleepFut,
+) -> Option<u64>
+where
+    E: std::fmt::Display,
+    Fut:
+        std::future::Future<Output = Option<Result<Option<dash_sdk::query_types::AddressInfo>, E>>>,
+    SleepFut: std::future::Future<Output = bool>,
+{
+    let PostSpendPoll {
+        address,
+        pre_nonce,
+        max_balance,
+        timeout: poll_timeout,
+        interval: poll_interval,
+    } = poll;
+    let deadline = now().checked_add(poll_timeout)?;
+
+    loop {
+        if now() >= deadline {
+            return None;
+        }
+
+        match fetch(deadline).await? {
+            Ok(Some(info)) if info.nonce > pre_nonce && info.balance <= max_balance => {
+                if now() >= deadline {
+                    return None;
+                }
+                tracing::info!(
+                    "{step}: direct AddressInfo confirmed post-spend balance={} nonce={} for {address:?}",
+                    info.balance,
+                    info.nonce
+                );
+                return Some(info.balance);
+            }
+            Ok(Some(info)) => {
+                tracing::info!(
+                    "{step}: direct AddressInfo for {address:?} not yet reflecting spend \
+                     (balance={}, nonce={}, expected nonce>{pre_nonce} and balance<={max_balance}), \
+                     retrying in {poll_interval:?}...",
+                    info.balance,
+                    info.nonce
+                );
+            }
+            Ok(None) => {
+                tracing::info!(
+                    "{step}: direct AddressInfo returned None for {address:?}, \
+                     retrying in {poll_interval:?}..."
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "{step}: direct AddressInfo query failed for {address:?}: {e}, \
+                     retrying in {poll_interval:?}..."
+                );
+            }
+        }
+
+        if now()
+            .checked_add(poll_interval)
+            .is_none_or(|next| next >= deadline)
+            || !sleep(poll_interval, deadline).await
+        {
+            return None;
+        }
+    }
+}
+
+/// Poll Platform directly via `AddressInfo::fetch` until the network read
+/// reflects a spend from `address` (nonce advanced past `pre_nonce` and
+/// balance at or below `max_balance`), then return the post-spend balance.
+async fn poll_post_spend_address_balance(
+    ctx: &crate::framework::harness::BackendTestContext,
+    address: dash_sdk::dpp::address_funds::PlatformAddress,
+    pre_nonce: u32,
+    max_balance: u64,
+    step: &str,
+) -> u64 {
+    let poll_timeout = harness::MAX_TEST_TIMEOUT;
+    let sdk = ctx.app_context.sdk();
+    poll_post_spend_address_balance_with(
+        PostSpendPoll {
+            address,
+            pre_nonce,
+            max_balance,
+            timeout: poll_timeout,
+            interval: POST_SPEND_POLL_INTERVAL,
+        },
+        step,
+        std::time::Instant::now,
+        move |deadline| {
+            let sdk = sdk.clone();
+            run_on_large_stack_until(PollDeadline::At(deadline), move || async move {
+                use dash_sdk::platform::Fetch;
+                dash_sdk::query_types::AddressInfo::fetch(&sdk, address).await
+            })
+        },
+        sleep_before_deadline,
+    )
+    .await
+    .unwrap_or_else(|| {
+        panic!(
+            "{step}: direct AddressInfo for {address:?} did not reflect spend within \
+             {poll_timeout:?} (expected nonce > {pre_nonce} and balance <= {max_balance})"
+        )
+    })
+}
+
+mod tc_014_poll_post_spend_tests {
+    use super::*;
+    use dash_sdk::dpp::address_funds::PlatformAddress;
+    use dash_sdk::query_types::AddressInfo;
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio_util::sync::CancellationToken;
+
+    fn test_poll() -> PostSpendPoll {
+        PostSpendPoll {
+            address: PlatformAddress::P2pkh([7; 20]),
+            pre_nonce: 1,
+            max_balance: 500,
+            timeout: harness::MAX_TEST_TIMEOUT,
+            interval: POST_SPEND_POLL_INTERVAL,
+        }
+    }
+
+    fn info(balance: u64, nonce: u32) -> AddressInfo {
+        AddressInfo {
+            address: PlatformAddress::P2pkh([7; 20]),
+            balance,
+            nonce,
+        }
+    }
+
+    fn on_sdk_thread() -> bool {
+        std::thread::current().name() == Some("e2e-sdk")
+    }
+
+    struct DropNotify(Option<tokio::sync::oneshot::Sender<bool>>);
+
+    impl Drop for DropNotify {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(on_sdk_thread());
+            }
+        }
+    }
+
+    async fn await_within<T, E: std::fmt::Debug>(
+        secs: u64,
+        fut: impl std::future::Future<Output = Result<T, E>>,
+        msg: &str,
+    ) -> T {
+        tokio::time::timeout(Duration::from_secs(secs), fut)
+            .await
+            .expect(msg)
+            .expect(msg)
+    }
+
+    async fn run_virtual_poll(
+        step: &str,
+        mut on_attempt: impl FnMut(
+            usize,
+            &Cell<Duration>,
+        ) -> Option<Result<Option<AddressInfo>, &'static str>>,
+    ) -> (Option<u64>, usize, Duration) {
+        let base = std::time::Instant::now();
+        let elapsed = Cell::new(Duration::ZERO);
+        let attempts = Cell::new(0usize);
+        let result = poll_post_spend_address_balance_with(
+            test_poll(),
+            step,
+            || base + elapsed.get(),
+            |_deadline| {
+                let n = attempts.get() + 1;
+                attempts.set(n);
+                let out = on_attempt(n, &elapsed);
+                async move { out }
+            },
+            |interval, _deadline| {
+                elapsed.set(elapsed.get() + interval);
+                async { true }
+            },
+        )
+        .await;
+        (result, attempts.get(), elapsed.get())
+    }
+
+    fn spawn_single_attempt_poll<Fut>(
+        step: &'static str,
+        deadline: PollDeadline,
+        make_fut: impl FnOnce() -> Fut + Send + 'static,
+    ) -> (tokio::task::JoinHandle<Option<u64>>, Arc<AtomicUsize>)
+    where
+        Fut: std::future::Future<Output = Result<Option<AddressInfo>, &'static str>>,
+    {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_poll = Arc::clone(&attempts);
+        let make_fut = std::sync::Mutex::new(Some(make_fut));
+        let handle = tokio::spawn(async move {
+            poll_post_spend_address_balance_with(
+                test_poll(),
+                step,
+                std::time::Instant::now,
+                move |_| {
+                    attempts_poll.fetch_add(1, Ordering::SeqCst);
+                    let fut = make_fut
+                        .lock()
+                        .expect("lock")
+                        .take()
+                        .expect("single attempt expected before deadline");
+                    run_on_large_stack_until(deadline.clone(), fut)
+                },
+                sleep_before_deadline,
+            )
+            .await
+        });
+        (handle, attempts)
+    }
+
+    #[tokio::test]
+    async fn tc_014_poll_post_spend_passes_on_in_time_matching_result() {
+        let (result, attempts, _) = run_virtual_poll("step_transfer_credits", |n, elapsed| {
+            elapsed.set(elapsed.get() + Duration::from_secs(1));
+            match n {
+                1 => Some(Ok(Some(info(600, 1)))),
+                2 => Some(Ok(None)),
+                3 => Some(Err("transient")),
+                _ => Some(Ok(Some(info(450, 2)))),
+            }
+        })
+        .await;
+        assert_eq!(result, Some(450));
+        assert_eq!(attempts, 4);
+
+        // Also confirm an in-time fetch succeeds on the real large-stack SDK runtime.
+        let ran_on_sdk_thread = Arc::new(AtomicBool::new(false));
+        let ran_on_sdk_thread_worker = Arc::clone(&ran_on_sdk_thread);
+        let live_result = poll_post_spend_address_balance_with(
+            test_poll(),
+            "step_withdraw",
+            std::time::Instant::now,
+            move |deadline| {
+                let flag = Arc::clone(&ran_on_sdk_thread_worker);
+                run_on_large_stack_until(PollDeadline::At(deadline), move || async move {
+                    flag.store(on_sdk_thread(), Ordering::SeqCst);
+                    Ok::<_, &'static str>(Some(info(400, 2)))
+                })
+            },
+            sleep_before_deadline,
+        )
+        .await;
+        assert_eq!(live_result, Some(400));
+        assert!(
+            ran_on_sdk_thread.load(Ordering::SeqCst),
+            "fetch must execute on the e2e-sdk large-stack runtime"
+        );
+    }
+
+    #[tokio::test]
+    async fn tc_014_poll_post_spend_rejects_stale_at_359s_followed_by_5s_sleep() {
+        let (result, attempts, elapsed) =
+            run_virtual_poll("step_transfer_credits", |n, elapsed| {
+                if n == 1 {
+                    elapsed.set(Duration::from_secs(359));
+                    Some(Ok(Some(info(600, 1))))
+                } else {
+                    // Would succeed if polled after the 5s sleep (364s > 360s).
+                    Some(Ok(Some(info(450, 2))))
+                }
+            })
+            .await;
+
+        assert_eq!(
+            result, None,
+            "stale attempt at 359s followed by 5s sleep must time out instead of succeeding"
+        );
+        assert_eq!(
+            attempts, 1,
+            "must not start a post-deadline fetch after the 359s stale attempt"
+        );
+        assert!(
+            elapsed <= harness::MAX_TEST_TIMEOUT,
+            "poll must not exceed the 360s budget, reached {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tc_014_poll_post_spend_rejects_late_matching_result_after_deadline() {
+        let (result, _, _) = run_virtual_poll("step_withdraw", |_, elapsed| {
+            elapsed.set(Duration::from_secs(360));
+            Some(Ok(Some(info(450, 2))))
+        })
+        .await;
+
+        assert_eq!(
+            result, None,
+            "matching result arriving at or after the 360s deadline must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn tc_014_poll_post_spend_cancels_pending_fetch_on_large_stack_runtime() {
+        let token = CancellationToken::new();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (dropped_tx, mut dropped_rx) = tokio::sync::oneshot::channel();
+
+        let (poll_handle, attempts) = spawn_single_attempt_poll(
+            "step_transfer_credits",
+            PollDeadline::Signal(token.clone()),
+            move || async move {
+                let _guard = DropNotify(Some(dropped_tx));
+                let _ = started_tx.send(on_sdk_thread());
+                std::future::pending::<Result<Option<AddressInfo>, &'static str>>().await
+            },
+        );
+
+        assert!(
+            await_within(5, started_rx, "pending fetch must start on e2e-sdk runtime").await,
+            "pending fetch must run on e2e-sdk thread"
+        );
+        assert!(
+            dropped_rx.try_recv().is_err(),
+            "pending fetch must stay alive until deadline expires"
+        );
+
+        token.cancel();
+
+        let result = await_within(
+            2,
+            poll_handle,
+            "poll must time out at its budget instead of hanging on pending fetch",
+        )
+        .await;
+        assert_eq!(result, None, "pending fetch must fail with timeout");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        assert!(
+            await_within(
+                2,
+                dropped_rx,
+                "pending SDK future must be cancelled and dropped on sdk_runtime at deadline",
+            )
+            .await,
+            "pending SDK future must drop on e2e-sdk thread"
+        );
+    }
+
+    #[tokio::test]
+    async fn tc_014_poll_post_spend_cancels_late_fetch_on_large_stack_runtime() {
+        let token = CancellationToken::new();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (allow_complete_tx, allow_complete_rx) = tokio::sync::oneshot::channel::<()>();
+        let (dropped_tx, mut dropped_rx) = tokio::sync::oneshot::channel();
+        let completed_after_deadline = Arc::new(AtomicBool::new(false));
+        let completed_worker = Arc::clone(&completed_after_deadline);
+
+        let (poll_handle, attempts) = spawn_single_attempt_poll(
+            "step_withdraw",
+            PollDeadline::Signal(token.clone()),
+            move || async move {
+                let _guard = DropNotify(Some(dropped_tx));
+                let _ = started_tx.send(on_sdk_thread());
+                let _ = allow_complete_rx.await;
+                completed_worker.store(true, Ordering::SeqCst);
+                Ok::<_, &'static str>(Some(info(400, 2)))
+            },
+        );
+
+        assert!(
+            await_within(5, started_rx, "late fetch must start on e2e-sdk runtime").await,
+            "late fetch must run on e2e-sdk thread"
+        );
+        assert!(
+            dropped_rx.try_recv().is_err(),
+            "late fetch must stay in flight until deadline expires"
+        );
+
+        token.cancel();
+
+        assert!(
+            await_within(
+                2,
+                dropped_rx,
+                "late SDK future must be cancelled and dropped on sdk_runtime at deadline",
+            )
+            .await,
+            "late SDK future must drop on e2e-sdk thread"
+        );
+        assert!(
+            allow_complete_tx.send(()).is_err(),
+            "late fetch receiver must already be dropped after cancellation"
+        );
+
+        let result = await_within(
+            2,
+            poll_handle,
+            "poll must time out at its budget instead of waiting for late fetch",
+        )
+        .await;
+        assert_eq!(result, None, "late fetch must fail with timeout");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(
+            !completed_after_deadline.load(Ordering::SeqCst),
+            "late SDK future must be cancelled before completing past deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn tc_014_poll_post_spend_bounds_worker_wait_and_expired_deadline() {
+        assert_eq!(harness::MAX_TEST_TIMEOUT, Duration::from_secs(360));
+
+        // Already-expired deadline must not spawn or run the SDK future.
+        let started = Arc::new(AtomicBool::new(false));
+        let started_worker = Arc::clone(&started);
+        let expired = run_on_large_stack_until(
+            PollDeadline::At(std::time::Instant::now()),
+            move || async move {
+                started_worker.store(true, Ordering::SeqCst);
+                42u64
+            },
+        )
+        .await;
+        assert_eq!(expired, None);
+        assert!(!started.load(Ordering::SeqCst));
+
+        // Wall-clock PollDeadline::At cancels pending work and bounds sleep without thread startup races.
+        let near_deadline = std::time::Instant::now() + Duration::from_millis(10);
+        assert_eq!(
+            PollDeadline::At(near_deadline)
+                .run_until(std::future::pending::<u64>())
+                .await,
+            None
+        );
+        assert!(
+            !sleep_before_deadline(
+                Duration::from_secs(5),
+                std::time::Instant::now() + Duration::from_millis(10),
+            )
+            .await
+        );
+
+        // A synchronously blocked worker cannot be preempted by the inner
+        // sdk_runtime deadline; the outer caller deadline must stop waiting
+        // while the worker is still blocked.
+        let token = CancellationToken::new();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+        let (worker_done_tx, mut worker_done_rx) = tokio::sync::oneshot::channel();
+
+        let (poll_handle, attempts) = spawn_single_attempt_poll(
+            "step_transfer_credits",
+            PollDeadline::Signal(token.clone()),
+            move || async move {
+                let _ = started_tx.send(on_sdk_thread());
+                let _ = unblock_rx.recv();
+                let _ = worker_done_tx.send(());
+                Ok::<_, &'static str>(Some(info(400, 2)))
+            },
+        );
+
+        assert!(
+            await_within(
+                5,
+                started_rx,
+                "blocked worker must start on e2e-sdk runtime"
+            )
+            .await,
+            "blocked worker must run on e2e-sdk thread"
+        );
+
+        token.cancel();
+
+        let result = await_within(
+            1,
+            poll_handle,
+            "caller must stop waiting for blocked worker at outer deadline",
+        )
+        .await;
+        assert_eq!(
+            result, None,
+            "blocked worker completing after deadline must time out"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(
+            worker_done_rx.try_recv().is_err(),
+            "caller must return before the synchronously blocked worker unblocks"
+        );
+
+        drop(unblock_tx);
+        await_within(
+            2,
+            worker_done_rx,
+            "blocked worker must exit cleanly after unblock",
+        )
+        .await;
+    }
+}
+
 /// Transfer half the funded balance to a second platform address.
 async fn step_transfer_credits(
     ctx: &crate::framework::harness::BackendTestContext,
@@ -360,25 +956,19 @@ async fn step_transfer_credits(
         .await
         .expect("step_transfer_credits: pre-transfer FetchPlatformAddressBalances failed");
 
-    let (source_addr, current_source_balance) = match fetch_result {
+    let (source_addr, current_source_balance, source_nonce_before) = match fetch_result {
         BackendTaskSuccessResult::PlatformAddressBalances { balances, .. } => {
             // Prefer the address we derived (guaranteed in watched_addresses).
             // Fall back to any funded address if the derived one has no balance.
-            if let Some((bal, _)) = balances.get(&source_candidate) {
-                if *bal > 0 {
-                    (source_candidate, *bal)
-                } else {
-                    balances
-                        .iter()
-                        .find(|(_, (balance, _))| *balance > 0)
-                        .map(|(addr, (balance, _))| (*addr, *balance))
-                        .expect("step_transfer_credits: no funded platform address found")
-                }
+            if let Some((bal, nonce)) = balances.get(&source_candidate)
+                && *bal > 0
+            {
+                (source_candidate, *bal, *nonce)
             } else {
                 balances
                     .iter()
                     .find(|(_, (balance, _))| *balance > 0)
-                    .map(|(addr, (balance, _))| (*addr, *balance))
+                    .map(|(addr, (balance, nonce))| (*addr, *balance, *nonce))
                     .expect("step_transfer_credits: no funded platform address found")
             }
         }
@@ -434,6 +1024,38 @@ async fn step_transfer_credits(
             other
         ),
     }
+
+    // Before any rescan: per address on platform-wallet's managed account,
+    // as both stay in this wallet.
+    let source_now = managed_platform_balance(ctx, seed_hash, &source_addr).await;
+    let source_max_remaining = current_source_balance - transfer_amount;
+    assert!(
+        source_now <= source_max_remaining,
+        "step_transfer_credits: source must show the debit before a refresh \
+         (was {current_source_balance}, sent {transfer_amount}, now {source_now})"
+    );
+    let dest_now = managed_platform_balance(ctx, seed_hash, &dest_addr).await;
+    assert!(
+        dest_now >= transfer_amount,
+        "step_transfer_credits: destination must show the credit before a refresh, got {dest_now}"
+    );
+
+    // Compare the pre-refresh managed source snapshot against an independent
+    // post-spend read from Platform so a missing managed entry (which reads as
+    // 0) cannot pass when the source address still holds credits.
+    let source_on_platform = poll_post_spend_address_balance(
+        ctx,
+        source_addr,
+        source_nonce_before,
+        source_max_remaining,
+        "step_transfer_credits",
+    )
+    .await;
+    assert_eq!(
+        source_now, source_on_platform,
+        "step_transfer_credits: pre-refresh managed source balance must equal \
+         authoritative post-spend Platform balance"
+    );
 
     // Verify destination has credits after transfer
     let verify_task =
@@ -537,7 +1159,7 @@ async fn step_withdraw(
 
     // The manual fetch always does a full scan, so it picks up the new
     // funding without any checkpoint reset.
-    let (withdrawal_addr, withdrawal_balance) = loop {
+    let (withdrawal_addr, withdrawal_balance, withdrawal_nonce_before) = loop {
         let fetch_task =
             BackendTask::WalletTask(WalletTask::FetchPlatformAddressBalances { seed_hash });
         let fetch_result = run_task(&ctx.app_context, fetch_task)
@@ -545,17 +1167,10 @@ async fn step_withdraw(
             .expect("step_withdraw: FetchPlatformAddressBalances failed");
 
         let found = match fetch_result {
-            BackendTaskSuccessResult::PlatformAddressBalances { balances, .. } => {
-                if let Some((bal, _)) = balances.get(&fresh_addr) {
-                    if *bal > 0 {
-                        Some((fresh_addr, *bal))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
+            BackendTaskSuccessResult::PlatformAddressBalances { balances, .. } => balances
+                .get(&fresh_addr)
+                .filter(|(bal, _)| *bal > 0)
+                .map(|(bal, nonce)| (fresh_addr, *bal, *nonce)),
             other => panic!(
                 "step_withdraw: expected PlatformAddressBalances, got: {:?}",
                 other
@@ -637,6 +1252,33 @@ async fn step_withdraw(
             other
         ),
     }
+
+    // Before any rescan, the withdrawn credits are gone from platform-wallet's
+    // managed account for this address.
+    let remaining_now = managed_platform_balance(ctx, seed_hash, &withdrawal_addr).await;
+    let max_remaining = withdrawal_balance - amount;
+    assert!(
+        remaining_now <= max_remaining,
+        "step_withdraw: address must show the debit before a refresh \
+         (was {withdrawal_balance}, withdrew {amount}, now {remaining_now})"
+    );
+
+    // Compare the pre-refresh managed source snapshot against an independent
+    // post-spend read from Platform so a missing managed entry (which reads as
+    // 0) cannot pass when the source address still holds credits.
+    let remaining_on_platform = poll_post_spend_address_balance(
+        ctx,
+        withdrawal_addr,
+        withdrawal_nonce_before,
+        max_remaining,
+        "step_withdraw",
+    )
+    .await;
+    assert_eq!(
+        remaining_now, remaining_on_platform,
+        "step_withdraw: pre-refresh managed source balance must equal \
+         authoritative post-spend Platform balance"
+    );
 
     // Verify the source address balance is reduced
     let verify_task =

@@ -4,10 +4,8 @@ use crate::context::AppContext;
 use crate::model::identity_balance::BalanceProvenance;
 use crate::model::qualified_identity::{IdentityType, QualifiedIdentity, drive_payout_script};
 use dash_sdk::Sdk;
-use dash_sdk::dashcore_rpc::{self, RpcApi, jsonrpc::error::Error as JsonRpcError};
-use dash_sdk::dpp::dashcore::address::NetworkUnchecked;
 use dash_sdk::dpp::dashcore::transaction::TransactionPayload;
-use dash_sdk::dpp::dashcore::{Address, Network, ScriptBuf};
+use dash_sdk::dpp::dashcore::{Address, ScriptBuf, Transaction};
 use dash_sdk::dpp::fee::Credits;
 use dash_sdk::dpp::identity::accessors::IdentityGettersV0;
 use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeyGettersV0;
@@ -15,8 +13,6 @@ use dash_sdk::dpp::identity::{KeyID, Purpose};
 use dash_sdk::dpp::platform_value::string_encoding::Encoding;
 use dash_sdk::platform::transition::withdraw_from_identity::WithdrawFromIdentityWithMetadata;
 use dash_sdk::platform::{Fetch, Identifier, Identity};
-use serde_json::{Value, json};
-use std::sync::Arc;
 
 use super::BackendTaskSuccessResult;
 
@@ -42,90 +38,47 @@ async fn verify_owner_payout(
     Ok(())
 }
 
-fn core_rpc_payout_script(registration: &Value, network: Network) -> Option<ScriptBuf> {
-    let state = registration.get("state")?;
-    if state.get("shares").is_some() {
+fn proreg_payout_script(transaction: Transaction, pro_tx_hash: &str) -> Option<ScriptBuf> {
+    if transaction.txid().to_string() != pro_tx_hash {
         return None;
     }
-    match (state.get("payoutAddress"), state.get("payouts")) {
-        (Some(address), None) => {
-            let address = address
-                .as_str()?
-                .parse::<Address<NetworkUnchecked>>()
-                .ok()?
-                .require_network(network)
-                .ok()?;
-            Some(address.script_pubkey())
-        }
-        (None, Some(payouts)) => {
-            let [payout] = payouts.as_array()?.as_slice() else {
-                return None;
-            };
-            let script = hex::decode(payout.get("script")?.as_str()?).ok()?;
-            Some(ScriptBuf::from_bytes(script))
-        }
-        _ => None,
+    let TransactionPayload::ProviderRegistrationPayloadType(registration) =
+        transaction.special_transaction_payload?
+    else {
+        return None;
+    };
+    // Extended registrations include a collateral share list even when it is empty.
+    if registration
+        .shared_collateral
+        .is_some_and(|collateral| !collateral.shares.is_empty())
+    {
+        return None;
+    }
+    match registration.payouts.as_deref() {
+        None => Some(registration.script_payout),
+        Some([payout]) => Some(payout.script_payout.clone()),
+        Some(_) => None,
     }
 }
 
+async fn registered_payout_script(
+    sdk: &Sdk,
+    identity_id: Identifier,
+) -> Result<Option<ScriptBuf>, TaskError> {
+    // The node's identity ID is its original ProRegTx ID in display byte order.
+    // A later payout update can make the original script differ from Drive's current route.
+    let pro_tx_hash = hex::encode(identity_id.to_buffer());
+    let fetched = sdk.get_transaction(&pro_tx_hash).await.map_err(|source| {
+        TaskError::OwnerKeyPayoutRegistrationFetch {
+            source: Box::new(source),
+        }
+    })?;
+    Ok(fetched.and_then(|fetched| proreg_payout_script(fetched.transaction, &pro_tx_hash)))
+}
+
 impl AppContext {
-    async fn registered_payout_script(
-        self: &Arc<Self>,
-        sdk: &Sdk,
-        identity_id: Identifier,
-    ) -> Result<Option<ScriptBuf>, TaskError> {
-        const RPC_METHOD_NOT_FOUND: i32 = -32601;
-        const RPC_IN_WARMUP: i32 = -28;
-
-        // A node's identity ID holds its ProTxHash in display byte order.
-        let pro_tx_hash = hex::encode(identity_id.to_buffer());
-        let local_hash = pro_tx_hash.clone();
-        let ctx = Arc::clone(self);
-        let rpc_result = tokio::task::spawn_blocking(move || {
-            let client = ctx.core_client.read()?;
-            // The typed RPC result drops the script type of a legacy payout address.
-            Ok::<_, TaskError>(client.call::<Value>("protx", &[json!("info"), json!(local_hash)]))
-        })
-        .await??;
-        match rpc_result {
-            Ok(info) => return Ok(core_rpc_payout_script(&info, self.network())),
-            Err(dashcore_rpc::Error::JsonRpc(JsonRpcError::Transport(_))) => {}
-            Err(dashcore_rpc::Error::JsonRpc(JsonRpcError::Rpc(error)))
-                if matches!(error.code, RPC_METHOD_NOT_FOUND | RPC_IN_WARMUP) => {}
-            Err(error) => return Err(error.into()),
-        }
-
-        // Without Core RPC, the original registration is the independent payout record.
-        // A later payout update can make this script differ from Drive's current route.
-        let Some(fetched) = sdk.get_transaction(&pro_tx_hash).await.map_err(|source| {
-            TaskError::OwnerKeyPayoutRegistrationFetch {
-                source: Box::new(source),
-            }
-        })?
-        else {
-            return Ok(None);
-        };
-        let transaction = fetched.transaction;
-        if transaction.txid().to_string() != pro_tx_hash {
-            return Ok(None);
-        }
-        let Some(TransactionPayload::ProviderRegistrationPayloadType(registration)) =
-            transaction.special_transaction_payload
-        else {
-            return Ok(None);
-        };
-        if registration.shared_collateral.is_some() {
-            return Ok(None);
-        }
-        Ok(match registration.payouts.as_deref() {
-            None => Some(registration.script_payout),
-            Some([payout]) => Some(payout.script_payout.clone()),
-            Some(_) => None,
-        })
-    }
-
     pub(super) async fn withdraw_from_identity(
-        self: &Arc<Self>,
+        &self,
         mut qualified_identity: QualifiedIdentity,
         to_address: Option<Address>,
         credits: Credits,
@@ -191,7 +144,7 @@ impl AppContext {
         verify_owner_payout(
             &qualified_identity,
             signing_purpose,
-            self.registered_payout_script(&sdk, qualified_identity.identity.id()),
+            registered_payout_script(&sdk, qualified_identity.identity.id()),
         )
         .await?;
 
@@ -251,10 +204,19 @@ impl AppContext {
 mod payout_guard_tests {
     use super::*;
     use crate::model::qualified_identity::withdrawal_key_tests::{build_identity, payout_key};
+    use dash_sdk::dpp::dashcore::bls_sig_utils::BLSPublicKey;
+    use dash_sdk::dpp::dashcore::consensus::{deserialize, serialize};
+    use dash_sdk::dpp::dashcore::hash_types::InputsHash;
+    use dash_sdk::dpp::dashcore::sml::masternode_list_entry::MasternodeNetInfo;
+    use dash_sdk::dpp::dashcore::sml::masternode_list_entry::net_info::ExtNetInfo;
+    use dash_sdk::dpp::dashcore::transaction::special_transaction::provider_registration::{
+        MasternodePayoutShare, ProviderMasternodeType, ProviderRegistrationPayload,
+        SharedCollateral,
+    };
+    use dash_sdk::dpp::dashcore::{OutPoint, PubkeyHash, TxIn};
     use dash_sdk::dpp::identity::KeyType;
     use dash_sdk::dpp::identity::core_script::CoreScript;
     use dash_sdk::dpp::identity::identity_public_key::accessors::v0::IdentityPublicKeySettersV0;
-    use serde_json::json;
 
     #[tokio::test]
     async fn owner_payout_guard_checks_the_entire_script_and_requires_both_destinations() {
@@ -296,37 +258,74 @@ mod payout_guard_tests {
             (IdentityType::User, Purpose::OWNER),
         ] {
             let qi = build_identity(identity_type, vec![], vec![]);
-            verify_owner_payout(&qi, purpose, async { panic!("Core lookup not needed") })
+            verify_owner_payout(&qi, purpose, async { panic!("DAPI lookup not needed") })
                 .await
                 .unwrap();
         }
     }
 
     #[tokio::test]
-    async fn owner_payout_guard_rejects_missing_empty_and_multiple_rpc_payouts() {
-        let script = CoreScript::new_p2pkh([1; 20]);
-        let address = Address::from_script(&script, Network::Testnet).unwrap();
-        let p2sh = Address::from_script(&CoreScript::new_p2sh([1; 20]), Network::Testnet).unwrap();
-        let payout = json!({"address": address.to_string(), "script": hex::encode(script.as_bytes()), "reward": 10000});
+    async fn owner_payout_guard_checks_decoded_registration_payouts() {
+        let script = ScriptBuf::from_bytes(CoreScript::new_p2pkh([1; 20]).to_bytes());
+        let empty = ScriptBuf::new();
         let qi = build_identity(IdentityType::Evonode, vec![payout_key(1, [1; 20])], vec![]);
-        for (state, allowed) in [
-            (json!({"payoutAddress": address.to_string()}), true),
-            (json!({"payoutAddress": p2sh.to_string()}), false),
-            (json!({"payouts": [payout.clone()]}), true),
-            (json!({"operatorPayoutAddress": address.to_string()}), false),
-            (json!({"payoutAddress": ""}), false),
-            (json!({"payouts": []}), false),
-            (json!({"payouts": [{"script": ""}]}), false),
-            (json!({"payouts": [payout.clone(), payout]}), false),
+        for (legacy_script, extended_scripts, allowed) in [
+            (&script, None, true),
+            (&empty, None, false),
+            (&empty, Some(vec![&script]), true),
+            (&empty, Some(vec![]), false),
+            (&empty, Some(vec![&empty]), false),
+            (&empty, Some(vec![&script, &script]), false),
         ] {
+            let mut registration = ProviderRegistrationPayload::new(
+                ProviderMasternodeType::Regular,
+                0,
+                OutPoint::null(),
+                ([127, 0, 0, 1], 9999).into(),
+                PubkeyHash::from_byte_array([0; 20]),
+                BLSPublicKey::from([0; 48]),
+                PubkeyHash::from_byte_array([0; 20]),
+                0,
+                legacy_script.clone(),
+                InputsHash::from_byte_array([0; 32]),
+                vec![],
+                None,
+                None,
+                None,
+            );
+            if let Some(scripts) = extended_scripts {
+                registration.version = 3;
+                registration.service_address = MasternodeNetInfo::Extended(ExtNetInfo {
+                    version: 1,
+                    purposes: vec![],
+                });
+                registration.shared_collateral = Some(SharedCollateral::default());
+                registration.payouts = Some(
+                    scripts
+                        .into_iter()
+                        .map(|script| MasternodePayoutShare {
+                            script_payout: script.clone(),
+                            reward: 10000,
+                        })
+                        .collect(),
+                );
+            }
+            let transaction = Transaction {
+                version: 3,
+                lock_time: 0,
+                input: vec![TxIn::default()],
+                output: vec![],
+                special_transaction_payload: Some(
+                    TransactionPayload::ProviderRegistrationPayloadType(registration),
+                ),
+            };
+            let pro_tx_hash = transaction.txid().to_string();
+            let decoded = deserialize(&serialize(&transaction)).expect("ProRegTx decodes");
             let result = verify_owner_payout(&qi, Purpose::OWNER, async {
-                Ok(core_rpc_payout_script(
-                    &json!({"state": state}),
-                    Network::Testnet,
-                ))
+                Ok(proreg_payout_script(decoded, &pro_tx_hash))
             })
             .await;
-            assert_eq!(result.is_ok(), allowed, "{state}");
+            assert_eq!(result.is_ok(), allowed, "{transaction:?}");
         }
     }
 }

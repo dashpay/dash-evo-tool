@@ -2253,7 +2253,7 @@ pub enum TaskError {
     )]
     OwnerKeyWithdrawalNotAllowed,
 
-    #[error("The withdrawal was stopped because a single payout address could not be verified. Wait for your node to sync and try again, or send to a Dash address you control with an available payout key.")]
+    #[error("The withdrawal was stopped because a single payout address could not be verified. Try again later, or use an available payout key to send to a Dash address you control.")]
     OwnerKeyPayoutUnverified,
 
     #[error("The owner key would send this withdrawal to an address that differs from the registered payout address. Use an available payout key to send to a Dash address you control, or wait for a network update and try again.")]

@@ -30,16 +30,21 @@ pub(crate) fn retained_backup_databases(data_dir: &std::path::Path) -> Vec<std::
 const LEGACY_SHIELDED_FILES: [&str; 2] = ["det-shielded.sqlite", "shielded-commitment-tree.sqlite"];
 
 /// Delete every network's legacy shielded files last modified more than `max_age` ago.
-/// Only regular files are deleted; attempts all and returns the first failure.
+/// Only regular files in real (not symlinked) directories are deleted, because a link
+/// may lead into another profile's data; attempts all and returns the first failure.
 fn prune_expired_legacy_shielded_files(
     data_dir: &Path,
     max_age: std::time::Duration,
     now: SystemTime,
 ) -> std::io::Result<usize> {
+    let is_real_dir = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
     let (mut deleted, mut first_error) = (0, None);
     for network in crate::wallet_backend::all_networks() {
         let intent = DeletionIntent::NetworkClear { data_dir, network };
         let spv_dir = spv_storage_dir(data_dir, network);
+        if !spv_dir.parent().is_some_and(is_real_dir) || !is_real_dir(&spv_dir) {
+            continue;
+        }
         for name in LEGACY_SHIELDED_FILES {
             for suffix in ["", "-wal", "-shm", "-journal"] {
                 let path = spv_dir.join(format!("{name}{suffix}"));
@@ -111,7 +116,7 @@ impl AppContext {
             tracing::info!(
                 deleted = report.deleted,
                 ?retention,
-                "Deleted expired upgrade backups"
+                "Deleted expired upgrade backups and legacy shielded files"
             );
         }
         report
@@ -317,6 +322,76 @@ mod tests {
 
         assert!(link.symlink_metadata().is_ok(), "the link is kept");
         assert!(target.exists(), "the link target is kept");
+    }
+
+    /// A symlinked `spv` or network directory may lead into another profile's data:
+    /// retention never prunes through it.
+    #[cfg(unix)]
+    #[test]
+    fn retention_never_prunes_through_a_symlinked_spv_directory() {
+        for link_spv_root in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let ctx = test_app_context(tmp.path());
+            let other_profile = tempfile::tempdir().unwrap();
+            let network_dir = crate::wallet_backend::spv_storage_dir(ctx.data_dir(), ctx.network);
+            let (link, target) = if link_spv_root {
+                let root = network_dir.parent().unwrap().to_owned();
+                (
+                    root.clone(),
+                    other_profile.path().join(root.file_name().unwrap()),
+                )
+            } else {
+                (
+                    network_dir.clone(),
+                    other_profile.path().join("spv-network"),
+                )
+            };
+            let foreign = legacy_shielded_files(ctx.data_dir(), ctx.network)
+                .into_iter()
+                .map(|path| target.join(path.strip_prefix(&link).unwrap()))
+                .collect::<Vec<_>>();
+            for path in &foreign {
+                write_aged(path, DAY * 120);
+            }
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+
+            assert_eq!(pruned(&ctx), 0, "symlinked spv root: {link_spv_root}");
+            assert!(
+                foreign.iter().all(|path| path.exists()),
+                "files behind a symlinked directory are kept (spv root: {link_spv_root})"
+            );
+        }
+    }
+
+    /// A refused file is reported, and every other expired legacy file is still deleted.
+    #[cfg(unix)]
+    #[test]
+    fn retention_reports_a_refused_legacy_shielded_file_and_deletes_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = test_app_context(tmp.path());
+        let mut files = legacy_shielded_files(ctx.data_dir(), ctx.network);
+        for path in &files {
+            write_aged(path, DAY * 120);
+        }
+        let linked = files.remove(0);
+        std::fs::hard_link(&linked, ctx.data_dir().join("linked-copy")).unwrap();
+
+        let report = ctx.prune_expired_upgrade_backups();
+
+        assert!(
+            matches!(
+                report.failure,
+                Some(crate::backend_task::error::TaskError::UpgradeBackupCleanup { .. })
+            ),
+            "{:?}",
+            report.failure
+        );
+        assert!(linked.exists(), "a hard-linked file is never deleted");
+        assert!(
+            files.iter().all(|path| !path.exists()),
+            "the other expired files are still deleted"
+        );
     }
 
     #[test]

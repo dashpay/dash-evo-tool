@@ -386,7 +386,7 @@ impl From<tokio::task::JoinError> for TaskError {
 const RPC_WALLET_NOT_SPECIFIED: i32 = -19;
 
 /// Some expired upgrade backups remain after a retention setting save.
-pub(crate) const BACKUP_RETENTION_SAVED_CLEANUP_INCOMPLETE: &str = "Your backup retention setting was saved, but some old upgrade backups could not be deleted. The app tries again the next time it opens your wallet data.";
+pub(crate) const BACKUP_RETENTION_SAVED_CLEANUP_INCOMPLETE: &str = "Your backup retention setting was saved, but some old upgrade backups or unused shielded balance files could not be deleted. The app tries again the next time it opens your wallet data.";
 
 /// Shown when a read must wait for the masternode list: the message of
 /// [`TaskError::MasternodeListNotReady`] and [`TaskError::MasternodeListSyncPending`].
@@ -1922,16 +1922,16 @@ pub enum TaskError {
     /// The upgrade-backup retention setting could not be read, so no backup was
     /// deleted.
     #[error(
-        "Your backup retention setting could not be read, so no old upgrade backups were deleted. Open Settings, choose a backup retention setting and save it."
+        "Your backup retention setting could not be read, so no old upgrade backups or unused shielded balance files were deleted. Open Settings, choose a backup retention setting and save it."
     )]
     BackupRetentionRead {
         #[source]
         source: crate::wallet_backend::KvAdapterError,
     },
 
-    /// Expired upgrade backups could not all be deleted.
+    /// Expired upgrade backups or legacy shielded files could not all be deleted.
     #[error(
-        "Some old upgrade backups could not be deleted. The app tries again the next time it opens your wallet data."
+        "Some old upgrade backups or unused shielded balance files could not be deleted. The app tries again the next time it opens your wallet data."
     )]
     UpgradeBackupCleanup {
         #[source]

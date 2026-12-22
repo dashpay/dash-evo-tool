@@ -464,9 +464,13 @@ mod tests {
             SecretScheme::Absent,
             "an interrupted removal is never resurrected"
         );
-        let cleared = backend.forget_all_wallets_local();
-        assert!(cleared.failures.is_empty());
-        assert!(backend.single_key().list_persisted().is_empty());
+        let single_key = backend.single_key();
+        for key in single_key.list_persisted() {
+            single_key
+                .forget(&key.address)
+                .expect("forget imported key");
+        }
+        assert!(single_key.list_persisted().is_empty());
         for address in addresses {
             assert_eq!(
                 seam.scheme(&single_key_namespace_id(), &label_for_address(&address))

@@ -458,82 +458,6 @@ pub enum TaskError {
     #[error("Your wallet is still starting up. Please wait a moment and try again.")]
     WalletBackendNotYetWired,
 
-    /// Clearing saved wallet data requires the fully-wired backend because it
-    /// owns the complete set of secret-bearing stores and live secret caches.
-    #[error(
-        "Your saved wallet data cannot be cleared because your wallet is not ready. Please wait a moment, or restart the application, then try again."
-    )]
-    WalletDataClearUnavailable,
-
-    #[error(
-        "Your wallet data is being cleared. Wait for it to finish, then try unlocking the wallet again."
-    )]
-    WalletUnlockDuringClear,
-
-    /// Clearing saved wallet data was refused before anything was deleted: a
-    /// wallet unlock, bootstrap, shielded bind, payment, signing that re-wraps
-    /// a legacy secret, or sync was still running. `source` is upstream's refusal, absent
-    /// when DET's own operation gate refused. Clearing again once it has
-    /// finished deletes everything.
-    #[error(
-        "Another wallet task is still running, so nothing was cleared. Wait for it to finish, then clear your data again."
-    )]
-    WalletDataClearShieldedBusy {
-        #[source]
-        source: Option<std::sync::Arc<platform_wallet::error::PlatformWalletError>>,
-    },
-
-    /// Clearing saved wallet data stopped because the shielded reset failed.
-    /// Nothing DET stores was deleted, but upstream may have reset part of the
-    /// shielded store (the commitment tree before a failed subwallet purge,
-    /// or part of either) and always drops its in-memory sync state, so the
-    /// shielded balance resynchronizes.
-    #[error(
-        "Clear Database stopped because the shielded balance file at \"{path}\" could not be reset. \
-        Your wallets and keys are still saved. Some local shielded balance data may already have been removed. \
-        Check that your disk has free space and that the app can write to its data folder. Restart the app and try clearing again. \
-        If it keeps failing, first wait at least 15 minutes after your most recent shielded payment, transfer, unshield or withdrawal, including those to your own wallets, because this file also keeps the records of shielded operations that are still pending. \
-        Then close the app and back up the file together with any matching files ending in -wal, -shm, or -journal, keeping their names. \
-        Delete the file and those matching files manually. \
-        Deleting the file means your shielded balances must sync again. Reopen the app, connect to the network and unlock your wallets if needed. \
-        Wait for the sync to finish, then check your shielded balances to confirm the rebuild and clear your data again. \
-        Do not repeat a payment that arrived, and do not resend one you are unsure about based on the balance alone.",
-        path = .path.display()
-    )]
-    WalletDataClearShieldedResetFailed {
-        path: std::path::PathBuf,
-        #[source]
-        source: std::sync::Arc<platform_wallet::error::PlatformWalletError>,
-    },
-
-    /// Clearing saved wallet data was refused before anything was deleted: no
-    /// shielded coordinator is configured, so the shielded store cannot be
-    /// reset.
-    #[error(
-        "Clear Database stopped before deleting any data because the shielded balance file at \"{path}\" was unavailable. \
-        Check that your disk has free space and that the app can write to its data folder. Restart the app and try clearing again. \
-        If it keeps failing, first wait at least 15 minutes after your most recent shielded payment, transfer, unshield or withdrawal, including those to your own wallets, because this file also keeps the records of shielded operations that are still pending. \
-        Then close the app. If the file exists, back up the file together with any matching files ending in -wal, -shm, or -journal, keeping their names. \
-        Delete the file and those matching files manually. \
-        Deleting the file means your shielded balances must sync again. Reopen the app, connect to the network and unlock your wallets if needed. \
-        Wait for the sync to finish, then check your shielded balances to confirm the rebuild and clear your data again. \
-        Do not repeat a payment that arrived, and do not resend one you are unsure about based on the balance alone.",
-        path = .path.display()
-    )]
-    WalletDataClearShieldedUnavailable { path: std::path::PathBuf },
-
-    /// Clearing saved wallet data ran to completion, but at least one
-    /// secret-bearing delete failed, so some data may still be on disk.
-    #[error(
-        "Some of your saved wallet data could not be deleted. Restart the application, then try clearing your data again."
-    )]
-    WalletDataClearIncomplete {
-        /// Number of individual deletes that failed during the clear.
-        failed: usize,
-        #[source]
-        first_error: Box<TaskError>,
-    },
-
     /// A wallet operation was requested before its wallet had finished loading
     /// into the wallet backend. Distinct from
     /// [`Self::WalletBackendNotYetWired`]: the backend is ready, but this
@@ -4808,13 +4732,6 @@ impl TaskError {
         }
 
         match self {
-            Self::WalletDataClearIncomplete {
-                failed,
-                first_error,
-            } => Self::WalletDataClearIncomplete {
-                failed,
-                first_error: Box::new((*first_error).contextualize_dapi_availability(availability)),
-            },
             Self::IdentityKeyAddedButNotSaved { source } => Self::IdentityKeyAddedButNotSaved {
                 source: Box::new((*source).contextualize_dapi_availability(availability)),
             },
@@ -7376,27 +7293,6 @@ mod tests {
             wrapped.to_string(),
             cause.to_string(),
             "the request ID is for the screen; the user must still read why the action failed"
-        );
-    }
-
-    #[test]
-    fn an_incomplete_clear_reports_a_partial_wipe_and_preserves_the_first_failure() {
-        let error = TaskError::WalletDataClearIncomplete {
-            failed: 3,
-            first_error: Box::new(TaskError::WalletBackendNotYetWired),
-        };
-
-        assert_eq!(
-            error.to_string(),
-            "Some of your saved wallet data could not be deleted. Restart the application, then try clearing your data again.",
-            "the user must be told the wipe was incomplete and what to do, with no raw count or jargon"
-        );
-
-        let source = std::error::Error::source(&error).expect("a preserved first-failure source");
-        assert_eq!(
-            source.to_string(),
-            TaskError::WalletBackendNotYetWired.to_string(),
-            "the first underlying failure must remain reachable for diagnostics"
         );
     }
 

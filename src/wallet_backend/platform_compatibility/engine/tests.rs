@@ -34,7 +34,7 @@ fn backup_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
-fn platform_compatibility_backup_removal_only_touches_the_named_database() {
+fn platform_compatibility_backup_selection_only_names_the_given_database() {
     let dir = tempfile::tempdir().unwrap();
     let names = [
         "det-app.sqlite.platform-67d4ef3-backup-a1.sqlite",
@@ -46,38 +46,31 @@ fn platform_compatibility_backup_removal_only_touches_the_named_database() {
     for name in names {
         std::fs::write(dir.path().join(name), b"x").unwrap();
     }
-    remove_backups(&dir.path().join("det-testnet.sqlite")).unwrap();
-    let mut left = std::fs::read_dir(dir.path())
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
-    left.sort();
     assert_eq!(
-        left,
-        [
-            "det-app.sqlite.platform-67d4ef3-backup-a1.sqlite",
-            "det-mainnet.sqlite.platform-67d4ef3-backup-c3.sqlite",
-            "det-testnet-shielded.sqlite",
-            "det-testnet.sqlite",
-            format!("det-testnet.sqlite{LOCK_SUFFIX}").as_str(),
-        ]
+        backups_in(&dir.path().join("det-testnet.sqlite"), None).unwrap(),
+        [dir.path().join(names[1])]
     );
-    remove_backups(&dir.path().join("absent.sqlite")).unwrap();
+    assert!(
+        backups_in(&dir.path().join("absent.sqlite"), None)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
-fn platform_compatibility_removes_only_matching_upstream_backups() {
+fn platform_compatibility_selects_only_matching_upstream_backups() {
     let dir = tempfile::tempdir().unwrap();
     let auto = dir.path().join("backups/auto");
     std::fs::create_dir_all(&auto).unwrap();
-    let removed = auto.join("pre-migration-det-testnet-1-to-2-20260915T120000Z.db");
-    let kept = auto.join("pre-migration-det-testnet-other-1-to-2-20260915T120000Z.db");
-    for path in [&removed, &kept] {
+    let selected = auto.join("pre-migration-det-testnet-1-to-2-20260915T120000Z.db");
+    let other = auto.join("pre-migration-det-testnet-other-1-to-2-20260915T120000Z.db");
+    for path in [&selected, &other] {
         std::fs::write(path, b"backup").unwrap();
     }
-    remove_backups(&dir.path().join("det-testnet.sqlite")).unwrap();
-    assert!(!removed.exists());
-    assert!(kept.exists());
+    assert_eq!(
+        backups_in(&dir.path().join("det-testnet.sqlite"), Some(&auto)).unwrap(),
+        [selected]
+    );
 }
 
 /// Tidying removes a snapshot only when a newer one of the same migration has the
@@ -130,11 +123,11 @@ fn platform_compatibility_tidy_removes_only_identical_copies() {
     assert_eq!(backup_files(dir.path()), vec![copy]);
 }
 
-/// Removal deletes every backup and skips entries named like one that are directories,
+/// Selection finds every backup and skips entries named like one that are directories,
 /// symlinks or hard links (here to the live database), which are never followed.
 #[cfg(unix)]
 #[test]
-fn platform_compatibility_removal_skips_links_and_directories() {
+fn platform_compatibility_selection_skips_links_and_directories() {
     let (dir, path) = fixture();
     let bridge = |suffix: &str| {
         dir.path()
@@ -157,14 +150,10 @@ fn platform_compatibility_removal_skips_links_and_directories() {
     let upstream = auto.join("pre-migration-wallet-1-to-2-20260915T120000Z.db");
     std::fs::write(&upstream, b"backup").unwrap();
 
-    remove_backups(&path).unwrap();
-    for backup in valid.iter().chain([&upstream]) {
-        assert!(!backup.exists(), "{} must be removed", backup.display());
-    }
-    assert!(path.exists());
-    for entry in &skipped {
-        assert!(entry.symlink_metadata().is_ok(), "{}", entry.display());
-    }
+    let mut expected = valid.to_vec();
+    expected.push(upstream);
+    expected.sort();
+    assert_eq!(backups_in(&path, Some(&auto)).unwrap(), expected);
 }
 
 /// An existing lifecycle lock path that is a symlink is refused, never followed.
@@ -194,7 +183,7 @@ fn platform_compatibility_pending_cleanup_preserves_published_snapshot() {
 }
 
 #[test]
-fn platform_compatibility_deletion_removes_pending_snapshots() {
+fn platform_compatibility_selection_includes_pending_snapshots() {
     let (dir, path) = fixture();
     let pending = dir
         .path()
@@ -204,10 +193,7 @@ fn platform_compatibility_deletion_removes_pending_snapshots() {
         .join("other.sqlite.platform-67d4ef3-backup-crash.pending");
     std::fs::copy(&path, &pending).unwrap();
     std::fs::copy(&path, &unrelated).unwrap();
-    remove_backups(&path).unwrap();
-    assert!(!pending.exists());
-    assert!(unrelated.exists());
-    assert!(path.exists());
+    assert_eq!(backups_in(&path, None).unwrap(), [pending]);
 }
 
 fn set_mtime(path: &Path, seconds_from_now: i64) {

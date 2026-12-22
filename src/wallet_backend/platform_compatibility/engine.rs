@@ -2,7 +2,6 @@
 //! wallet database: upstream `pre-migration-*` snapshots and the copies earlier
 //! releases kept when converting a pinned-PR database.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 fn backup_prefix(path: &Path) -> Option<String> {
@@ -305,28 +304,6 @@ fn same_contents(a: &Path, b: &Path) -> std::io::Result<bool> {
             return Ok(false);
         }
     }
-}
-
-/// Delete every upgrade backup of the database at `path` and sync the directories
-/// deleted from; attempts all and returns the first failure.
-pub(crate) fn remove_backups(path: &Path) -> std::io::Result<()> {
-    let _guard = backup_lock(path)?;
-    let mut first_error = None;
-    let mut touched = BTreeSet::new();
-    for backup in backups_in(path, Some(&default_auto_dir(path)))? {
-        match remove_backup(&backup, path) {
-            Ok(()) => touched.extend(backup.parent().map(Path::to_owned)),
-            Err(error) => {
-                first_error.get_or_insert(error);
-            }
-        }
-    }
-    for directory in touched {
-        if let Err(error) = crate::utils::backup_prune::sync_directory(&directory) {
-            first_error.get_or_insert(error);
-        }
-    }
-    first_error.map_or(Ok(()), Err)
 }
 
 /// [`prune_expired`](crate::utils::backup_prune::prune_expired) over the bridge and

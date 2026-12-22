@@ -78,8 +78,6 @@ pub struct NetworkChooserScreen {
     blocks_target_height: u32,
     spv_clear_dialog: Option<ConfirmationDialog>,
     spv_clear_message: Option<SpvClearMessage>,
-    db_clear_dialog: Option<ConfirmationDialog>,
-    db_clear_in_progress: bool,
     legacy_restore_in_progress: bool,
     wipe_platform_data_dialog: Option<ConfirmationDialog>,
     auto_start_spv: bool,
@@ -164,8 +162,6 @@ impl NetworkChooserScreen {
             blocks_target_height: 0,
             spv_clear_dialog: None,
             spv_clear_message: None,
-            db_clear_dialog: None,
-            db_clear_in_progress: false,
             legacy_restore_in_progress: false,
             wipe_platform_data_dialog: None,
             auto_start_spv,
@@ -231,59 +227,56 @@ impl NetworkChooserScreen {
                             .selected_text(network_text)
                             .width(200.0);
 
-                        let response = ui.add_enabled_ui(
-                            !is_spv_connected && !self.db_clear_in_progress,
-                            |ui| {
-                                network_combo
-                                    .show_ui(ui, |ui| {
-                                        if ui
+                        let response = ui.add_enabled_ui(!is_spv_connected, |ui| {
+                            network_combo
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.current_network,
+                                            Network::Mainnet,
+                                            "Mainnet",
+                                        )
+                                        .clicked()
+                                    {
+                                        app_action = AppAction::SwitchNetwork(Network::Mainnet);
+                                    }
+                                    // Testnet always visible; Devnet/Local only in dev mode
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.current_network,
+                                            Network::Testnet,
+                                            "Testnet",
+                                        )
+                                        .clicked()
+                                    {
+                                        app_action = AppAction::SwitchNetwork(Network::Testnet);
+                                    }
+                                    if self.selected_role.at_least(UserRole::Power)
+                                        && ui
                                             .selectable_value(
                                                 &mut self.current_network,
-                                                Network::Mainnet,
-                                                "Mainnet",
+                                                Network::Devnet,
+                                                "Devnet",
                                             )
                                             .clicked()
-                                        {
-                                            app_action = AppAction::SwitchNetwork(Network::Mainnet);
-                                        }
-                                        // Testnet always visible; Devnet/Local only in dev mode
-                                        if ui
+                                    {
+                                        app_action = AppAction::SwitchNetwork(Network::Devnet);
+                                    }
+                                    if self.selected_role.at_least(UserRole::Power)
+                                        && ui
                                             .selectable_value(
                                                 &mut self.current_network,
-                                                Network::Testnet,
-                                                "Testnet",
+                                                Network::Regtest,
+                                                "Local",
                                             )
                                             .clicked()
-                                        {
-                                            app_action = AppAction::SwitchNetwork(Network::Testnet);
-                                        }
-                                        if self.selected_role.at_least(UserRole::Power)
-                                            && ui
-                                                .selectable_value(
-                                                    &mut self.current_network,
-                                                    Network::Devnet,
-                                                    "Devnet",
-                                                )
-                                                .clicked()
-                                        {
-                                            app_action = AppAction::SwitchNetwork(Network::Devnet);
-                                        }
-                                        if self.selected_role.at_least(UserRole::Power)
-                                            && ui
-                                                .selectable_value(
-                                                    &mut self.current_network,
-                                                    Network::Regtest,
-                                                    "Local",
-                                                )
-                                                .clicked()
-                                        {
-                                            app_action = AppAction::SwitchNetwork(Network::Regtest);
-                                        }
-                                    })
-                                    .response
-                                    .labelled_by(network_label.id)
-                            },
-                        );
+                                    {
+                                        app_action = AppAction::SwitchNetwork(Network::Regtest);
+                                    }
+                                })
+                                .response
+                                .labelled_by(network_label.id)
+                        });
 
                         if is_spv_connected {
                             response
@@ -766,8 +759,7 @@ impl NetworkChooserScreen {
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let restore_enabled =
-                        !self.legacy_restore_in_progress && !self.db_clear_in_progress;
+                    let restore_enabled = !self.legacy_restore_in_progress;
                     if ui
                         .add_enabled(restore_enabled, egui::Button::new("Restore from Previous Version"))
                         .clicked()
@@ -781,45 +773,6 @@ impl NetworkChooserScreen {
                         ui.spinner();
                     }
                 });
-                ui.add_space(12.0);
-
-                ui.label(
-                    egui::RichText::new("Remove all local data for the current network (wallets, contacts, identities, tokens, etc.).")
-                        .color(DashColors::text_secondary(dark_mode)),
-                );
-                ui.add_space(8.0);
-
-                let button_label = format!("Clear {} Database", self.current_network_label());
-                let clear_button = egui::Button::new(
-                    egui::RichText::new(button_label).color(DashColors::WHITE),
-                )
-                .fill(DashColors::ERROR)
-                .stroke(egui::Stroke::NONE)
-                .corner_radius(Shape::RADIUS_MD)
-                .min_size(egui::vec2(0.0, 36.0));
-
-                if ui
-                    .add_enabled(
-                        !self.db_clear_in_progress && !self.legacy_restore_in_progress,
-                        clear_button,
-                    )
-                    .clicked()
-                {
-                    let message = format!(
-                        "This removes the data used by this version for {}, including wallets, tokens, contacts, and cached identity data. If you updated from an earlier version, its read-only recovery database stays on this device and may still contain wallet recovery data. Continue?",
-                        self.current_network_label()
-                    );
-                    self.db_clear_dialog = Some(
-                        ConfirmationDialog::new("Clear Database", message)
-                            .confirm_text(Some("Delete Data"))
-                            .cancel_text(Some("Cancel"))
-                            .danger_mode(true),
-                    );
-                }
-
-                if self.db_clear_dialog.is_some() {
-                    app_action |= self.show_database_clear_confirmation(ui);
-                }
 
                 if wipe_platform_data_available(self.selected_role, self.current_network) {
                     ui.add_space(8.0);
@@ -1198,27 +1151,6 @@ impl NetworkChooserScreen {
                                     Some(SpvClearMessage::Error(err.to_string()));
                             }
                         }
-                    }
-                    ConfirmationStatus::Canceled => {
-                        // No-op
-                    }
-                }
-            }
-        }
-        AppAction::None
-    }
-
-    fn show_database_clear_confirmation(&mut self, ui: &mut Ui) -> AppAction {
-        if let Some(dialog) = self.db_clear_dialog.as_mut() {
-            let response = dialog.show(ui);
-            if let Some(result) = response.inner.dialog_response {
-                self.db_clear_dialog = None;
-                match result {
-                    ConfirmationStatus::Confirmed => {
-                        self.db_clear_in_progress = true;
-                        return AppAction::BackendTask(BackendTask::SystemTask(
-                            SystemTask::ClearNetworkDatabase,
-                        ));
                     }
                     ConfirmationStatus::Canceled => {
                         // No-op
@@ -1819,11 +1751,6 @@ impl ScreenLike for NetworkChooserScreen {
             if let Some(failure) = cleanup_failure {
                 banner.with_details(failure);
             }
-        } else if let BackendTaskSuccessResult::NetworkDatabaseCleared { .. } =
-            &backend_task_success_result
-        {
-            self.db_clear_in_progress = false;
-            self.refresh();
         } else if let BackendTaskSuccessResult::DapiNodesDiscovered {
             network,
             count,
@@ -1863,7 +1790,6 @@ impl ScreenLike for NetworkChooserScreen {
         // The app sends this screen's tasks under a dispatch context, so match
         // on the operation inside it.
         match context.operation() {
-            BackendTaskContext::ClearNetworkDatabase => self.db_clear_in_progress = false,
             BackendTaskContext::RestoreFromPreviousVersion => {
                 self.legacy_restore_in_progress = false;
             }
@@ -1886,7 +1812,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chooser_network_labels_match_the_labels_shown_before_database_clear() {
+    fn chooser_network_labels_name_each_network() {
         assert_eq!(chooser_network_label(Network::Mainnet), "Mainnet");
         assert_eq!(chooser_network_label(Network::Testnet), "Testnet");
         assert_eq!(chooser_network_label(Network::Devnet), "Devnet");

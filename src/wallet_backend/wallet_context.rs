@@ -39,8 +39,6 @@ type SingleKeyWallets = BTreeMap<SingleKeyHash, Arc<RwLock<SingleKeyWallet>>>;
 pub struct WalletContext {
     writer: Mutex<()>,
     state: RwLock<WalletState>,
-    #[cfg(test)]
-    single_key_verify_test_pause: Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
 }
 
 impl std::fmt::Debug for WalletContext {
@@ -102,31 +100,6 @@ impl Drop for WriterGuard<'_> {
 }
 
 impl WalletContext {
-    /// Pause the next imported-key password check twice on a two-party
-    /// barrier, after it decrypted a legacy entry and before it re-wraps it.
-    #[cfg(test)]
-    pub(crate) fn set_single_key_verify_test_pause(&self) -> std::sync::Arc<std::sync::Barrier> {
-        let pause = std::sync::Arc::new(std::sync::Barrier::new(2));
-        *self
-            .single_key_verify_test_pause
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(std::sync::Arc::clone(&pause));
-        pause
-    }
-
-    #[cfg(test)]
-    pub(crate) fn single_key_verify_test_pause_point(&self) {
-        let pause = self
-            .single_key_verify_test_pause
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(pause) = pause {
-            pause.wait();
-            pause.wait();
-        }
-    }
-
     /// Take the writer mutex, panicking if this thread already holds it.
     ///
     /// # Panics
@@ -477,6 +450,7 @@ impl WalletContext {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn clear(&self) {
         let _writer = self.lock_writer();
         *write_recover(&self.state) = WalletState::default();

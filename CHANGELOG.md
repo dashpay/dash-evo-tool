@@ -436,13 +436,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **Upgrade backups no longer pile up**: repeated failed upgrades no longer
   leave an identical backup on every attempt, and a failed upgrade that can
-  never succeed shows its message instead of retrying silently. Clearing a
-  network's data removes that network's upgrade backups; backups of the shared
-  app data are left to the retention setting. Removing a wallet or an identity
-  keeps upgrade backups.
-
-- **Clearing a network's data works with moved chain data**: chain-sync data
-  that was moved to another disk and linked back no longer stops the clear.
+  never succeed shows its message instead of retrying silently. Removing a
+  wallet or an identity keeps upgrade backups.
 
 - **Clearer identity funding errors**: when the wallet cannot save the data a
   payment needs, the message now distinguishes a busy or full store from other
@@ -1006,10 +1001,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   password is used for the update and is not kept unlocked afterwards.
 
 - **The previous version's database is kept on this device as a read-only
-  recovery copy**: it is never written to, and it is no longer erased by "Clear
-  Database" or "Remove Wallet". Those actions remove the data *this* version
-  uses; the older recovery database remains and may still contain wallet recovery
-  data, which both confirmation dialogs now say before you confirm. Because that
+  recovery copy**: it is never written to, and it is no longer erased by "Remove
+  Wallet". That action removes the data *this* version uses; the older recovery
+  database remains and may still contain wallet recovery data, which the
+  confirmation dialog now says before you confirm. Because that
   database is read-only, the "Clear Platform Addresses" developer tool is
   unavailable, and says why.
 
@@ -1112,6 +1107,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   note-level breakdown is unavailable in this release.
 
 ### Removed
+
+- The "Clear Database" action in Settings is removed. To remove a wallet from
+  this device, remove it from the wallet list.
 
 - Scheduled votes now use only the voting journal. Schedules from the previous
   SQLite storage are no longer imported or executed automatically; a startup

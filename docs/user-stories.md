@@ -350,7 +350,7 @@ As a user whose wallet data was copied before a storage upgrade, I want old upgr
 - The setting is one policy for every backup in the data directory, whichever network is open; a saved change applies to every network's backups as soon as the wallet data has opened.
 - The newest complete backup of each database is always kept, whatever its age, so the last recovery copy is never deleted automatically. A backup dated in the future because the system clock ran ahead is not treated as the newest until that date arrives. An empty or cut-off copy never counts as that backup; if no complete copy exists, the newest copy is kept anyway. A copy that cannot be read is never deleted automatically.
 - With "keep forever", no published backup is deleted automatically. Opening the data removes only unfinished copies left by a crash and exact duplicates of a newer backup.
-- Removing a wallet or an identity does not delete upgrade backups. Clearing a network's data deletes that network's wallet backups; backups of the shared app data stay under the retention setting.
+- Removing a wallet or an identity does not delete upgrade backups.
 
 ### WAL-035: Restore missing wallets, imported keys and identity keys from the previous version [Implemented]
 **Persona:** Alex, Priya, Jordan
@@ -1783,15 +1783,13 @@ As an expert user, I want the app to automatically begin SPV sync when it opens 
 - Disconnect stops sync on every network, including one left syncing in the background by a network switch.
 - A manual Disconnect, including stopping the startup sync screen, also cancels a connection that is still starting, on any network; the app does not connect afterwards.
 
-### NET-019: Clear all local data for a network [Implemented]
+### NET-019: Clear all local data for a network [Removed]
 **Persona:** Jordan, Priya
 
-As a user, I want to delete the local data this version uses for the current network — wallets, tokens, contacts, and cached identity data — so that I can reset the app to a clean state.
-
-- Danger-mode confirmation dialog before deletion; the deleted data cannot be recovered from within the app.
-- If an older recovery database exists, it remains untouched and may still contain wallet recovery data. The confirmation dialog says so before the user confirms.
-- Available for the currently selected network, including Mainnet.
-- Distinct from NET-011 (Wipe Platform data), which clears only cached Platform state on Devnet/Testnet.
+Withdrawn. The "Clear Database" action, which deleted the data this version
+uses for the current network (wallets, tokens, contacts and cached identity
+data), has been removed. A wallet is removed from this device individually
+from the wallet list.
 
 ### NET-020: Clear cached SPV data to force a resync [Implemented]
 **Persona:** Priya, Jordan

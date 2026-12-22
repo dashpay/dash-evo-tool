@@ -157,9 +157,7 @@ impl Database {
             // ManagedIdentity owns contact/profile/payment state and a
             // per-network k/v sidecar owns DET-only overlays (private
             // memo, blocked/rejected markers, timestamps, address index,
-            // address mapping). The sidecar sweep lives in
-            // `AppContext::clear_network_database` because the k/v
-            // adapter is not reachable from `Database`.
+            // address mapping).
             //
             // token / identity_token_balances / identity tables are no
             // longer managed (C7) — token registry, per-identity balances
@@ -195,11 +193,6 @@ impl Database {
 
             tx.commit()?;
         } // conn lock released here
-
-        // Shielded commitment-tree data now lives in a per-network sidecar
-        // SQLite file under `<spv_dir>/<network>/`, not in `data.db`. The
-        // `AppContext::clear_network_database` caller unlinks that file
-        // after this method returns successfully.
 
         Ok(())
     }

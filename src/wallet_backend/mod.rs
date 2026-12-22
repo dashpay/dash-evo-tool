@@ -523,13 +523,6 @@ struct Inner {
     token_sync_admission: TokenSyncAdmission,
     /// `WalletSeedHash` → upstream `WalletId`. See [`WalletId`].
     id_map: std::sync::RwLock<std::collections::BTreeMap<WalletSeedHash, WalletId>>,
-    /// Wallet unlocks, bootstraps, shielded binds, payments and lazy legacy
-    /// secret re-wraps (shared with [`SecretAccess`]) hold shared access.
-    /// Clear Database holds exclusive access from before the shielded reset
-    /// until it finishes deleting keys and wallets.
-    shielded_lifecycle: Arc<tokio::sync::RwLock<()>>,
-    #[cfg(test)]
-    shielded_bind_test_barrier: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
     registration_attempts: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -537,29 +530,11 @@ struct Inner {
     #[cfg(test)]
     registration_test_barrier: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
-    registration_test_pause: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
-    #[cfg(test)]
-    clear_test_pause: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
-    #[cfg(test)]
-    unlock_test_pause: std::sync::Mutex<Option<Arc<std::sync::Barrier>>>,
-    #[cfg(test)]
-    shielded_admission_requests: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
     registration_test_failure: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     bounded_shutdowns: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
-    clear_shielded_test_error: std::sync::Mutex<Option<PlatformWalletError>>,
-    #[cfg(test)]
-    clear_shielded_test_coordinator_missing: std::sync::atomic::AtomicBool,
-    #[cfg(test)]
-    clear_shielded_test_refusal: std::sync::atomic::AtomicBool,
-    #[cfg(test)]
     forget_wallet_local_state_test_failure: std::sync::atomic::AtomicBool,
-    /// Runs once at the end of [`WalletBackend::forget_all_wallets_local`],
-    /// standing in for a writer that lands while the wallets are still loaded.
-    #[cfg(test)]
-    after_forget_all_test_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Injected persister faults for the identity-funding account
     /// registration write. Inert until a test arms it.
     #[cfg(test)]
@@ -679,18 +654,6 @@ struct Inner {
 #[derive(Clone)]
 pub struct WalletBackend {
     inner: Arc<Inner>,
-}
-
-/// Outcome of the [`WalletBackend::forget_all_wallets_local`] "delete all local
-/// data" sweep: the upstream wallet ids whose watch-only persistor rows still
-/// need async removal, plus every delete failure so the caller reports a
-/// partial wipe instead of a false success.
-pub(crate) struct ClearAllOutcome {
-    pub(crate) upstream_ids: Vec<WalletId>,
-    /// Every HD wallet the sweep reached; their auth-pubkey caches need a
-    /// final [`WalletBackend::forget_auth_pubkey_caches`] once they are unloaded.
-    pub(crate) hd_seed_hashes: Vec<WalletSeedHash>,
-    pub(crate) failures: Vec<TaskError>,
 }
 
 impl std::fmt::Debug for WalletBackend {
@@ -881,13 +844,11 @@ impl WalletBackend {
         // headless). Wave C migrates consumers onto it; constructed now so
         // the prompt round-trips and the seam is live.
         let wallet_context = ctx.wallet_context().clone();
-        let shielded_lifecycle = Arc::new(tokio::sync::RwLock::new(()));
         let secret_access = SecretAccess::with_wallet_context(
             Arc::clone(&secret_store),
             prompt,
             network,
             Arc::clone(&wallet_context),
-            Arc::clone(&shielded_lifecycle),
         );
 
         let backend = Self {
@@ -898,9 +859,6 @@ impl WalletBackend {
                 token_balances: Arc::new(TokenBalanceStore::new()),
                 token_sync_admission: TokenSyncAdmission::default(),
                 id_map: std::sync::RwLock::new(std::collections::BTreeMap::new()),
-                shielded_lifecycle,
-                #[cfg(test)]
-                shielded_bind_test_barrier: std::sync::Mutex::new(None),
                 #[cfg(test)]
                 registration_attempts: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
@@ -908,27 +866,11 @@ impl WalletBackend {
                 #[cfg(test)]
                 registration_test_barrier: std::sync::Mutex::new(None),
                 #[cfg(test)]
-                registration_test_pause: std::sync::Mutex::new(None),
-                #[cfg(test)]
-                clear_test_pause: std::sync::Mutex::new(None),
-                #[cfg(test)]
-                unlock_test_pause: std::sync::Mutex::new(None),
-                #[cfg(test)]
-                shielded_admission_requests: std::sync::atomic::AtomicUsize::new(0),
-                #[cfg(test)]
                 registration_test_failure: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 bounded_shutdowns: Arc::clone(&ctx.test_wallet_backend_hooks.bounded_shutdowns),
                 #[cfg(test)]
-                clear_shielded_test_error: std::sync::Mutex::new(None),
-                #[cfg(test)]
-                clear_shielded_test_coordinator_missing: std::sync::atomic::AtomicBool::new(false),
-                #[cfg(test)]
-                clear_shielded_test_refusal: std::sync::atomic::AtomicBool::new(false),
-                #[cfg(test)]
                 forget_wallet_local_state_test_failure: std::sync::atomic::AtomicBool::new(false),
-                #[cfg(test)]
-                after_forget_all_test_hook: std::sync::Mutex::new(None),
                 #[cfg(test)]
                 persist_faults: persist_fault_test_support::PersistFaults::default(),
                 #[cfg(test)]
@@ -1449,18 +1391,6 @@ impl WalletBackend {
         if let Some(barrier) = registration_test_barrier {
             barrier.wait().await;
         }
-        #[cfg(test)]
-        let registration_test_pause = self
-            .inner
-            .registration_test_pause
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        #[cfg(test)]
-        if let Some(pause) = registration_test_pause {
-            pause.wait().await;
-            pause.wait().await;
-        }
         let outcome = flight
             .outcome
             .get_or_init(|| async {
@@ -1560,135 +1490,6 @@ impl WalletBackend {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Admission for a shielded bind or payment, held for its whole run. Waits
-    /// while Clear Database runs, so an operation that started behind it finds
-    /// the wallet already gone.
-    pub(crate) async fn shielded_operation_admission(
-        &self,
-    ) -> tokio::sync::RwLockReadGuard<'_, ()> {
-        #[cfg(test)]
-        self.inner
-            .shielded_admission_requests
-            .fetch_add(1, Ordering::SeqCst);
-        self.inner.shielded_lifecycle.read().await
-    }
-
-    /// Admit a password unlock without blocking the GUI thread during a clear.
-    pub(crate) fn try_admit_wallet_unlock(
-        &self,
-    ) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, TaskError> {
-        self.inner
-            .shielded_lifecycle
-            .try_read()
-            .map_err(|_| TaskError::WalletUnlockDuringClear)
-    }
-
-    /// How many shielded operation admissions were requested, granted or not.
-    #[cfg(test)]
-    pub(crate) fn shielded_admission_requests(&self) -> usize {
-        self.inner
-            .shielded_admission_requests
-            .load(Ordering::SeqCst)
-    }
-
-    /// Pause the next Clear Database twice on a two-party barrier, once it
-    /// excludes shielded operations and before it deletes anything.
-    #[cfg(test)]
-    pub(crate) fn set_clear_test_pause(&self) -> Arc<tokio::sync::Barrier> {
-        let pause = Arc::new(tokio::sync::Barrier::new(2));
-        *self
-            .inner
-            .clear_test_pause
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&pause));
-        pause
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn clear_test_pause_point(&self) {
-        let pause = self
-            .inner
-            .clear_test_pause
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(pause) = pause {
-            pause.wait().await;
-            pause.wait().await;
-        }
-    }
-
-    /// Admit Clear Database only when no wallet unlock, bootstrap, shielded
-    /// bind, payment or lazy legacy secret re-wrap holds shared access. The
-    /// clear never queues.
-    pub(crate) fn try_exclude_shielded_operations(
-        &self,
-    ) -> Result<tokio::sync::RwLockWriteGuard<'_, ()>, TaskError> {
-        self.inner
-            .shielded_lifecycle
-            .try_write()
-            .map_err(|_| TaskError::WalletDataClearShieldedBusy { source: None })
-    }
-
-    /// Pause the next password unlock twice on a two-party barrier, once it
-    /// holds its admission and before it verifies and saves the seed.
-    #[cfg(test)]
-    pub(crate) fn set_unlock_test_pause(&self) -> Arc<std::sync::Barrier> {
-        let pause = Arc::new(std::sync::Barrier::new(2));
-        *self
-            .inner
-            .unlock_test_pause
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&pause));
-        pause
-    }
-
-    #[cfg(test)]
-    pub(crate) fn unlock_test_pause_point(&self) {
-        let pause = self
-            .inner
-            .unlock_test_pause
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(pause) = pause {
-            pause.wait();
-            pause.wait();
-        }
-    }
-
-    /// Wallet ids the upstream manager holds, including loaded wallets no DET
-    /// wallet matches.
-    pub(crate) async fn upstream_wallet_ids(&self) -> Vec<WalletId> {
-        self.inner.pwm.wallet_ids().await
-    }
-
-    /// Pause the next shielded bind twice on a two-party barrier, once it holds
-    /// its wallet handle: when it gets there, and before it binds.
-    #[cfg(test)]
-    pub(crate) fn set_shielded_bind_test_barrier(&self) -> Arc<tokio::sync::Barrier> {
-        let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        *self
-            .inner
-            .shielded_bind_test_barrier
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&barrier));
-        barrier
-    }
-
-    /// Pause the next W2 registration twice on a two-party barrier, before it
-    /// publishes the wallet: when it gets there, and before it registers.
-    #[cfg(test)]
-    pub(crate) fn set_registration_test_pause(&self) -> Arc<tokio::sync::Barrier> {
-        let pause = Arc::new(tokio::sync::Barrier::new(2));
-        *self
-            .inner
-            .registration_test_pause
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&pause));
-        pause
-    }
-
     #[cfg(test)]
     pub(crate) fn set_registration_test_barrier(&self, parties: usize) {
         *self
@@ -1725,43 +1526,6 @@ impl WalletBackend {
         self.inner
             .swallow_next_unowned_removal
             .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Make the next shielded clear fail with `error` in place of upstream's
-    /// own result.
-    #[cfg(test)]
-    pub(crate) fn set_clear_shielded_test_error(&self, error: PlatformWalletError) {
-        *self
-            .inner
-            .clear_shielded_test_error
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error);
-    }
-
-    /// Make the shielded clear find no shielded coordinator configured.
-    #[cfg(test)]
-    pub(crate) fn set_clear_shielded_test_coordinator_missing(&self) {
-        self.inner
-            .clear_shielded_test_coordinator_missing
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Make the shielded clear return upstream's refusal for an operation in
-    /// flight, as `clear_shielded` gets it while a shielded payment runs.
-    #[cfg(test)]
-    pub(crate) fn set_clear_shielded_test_refusal(&self, refuse: bool) {
-        self.inner
-            .clear_shielded_test_refusal
-            .store(refuse, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_after_forget_all_test_hook(&self, hook: impl FnOnce() + Send + 'static) {
-        *self
-            .inner
-            .after_forget_all_test_hook
-            .lock()
-            .expect("test hook lock") = Some(Box::new(hook));
     }
 
     #[cfg(test)]
@@ -2101,7 +1865,7 @@ impl WalletBackend {
             .forget_wallet_local_state_test_failure
             .load(std::sync::atomic::Ordering::Relaxed)
         {
-            return Err(TaskError::WalletDataClearUnavailable);
+            return Err(TaskError::WalletBackendNotYetWired);
         }
 
         let mut first_error: Option<TaskError> = None;
@@ -2212,48 +1976,6 @@ impl WalletBackend {
         self.inner.id_map.read().ok()?.get(seed_hash).copied()
     }
 
-    /// Reset the upstream shielded coordinator for this network: quiesces the
-    /// 60-second sync loop and empties the coordinator's per-subwallet store so
-    /// the next bind cold-resyncs from index 0. Used by the "delete all local
-    /// data" sweep, which must keep its own data when this fails.
-    pub(crate) async fn clear_shielded(&self, data_dir: &Path) -> Result<(), TaskError> {
-        let path = shielded_database_path(data_dir, self.inner.network);
-        let path = std::path::absolute(&path).unwrap_or(path);
-        // Upstream reports a missing coordinator as a store error, like a
-        // failed reset; asked first, it is known to have cleared nothing.
-        let coordinator_missing = self.inner.pwm.shielded_coordinator().await.is_none();
-        #[cfg(test)]
-        let coordinator_missing = coordinator_missing
-            || self
-                .inner
-                .clear_shielded_test_coordinator_missing
-                .load(std::sync::atomic::Ordering::Relaxed);
-        if coordinator_missing {
-            return Err(TaskError::WalletDataClearShieldedUnavailable { path });
-        }
-        let map_error = |error| shielded_clear_error(error, path);
-        #[cfg(test)]
-        if let Some(error) = self
-            .inner
-            .clear_shielded_test_error
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
-            return Err(map_error(error));
-        }
-        #[cfg(test)]
-        if self
-            .inner
-            .clear_shielded_test_refusal
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return Err(map_error(PlatformWalletError::ShieldedOperationInProgress));
-        }
-
-        self.inner.pwm.clear_shielded().await.map_err(map_error)
-    }
-
     /// Remove a wallet from the upstream `det-<network>.sqlite` persistor
     /// (also detaches the shielded coordinator). The watch-only persistor row
     /// carries no seed, so this is safe to drive asynchronously after the sync
@@ -2285,103 +2007,6 @@ impl WalletBackend {
                 source: source.into(),
             }),
         }
-    }
-
-    /// Permanently wipe the DET-local state of EVERY wallet on this network —
-    /// the "delete all local data" sweep (F60). Enumerates every persisted HD
-    /// wallet (the wallet-meta sidecar) and every imported single key (the
-    /// single-key sidecar), so it reaches wallets that were never loaded into
-    /// memory this session, not just the in-memory set.
-    ///
-    /// Synchronous: it wipes the secret-bearing state (seed-envelope vault,
-    /// single-key vault, sidecars, shielded notes, session cache, in-memory
-    /// maps) with no runtime. Returns a [`ClearAllOutcome`] carrying the
-    /// upstream `WalletId`s whose watch-only persistor rows still need the async
-    /// [`Self::remove_upstream_wallet`] removal — the caller drives those
-    /// off-thread — plus every delete failure. Resilient to partial failure:
-    /// every wallet is attempted even after one fails.
-    pub(crate) fn forget_all_wallets_local(&self) -> ClearAllOutcome {
-        self.inner.profile_timestamps.clear();
-        let network = self.inner.network;
-
-        // HD wallets: enumerate from the persisted wallet-meta sidecar so a
-        // never-loaded wallet is still wiped.
-        let mut upstream_ids = Vec::new();
-        let mut hd_seed_hashes = Vec::new();
-        let mut failures: Vec<TaskError> = Vec::new();
-        for (seed_hash, _meta) in self.wallet_meta().list(network) {
-            hd_seed_hashes.push(seed_hash);
-            let wallet_id = self.registered_wallet_id(&seed_hash);
-            if let Some(id) = wallet_id {
-                upstream_ids.push(id);
-            }
-            // `forget_wallet_local_state` logs each failed step; keep only the
-            // returned first failure so the caller can report a partial wipe.
-            if let Err(e) = self.forget_wallet_local_state(&seed_hash, wallet_id) {
-                failures.push(e);
-            }
-        }
-
-        // Single-key wallets: enumerate from the persisted single-key sidecar
-        // and forget each (vault row + sidecar meta + index entry).
-        let single_key = self.single_key();
-        for key in single_key.list_persisted() {
-            if let Err(e) = single_key.forget(&key.address) {
-                tracing::warn!(
-                    address = %key.address,
-                    error = ?e,
-                    "Failed to forget single-key wallet during clear-all"
-                );
-                failures.push(e);
-            }
-        }
-
-        // Belt-and-suspenders: drop any remaining session-cached secrets
-        // (single-key forget does not clear the session cache).
-        self.forget_all_secrets();
-
-        #[cfg(test)]
-        if let Some(hook) = self
-            .inner
-            .after_forget_all_test_hook
-            .lock()
-            .expect("test hook lock")
-            .take()
-        {
-            hook();
-        }
-
-        ClearAllOutcome {
-            upstream_ids,
-            hd_seed_hashes,
-            failures,
-        }
-    }
-
-    /// Delete the auth-pubkey cache of every wallet in `seed_hashes`, returning
-    /// each failure. Call only once the wallets left the loaded
-    /// [`WalletContext`](wallet_context::WalletContext): from then on a warm
-    /// still in flight cannot write an entry back, so this deletion is final.
-    pub(crate) fn forget_auth_pubkey_caches(
-        &self,
-        seed_hashes: &[WalletSeedHash],
-    ) -> Vec<TaskError> {
-        let cache = self.auth_pubkey_cache();
-        seed_hashes
-            .iter()
-            .filter_map(|seed_hash| {
-                cache
-                    .delete(self.inner.network, seed_hash)
-                    .inspect_err(|error| {
-                        tracing::warn!(
-                            wallet = %hex::encode(seed_hash),
-                            ?error,
-                            "Failed to delete auth-pubkey cache after unloading wallets"
-                        );
-                    })
-                    .err()
-            })
-            .collect()
     }
 
     /// Start chain sync and the periodic upstream coordinators.
@@ -4095,23 +3720,6 @@ fn shield_capacity_exceeded_error(
     }
 }
 
-/// Classify a failed shielded clear. Upstream refuses before clearing
-/// anything while a shielded operation holds its admission or a sync pass
-/// does not drain (that one after cancelling sync); every other failure may
-/// come after part of the reset.
-fn shielded_clear_error(e: PlatformWalletError, path: std::path::PathBuf) -> TaskError {
-    match e {
-        PlatformWalletError::ShieldedOperationInProgress
-        | PlatformWalletError::ShutdownIncomplete(_) => TaskError::WalletDataClearShieldedBusy {
-            source: Some(Arc::new(e)),
-        },
-        e => TaskError::WalletDataClearShieldedResetFailed {
-            path,
-            source: Arc::new(e),
-        },
-    }
-}
-
 /// Map a [`PlatformWalletError`] from any shielded operation to the correct
 /// [`TaskError`] variant.
 ///
@@ -5123,29 +4731,6 @@ mod tests {
         platform_wallet::error::PlatformWalletError::Sdk(
             dash_sdk::Error::StateTransitionBroadcastError(broadcast_error),
         )
-    }
-
-    /// Upstream's two refusals of a shielded clear come before it clears
-    /// anything, so they are told apart from a reset that failed part-way.
-    #[test]
-    fn shielded_clear_refusals_are_busy_and_other_failures_are_not() {
-        let path = std::path::PathBuf::from("det-testnet-shielded.sqlite");
-        for refusal in [
-            PlatformWalletError::ShieldedOperationInProgress,
-            PlatformWalletError::ShutdownIncomplete("shielded sync pass did not drain".into()),
-        ] {
-            assert!(matches!(
-                shielded_clear_error(refusal, path.clone()),
-                TaskError::WalletDataClearShieldedBusy { .. }
-            ));
-        }
-        assert!(matches!(
-            shielded_clear_error(
-                PlatformWalletError::ShieldedStoreError("reset_commitment_tree failed".into()),
-                path,
-            ),
-            TaskError::WalletDataClearShieldedResetFailed { .. }
-        ));
     }
 
     /// Covers the managed-state seam after contact xpub derivation, including generation gating.

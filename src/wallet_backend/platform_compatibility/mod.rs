@@ -6,9 +6,7 @@ mod real_fixture_tests;
 mod storage_failure;
 #[cfg(test)]
 pub(crate) use engine::{LOCK_SUFFIX, backup_lock_path, bridge_backup_path};
-pub(crate) use engine::{
-    is_bridge_backup_name, prune_expired_backups, remove_backups, upstream_backup_timestamp,
-};
+pub(crate) use engine::{is_bridge_backup_name, prune_expired_backups, upstream_backup_timestamp};
 pub(crate) use storage_failure::StorageFailure;
 
 use std::fs::Metadata;

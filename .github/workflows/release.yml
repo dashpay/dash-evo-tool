@@ -150,6 +150,20 @@ jobs:
         env:
           PROTOC: /usr/local/bin/protoc
 
+      # The linux-arm64 build is killed (SIGTERM, no compiler error) late in the app
+      # crate's fat-LTO compile on a 16 GB runner; memory pressure is the hypothesis and
+      # the sender of the signal is unverified. Swap is a best-effort headroom that leaves
+      # the release profile alone; the report step after the build records the evidence.
+      - name: Add swap (arm64)
+        if: ${{ matrix.platform == 'linux-arm64' }}
+        run: |
+          df -hT /
+          if ! { sudo fallocate -l 16G /swapfile-build && sudo chmod 600 /swapfile-build \
+                 && sudo mkswap /swapfile-build && sudo swapon /swapfile-build; }; then
+            echo "::warning::Swap setup failed; building without swap"
+          fi
+          free -h
+
       - name: Build GUI
         run: |
           cargo build --release --target ${{ matrix.target }}
@@ -163,6 +177,17 @@ jobs:
           mv target/${{ matrix.target }}/release/det-cli${{ matrix.ext }} dash-evo-tool/det-cli${{ matrix.ext }}
         env:
           OPENSSL_STATIC: "1"
+
+      - name: Report memory use (arm64)
+        if: ${{ always() && matrix.platform == 'linux-arm64' }}
+        run: |
+          echo "=== memory after the build ==="
+          free -h || true
+          cat /proc/pressure/memory || true
+          cat "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.events" || true
+          echo "=== kernel and userspace OOM records ==="
+          sudo dmesg 2>&1 | grep -iE 'out of memory|oom|killed process' | tail -n 20 || true
+          sudo journalctl --no-pager -n 20 -u systemd-oomd -u earlyoom 2>&1 || true
 
       - name: Verify Windows binary is self-contained
         if: ${{ matrix.target == 'x86_64-pc-windows-gnu' }}

@@ -28,6 +28,10 @@ cleanup() {
   trap - EXIT
   if [ -n "${S:-}" ] && [ -f "$S/pids.bak" ]; then mv "$S/pids.bak" "$S/pids"; fi
   "$SESSION" stop --session "$N" >/dev/null 2>&1 || true
+  if [ -e "$WORK/det-gui-session-$N" ]; then # stop failed: keep the PID records so nothing leaks unseen
+    echo "selftest: teardown incomplete; kept $WORK (session $N and data dirs): run stop, then delete it by hand" >&2
+    exit $((rc ? rc : 1))
+  fi
   if [ -f "$WORK/datadirs" ]; then while read -r d; do rm -rf -- "$d"; done <"$WORK/datadirs"; fi
   rm -rf -- "$WORK"
   exit "$rc"
@@ -148,13 +152,25 @@ refuse "launch of an app that exits early" "app exited" \
 STATUS=$("$SESSION" status --session "$N")
 if grep -q '^app .* running' <<<"$STATUS"; then fail "app left running"; fi
 
-# A finished launch nobody collected is retired as a whole: records and exit status together.
+# An exited app whose status nobody collected blocks launch and keeps its status until stop-gui reports it.
 sleep 0.3 & STALE=$!
-echo "app $STALE $(. "$SESSION"; proc_start "$STALE")" >>"$S/pids"; echo "wrap $STALE 1" >>"$S/pids"
+echo "app $STALE $(. "$SESSION"; proc_start "$STALE")" >>"$S/pids"
+wait "$STALE"; echo 3 >"$S/app.exit"
+refuse "launch before the previous app was collected" "not collected" \
+  "$SESSION" launch --session "$N" --bin "$WORK/fake-app-exit" --det-cli "$WORK/fake-det-testnet"
+[ "$(<"$S/app.exit")" = 3 ] || fail "the refused launch lost the previous exit status"
+RC=0; "$SESSION" stop-gui --session "$N" >/dev/null 2>&1 || RC=$?
+[ "$RC" -eq 2 ] || fail "stop-gui must report the kept status 2, got $RC"
+if grep -qE '^(app|wrap) ' "$S/pids" || [ -e "$S/app.exit" ]; then fail "stop-gui left launch state behind"; fi
+ok "an uncollected app blocks launch and stop-gui still reports its status"
+
+# A launch that never recorded its app (wrapper gone, leftovers) is retired as a whole: records and exit status together.
+sleep 0.3 & STALE=$!
+echo "wrap $STALE 1" >>"$S/pids"
 wait "$STALE"; echo 3 >"$S/app.exit"
 ( . "$SESSION"; S=$S retire_launch ) || fail "retire_launch"
 if grep -qE '^(app|wrap) ' "$S/pids" || [ -e "$S/app.exit" ]; then fail "retire_launch left launch state behind"; fi
-ok "an uncollected launch is retired as a whole"
+ok "a launch without an app record is retired as a whole"
 
 # An incomplete launch (wrapper alive, no app recorded) blocks launch and keeps its state.
 sleep 300 & SLEEPER=$!

@@ -273,6 +273,8 @@ cmd_launch() {
   [[ $BIN == /* && -x $BIN ]] || die "--bin must be an absolute executable path"
   [[ $DET_CLI == /* && -x $DET_CLI ]] || die "--det-cli must be an absolute executable path (the network is checked before every launch)"
   if role_alive wrap || role_alive app; then die "an app is already running in this session (or its launch is incomplete): run stop-gui first"; fi
+  # A recorded app that exited keeps its status until stop-gui collects it; retire only launches that never recorded an app.
+  if [ -n "$(recorded app)" ]; then die "the previous app's exit was not collected: run stop-gui first"; fi
   retire_launch
 
   info=$(env -i PATH="$PATH" HOME="$S/home" DASH_EVO_DATA_DIR="$d" RUST_LOG=off "$DET_CLI" --standalone network-info) \

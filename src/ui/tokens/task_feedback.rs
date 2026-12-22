@@ -213,7 +213,9 @@ impl DomainFeedback for TokensFeedback {
                 }
             }
             // Only the creator's own failures: a shared text may be another screen's too.
-            TaskError::TokenCreatorReadTimeout { .. }
+            // A closed password prompt counts only as the creator's own attempt (`attempt`).
+            TaskError::IdentitySigningPasswordDeclined { .. }
+            | TaskError::TokenCreatorReadTimeout { .. }
             | TaskError::TokenCreatorChanged
             | TaskError::TokenCreatorOwnerNotFound
             | TaskError::TokenCreatorKeyUnavailable
@@ -353,6 +355,43 @@ mod tests {
                 .any(|text| text.contains("credits") || text.contains("changed")),
             "{texts:?}"
         );
+    }
+
+    /// A closed password prompt ends the attempt with a banner the next success must not leave.
+    #[test]
+    fn a_token_creation_success_retires_a_closed_password_prompt_banner() {
+        let ctx = egui::Context::default();
+        let owner = Identifier::from([9; 32]);
+        let declined = TaskError::IdentitySigningPasswordDeclined {
+            source_error: Box::new(dash_sdk::Error::Generic("prompt closed".into())),
+        };
+        let pay = BackendTaskContext::TokenCreatorRegistration {
+            network: Network::Testnet,
+        };
+        fail(&ctx, &pay, &declined);
+        assert!(global_banner_texts(&ctx).contains(&declined.to_string()));
+
+        react_with(&ctx, false, &confirmed(owner));
+
+        let texts = global_banner_texts(&ctx);
+        assert!(!texts.contains(&declined.to_string()), "{texts:?}");
+        assert!(
+            texts.iter().any(|text| text.contains("token was created")),
+            "{texts:?}"
+        );
+    }
+
+    /// The same prompt closed in another operation is not the creator's to retire.
+    #[test]
+    fn a_creator_success_keeps_a_closed_password_prompt_banner_of_another_task() {
+        let ctx = egui::Context::default();
+        let owner = Identifier::from([9; 32]);
+        let declined = TaskError::IdentitySigningPasswordDeclined {
+            source_error: Box::new(dash_sdk::Error::Generic("prompt closed".into())),
+        };
+        fail(&ctx, &BackendTaskContext::Other, &declined);
+        react_with(&ctx, false, &confirmed(owner));
+        assert!(global_banner_texts(&ctx).contains(&declined.to_string()));
     }
 
     /// A failure another screen shares, word for word, is not the creator's to retire.

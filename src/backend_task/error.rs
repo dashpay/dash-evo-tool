@@ -2249,9 +2249,27 @@ pub enum TaskError {
     /// An owner-key withdrawal was directed at an address other than the
     /// masternode's registered payout address, which the network does not allow.
     #[error(
-        "A withdrawal signed with your masternode owner key can only go to your registered payout address. To send to a different address, load your payout key and try again."
+        "The owner key can only withdraw to the registered payout address. Use that address, or select the current payout key if you have it and enter a different destination address."
     )]
     OwnerKeyWithdrawalNotAllowed,
+
+    #[error("The registered payout address could not be verified. Check your Dash connection and try again. If you have the current payout key, use it and enter a destination address.")]
+    OwnerKeyPayoutUnverified,
+
+    #[error("No usable payout key was found for this owner-key withdrawal. Refresh the masternode and try again. If you have the current payout key, use it and enter a destination address.")]
+    OwnerKeyPayoutKeyUnavailable,
+
+    #[error("The owner key would send this withdrawal to an address you may be unable to spend from. Wait for the network upgrade and try again. To withdraw sooner, update your payout address to one with a private key you control. Use that payout key and enter a destination address.")]
+    OwnerKeyP2shPayoutMismatch,
+
+    #[error("The current payout address differs from the address in the original registration. If you have the current payout key, import it if needed, then use it and enter a destination address.")]
+    OwnerKeyPayoutMismatch,
+
+    #[error("The payout registration could not be loaded. Try again when the Dash network is reachable. If you have the current payout key, use it and enter a destination address.")]
+    OwnerKeyPayoutRegistrationFetch {
+        #[source]
+        source: Box<SdkError>,
+    },
 
     /// No active key this app can sign with was available for the withdrawal —
     /// the chosen key may have been disabled, or no suitable transfer key is

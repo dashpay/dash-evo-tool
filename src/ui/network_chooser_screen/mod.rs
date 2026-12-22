@@ -1397,7 +1397,7 @@ fn backup_retention_saved_banner(
         0 => "Your backup retention setting was saved.".to_owned(),
         1 => "One old upgrade backup or unused shielded balance file was deleted.".to_owned(),
         count => {
-            format!("{count} old upgrade backups and unused shielded balance files were deleted.")
+            format!("{count} old upgrade backups or unused shielded balance files were deleted.")
         }
     };
     (message, MessageType::Success)
@@ -1406,10 +1406,10 @@ fn backup_retention_saved_banner(
 /// Confirmation text for switching to a stricter retention of `days` days.
 fn stricter_retention_confirmation(days: u16) -> String {
     if days == 1 {
-        "Upgrade backups older than one day, and unused shielded balance files from an earlier version that have not changed for one day, will be deleted now, and from then on automatically. Deleted files cannot be restored. Continue?".to_owned()
+        "Upgrade backups older than one day will be deleted now, and from then on automatically. The newest complete backup of each data file is always kept. Unused shielded balance files from an earlier version are deleted the same way once they have not changed for one day. Deleted files cannot be restored. Continue?".to_owned()
     } else {
         format!(
-            "Upgrade backups older than {days} days, and unused shielded balance files from an earlier version that have not changed for {days} days, will be deleted now, and from then on automatically. Deleted files cannot be restored. Continue?"
+            "Upgrade backups older than {days} days will be deleted now, and from then on automatically. The newest complete backup of each data file is always kept. Unused shielded balance files from an earlier version are deleted the same way once they have not changed for {days} days. Deleted files cannot be restored. Continue?"
         )
     }
 }
@@ -2033,7 +2033,7 @@ mod tests {
         );
         assert_eq!(
             backup_retention_saved_banner(3, false).0,
-            "3 old upgrade backups and unused shielded balance files were deleted."
+            "3 old upgrade backups or unused shielded balance files were deleted."
         );
         assert_eq!(
             backup_retention_saved_banner(3, true),

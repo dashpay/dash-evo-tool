@@ -37,13 +37,33 @@ fn prune_expired_legacy_shielded_files(
     max_age: std::time::Duration,
     now: SystemTime,
 ) -> std::io::Result<usize> {
-    let is_real_dir = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    // Missing, a symlink or not a directory: nothing to prune there.
+    let is_real_dir = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    };
     let (mut deleted, mut first_error) = (0, None);
     for network in crate::wallet_backend::all_networks() {
         let intent = DeletionIntent::NetworkClear { data_dir, network };
         let spv_dir = spv_storage_dir(data_dir, network);
-        if !spv_dir.parent().is_some_and(is_real_dir) || !is_real_dir(&spv_dir) {
-            continue;
+        let scannable = match spv_dir.parent() {
+            Some(root) => is_real_dir(root).and_then(|real| {
+                if real {
+                    is_real_dir(&spv_dir)
+                } else {
+                    Ok(false)
+                }
+            }),
+            None => Ok(false),
+        };
+        match scannable {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                first_error.get_or_insert(error);
+                continue;
+            }
         }
         for name in LEGACY_SHIELDED_FILES {
             for suffix in ["", "-wal", "-shm", "-journal"] {
@@ -392,6 +412,35 @@ mod tests {
             files.iter().all(|path| !path.exists()),
             "the other expired files are still deleted"
         );
+    }
+
+    /// An SPV directory that cannot be inspected is reported, never a silent success.
+    #[cfg(unix)]
+    #[test]
+    fn retention_reports_an_unreadable_spv_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = test_app_context(tmp.path());
+        let file = legacy_shielded_files(ctx.data_dir(), ctx.network).remove(0);
+        write_aged(&file, DAY * 120);
+        let spv_root = file.parent().unwrap().parent().unwrap().to_owned();
+        let set_mode = |mode| {
+            std::fs::set_permissions(&spv_root, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        set_mode(0o600);
+
+        let report = ctx.prune_expired_upgrade_backups();
+        set_mode(0o700);
+
+        assert!(
+            matches!(
+                report.failure,
+                Some(crate::backend_task::error::TaskError::UpgradeBackupCleanup { .. })
+            ),
+            "{:?}",
+            report.failure
+        );
+        assert!(file.exists());
     }
 
     #[test]

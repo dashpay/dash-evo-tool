@@ -2034,6 +2034,27 @@ async fn imported_key_unlock_rewraps_a_legacy_protected_key_to_tier2() {
         SecretScheme::Protected,
         "the unlock re-wrapped the key to Tier-2"
     );
+    let store = ctx.secret_store();
+    let seam = SecretSeam::new(&store);
+    let read = |password: &str| {
+        seam.get_secret_protected(
+            &single_key_namespace_id(),
+            &label,
+            &platform_wallet_storage::secrets::SecretString::new(password),
+        )
+    };
+    let stored = read(&passphrase)
+        .expect("the original password opens the Tier-2 entry")
+        .expect("the Tier-2 entry exists");
+    assert_eq!(
+        stored.expose_secret(),
+        raw.as_slice(),
+        "the Tier-2 entry holds the imported key"
+    );
+    assert!(
+        !matches!(read("not-the-password"), Ok(Some(_))),
+        "a wrong password does not open the Tier-2 entry"
+    );
     backend.shutdown().await;
 }
 

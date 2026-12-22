@@ -94,17 +94,14 @@ async fn deletion_paths_leave_every_untargeted_file_intact() {
             }
         }
     }
-    // Other networks' SPV data, the legacy shielded files the SPV clear leaves,
-    // the testnet backup retention keeps as the latest migration's snapshot,
-    // config, a pre-migration copy, current logs and a foreign-stem log.
+    // Other networks' SPV data, the testnet backup retention keeps as the latest
+    // migration's snapshot, config, a pre-migration copy, current logs and a
+    // foreign-stem log.
     sentinels.extend(
         [
             "spv/mainnet/blocks/segment.dat",
             "spv/mainnet/peers.dat",
-            "spv/mainnet/det-shielded.sqlite",
             "spv/mainnet.lock",
-            "spv/testnet/det-shielded.sqlite",
-            "spv/testnet/shielded-commitment-tree.sqlite",
             "backups/auto/pre-migration-det-testnet-2-to-3-20000102T000000Z.db",
             "data.db.premigration",
             "det.log",
@@ -116,8 +113,10 @@ async fn deletion_paths_leave_every_untargeted_file_intact() {
     for path in &sentinels {
         plant(path, old);
     }
-    // The newest backup of each database is kept by retention whatever its age.
+    // The newest backup of each database is kept by retention whatever its age,
+    // and a recent legacy shielded file is not expired.
     let newest: Vec<PathBuf> = [
+        "spv/mainnet/det-shielded.sqlite",
         "backups/auto/pre-migration-det-mainnet-1-to-2-20000101T000000Z.db",
         "det-app.sqlite.platform-67d4ef3-backup-new.sqlite",
         "det-testnet.sqlite.platform-67d4ef3-backup-new.sqlite",
@@ -140,6 +139,10 @@ async fn deletion_paths_leave_every_untargeted_file_intact() {
         "det-testnet.sqlite.platform-67d4ef3-backup-old.sqlite",
         "backups/auto/pre-migration-det-testnet-1-to-2-20000101T000000Z.db",
         "backups/data_backup_20000101_000000.db",
+        // Retention prune (global): expired legacy shielded files.
+        "spv/devnet/det-shielded.sqlite",
+        "spv/testnet/det-shielded.sqlite",
+        "spv/testnet/shielded-commitment-tree.sqlite-wal",
         // SPV-cache clear: testnet only.
         "spv/testnet/blocks/segment.dat",
         "spv/testnet/filters/nested/segment.dat",
@@ -170,7 +173,7 @@ async fn deletion_paths_leave_every_untargeted_file_intact() {
 
     let report = ctx.prune_expired_upgrade_backups();
     assert!(report.failure.is_none(), "{:?}", report.failure);
-    assert_eq!(report.deleted, 5, "retention prune");
+    assert_eq!(report.deleted, 8, "retention prune");
     ctx.remove_wallet(&seed_hash).expect("remove wallet");
     ctx.delete_local_qualified_identity(&identity.identity.id())
         .expect("remove identity");

@@ -439,6 +439,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   never succeed shows its message instead of retrying silently. Removing a
   wallet or an identity keeps upgrade backups.
 
+- **Old shielded balance files are deleted with expired upgrade backups**:
+  the unencrypted shielded balance files an earlier version left in each
+  network's chain-sync folder are no longer used. They are deleted under the
+  upgrade-backup retention setting once they have not changed for longer than
+  its period, and kept when backups are kept forever.
+
 - **Clearer identity funding errors**: when the wallet cannot save the data a
   payment needs, the message now distinguishes a busy or full store from other
   failures and says how to retry.

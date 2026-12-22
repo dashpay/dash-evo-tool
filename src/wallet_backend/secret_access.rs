@@ -2809,6 +2809,37 @@ mod tests {
         assert_eq!(prompt.ask_count(), 0, "unprotected legacy ⇒ no prompt");
     }
 
+    /// Resolving a legacy no-password seed re-stores it raw, so later reads skip
+    /// the legacy envelope.
+    #[tokio::test]
+    async fn legacy_unprotected_seed_is_restored_raw_on_first_resolve() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = fresh_store(dir.path());
+        let seed_hash: WalletSeedHash = [0x75; 32];
+        store_unprotected_hd(&store, &seed_hash, &SENTINEL_SEED);
+        let sa = access(Arc::clone(&store), Arc::new(TestPrompt::never()));
+        let view = WalletSeedView::new(&store);
+        assert_eq!(view.scheme(&seed_hash).unwrap(), SecretScheme::Absent);
+
+        let seed = sa
+            .with_secret(&SecretScope::HdSeed { seed_hash }, |pt| {
+                Ok(pt.expose_hd_seed().copied())
+            })
+            .await
+            .expect("a legacy no-password seed resolves");
+
+        assert_eq!(seed, Some(*SENTINEL_SEED));
+        assert_eq!(
+            view.scheme(&seed_hash).unwrap(),
+            SecretScheme::Unprotected,
+            "the seed is re-stored raw"
+        );
+        assert_eq!(
+            view.get_raw(&seed_hash).unwrap().map(|raw| *raw),
+            Some(*SENTINEL_SEED)
+        );
+    }
+
     /// Seam-first precedence: when BOTH a raw `seed.raw.v1` and a legacy
     /// envelope exist (the legal mid-migration state, TS-CRASH-01 read half),
     /// the raw value wins and the legacy is not consulted.

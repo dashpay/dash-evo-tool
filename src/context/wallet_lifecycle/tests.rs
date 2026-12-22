@@ -1913,6 +1913,130 @@ async fn remove_wallet_warns_when_local_secret_wipe_fails() {
     backend.shutdown().await;
 }
 
+/// A bootstrap queued for a wallet that removal has already evicted from the
+/// loaded wallets (its first step, before the secrets go) must not register the
+/// wallet upstream again from the seed that is still stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wallet_bootstrap_queued_before_a_removal_does_not_restore_the_wallet() {
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("ensure_wallet_backend should succeed offline");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let seed = crate::test_support::keys::seed();
+    let wallet = crate::model::wallet::Wallet::new_from_seed(seed, Network::Testnet, None, None)
+        .expect("build wallet");
+    let seed_hash = wallet.seed_hash();
+    WalletSeedView::new(&ctx.secret_store())
+        .set_raw(&seed_hash, &seed)
+        .expect("save the seed");
+    WalletMetaView::new(&ctx.app_kv())
+        .set(
+            Network::Testnet,
+            &seed_hash,
+            &WalletMeta {
+                xpub_encoded: wallet
+                    .master_bip44_ecdsa_extended_public_key
+                    .encode()
+                    .to_vec(),
+                ..Default::default()
+            },
+        )
+        .expect("save the wallet record");
+    let wallet = Arc::new(std::sync::RwLock::new(wallet));
+    ctx.wallet_context()
+        .insert_test_wallet(seed_hash, Arc::clone(&wallet));
+
+    ctx.wallet_context()
+        .remove_wallet(&seed_hash)
+        .expect("evict the wallet");
+    ctx.bootstrap_wallet_addresses_jit(&wallet).await;
+    let registered_after_removal = backend.is_wallet_registered(&seed_hash);
+
+    // Control: the same bootstrap registers the wallet while it is loaded.
+    ctx.wallet_context()
+        .insert_test_wallet(seed_hash, Arc::clone(&wallet));
+    ctx.bootstrap_wallet_addresses_jit(&wallet).await;
+    let registered_while_loaded = backend.is_wallet_registered(&seed_hash);
+    backend.shutdown().await;
+
+    assert!(
+        !registered_after_removal,
+        "the bootstrap must not register a removed wallet"
+    );
+    assert!(
+        registered_while_loaded,
+        "control: a loaded wallet is registered"
+    );
+}
+
+/// Unlocking a legacy password-protected imported key re-wraps it to Tier-2
+/// under the same password.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn imported_key_unlock_rewraps_a_legacy_protected_key_to_tier2() {
+    use crate::model::wallet::alias::AliasSource;
+    use crate::wallet_backend::secret_seam::{SecretScheme, SecretSeam};
+    use crate::wallet_backend::single_key::{
+        ImportPassphrase, label_for_address, single_key_namespace_id,
+    };
+    use crate::wallet_backend::single_key_entry::SingleKeyEntry;
+    use dash_sdk::dpp::dashcore::PrivateKey;
+
+    let (ctx, sender, _tmp) = offline_testnet_context();
+    ctx.ensure_wallet_backend(sender)
+        .await
+        .expect("wire backend");
+    let backend = ctx.wallet_backend().expect("backend wired");
+    let passphrase = hex::encode(crate::test_support::keys::secret_bytes());
+    let wif = crate::test_support::keys::wif(Network::Testnet);
+    let key = backend
+        .single_key()
+        .import_wif_with_passphrase(
+            &wif,
+            AliasSource::UserEntered("Legacy key".into()),
+            ImportPassphrase {
+                passphrase: Some(zeroize::Zeroizing::new(passphrase.clone())),
+                hint: None,
+            },
+        )
+        .expect("protected import");
+    let private_key = PrivateKey::from_wif(&wif).expect("wif");
+    let raw: zeroize::Zeroizing<[u8; 32]> = private_key.inner.to_bytes();
+    let public_key = private_key.public_key().inner.to_compressed().to_vec();
+    let payload = SingleKeyEntry::protected(&raw, &passphrase, None, public_key)
+        .expect("build legacy entry")
+        .encode()
+        .expect("encode legacy entry");
+    let label = label_for_address(&key.address);
+    ctx.secret_store()
+        .set(
+            &single_key_namespace_id(),
+            &label,
+            &platform_wallet_storage::secrets::SecretBytes::from_slice(&payload),
+        )
+        .expect("write legacy entry");
+    let scheme = || {
+        SecretSeam::new(&ctx.secret_store())
+            .scheme(&single_key_namespace_id(), &label)
+            .expect("vault scheme")
+    };
+    assert_eq!(
+        scheme(),
+        SecretScheme::Unprotected,
+        "precondition: the key is stored in the legacy format"
+    );
+
+    ctx.verify_single_key_passphrase(&key.address, &passphrase)
+        .expect("the correct password unlocks the key");
+
+    assert_eq!(
+        scheme(),
+        SecretScheme::Protected,
+        "the unlock re-wrapped the key to Tier-2"
+    );
+    backend.shutdown().await;
+}
+
 /// Removing a wallet drives upstream's native viewing-key cascade.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remove_wallet_reaps_persisted_shielded_viewing_keys() {

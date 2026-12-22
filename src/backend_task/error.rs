@@ -385,8 +385,9 @@ impl From<tokio::task::JoinError> for TaskError {
 /// Dash Core RPC error code: wallet file not specified (multi-wallet node).
 const RPC_WALLET_NOT_SPECIFIED: i32 = -19;
 
-/// Some expired upgrade backups remain after a retention setting save.
-pub(crate) const BACKUP_RETENTION_SAVED_CLEANUP_INCOMPLETE: &str = "Your backup retention setting was saved, but some old upgrade backups or unused shielded balance files could not be deleted. Check that no other program is using the app's data folder and that the app can write to it, then save the setting again. The app also tries again the next time it opens your wallet data.";
+/// Some expired upgrade backups or legacy shielded files remain after a retention
+/// setting save.
+pub(crate) const BACKUP_RETENTION_SAVED_CLEANUP_INCOMPLETE: &str = "Your backup retention setting was saved, but some old upgrade backups or unused shielded balance files could not be checked or deleted. Check that no other program is using the app's data folder and that the app can write to it, then restart the app to try again.";
 
 /// Shown when a read must wait for the masternode list: the message of
 /// [`TaskError::MasternodeListNotReady`] and [`TaskError::MasternodeListSyncPending`].
@@ -1929,9 +1930,10 @@ pub enum TaskError {
         source: crate::wallet_backend::KvAdapterError,
     },
 
-    /// Expired upgrade backups or legacy shielded files could not all be deleted.
+    /// Expired upgrade backups or legacy shielded files could not all be checked or
+    /// deleted.
     #[error(
-        "Some old upgrade backups or unused shielded balance files could not be deleted. Check that no other program is using the app's data folder and that the app can write to it, then save the backup retention setting again in Settings. The app also tries again the next time it opens your wallet data."
+        "Some old upgrade backups or unused shielded balance files could not be checked or deleted. Check that no other program is using the app's data folder and that the app can write to it, then restart the app to try again."
     )]
     UpgradeBackupCleanup {
         #[source]

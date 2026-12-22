@@ -161,7 +161,7 @@ impl AppContext {
             ),
             Some(error) => tracing::warn!(
                 ?error,
-                "Expired upgrade backups remain; retrying when wallet data next opens"
+                "Expired upgrade backups or legacy shielded files could not all be checked or deleted; retrying when wallet data next opens"
             ),
             None => {}
         }
@@ -439,6 +439,10 @@ mod tests {
     #[test]
     fn retention_reports_an_unreadable_spv_directory() {
         use std::os::unix::fs::PermissionsExt;
+        if !crate::test_support::file_modes_deny_access() {
+            eprintln!("skipped: file modes do not deny this process access");
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let ctx = test_app_context(tmp.path());
         let file = legacy_shielded_files(ctx.data_dir(), ctx.network).remove(0);

@@ -31,29 +31,32 @@ both builds import a wallet owning the same identities.
 ## Setup
 
 ```bash
-DATADIR=$(mktemp -d)
-cp .env.example "$DATADIR/.env"
-pgrep -af dash-evo-tool
+S=scripts/gui-testing/session.sh
+NAME=spv-disconnect-and-impor-$(head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n')   # unique per run
+$S check && $S start --name "$NAME"
+DATADIR=$($S prepare-profile --session "$NAME")
 
 # Build in the checkout under test and resolve BIN from Cargo's effective
 # target directory, as in the README ("How to run a scenario").
 BIN=<path to the build under test — baseline or development worktree binary>
 test -x "$BIN"
-LOG="$DATADIR/spv-disconnect-and-import.log"
-if [ -n "${DISPLAY:-}" ] && xdpyinfo >/dev/null 2>&1; then
-  DASH_EVO_DATA_DIR="$DATADIR" nohup "$BIN" >"$LOG" 2>&1 &
-else
-  echo "DISPLAY is unset or unreachable; not launching" >&2
-fi
+
+DET_CLI=<path to the det-cli built from the same commit as BIN>
+test -x "$DET_CLI"
+# A fresh profile defaults to Mainnet: select Testnet before the first launch.
+env -u MCP_API_KEY DASH_EVO_DATA_DIR="$DATADIR" RUST_LOG=off "$DET_CLI" --standalone network-switch network=testnet
+WID=$($S launch --session "$NAME" --bin "$BIN" --det-cli "$DET_CLI")
 ```
 
-Read the network indicator after launch. A fresh data directory starts on
-Mainnet, so if it is not **Testnet**, select Testnet in Settings ▸ Networks
-and confirm the indicator before continuing.
+The setup selects Testnet before the first start (a fresh profile defaults to
+Mainnet) and `launch` refuses to start otherwise; confirm the **Testnet**
+indicator on screen. Drive the window through `$S run --session "$NAME" -- ...`
+and close it with `$S stop-gui --session "$NAME"` (README, "How to run a
+scenario"); end the session with `$S stop --session "$NAME"`. For an A/B
+comparison give each build its own session and profile.
 
 Resize the window (see the README's "Known UI/environment quirks") before
-judging layout. Check `det.log` (and `det-stderr.log` from older builds) in
-`$DATADIR` for panics after each run.
+judging layout. Run `$S scan-logs --session "$NAME"` after each run.
 
 ## Procedure
 
@@ -63,7 +66,10 @@ judging layout. Check `det.log` (and `det-stderr.log` from older builds) in
    its own.
 2. **Connect again.** Press "Connect". Record that it connects, and then switch
    back and forth once more while connected.
-3. **Disconnect while starting.** Restart the app (auto-start on). Within the
+3. **Disconnect while starting.** First make sure the app is back on **Testnet**
+   (the GUI saves the selected network, and `launch` refuses a profile that is not
+   on Testnet), close it with `$S stop-gui --session "$NAME"` and start it again
+   with `launch` (auto-start on). Within the
    first seconds, press "Disconnect" on the Network screen, or on the startup
    sync screen choose Cancel and then "Stop syncing". Record the indicator for
    a minute: does it come online anyway?
@@ -72,7 +78,8 @@ judging layout. Check `det.log` (and `det-stderr.log` from older builds) in
 5. **Background network.** Start a connection on network A, switch to B
    without disconnecting, then press "Disconnect". Record whether A's
    connection continues (peer counts/log lines).
-6. **Import while connecting.** Use a fresh data directory. As soon as the
+6. **Import while connecting.** Use a fresh data directory (a new session with its
+   own `prepare-profile`, as in Setup). As soon as the
    app starts connecting, import `E2E_WALLET_MNEMONIC` through the import screen,
    choosing a small number of identities to check. Record the Identities list
    immediately and for several minutes, without pressing any manual load

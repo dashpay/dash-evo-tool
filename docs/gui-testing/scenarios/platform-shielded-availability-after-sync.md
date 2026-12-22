@@ -31,20 +31,38 @@ contract](../README.md#ab-build-comparison-contract).
 ## Setup
 
 ```bash
-DATADIR=$(mktemp -d)
-cp .env.example "$DATADIR/.env"
-pgrep -af dash-evo-tool
+S=scripts/gui-testing/session.sh
+NAME=platform-shielded-availa-$(head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n')   # unique per run
+$S check && $S start --name "$NAME"
+DATADIR=$($S prepare-profile --session "$NAME")
 
 BIN=<path to the build under test — baseline or development worktree binary>
 test -x "$BIN"
-LOG="$DATADIR/shielded-availability.log"
-DASH_EVO_DATA_DIR="$DATADIR" nohup "$BIN" >"$LOG" 2>&1 &
+
+DET_CLI=<path to the det-cli built from the same commit as BIN>
+test -x "$DET_CLI"
+# A fresh profile defaults to Mainnet: select Testnet before the first launch.
+env -u MCP_API_KEY DASH_EVO_DATA_DIR="$DATADIR" RUST_LOG=off "$DET_CLI" --standalone network-switch network=testnet
+WID=$($S launch --session "$NAME" --bin "$BIN" --det-cli "$DET_CLI")
 ```
+
+The setup selects Testnet before the first start (a fresh profile defaults to
+Mainnet) and `launch` refuses to start otherwise; confirm the **Testnet**
+indicator on screen. Drive the window through `$S run --session "$NAME" -- ...`,
+close it with `$S stop-gui --session "$NAME"`, check the logs with `$S scan-logs
+--session "$NAME"` and end the session with `$S stop --session "$NAME"` (see the
+README's [How to run a scenario](../README.md#how-to-run-a-scenario)). In a
+script, arm `trap '$S stop --session "$NAME"' EXIT` only after `start` succeeded
+and disarm it after the explicit `stop`. For an A/B comparison give each build its
+own session and profile.
 
 ## Procedure
 
-1. **Cold start.** Launch the app fresh (isolated data dir, no prior sync
-   state) and wait for SPV sync to complete. Record whether any generic
+1. **First launch.** Launch the app on the new profile from Setup. `det-cli
+   network-switch` can already have started the wallet backend on it (storage
+   preparation and a sync start; it returns early when Testnet is already saved), so
+   "no prior sync state" may not hold: record whether it did. A cold sync from a pristine
+   profile is **NOT COVERED** by this procedure. Wait for SPV sync to complete. Record whether any generic
    error banner (e.g. "An unexpected error occurred") appears purely as a
    side effect of sync completing.
 2. **Shielded action availability.** Once sync completes, record whether

@@ -16,21 +16,34 @@ network timing, needs a real broadcast, spans a flow `kittest` doesn't cover).
 ## Setup
 
 ```bash
-# Isolated data dir — never point at a real user's default location
-DATADIR=$(mktemp -d)
-cp .env.example "$DATADIR/.env"
-# ... any .env adjustments this scenario needs ...
+S=scripts/gui-testing/session.sh
+NAME=template-$(head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n')   # unique per run
+$S check && $S start --name "$NAME"
+DATADIR=$($S prepare-profile --session "$NAME")
 
-# Confirm no conflicting instance is already using this display/data dir
-pgrep -af dash-evo-tool
+# ... any .env adjustments this scenario needs ...
 
 TARGET_DIR=$(cargo metadata --format-version 1 --no-deps | \
   python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
 BIN="$TARGET_DIR/debug/dash-evo-tool"
 test -x "$BIN"
-LOG="$DATADIR/<scenario-slug>.log"
-DASH_EVO_DATA_DIR="$DATADIR" nohup "$BIN" >"$LOG" 2>&1 &
+
+DET_CLI="$TARGET_DIR/debug/det-cli"  # cargo build --bin det-cli --features cli
+test -x "$DET_CLI"
+# A fresh profile defaults to Mainnet: select Testnet before the first launch.
+env -u MCP_API_KEY DASH_EVO_DATA_DIR="$DATADIR" RUST_LOG=off "$DET_CLI" --standalone network-switch network=testnet
+WID=$($S launch --session "$NAME" --bin "$BIN" --det-cli "$DET_CLI")
 ```
+
+The setup selects Testnet before the first start (a fresh profile defaults to
+Mainnet) and `launch` refuses to start otherwise; confirm the **Testnet**
+indicator on screen. Drive the window through `$S run --session "$NAME" -- ...`,
+close it with `$S stop-gui --session "$NAME"`, check the logs with `$S scan-logs
+--session "$NAME"` and end the session with `$S stop --session "$NAME"` (see the
+README's [How to run a scenario](../README.md#how-to-run-a-scenario)). In a
+script, arm `trap '$S stop --session "$NAME"' EXIT` only after `start` succeeded
+and disarm it after the explicit `stop`. For an A/B comparison give each build its
+own session and profile.
 
 ## Procedure
 

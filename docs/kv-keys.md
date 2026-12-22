@@ -238,7 +238,7 @@ Source: `src/context/platform_address_db.rs`, `src/wallet_backend/platform_addre
 
 ## DashPay sidecar
 
-The per-network `det-<net>.sqlite` already partitions DashPay data by network, so no `<network>:` prefix is needed within a key. Owner-specific decisions and recovery state use `DetScope::Identity(&owner)`; the owner id is carried by the scope. The upstream soft-cascade reaps those values only when the owner identity row is deleted. DET unloads do not issue that delete, so `dashpay_clear_owner_overlays` explicitly clears the six identity-scoped families and the Global reverse-address mappings for that owner. Shared timestamps remain until the network-wide sweep.
+The per-network `det-<net>.sqlite` already partitions DashPay data by network, so no `<network>:` prefix is needed within a key. Owner-specific decisions and recovery state use `DetScope::Identity(&owner)`; the owner id is carried by the scope. The upstream soft-cascade reaps those values only when the owner identity row is deleted. DET unloads do not issue that delete, so `dashpay_clear_owner_overlays` explicitly clears the six identity-scoped families and the Global reverse-address mappings for that owner. Shared timestamps are never removed with an identity; they stay in the network's `det-<net>.sqlite`.
 
 | Key | Scope | Store | Value type | Notes |
 |-----|-------|-------|------------|-------|

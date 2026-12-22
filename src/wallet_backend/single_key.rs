@@ -320,7 +320,7 @@ impl<'a> SingleKeyView<'a> {
                 };
 
                 // Enumerate a new recovery secret before writing it: interruptions
-                // cannot strand it outside cold-start hydration or clear-all.
+                // cannot strand it outside cold-start hydration or removal.
                 if existing == ExistingKey::Keep {
                     self.persist_metadata(&imported)?;
                 }
@@ -410,9 +410,7 @@ impl<'a> SingleKeyView<'a> {
     /// object-password envelope under the same password (protection KEPT;
     /// `has_passphrase` stays true) — so there is no downgrade to surface and no
     /// notice to show. An already-Tier-2 entry is verified by unsealing and
-    /// needs no re-wrap. Callers hold the Clear Database admission
-    /// (`WalletBackend::try_admit_wallet_unlock`) so a re-wrap never lands
-    /// after Clear deleted the entry.
+    /// needs no re-wrap.
     pub fn verify_passphrase(&self, address: &str, passphrase: &str) -> Result<(), TaskError> {
         let label = label_for_address(address);
         match SecretSeam::new(self.secret_store).scheme(&single_key_namespace_id(), &label)? {
@@ -448,8 +446,6 @@ impl<'a> SingleKeyView<'a> {
                 // Decrypt to verify, then drop immediately — the binding is wiped
                 // on drop, so the plaintext never crosses back out of this method.
                 let verified: Zeroizing<[u8; 32]> = entry.decrypt(Some(passphrase))?;
-                #[cfg(test)]
-                self.context.single_key_verify_test_pause_point();
                 if entry.has_passphrase {
                     let pw = SecretString::new(passphrase);
                     SecretSeam::new(self.secret_store).put_secret_protected(

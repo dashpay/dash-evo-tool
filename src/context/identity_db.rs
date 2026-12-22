@@ -1568,8 +1568,8 @@ impl AppContext {
 
     /// Return the raw ids of every locally-stored identity, read from the
     /// Global enumeration index. Cheap — no blob decode. Used by callers
-    /// (e.g. the network-clear sweep) that need to fan an operation out
-    /// over each identity's [`DetScope::Identity`] scope.
+    /// (e.g. the legacy restore) that need to fan an operation out over every
+    /// stored identity.
     pub fn local_identity_ids(&self) -> std::result::Result<Vec<Identifier>, TaskError> {
         let kv = self.det_kv()?;
         Ok(load_identity_index(&kv)?

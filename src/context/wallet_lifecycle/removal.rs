@@ -4,7 +4,7 @@ use super::*;
 use crate::ui::MessageType;
 use crate::ui::components::MessageBanner;
 
-const WALLET_DATA_REMOVAL_WARNING: &str = "Some wallet data could not be deleted and may remain on this device. Open Network settings and clear this network's database to remove it.";
+const WALLET_DATA_REMOVAL_WARNING: &str = "Some wallet data could not be deleted and may remain on this device. Restart the app. If the wallet is listed again, remove it again.";
 
 fn show_wallet_data_removal_warning(ctx: &egui::Context, error: TaskError) {
     let handle = MessageBanner::set_global(ctx, WALLET_DATA_REMOVAL_WARNING, MessageType::Warning);
@@ -77,20 +77,6 @@ impl AppContext {
         }
 
         Ok(())
-    }
-
-    /// Delete the retained compatibility-upgrade backups of this network's wallet
-    /// database, which copy the wallet and identity history a network clear wipes.
-    ///
-    /// The shared app database's backups also hold other networks' data, so they are
-    /// left to time-based retention. Filesystem cleanup is available even when the
-    /// wallet backend could not be opened. Removing a single wallet or identity never
-    /// calls this: those backups also hold other wallets' data.
-    pub(crate) fn remove_upgrade_backups(&self) -> Result<(), TaskError> {
-        crate::wallet_backend::platform_compatibility::remove_backups(
-            &crate::wallet_backend::wallet_database_path(self.data_dir(), self.network),
-        )
-        .map_err(|source| TaskError::FileSystem { source })
     }
 }
 

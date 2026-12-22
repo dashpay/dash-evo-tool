@@ -1,4 +1,4 @@
-//! Time-based retention of storage-upgrade backups.
+//! Time-based retention of storage-upgrade backups and of the legacy shielded files.
 
 use super::*;
 use std::time::SystemTime;
@@ -8,6 +8,8 @@ use std::time::SystemTime;
 pub struct BackupPruneReport {
     /// Expired backups deleted. Undercounts when a location fails part-way.
     pub deleted: usize,
+    /// Expired legacy shielded files deleted. Undercounts on a failure.
+    pub deleted_legacy_shielded: usize,
     /// The first failure; the remaining expired backups are retried the next time
     /// wallet data opens.
     pub failure: Option<TaskError>,
@@ -25,9 +27,79 @@ pub(crate) fn retained_backup_databases(data_dir: &std::path::Path) -> Vec<std::
         .collect()
 }
 
+/// Plaintext shielded databases an earlier release left in each network's SPV directory.
+/// Nothing reads them; retention expires them, and their SQLite sidecars, like backups.
+const LEGACY_SHIELDED_FILES: [&str; 2] = ["det-shielded.sqlite", "shielded-commitment-tree.sqlite"];
+
+/// Delete every network's legacy shielded files last modified more than `max_age` ago.
+/// Only regular files in real (not symlinked) directories are deleted, because a link
+/// may lead into another profile's data; attempts all and returns the first failure.
+fn prune_expired_legacy_shielded_files(
+    data_dir: &Path,
+    max_age: std::time::Duration,
+    now: SystemTime,
+) -> std::io::Result<usize> {
+    // Missing, a symlink or not a directory: nothing to prune there.
+    let is_real_dir = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.is_dir()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    };
+    let (mut deleted, mut first_error) = (0, None);
+    for network in crate::wallet_backend::all_networks() {
+        let intent = DeletionIntent::NetworkClear { data_dir, network };
+        let spv_dir = spv_storage_dir(data_dir, network);
+        let scannable = match spv_dir.parent() {
+            Some(root) => is_real_dir(root).and_then(|real| {
+                if real {
+                    is_real_dir(&spv_dir)
+                } else {
+                    Ok(false)
+                }
+            }),
+            None => Ok(false),
+        };
+        match scannable {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                first_error.get_or_insert(error);
+                continue;
+            }
+        }
+        for name in LEGACY_SHIELDED_FILES {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let path = spv_dir.join(format!("{name}{suffix}"));
+                let outcome = std::fs::symlink_metadata(&path).and_then(|metadata| {
+                    if metadata.is_file()
+                        && crate::model::backup_retention::backup_expired(
+                            metadata.modified()?,
+                            now,
+                            max_age,
+                        )
+                    {
+                        delete_file(&path, intent).map(|()| 1)
+                    } else {
+                        Ok(0)
+                    }
+                });
+                match outcome {
+                    Ok(count) => deleted += count,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+        }
+    }
+    first_error.map_or(Ok(deleted), Err)
+}
+
 impl AppContext {
     /// Delete expired upgrade and legacy backups of every database in the data directory,
-    /// keeping each database's newest usable one; attempts all and reports the first failure.
+    /// keeping each database's newest usable one, and expired legacy shielded files;
+    /// attempts all and reports the first failure.
     pub(crate) fn prune_expired_upgrade_backups(&self) -> BackupPruneReport {
         let now = SystemTime::now();
         let mut report = BackupPruneReport::default();
@@ -41,7 +113,7 @@ impl AppContext {
         let Some(max_age) = retention.max_age() else {
             return report;
         };
-        let outcomes = retained_backup_databases(self.data_dir())
+        let backups = retained_backup_databases(self.data_dir())
             .into_iter()
             .map(|database| {
                 crate::wallet_backend::platform_compatibility::prune_expired_backups(
@@ -50,9 +122,15 @@ impl AppContext {
             })
             .chain(std::iter::once(
                 crate::database::legacy_backups::prune_expired(self.data_dir(), max_age, now),
-            ));
-        for outcome in outcomes {
+            ))
+            .map(|outcome| (outcome, false));
+        let legacy_shielded = std::iter::once((
+            prune_expired_legacy_shielded_files(self.data_dir(), max_age, now),
+            true,
+        ));
+        for (outcome, is_legacy_shielded) in backups.chain(legacy_shielded) {
             match outcome {
+                Ok(count) if is_legacy_shielded => report.deleted_legacy_shielded += count,
                 Ok(count) => report.deleted += count,
                 Err(source) => {
                     report
@@ -61,11 +139,12 @@ impl AppContext {
                 }
             }
         }
-        if report.deleted > 0 {
+        if report.deleted > 0 || report.deleted_legacy_shielded > 0 {
             tracing::info!(
                 deleted = report.deleted,
+                deleted_legacy_shielded = report.deleted_legacy_shielded,
                 ?retention,
-                "Deleted expired upgrade backups"
+                "Deleted expired upgrade backups and legacy shielded files"
             );
         }
         report
@@ -82,7 +161,7 @@ impl AppContext {
             ),
             Some(error) => tracing::warn!(
                 ?error,
-                "Expired upgrade backups remain; retrying when wallet data next opens"
+                "Expired upgrade backups or legacy shielded files could not all be checked or deleted; retrying when wallet data next opens"
             ),
             None => {}
         }
@@ -103,6 +182,14 @@ mod tests {
         let report = ctx.prune_expired_upgrade_backups();
         assert!(report.failure.is_none(), "{:?}", report.failure);
         report.deleted
+    }
+
+    /// Legacy shielded files deleted by one pass, which must delete no backup.
+    fn pruned_legacy(ctx: &crate::context::AppContext) -> usize {
+        let report = ctx.prune_expired_upgrade_backups();
+        assert!(report.failure.is_none(), "{:?}", report.failure);
+        assert_eq!(report.deleted, 0, "no backup is planted");
+        report.deleted_legacy_shielded
     }
 
     fn write_aged(path: &Path, age: Duration) {
@@ -210,6 +297,189 @@ mod tests {
             .exists(),
             "a database without backups is not locked or touched"
         );
+    }
+
+    /// Every legacy shielded file (and SQLite sidecar) under `network`'s SPV directory.
+    fn legacy_shielded_files(
+        dir: &Path,
+        network: dash_sdk::dpp::dashcore::Network,
+    ) -> Vec<std::path::PathBuf> {
+        let spv = crate::wallet_backend::spv_storage_dir(dir, network);
+        ["det-shielded.sqlite", "shielded-commitment-tree.sqlite"]
+            .into_iter()
+            .flat_map(|name| {
+                ["", "-wal", "-shm", "-journal"].map(|suffix| spv.join(format!("{name}{suffix}")))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn retention_deletes_expired_legacy_shielded_files_of_every_network() {
+        use dash_sdk::dpp::dashcore::Network;
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = test_app_context(tmp.path());
+        let dir = ctx.data_dir();
+        let expired: Vec<_> = [Network::Testnet, Network::Mainnet]
+            .into_iter()
+            .flat_map(|network| legacy_shielded_files(dir, network))
+            .collect();
+        let fresh = legacy_shielded_files(dir, Network::Devnet);
+        let spv = crate::wallet_backend::spv_storage_dir(dir, Network::Testnet);
+        let unrelated = [
+            spv.join("peers.dat"),
+            spv.join("det-shielded.sqlite.bak"),
+            crate::wallet_backend::shielded_database_path(dir, Network::Testnet),
+        ];
+        for path in expired.iter().chain(&unrelated) {
+            write_aged(path, DAY * 120);
+        }
+        for path in &fresh {
+            write_aged(path, DAY);
+        }
+
+        assert_eq!(pruned_legacy(&ctx), expired.len());
+
+        assert!(expired.iter().all(|path| !path.exists()));
+        assert!(fresh.iter().chain(&unrelated).all(|path| path.exists()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retention_never_follows_a_symlinked_legacy_shielded_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = test_app_context(tmp.path());
+        let target = ctx.data_dir().join("notes.txt");
+        write_aged(&target, DAY * 120);
+        let link = legacy_shielded_files(ctx.data_dir(), ctx.network).remove(0);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert_eq!(pruned_legacy(&ctx), 0);
+
+        assert!(link.symlink_metadata().is_ok(), "the link is kept");
+        assert!(target.exists(), "the link target is kept");
+    }
+
+    /// A symlinked `spv` or network directory may lead into another profile's data:
+    /// retention never prunes through it.
+    #[cfg(unix)]
+    #[test]
+    fn retention_never_prunes_through_a_symlinked_spv_directory() {
+        for link_spv_root in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let ctx = test_app_context(tmp.path());
+            let other_profile = tempfile::tempdir().unwrap();
+            let network_dir = crate::wallet_backend::spv_storage_dir(ctx.data_dir(), ctx.network);
+            let (link, target) = if link_spv_root {
+                let root = network_dir.parent().unwrap().to_owned();
+                (
+                    root.clone(),
+                    other_profile.path().join(root.file_name().unwrap()),
+                )
+            } else {
+                (
+                    network_dir.clone(),
+                    other_profile.path().join("spv-network"),
+                )
+            };
+            let foreign = legacy_shielded_files(ctx.data_dir(), ctx.network)
+                .into_iter()
+                .map(|path| target.join(path.strip_prefix(&link).unwrap()))
+                .collect::<Vec<_>>();
+            for path in &foreign {
+                write_aged(path, DAY * 120);
+            }
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+
+            assert_eq!(
+                pruned_legacy(&ctx),
+                0,
+                "symlinked spv root: {link_spv_root}"
+            );
+            assert!(
+                foreign.iter().all(|path| path.exists()),
+                "files behind a symlinked directory are kept (spv root: {link_spv_root})"
+            );
+        }
+    }
+
+    /// A refused file is reported, and every other expired legacy file is still deleted.
+    #[cfg(unix)]
+    #[test]
+    fn retention_reports_a_refused_legacy_shielded_file_and_deletes_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = test_app_context(tmp.path());
+        let mut files = legacy_shielded_files(ctx.data_dir(), ctx.network);
+        for path in &files {
+            write_aged(path, DAY * 120);
+        }
+        let linked = files.remove(0);
+        std::fs::hard_link(&linked, ctx.data_dir().join("linked-copy")).unwrap();
+
+        let report = ctx.prune_expired_upgrade_backups();
+
+        assert!(
+            matches!(
+                report.failure,
+                Some(crate::backend_task::error::TaskError::UpgradeBackupCleanup { .. })
+            ),
+            "{:?}",
+            report.failure
+        );
+        assert!(linked.exists(), "a hard-linked file is never deleted");
+        assert!(
+            files.iter().all(|path| !path.exists()),
+            "the other expired files are still deleted"
+        );
+    }
+
+    /// An SPV directory that cannot be inspected is reported, never a silent success.
+    #[cfg(unix)]
+    #[test]
+    fn retention_reports_an_unreadable_spv_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        if !crate::test_support::file_modes_deny_access() {
+            eprintln!("skipped: file modes do not deny this process access");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = test_app_context(tmp.path());
+        let file = legacy_shielded_files(ctx.data_dir(), ctx.network).remove(0);
+        write_aged(&file, DAY * 120);
+        let spv_root = file.parent().unwrap().parent().unwrap().to_owned();
+        let set_mode = |mode| {
+            std::fs::set_permissions(&spv_root, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        set_mode(0o600);
+
+        let report = ctx.prune_expired_upgrade_backups();
+        set_mode(0o700);
+
+        assert!(
+            matches!(
+                report.failure,
+                Some(crate::backend_task::error::TaskError::UpgradeBackupCleanup { .. })
+            ),
+            "{:?}",
+            report.failure
+        );
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn keep_forever_keeps_legacy_shielded_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = test_app_context(tmp.path());
+        ctx.set_backup_retention(BackupRetention::KeepForever)
+            .unwrap();
+        let files = legacy_shielded_files(ctx.data_dir(), ctx.network);
+        for path in &files {
+            write_aged(path, DAY * 4000);
+        }
+
+        assert_eq!(pruned_legacy(&ctx), 0);
+        assert!(files.iter().all(|path| path.exists()));
     }
 
     #[test]

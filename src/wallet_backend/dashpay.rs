@@ -205,7 +205,7 @@ pub(crate) fn derive_contact_info_encryption_keys(
 // upstream soft-cascade does not reach them: it fires on a row `DELETE`
 // against the upstream `identities` table, which DET never issues (see
 // `AppContext::delete_local_qualified_identity`). `timestamps` is shared
-// between owners and is left to the network-wide sweep.
+// between owners and is never cleared per identity.
 
 /// Mark a contact as blocked. Value: empty (`()`). Presence is the signal.
 /// Scope: [`DetScope::Identity(&owner)`] — blocking is the acting identity's
@@ -289,13 +289,6 @@ impl ProfileTimestamps {
             pending.remove(owner);
         }
         value
-    }
-
-    pub(super) fn clear(&self) {
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
     }
 }
 /// DET-local private memo for a contact (nickname / notes / hidden).
@@ -1483,10 +1476,7 @@ impl WalletBackend {
     ///
     /// `timestamps` is the one DashPay family left alone: it is keyed by the
     /// entity (contact, request, transaction) and shared between owners, so
-    /// pruning it per owner would delete another identity's timestamps. The
-    /// wholesale `det:dashpay:` Global sweep in
-    /// [`crate::context::AppContext::clear_network_database`] is the only thing
-    /// entitled to drop it.
+    /// pruning it per owner would delete another identity's timestamps.
     pub fn dashpay_clear_owner_overlays(&self, owner: &Identifier) -> Result<(), TaskError> {
         let owner_buf = owner.to_buffer();
         let scope = DetScope::Identity(&owner_buf);
@@ -2858,238 +2848,6 @@ mod tests {
             .expect("kv read")
             .expect("counter must have been initialized");
         assert_eq!(final_state.next_send_index, 100);
-    }
-
-    // -------------------------------------------------------------------
-    // D4d / Wave 2: the network-clear path
-    // (`AppContext::clear_network_database`) must hit every overlay the
-    // adapter writes. Wave 2 split the overlays across two scopes: the
-    // Global-scoped markers/timestamps/addr-map come out in one
-    // `det:dashpay:` prefix sweep; the per-contact private memo and
-    // address-index moved to each owner's `DetScope::Identity` scope and
-    // are cleared per owner. A miss in either half leaks DET-only state
-    // across a "Clear network data" action.
-    // -------------------------------------------------------------------
-
-    /// D4d-Sweep1: the three Global overlays share the `det:dashpay:`
-    /// prefix and come out of one Global sweep; the six Identity-scoped
-    /// overlays do NOT (they live under the owner scope). The owner-scoped set
-    /// includes private data, address cursors, three decision markers, and the
-    /// paid-action recovery journal.
-    #[test]
-    fn d4d_global_overlays_share_prefix_identity_overlays_do_not() {
-        let kv = empty_kv();
-        let owner_id = id_from_byte(1);
-        let owner = owner_id.to_buffer();
-        let contact = id_from_byte(2);
-        let addr = "yXyqJv6gP2c8RXAhYQ7v6XwxSqUf7vXKfA";
-
-        // Three Global overlays (timestamps, payment timestamps, addr map).
-        kv.put::<(i64, i64)>(
-            DetScope::Global,
-            &sidecar_key(KV_PREFIX_TIMESTAMPS, &contact),
-            &(111, 222),
-        )
-        .unwrap();
-        kv.put::<(i64, Option<i64>)>(
-            DetScope::Global,
-            &format!("{KV_PREFIX_TIMESTAMPS}tx:abc123"),
-            &(333, Some(444)),
-        )
-        .unwrap();
-        kv.put::<([u8; 32], u32)>(
-            DetScope::Global,
-            &addr_map_sidecar_key(&owner_id, addr),
-            &(contact.to_buffer(), 1),
-        )
-        .unwrap();
-
-        // Six Identity-scoped overlays under the owner.
-        kv.put::<ContactPrivateInfo>(
-            DetScope::Identity(&owner),
-            &sidecar_key(KV_PREFIX_PRIVATE, &contact),
-            &ContactPrivateInfo::default(),
-        )
-        .unwrap();
-        kv.put::<ContactAddressIndex>(
-            DetScope::Identity(&owner),
-            &sidecar_key(KV_PREFIX_ADDRESS_INDEX, &contact),
-            &ContactAddressIndex {
-                owner_identity_id: owner_id.to_buffer().to_vec(),
-                contact_identity_id: contact.to_buffer().to_vec(),
-                next_send_index: 1,
-                highest_receive_index: 0,
-                bloom_registered_count: 0,
-            },
-        )
-        .unwrap();
-        kv.put::<()>(
-            DetScope::Identity(&owner),
-            &sidecar_key(KV_PREFIX_BLOCKED, &contact),
-            &(),
-        )
-        .unwrap();
-        kv.put::<()>(
-            DetScope::Identity(&owner),
-            &sidecar_key(KV_PREFIX_DECLINED, &contact),
-            &(),
-        )
-        .unwrap();
-        kv.put::<()>(
-            DetScope::Identity(&owner),
-            &sidecar_key(KV_PREFIX_WITHDRAWN, &contact),
-            &(),
-        )
-        .unwrap();
-        kv.put::<ContactRequestActionPhase>(
-            DetScope::Identity(&owner),
-            &request_action_key(ContactRequestActionKind::Decline, &contact),
-            &ContactRequestActionPhase::MarkerPending,
-        )
-        .unwrap();
-
-        let global = kv
-            .list(DetScope::Global, Some("det:dashpay:"))
-            .expect("global sidecar listing must succeed");
-        assert_eq!(
-            global.len(),
-            3,
-            "three Global overlays enumerated: {global:?}"
-        );
-        for k in &global {
-            assert!(k.starts_with("det:dashpay:"), "non-DashPay key: {k}");
-        }
-
-        // The Identity-scoped overlays are invisible to the Global sweep
-        // but present under the owner scope.
-        let owned = kv
-            .list(DetScope::Identity(&owner), Some("det:dashpay:"))
-            .expect("owner sidecar listing must succeed");
-        assert_eq!(owned.len(), 6, "six owner-scoped overlays: {owned:?}");
-    }
-
-    /// D4d-Sweep2: the combined clear (Global prefix sweep + per-owner
-    /// Identity clear) drains every overlay — mirrors what
-    /// `AppContext::clear_network_database` does post-Wave-2.
-    #[test]
-    fn d4d_combined_clear_drains_global_and_owner_overlays() {
-        let kv = empty_kv();
-        let owner = id_from_byte(1).to_buffer();
-        let contact = id_from_byte(2);
-
-        // A Global overlay (timestamps) plus the six owner-scoped overlays.
-        kv.put::<(i64, i64)>(
-            DetScope::Global,
-            &sidecar_key(KV_PREFIX_TIMESTAMPS, &contact),
-            &(1, 2),
-        )
-        .unwrap();
-        kv.put::<()>(
-            DetScope::Identity(&owner),
-            &sidecar_key(KV_PREFIX_BLOCKED, &contact),
-            &(),
-        )
-        .unwrap();
-        kv.put::<()>(
-            DetScope::Identity(&owner),
-            &sidecar_key(KV_PREFIX_DECLINED, &contact),
-            &(),
-        )
-        .unwrap();
-        kv.put::<()>(
-            DetScope::Identity(&owner),
-            &sidecar_key(KV_PREFIX_WITHDRAWN, &contact),
-            &(),
-        )
-        .unwrap();
-        kv.put::<ContactPrivateInfo>(
-            DetScope::Identity(&owner),
-            &sidecar_key(KV_PREFIX_PRIVATE, &contact),
-            &ContactPrivateInfo {
-                nickname: "alice".into(),
-                notes: "n".into(),
-                is_hidden: false,
-            },
-        )
-        .unwrap();
-        kv.put::<ContactAddressIndex>(
-            DetScope::Identity(&owner),
-            &sidecar_key(KV_PREFIX_ADDRESS_INDEX, &contact),
-            &ContactAddressIndex {
-                owner_identity_id: owner.to_vec(),
-                contact_identity_id: contact.to_buffer().to_vec(),
-                next_send_index: 3,
-                highest_receive_index: 0,
-                bloom_registered_count: 0,
-            },
-        )
-        .unwrap();
-        kv.put::<ContactRequestActionPhase>(
-            DetScope::Identity(&owner),
-            &request_action_key(ContactRequestActionKind::Cancel, &contact),
-            &ContactRequestActionPhase::HideCommitted,
-        )
-        .unwrap();
-        // Drop one unrelated global key to confirm the sweep is scoped.
-        kv.put::<u32>(DetScope::Global, "mainnet:scheduled_votes:1", &7)
-            .unwrap();
-
-        // Global prefix sweep.
-        for k in kv.list(DetScope::Global, Some("det:dashpay:")).unwrap() {
-            kv.delete(DetScope::Global, &k).unwrap();
-        }
-        // Per-owner Identity-scope clear — mirrors `dashpay_clear_owner_overlays`.
-        for prefix in [
-            KV_PREFIX_PRIVATE,
-            KV_PREFIX_ADDRESS_INDEX,
-            KV_PREFIX_BLOCKED,
-            KV_PREFIX_DECLINED,
-            KV_PREFIX_WITHDRAWN,
-            KV_PREFIX_REQUEST_ACTION,
-        ] {
-            for k in kv.list(DetScope::Identity(&owner), Some(prefix)).unwrap() {
-                kv.delete(DetScope::Identity(&owner), &k).unwrap();
-            }
-        }
-
-        assert!(
-            kv.list(DetScope::Global, Some("det:dashpay:"))
-                .unwrap()
-                .is_empty(),
-            "Global DashPay overlays must be empty after the sweep"
-        );
-        assert!(
-            kv.list(DetScope::Identity(&owner), Some("det:dashpay:"))
-                .unwrap()
-                .is_empty(),
-            "owner-scoped DashPay overlays must be empty after the clear"
-        );
-        // Unrelated key survives.
-        assert_eq!(
-            kv.get::<u32>(DetScope::Global, "mainnet:scheduled_votes:1")
-                .unwrap(),
-            Some(7)
-        );
-    }
-
-    /// D4d-Sweep3: the prefix sweep is precision-scoped — keys for
-    /// unrelated overlays (settings, scheduled votes, shielded sidecar,
-    /// etc.) must not be caught by `det:dashpay:`.
-    #[test]
-    fn d4d_prefix_sweep_skips_non_dashpay_keys() {
-        let kv = empty_kv();
-        kv.put::<u32>(DetScope::Global, "mainnet:settings:v1", &1)
-            .unwrap();
-        kv.put::<u32>(DetScope::Global, "mainnet:shielded:sync_cursor", &2)
-            .unwrap();
-        kv.put::<u32>(DetScope::Global, "det:other_domain:x", &3)
-            .unwrap();
-
-        let keys = kv.list(DetScope::Global, Some("det:dashpay:")).unwrap();
-        assert!(
-            keys.is_empty(),
-            "prefix sweep must not see non-DashPay overlays: {keys:?}"
-        );
     }
 
     // -------------------------------------------------------------------

@@ -23,9 +23,7 @@ use crate::model::wallet::single_key::SingleKeyWallet;
 use crate::model::wallet::{Wallet, WalletSeedHash};
 use crate::utils::file_deletion::{DeletionIntent, delete_file, delete_tree};
 use crate::wallet_backend::poison::RwLockRecover;
-use crate::wallet_backend::{
-    ClearAllOutcome, DetScope, WalletBackend, WalletMetaView, WalletSeedView, spv_storage_dir,
-};
+use crate::wallet_backend::{WalletBackend, WalletMetaView, WalletSeedView, spv_storage_dir};
 use dash_sdk::dpp::dashcore::Network;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -124,29 +122,6 @@ impl AppContext {
     ) -> Result<Arc<RwLock<Wallet>>, TaskError> {
         self.wallet_context().wallet(seed_hash)
     }
-}
-
-/// Unlink DET's two retired legacy shielded files from `network`'s spv
-/// directory, tolerating a missing file.
-///
-/// These are the files DET's deleted shielded subsystem owned:
-/// `det-shielded.sqlite` (the plaintext note sidecar) and
-/// `shielded-commitment-tree.sqlite` (the grovedb commitment tree). The
-/// upstream coordinator's store (`det-<network>-shielded.sqlite`, outside this
-/// directory) is a DIFFERENT file and is deliberately NOT touched here — it is
-/// reset via the coordinator's own `clear_shielded`. Scoped strictly to
-/// that directory — enforced by the [`delete_file`] chokepoint's
-/// [`DeletionIntent::NetworkClear`] scope — so a clear of one network can never
-/// reach another network's files.
-fn cleanup_legacy_shielded_files(data_dir: &Path, network: Network) -> Result<(), TaskError> {
-    const LEGACY_SHIELDED_FILES: [&str; 2] =
-        ["det-shielded.sqlite", "shielded-commitment-tree.sqlite"];
-    let intent = DeletionIntent::NetworkClear { data_dir, network };
-    let spv_dir = spv_storage_dir(data_dir, network);
-    for file in LEGACY_SHIELDED_FILES {
-        ignore_not_found(delete_file(&spv_dir.join(file), intent))?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

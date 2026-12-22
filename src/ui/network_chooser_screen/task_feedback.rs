@@ -14,24 +14,13 @@ impl DomainFeedback for SettingsFeedback {
         _context: &BackendTaskContext,
         result: &BackendTaskSuccessResult,
     ) -> Vec<CacheUpdate> {
-        match result {
-            BackendTaskSuccessResult::NetworkDatabaseCleared { network } => {
-                let network = super::chooser_network_label(*network);
-                MessageBanner::set_global(
-                    feedback.ctx,
-                    format!("Cleared {network} database. Restart or resync to rebuild state."),
-                    MessageType::Success,
-                );
-            }
-            BackendTaskSuccessResult::PreviousVersionRestored(summary) => {
-                let message_type = if summary.has_problems() {
-                    MessageType::Warning
-                } else {
-                    MessageType::Success
-                };
-                MessageBanner::set_global(feedback.ctx, summary.user_message(), message_type);
-            }
-            _ => {}
+        if let BackendTaskSuccessResult::PreviousVersionRestored(summary) = result {
+            let message_type = if summary.has_problems() {
+                MessageType::Warning
+            } else {
+                MessageType::Success
+            };
+            MessageBanner::set_global(feedback.ctx, summary.user_message(), message_type);
         }
         Vec::new()
     }

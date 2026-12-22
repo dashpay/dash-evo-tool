@@ -23,11 +23,10 @@ impl Database {
     ///
     /// The legacy wallet-family tables (`wallet`, `wallet_addresses`, `utxos`)
     /// are gated out of the fresh-install schema — they live in the upstream
-    /// persistor now — so every statement is existence-guarded, mirroring
-    /// [`Self::clear_network_data`]. On a fresh install each guard is a clean
-    /// no-op and the caller proceeds to wipe the wallet's secret-bearing state;
-    /// an unguarded statement would error on the first missing table and abort
-    /// removal before that wipe (the F17/F20 leak).
+    /// persistor now — so every statement is existence-guarded. On a fresh
+    /// install each guard is a clean no-op and the caller proceeds to wipe the
+    /// wallet's secret-bearing state; an unguarded statement would error on the
+    /// first missing table and abort removal before that wipe (the F17/F20 leak).
     pub fn remove_wallet(&self, seed_hash: &[u8; 32], network: &Network) -> rusqlite::Result<()> {
         let network_str = network.to_string();
         let mut conn = self.locked_conn();

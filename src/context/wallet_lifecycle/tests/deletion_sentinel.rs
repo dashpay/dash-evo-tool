@@ -66,11 +66,11 @@ fn written_by_context(data_dir: &Path, path: &Path) -> bool {
         })
 }
 
-/// Retention prune, wallet removal, identity removal, log rotation, SPV-cache
-/// clear and a full testnet network clear run against a data directory holding
-/// every network's databases. Only the files each operation targets disappear;
-/// every other file keeps its exact bytes, and the testnet clear never reaches
-/// another network's data.
+/// Retention prune, wallet removal, identity removal, log rotation and a testnet
+/// SPV-cache clear run against a data directory holding every network's
+/// databases. Only the files each operation targets disappear; every other file
+/// keeps its exact bytes, and the testnet clear never reaches another network's
+/// data.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deletion_paths_leave_every_untargeted_file_intact() {
     let (ctx, sender, tmp) = offline_testnet_context();
@@ -94,14 +94,15 @@ async fn deletion_paths_leave_every_untargeted_file_intact() {
             }
         }
     }
-    // Other networks' SPV data, config, a pre-migration copy, current logs and
-    // a foreign-stem log.
+    // Other networks' SPV data, the testnet backup retention keeps as the latest
+    // migration's snapshot, config, a pre-migration copy, current logs and a
+    // foreign-stem log.
     sentinels.extend(
         [
             "spv/mainnet/blocks/segment.dat",
             "spv/mainnet/peers.dat",
-            "spv/mainnet/det-shielded.sqlite",
             "spv/mainnet.lock",
+            "backups/auto/pre-migration-det-testnet-2-to-3-20000102T000000Z.db",
             "data.db.premigration",
             "det.log",
             "det-stderr.0000000001.log",
@@ -112,11 +113,13 @@ async fn deletion_paths_leave_every_untargeted_file_intact() {
     for path in &sentinels {
         plant(path, old);
     }
-    // The newest backup of each database is kept by retention whatever its age, and
-    // the network clear keeps the shared app database's backups for retention too.
+    // The newest backup of each database is kept by retention whatever its age,
+    // and a recent legacy shielded file is not expired.
     let newest: Vec<PathBuf> = [
+        "spv/mainnet/det-shielded.sqlite",
         "backups/auto/pre-migration-det-mainnet-1-to-2-20000101T000000Z.db",
         "det-app.sqlite.platform-67d4ef3-backup-new.sqlite",
+        "det-testnet.sqlite.platform-67d4ef3-backup-new.sqlite",
         "backups/data_backup_20000102_000000.db",
     ]
     .map(|relative| dir.join(relative))
@@ -136,17 +139,15 @@ async fn deletion_paths_leave_every_untargeted_file_intact() {
         "det-testnet.sqlite.platform-67d4ef3-backup-old.sqlite",
         "backups/auto/pre-migration-det-testnet-1-to-2-20000101T000000Z.db",
         "backups/data_backup_20000101_000000.db",
-        // Network clear: every remaining testnet upgrade backup, including the
-        // expired one retention keeps as the latest migration's snapshot.
-        "det-testnet.sqlite.platform-67d4ef3-backup-new.sqlite",
-        "backups/auto/pre-migration-det-testnet-2-to-3-20000102T000000Z.db",
-        // Network clear (SPV cache + retired shielded files): testnet only.
+        // Retention prune (global): expired legacy shielded files.
+        "spv/devnet/det-shielded.sqlite",
+        "spv/testnet/det-shielded.sqlite",
+        "spv/testnet/shielded-commitment-tree.sqlite-wal",
+        // SPV-cache clear: testnet only.
         "spv/testnet/blocks/segment.dat",
         "spv/testnet/filters/nested/segment.dat",
         "spv/testnet/peers.dat",
         "spv/testnet.lock",
-        "spv/testnet/det-shielded.sqlite",
-        "spv/testnet/shielded-commitment-tree.sqlite",
         // Log rotation: an expired rotated log of the rotated stem.
         "det.0000000001.log",
     ]
@@ -154,12 +155,7 @@ async fn deletion_paths_leave_every_untargeted_file_intact() {
     .into_iter()
     .collect();
     for path in &targeted {
-        let age = if path.to_string_lossy().contains("-new.") {
-            fresh
-        } else {
-            old
-        };
-        plant(path, age);
+        plant(path, old);
     }
 
     // Wallet and identity to remove.
@@ -177,15 +173,16 @@ async fn deletion_paths_leave_every_untargeted_file_intact() {
 
     let report = ctx.prune_expired_upgrade_backups();
     assert!(report.failure.is_none(), "{:?}", report.failure);
-    assert_eq!(report.deleted, 5, "retention prune");
+    assert_eq!(report.deleted, 5, "retention prune of backups");
+    assert_eq!(
+        report.deleted_legacy_shielded, 3,
+        "retention prune of legacy shielded files"
+    );
     ctx.remove_wallet(&seed_hash).expect("remove wallet");
     ctx.delete_local_qualified_identity(&identity.identity.id())
         .expect("remove identity");
     crate::logging::rotate_log_in_dir(dir, "det");
     ctx.clear_spv_data().expect("clear SPV data");
-    ctx.clear_network_database()
-        .await
-        .expect("clear network database");
     ctx.wallet_backend()
         .expect("backend wired")
         .shutdown()

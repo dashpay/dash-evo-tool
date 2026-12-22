@@ -514,8 +514,6 @@ pub enum BackendTaskContext {
     IdentityTopUp(Identifier),
     /// A perpetual-reward estimate for one identity-token pair.
     TokenRewardEstimate(IdentityTokenIdentifier),
-    /// The destructive per-network database clear.
-    ClearNetworkDatabase,
     /// One durable DPNS vote operation.
     DpnsVoteOperation {
         network: Network,
@@ -1040,7 +1038,6 @@ impl From<&BackendTask> for BackendTaskContext {
                 seed_hash: *seed_hash,
                 identity_index: *identity_index,
             },
-            BackendTask::SystemTask(SystemTask::ClearNetworkDatabase) => Self::ClearNetworkDatabase,
             BackendTask::DiscoverDapiNodes { .. } => Self::DapiNodeDiscovery,
             BackendTask::ContestedResourceTask(
                 ContestedResourceTask::SubmitDpnsVoteOperation {
@@ -1104,9 +1101,6 @@ pub enum BackendTaskSuccessResult {
     // General results
     None,
     CacheUpdated(CacheUpdate),
-    NetworkDatabaseCleared {
-        network: Network,
-    },
     /// Outcome of the Settings "Restore from Previous Version" run.
     PreviousVersionRestored(crate::model::legacy_restore::LegacyRestoreSummary),
     Message(String), // Used for: placeholder messages for
@@ -1182,6 +1176,8 @@ pub enum BackendTaskSuccessResult {
         retention: crate::model::backup_retention::BackupRetention,
         /// Expired backups deleted under the new policy.
         deleted: usize,
+        /// Expired legacy shielded files deleted under the new policy.
+        deleted_legacy_shielded: usize,
         /// Why some expired backups could not be deleted; they are retried the next
         /// time wallet data opens.
         cleanup_failure: Option<Arc<TaskError>>,
@@ -2798,16 +2794,6 @@ mod tests {
     }
 
     #[test]
-    fn backend_task_context_identifies_network_database_clear() {
-        let task = BackendTask::SystemTask(SystemTask::ClearNetworkDatabase);
-
-        assert_eq!(
-            BackendTaskContext::from(&task),
-            BackendTaskContext::ClearNetworkDatabase
-        );
-    }
-
-    #[test]
     fn dpns_vote_context_preserves_the_originating_network() {
         let operation_id = DpnsVoteOperationId::from_bytes([7; 16]);
         let task = BackendTask::ContestedResourceTask(
@@ -2861,10 +2847,12 @@ mod tests {
             );
         }
 
-        let unrelated = BackendTask::SystemTask(SystemTask::ClearNetworkDatabase);
+        let unrelated = BackendTask::SystemTask(SystemTask::UpdateBackupRetention(
+            crate::model::backup_retention::BackupRetention::DeleteAfterDays(30),
+        ));
         assert_eq!(
             BackendTaskContext::for_task_on(&unrelated, Network::Testnet),
-            BackendTaskContext::ClearNetworkDatabase,
+            BackendTaskContext::UpdateBackupRetention,
             "every other task keeps the context it always had"
         );
         assert_eq!(
@@ -3481,7 +3469,7 @@ mod tests {
                 memo: None,
             }),
             BackendTask::IdentityTask(IdentityTask::RefreshIdentity(payer)),
-            BackendTask::SystemTask(SystemTask::ClearNetworkDatabase),
+            BackendTask::SystemTask(SystemTask::WipePlatformData),
         ];
         for (index, task) in free.iter().enumerate() {
             assert_eq!(task.fee_payer(), None, "free task #{index}");

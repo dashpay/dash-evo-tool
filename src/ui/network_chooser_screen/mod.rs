@@ -78,8 +78,6 @@ pub struct NetworkChooserScreen {
     blocks_target_height: u32,
     spv_clear_dialog: Option<ConfirmationDialog>,
     spv_clear_message: Option<SpvClearMessage>,
-    db_clear_dialog: Option<ConfirmationDialog>,
-    db_clear_in_progress: bool,
     legacy_restore_in_progress: bool,
     wipe_platform_data_dialog: Option<ConfirmationDialog>,
     auto_start_spv: bool,
@@ -164,8 +162,6 @@ impl NetworkChooserScreen {
             blocks_target_height: 0,
             spv_clear_dialog: None,
             spv_clear_message: None,
-            db_clear_dialog: None,
-            db_clear_in_progress: false,
             legacy_restore_in_progress: false,
             wipe_platform_data_dialog: None,
             auto_start_spv,
@@ -231,59 +227,56 @@ impl NetworkChooserScreen {
                             .selected_text(network_text)
                             .width(200.0);
 
-                        let response = ui.add_enabled_ui(
-                            !is_spv_connected && !self.db_clear_in_progress,
-                            |ui| {
-                                network_combo
-                                    .show_ui(ui, |ui| {
-                                        if ui
+                        let response = ui.add_enabled_ui(!is_spv_connected, |ui| {
+                            network_combo
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.current_network,
+                                            Network::Mainnet,
+                                            "Mainnet",
+                                        )
+                                        .clicked()
+                                    {
+                                        app_action = AppAction::SwitchNetwork(Network::Mainnet);
+                                    }
+                                    // Testnet always visible; Devnet/Local only in dev mode
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.current_network,
+                                            Network::Testnet,
+                                            "Testnet",
+                                        )
+                                        .clicked()
+                                    {
+                                        app_action = AppAction::SwitchNetwork(Network::Testnet);
+                                    }
+                                    if self.selected_role.at_least(UserRole::Power)
+                                        && ui
                                             .selectable_value(
                                                 &mut self.current_network,
-                                                Network::Mainnet,
-                                                "Mainnet",
+                                                Network::Devnet,
+                                                "Devnet",
                                             )
                                             .clicked()
-                                        {
-                                            app_action = AppAction::SwitchNetwork(Network::Mainnet);
-                                        }
-                                        // Testnet always visible; Devnet/Local only in dev mode
-                                        if ui
+                                    {
+                                        app_action = AppAction::SwitchNetwork(Network::Devnet);
+                                    }
+                                    if self.selected_role.at_least(UserRole::Power)
+                                        && ui
                                             .selectable_value(
                                                 &mut self.current_network,
-                                                Network::Testnet,
-                                                "Testnet",
+                                                Network::Regtest,
+                                                "Local",
                                             )
                                             .clicked()
-                                        {
-                                            app_action = AppAction::SwitchNetwork(Network::Testnet);
-                                        }
-                                        if self.selected_role.at_least(UserRole::Power)
-                                            && ui
-                                                .selectable_value(
-                                                    &mut self.current_network,
-                                                    Network::Devnet,
-                                                    "Devnet",
-                                                )
-                                                .clicked()
-                                        {
-                                            app_action = AppAction::SwitchNetwork(Network::Devnet);
-                                        }
-                                        if self.selected_role.at_least(UserRole::Power)
-                                            && ui
-                                                .selectable_value(
-                                                    &mut self.current_network,
-                                                    Network::Regtest,
-                                                    "Local",
-                                                )
-                                                .clicked()
-                                        {
-                                            app_action = AppAction::SwitchNetwork(Network::Regtest);
-                                        }
-                                    })
-                                    .response
-                                    .labelled_by(network_label.id)
-                            },
-                        );
+                                    {
+                                        app_action = AppAction::SwitchNetwork(Network::Regtest);
+                                    }
+                                })
+                                .response
+                                .labelled_by(network_label.id)
+                        });
 
                         if is_spv_connected {
                             response
@@ -766,8 +759,7 @@ impl NetworkChooserScreen {
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let restore_enabled =
-                        !self.legacy_restore_in_progress && !self.db_clear_in_progress;
+                    let restore_enabled = !self.legacy_restore_in_progress;
                     if ui
                         .add_enabled(restore_enabled, egui::Button::new("Restore from Previous Version"))
                         .clicked()
@@ -781,45 +773,6 @@ impl NetworkChooserScreen {
                         ui.spinner();
                     }
                 });
-                ui.add_space(12.0);
-
-                ui.label(
-                    egui::RichText::new("Remove all local data for the current network (wallets, contacts, identities, tokens, etc.).")
-                        .color(DashColors::text_secondary(dark_mode)),
-                );
-                ui.add_space(8.0);
-
-                let button_label = format!("Clear {} Database", self.current_network_label());
-                let clear_button = egui::Button::new(
-                    egui::RichText::new(button_label).color(DashColors::WHITE),
-                )
-                .fill(DashColors::ERROR)
-                .stroke(egui::Stroke::NONE)
-                .corner_radius(Shape::RADIUS_MD)
-                .min_size(egui::vec2(0.0, 36.0));
-
-                if ui
-                    .add_enabled(
-                        !self.db_clear_in_progress && !self.legacy_restore_in_progress,
-                        clear_button,
-                    )
-                    .clicked()
-                {
-                    let message = format!(
-                        "This removes the data used by this version for {}, including wallets, tokens, contacts, and cached identity data. If you updated from an earlier version, its read-only recovery database stays on this device and may still contain wallet recovery data. Continue?",
-                        self.current_network_label()
-                    );
-                    self.db_clear_dialog = Some(
-                        ConfirmationDialog::new("Clear Database", message)
-                            .confirm_text(Some("Delete Data"))
-                            .cancel_text(Some("Cancel"))
-                            .danger_mode(true),
-                    );
-                }
-
-                if self.db_clear_dialog.is_some() {
-                    app_action |= self.show_database_clear_confirmation(ui);
-                }
 
                 if wipe_platform_data_available(self.selected_role, self.current_network) {
                     ui.add_space(8.0);
@@ -1208,27 +1161,6 @@ impl NetworkChooserScreen {
         AppAction::None
     }
 
-    fn show_database_clear_confirmation(&mut self, ui: &mut Ui) -> AppAction {
-        if let Some(dialog) = self.db_clear_dialog.as_mut() {
-            let response = dialog.show(ui);
-            if let Some(result) = response.inner.dialog_response {
-                self.db_clear_dialog = None;
-                match result {
-                    ConfirmationStatus::Confirmed => {
-                        self.db_clear_in_progress = true;
-                        return AppAction::BackendTask(BackendTask::SystemTask(
-                            SystemTask::ClearNetworkDatabase,
-                        ));
-                    }
-                    ConfirmationStatus::Canceled => {
-                        // No-op
-                    }
-                }
-            }
-        }
-        AppAction::None
-    }
-
     fn show_wipe_platform_data_confirmation(&mut self, ui: &mut Ui) -> AppAction {
         if !wipe_platform_data_available(self.selected_role, self.current_network) {
             self.wipe_platform_data_dialog = None;
@@ -1448,11 +1380,12 @@ impl NetworkChooserScreen {
 }
 
 /// Shown when the retention setting cannot be read; the backend then deletes nothing.
-const BACKUP_RETENTION_UNREADABLE: &str = "Your backup retention setting could not be read, so no old upgrade backups are deleted. Choose a backup retention setting and save it.";
+const BACKUP_RETENTION_UNREADABLE: &str = "Your backup retention setting could not be read, so no old upgrade backups or unused shielded balance files are deleted. Choose a backup retention setting and save it.";
 
-/// Result banner after saving a retention policy.
+/// Result banner after saving a retention policy: one sentence per kind of file deleted.
 fn backup_retention_saved_banner(
-    deleted: usize,
+    deleted_backups: usize,
+    deleted_legacy_shielded: usize,
     cleanup_incomplete: bool,
 ) -> (String, MessageType) {
     if cleanup_incomplete {
@@ -1461,10 +1394,23 @@ fn backup_retention_saved_banner(
             MessageType::Warning,
         );
     }
-    let message = match deleted {
-        0 => "Your backup retention setting was saved.".to_owned(),
-        1 => "One old upgrade backup was deleted.".to_owned(),
-        count => format!("{count} old upgrade backups were deleted."),
+    let backups = match deleted_backups {
+        0 => None,
+        1 => Some("One old upgrade backup was deleted.".to_owned()),
+        count => Some(format!("{count} old upgrade backups were deleted.")),
+    };
+    let legacy_shielded = match deleted_legacy_shielded {
+        0 => None,
+        1 => Some("One unused shielded balance file was deleted.".to_owned()),
+        count => Some(format!(
+            "{count} unused shielded balance files were deleted."
+        )),
+    };
+    let sentences: Vec<String> = backups.into_iter().chain(legacy_shielded).collect();
+    let message = if sentences.is_empty() {
+        "Your backup retention setting was saved.".to_owned()
+    } else {
+        sentences.join(" ")
     };
     (message, MessageType::Success)
 }
@@ -1472,10 +1418,10 @@ fn backup_retention_saved_banner(
 /// Confirmation text for switching to a stricter retention of `days` days.
 fn stricter_retention_confirmation(days: u16) -> String {
     if days == 1 {
-        "Upgrade backups older than one day will be deleted now, and from then on automatically. Deleted backups cannot be restored. Continue?".to_owned()
+        "Upgrade backups older than one day will be deleted now, and from then on automatically. The newest complete backup of each data file is always kept. Unused shielded balance files from an earlier version are deleted the same way once they have not changed for one day. Deleted files cannot be restored. Continue?".to_owned()
     } else {
         format!(
-            "Upgrade backups older than {days} days will be deleted now, and from then on automatically. Deleted backups cannot be restored. Continue?"
+            "Upgrade backups older than {days} days will be deleted now, and from then on automatically. The newest complete backup of each data file is always kept. Unused shielded balance files from an earlier version are deleted the same way once they have not changed for {days} days. Deleted files cannot be restored. Continue?"
         )
     }
 }
@@ -1567,11 +1513,11 @@ impl BackupRetentionForm {
         match desired {
             BackupRetention::DeleteAfterDays(days) if stricter => {
                 let dialog = ConfirmationDialog::new(
-                    "Delete old upgrade backups?",
+                    "Delete old upgrade backups and unused shielded balance files?",
                     stricter_retention_confirmation(days),
                 )
-                .confirm_text(Some("Delete Old Backups"))
-                .cancel_text(Some("Keep Backups"))
+                .confirm_text(Some("Delete Old Files"))
+                .cancel_text(Some("Keep Files"))
                 .danger_mode(true);
                 self.confirmation = Some((desired, dialog));
             }
@@ -1643,7 +1589,7 @@ impl BackupRetentionForm {
         ui.add_space(6.0);
         ui.label(
             egui::RichText::new(
-                "Before a storage upgrade, the app saves a backup copy of your wallet data on this device. Old backups can be deleted automatically.",
+                "Before a storage upgrade, the app saves a backup copy of your wallet data on this device. Old backups, and unused shielded balance files left by an earlier version, can be deleted automatically.",
             )
             .color(DashColors::text_secondary(dark_mode)),
         );
@@ -1658,13 +1604,13 @@ impl BackupRetentionForm {
         ui.add_enabled_ui(!self.busy(), |ui| {
             StyledCheckbox::new(
                 &mut self.enabled,
-                "Delete old upgrade backups automatically",
+                "Delete old upgrade backups and unused shielded balance files automatically",
             )
             .show(ui);
             if self.enabled {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label("Keep upgrade backups for this many days:");
+                    ui.label("Keep upgrade backups and unused shielded balance files for this many days:");
                     // Not clamped: an out-of-range entry stays visible with the error
                     // below and is never saved, instead of silently becoming the limit.
                     let response = ui.add(egui::DragValue::new(&mut self.days).speed(1));
@@ -1676,7 +1622,9 @@ impl BackupRetentionForm {
                 }
             } else {
                 ui.label(
-                    egui::RichText::new("Upgrade backups are kept until you delete them.")
+                    egui::RichText::new(
+                        "Upgrade backups and unused shielded balance files are kept until you delete them.",
+                    )
                         .color(DashColors::text_secondary(dark_mode)),
                 );
             }
@@ -1684,7 +1632,7 @@ impl BackupRetentionForm {
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(
-                        "Choose how many days to keep upgrade backups, then turn on automatic deletion.",
+                        "Choose how many days to keep upgrade backups and unused shielded balance files, then turn on automatic deletion.",
                     )
                     .color(DashColors::text_secondary(dark_mode)),
                 );
@@ -1805,12 +1753,16 @@ impl ScreenLike for NetworkChooserScreen {
         } else if let BackendTaskSuccessResult::UpdatedBackupRetention {
             retention,
             deleted,
+            deleted_legacy_shielded,
             cleanup_failure,
         } = backend_task_success_result
         {
             self.backup_retention.save_succeeded(retention);
-            let (message, message_type) =
-                backup_retention_saved_banner(deleted, cleanup_failure.is_some());
+            let (message, message_type) = backup_retention_saved_banner(
+                deleted,
+                deleted_legacy_shielded,
+                cleanup_failure.is_some(),
+            );
             let banner = MessageBanner::set_global(
                 self.current_app_context().egui_ctx(),
                 message,
@@ -1819,11 +1771,6 @@ impl ScreenLike for NetworkChooserScreen {
             if let Some(failure) = cleanup_failure {
                 banner.with_details(failure);
             }
-        } else if let BackendTaskSuccessResult::NetworkDatabaseCleared { .. } =
-            &backend_task_success_result
-        {
-            self.db_clear_in_progress = false;
-            self.refresh();
         } else if let BackendTaskSuccessResult::DapiNodesDiscovered {
             network,
             count,
@@ -1863,7 +1810,6 @@ impl ScreenLike for NetworkChooserScreen {
         // The app sends this screen's tasks under a dispatch context, so match
         // on the operation inside it.
         match context.operation() {
-            BackendTaskContext::ClearNetworkDatabase => self.db_clear_in_progress = false,
             BackendTaskContext::RestoreFromPreviousVersion => {
                 self.legacy_restore_in_progress = false;
             }
@@ -1886,7 +1832,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chooser_network_labels_match_the_labels_shown_before_database_clear() {
+    fn chooser_network_labels_name_each_network() {
         assert_eq!(chooser_network_label(Network::Mainnet), "Mainnet");
         assert_eq!(chooser_network_label(Network::Testnet), "Testnet");
         assert_eq!(chooser_network_label(Network::Devnet), "Devnet");
@@ -2091,24 +2037,33 @@ mod tests {
     }
 
     #[test]
-    fn backup_retention_banner_reports_deleted_count() {
+    fn backup_retention_banner_reports_each_kind_it_deleted() {
         assert_eq!(
-            backup_retention_saved_banner(0, false),
+            backup_retention_saved_banner(0, 0, false),
             (
                 "Your backup retention setting was saved.".to_owned(),
                 MessageType::Success
             )
         );
+        for (backups, files, expected) in [
+            (1, 0, "One old upgrade backup was deleted."),
+            (3, 0, "3 old upgrade backups were deleted."),
+            (0, 1, "One unused shielded balance file was deleted."),
+            (0, 2, "2 unused shielded balance files were deleted."),
+            (
+                3,
+                1,
+                "3 old upgrade backups were deleted. One unused shielded balance file was deleted.",
+            ),
+        ] {
+            assert_eq!(
+                backup_retention_saved_banner(backups, files, false),
+                (expected.to_owned(), MessageType::Success),
+                "{backups} backups, {files} files"
+            );
+        }
         assert_eq!(
-            backup_retention_saved_banner(1, false).0,
-            "One old upgrade backup was deleted."
-        );
-        assert_eq!(
-            backup_retention_saved_banner(3, false).0,
-            "3 old upgrade backups were deleted."
-        );
-        assert_eq!(
-            backup_retention_saved_banner(3, true),
+            backup_retention_saved_banner(3, 1, true),
             (
                 BACKUP_RETENTION_SAVED_CLEANUP_INCOMPLETE.to_owned(),
                 MessageType::Warning

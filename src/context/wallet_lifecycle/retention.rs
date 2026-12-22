@@ -8,6 +8,8 @@ use std::time::SystemTime;
 pub struct BackupPruneReport {
     /// Expired backups deleted. Undercounts when a location fails part-way.
     pub deleted: usize,
+    /// Expired legacy shielded files deleted. Undercounts on a failure.
+    pub deleted_legacy_shielded: usize,
     /// The first failure; the remaining expired backups are retried the next time
     /// wallet data opens.
     pub failure: Option<TaskError>,
@@ -111,19 +113,24 @@ impl AppContext {
         let Some(max_age) = retention.max_age() else {
             return report;
         };
-        let outcomes = retained_backup_databases(self.data_dir())
+        let backups = retained_backup_databases(self.data_dir())
             .into_iter()
             .map(|database| {
                 crate::wallet_backend::platform_compatibility::prune_expired_backups(
                     &database, max_age, now,
                 )
             })
-            .chain([
+            .chain(std::iter::once(
                 crate::database::legacy_backups::prune_expired(self.data_dir(), max_age, now),
-                prune_expired_legacy_shielded_files(self.data_dir(), max_age, now),
-            ]);
-        for outcome in outcomes {
+            ))
+            .map(|outcome| (outcome, false));
+        let legacy_shielded = std::iter::once((
+            prune_expired_legacy_shielded_files(self.data_dir(), max_age, now),
+            true,
+        ));
+        for (outcome, is_legacy_shielded) in backups.chain(legacy_shielded) {
             match outcome {
+                Ok(count) if is_legacy_shielded => report.deleted_legacy_shielded += count,
                 Ok(count) => report.deleted += count,
                 Err(source) => {
                     report
@@ -132,9 +139,10 @@ impl AppContext {
                 }
             }
         }
-        if report.deleted > 0 {
+        if report.deleted > 0 || report.deleted_legacy_shielded > 0 {
             tracing::info!(
                 deleted = report.deleted,
+                deleted_legacy_shielded = report.deleted_legacy_shielded,
                 ?retention,
                 "Deleted expired upgrade backups and legacy shielded files"
             );
@@ -174,6 +182,14 @@ mod tests {
         let report = ctx.prune_expired_upgrade_backups();
         assert!(report.failure.is_none(), "{:?}", report.failure);
         report.deleted
+    }
+
+    /// Legacy shielded files deleted by one pass, which must delete no backup.
+    fn pruned_legacy(ctx: &crate::context::AppContext) -> usize {
+        let report = ctx.prune_expired_upgrade_backups();
+        assert!(report.failure.is_none(), "{:?}", report.failure);
+        assert_eq!(report.deleted, 0, "no backup is planted");
+        report.deleted_legacy_shielded
     }
 
     fn write_aged(path: &Path, age: Duration) {
@@ -321,7 +337,7 @@ mod tests {
             write_aged(path, DAY);
         }
 
-        assert_eq!(pruned(&ctx), expired.len());
+        assert_eq!(pruned_legacy(&ctx), expired.len());
 
         assert!(expired.iter().all(|path| !path.exists()));
         assert!(fresh.iter().chain(&unrelated).all(|path| path.exists()));
@@ -338,7 +354,7 @@ mod tests {
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
-        assert_eq!(pruned(&ctx), 0);
+        assert_eq!(pruned_legacy(&ctx), 0);
 
         assert!(link.symlink_metadata().is_ok(), "the link is kept");
         assert!(target.exists(), "the link target is kept");
@@ -376,7 +392,11 @@ mod tests {
             std::fs::create_dir_all(link.parent().unwrap()).unwrap();
             std::os::unix::fs::symlink(&target, &link).unwrap();
 
-            assert_eq!(pruned(&ctx), 0, "symlinked spv root: {link_spv_root}");
+            assert_eq!(
+                pruned_legacy(&ctx),
+                0,
+                "symlinked spv root: {link_spv_root}"
+            );
             assert!(
                 foreign.iter().all(|path| path.exists()),
                 "files behind a symlinked directory are kept (spv root: {link_spv_root})"
@@ -454,7 +474,7 @@ mod tests {
             write_aged(path, DAY * 4000);
         }
 
-        assert_eq!(pruned(&ctx), 0);
+        assert_eq!(pruned_legacy(&ctx), 0);
         assert!(files.iter().all(|path| path.exists()));
     }
 

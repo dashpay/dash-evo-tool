@@ -83,6 +83,7 @@ impl AppContext {
         Ok(BackendTaskSuccessResult::UpdatedBackupRetention {
             retention,
             deleted: report.deleted,
+            deleted_legacy_shielded: report.deleted_legacy_shielded,
             cleanup_failure: report.failure.map(Arc::new),
         })
     }

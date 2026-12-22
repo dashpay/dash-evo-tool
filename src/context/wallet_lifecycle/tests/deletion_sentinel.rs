@@ -173,7 +173,11 @@ async fn deletion_paths_leave_every_untargeted_file_intact() {
 
     let report = ctx.prune_expired_upgrade_backups();
     assert!(report.failure.is_none(), "{:?}", report.failure);
-    assert_eq!(report.deleted, 8, "retention prune");
+    assert_eq!(report.deleted, 5, "retention prune of backups");
+    assert_eq!(
+        report.deleted_legacy_shielded, 3,
+        "retention prune of legacy shielded files"
+    );
     ctx.remove_wallet(&seed_hash).expect("remove wallet");
     ctx.delete_local_qualified_identity(&identity.identity.id())
         .expect("remove identity");

@@ -351,7 +351,7 @@ As a user whose wallet data was copied before a storage upgrade, I want old upgr
 - The newest complete backup of each database is always kept, whatever its age, so the last recovery copy is never deleted automatically. A backup dated in the future because the system clock ran ahead is not treated as the newest until that date arrives. An empty or cut-off copy never counts as that backup; if no complete copy exists, the newest copy is kept anyway. A copy that cannot be read is never deleted automatically.
 - With "keep forever", no published backup is deleted automatically. Opening the data removes only unfinished copies left by a crash and exact duplicates of a newer backup.
 - Removing a wallet or an identity does not delete upgrade backups.
-- Shielded balance files left by an earlier version in each network's chain-sync folder are deleted under the same setting once they have not changed for longer than the period; with "keep forever" they stay.
+- Shielded balance files left by an earlier version in each network's chain-sync folder are deleted under the same setting once they have not changed for longer than the period; with "keep forever" they stay. Files in a chain-sync folder that was moved elsewhere and linked back are never deleted.
 
 ### WAL-035: Restore missing wallets, imported keys and identity keys from the previous version [Implemented]
 **Persona:** Alex, Priya, Jordan

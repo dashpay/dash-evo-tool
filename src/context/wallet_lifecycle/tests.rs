@@ -7900,6 +7900,7 @@ async fn update_backup_retention_prunes_only_after_wallet_backend_opens() {
             retention,
             deleted,
             cleanup_failure,
+            ..
         }) => (retention, deleted, cleanup_failure.is_some()),
         other => panic!("unexpected result: {other:?}"),
     };

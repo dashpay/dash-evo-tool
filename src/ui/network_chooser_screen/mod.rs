@@ -1382,9 +1382,10 @@ impl NetworkChooserScreen {
 /// Shown when the retention setting cannot be read; the backend then deletes nothing.
 const BACKUP_RETENTION_UNREADABLE: &str = "Your backup retention setting could not be read, so no old upgrade backups or unused shielded balance files are deleted. Choose a backup retention setting and save it.";
 
-/// Result banner after saving a retention policy.
+/// Result banner after saving a retention policy: one sentence per kind of file deleted.
 fn backup_retention_saved_banner(
-    deleted: usize,
+    deleted_backups: usize,
+    deleted_legacy_shielded: usize,
     cleanup_incomplete: bool,
 ) -> (String, MessageType) {
     if cleanup_incomplete {
@@ -1393,12 +1394,23 @@ fn backup_retention_saved_banner(
             MessageType::Warning,
         );
     }
-    let message = match deleted {
-        0 => "Your backup retention setting was saved.".to_owned(),
-        1 => "One old upgrade backup or unused shielded balance file was deleted.".to_owned(),
-        count => {
-            format!("{count} old upgrade backups or unused shielded balance files were deleted.")
-        }
+    let backups = match deleted_backups {
+        0 => None,
+        1 => Some("One old upgrade backup was deleted.".to_owned()),
+        count => Some(format!("{count} old upgrade backups were deleted.")),
+    };
+    let legacy_shielded = match deleted_legacy_shielded {
+        0 => None,
+        1 => Some("One unused shielded balance file was deleted.".to_owned()),
+        count => Some(format!(
+            "{count} unused shielded balance files were deleted."
+        )),
+    };
+    let sentences: Vec<String> = backups.into_iter().chain(legacy_shielded).collect();
+    let message = if sentences.is_empty() {
+        "Your backup retention setting was saved.".to_owned()
+    } else {
+        sentences.join(" ")
     };
     (message, MessageType::Success)
 }
@@ -1501,11 +1513,11 @@ impl BackupRetentionForm {
         match desired {
             BackupRetention::DeleteAfterDays(days) if stricter => {
                 let dialog = ConfirmationDialog::new(
-                    "Delete old upgrade backups?",
+                    "Delete old upgrade backups and unused shielded balance files?",
                     stricter_retention_confirmation(days),
                 )
-                .confirm_text(Some("Delete Old Backups"))
-                .cancel_text(Some("Keep Backups"))
+                .confirm_text(Some("Delete Old Files"))
+                .cancel_text(Some("Keep Files"))
                 .danger_mode(true);
                 self.confirmation = Some((desired, dialog));
             }
@@ -1577,7 +1589,7 @@ impl BackupRetentionForm {
         ui.add_space(6.0);
         ui.label(
             egui::RichText::new(
-                "Before a storage upgrade, the app saves a backup copy of your wallet data on this device. Old backups can be deleted automatically.",
+                "Before a storage upgrade, the app saves a backup copy of your wallet data on this device. Old backups, and unused shielded balance files left by an earlier version, can be deleted automatically.",
             )
             .color(DashColors::text_secondary(dark_mode)),
         );
@@ -1592,13 +1604,13 @@ impl BackupRetentionForm {
         ui.add_enabled_ui(!self.busy(), |ui| {
             StyledCheckbox::new(
                 &mut self.enabled,
-                "Delete old upgrade backups automatically",
+                "Delete old upgrade backups and unused shielded balance files automatically",
             )
             .show(ui);
             if self.enabled {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label("Keep upgrade backups for this many days:");
+                    ui.label("Keep upgrade backups and unused shielded balance files for this many days:");
                     // Not clamped: an out-of-range entry stays visible with the error
                     // below and is never saved, instead of silently becoming the limit.
                     let response = ui.add(egui::DragValue::new(&mut self.days).speed(1));
@@ -1610,7 +1622,9 @@ impl BackupRetentionForm {
                 }
             } else {
                 ui.label(
-                    egui::RichText::new("Upgrade backups are kept until you delete them.")
+                    egui::RichText::new(
+                        "Upgrade backups and unused shielded balance files are kept until you delete them.",
+                    )
                         .color(DashColors::text_secondary(dark_mode)),
                 );
             }
@@ -1618,7 +1632,7 @@ impl BackupRetentionForm {
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(
-                        "Choose how many days to keep upgrade backups, then turn on automatic deletion.",
+                        "Choose how many days to keep upgrade backups and unused shielded balance files, then turn on automatic deletion.",
                     )
                     .color(DashColors::text_secondary(dark_mode)),
                 );
@@ -1739,12 +1753,16 @@ impl ScreenLike for NetworkChooserScreen {
         } else if let BackendTaskSuccessResult::UpdatedBackupRetention {
             retention,
             deleted,
+            deleted_legacy_shielded,
             cleanup_failure,
         } = backend_task_success_result
         {
             self.backup_retention.save_succeeded(retention);
-            let (message, message_type) =
-                backup_retention_saved_banner(deleted, cleanup_failure.is_some());
+            let (message, message_type) = backup_retention_saved_banner(
+                deleted,
+                deleted_legacy_shielded,
+                cleanup_failure.is_some(),
+            );
             let banner = MessageBanner::set_global(
                 self.current_app_context().egui_ctx(),
                 message,
@@ -2019,24 +2037,33 @@ mod tests {
     }
 
     #[test]
-    fn backup_retention_banner_reports_deleted_count() {
+    fn backup_retention_banner_reports_each_kind_it_deleted() {
         assert_eq!(
-            backup_retention_saved_banner(0, false),
+            backup_retention_saved_banner(0, 0, false),
             (
                 "Your backup retention setting was saved.".to_owned(),
                 MessageType::Success
             )
         );
+        for (backups, files, expected) in [
+            (1, 0, "One old upgrade backup was deleted."),
+            (3, 0, "3 old upgrade backups were deleted."),
+            (0, 1, "One unused shielded balance file was deleted."),
+            (0, 2, "2 unused shielded balance files were deleted."),
+            (
+                3,
+                1,
+                "3 old upgrade backups were deleted. One unused shielded balance file was deleted.",
+            ),
+        ] {
+            assert_eq!(
+                backup_retention_saved_banner(backups, files, false),
+                (expected.to_owned(), MessageType::Success),
+                "{backups} backups, {files} files"
+            );
+        }
         assert_eq!(
-            backup_retention_saved_banner(1, false).0,
-            "One old upgrade backup or unused shielded balance file was deleted."
-        );
-        assert_eq!(
-            backup_retention_saved_banner(3, false).0,
-            "3 old upgrade backups or unused shielded balance files were deleted."
-        );
-        assert_eq!(
-            backup_retention_saved_banner(3, true),
+            backup_retention_saved_banner(3, 1, true),
             (
                 BACKUP_RETENTION_SAVED_CLEANUP_INCOMPLETE.to_owned(),
                 MessageType::Warning

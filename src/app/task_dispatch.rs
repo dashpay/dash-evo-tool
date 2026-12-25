@@ -121,44 +121,41 @@ pub(super) fn spawn(
     let join_pending = pending.clone();
     let worker_sender = sender.clone();
     let join_sender = sender.clone();
-    let handle = tokio::runtime::Handle::current();
-    let registration = manager.spawn_blocking_sync(
+    let registration = manager.spawn_request_sync(
         "backend_requests",
-        move || {
-            handle.block_on(async move {
-                let requests = tasks
-                    .into_iter()
-                    .map(|(task, context)| {
-                        let app_context = app_context.clone();
-                        let sender = worker_sender.clone();
-                        // The request runs as its context, so a report it
-                        // sends mid-task can name it.
-                        crate::backend_task::as_request(context, async move {
-                            app_context.run_backend_task(task, sender).await
-                        })
+        async move {
+            let requests = tasks
+                .into_iter()
+                .map(|(task, context)| {
+                    let app_context = app_context.clone();
+                    let sender = worker_sender.clone();
+                    // The request runs as its context, so a report it
+                    // sends mid-task can name it.
+                    crate::backend_task::as_request(context, async move {
+                        Box::pin(app_context.run_backend_task(task, sender)).await
                     })
-                    .collect();
-                let results: Vec<Result<BackendTaskSuccessResult, TaskError>> =
-                    run_batch(requests, mode).await;
-                for result in results {
-                    let (context, request_id) = worker_pending
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(0);
-                    let result = result.map_err(|error| match error {
-                        TaskError::BackendTaskPanicked | TaskError::BackendTaskBatchAborted => {
-                            request_error(&context, request_id, error)
-                        }
-                        other => other,
-                    });
-                    if let Err(error) = worker_sender
-                        .send(TaskResult::from_backend_task_result(context, result))
-                        .await
-                    {
-                        tracing::error!(%error, "Could not deliver backend request completion");
+                })
+                .collect();
+            let results: Vec<Result<BackendTaskSuccessResult, TaskError>> =
+                run_batch(requests, mode).await;
+            for result in results {
+                let (context, request_id) = worker_pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(0);
+                let result = result.map_err(|error| match error {
+                    TaskError::BackendTaskPanicked | TaskError::BackendTaskBatchAborted => {
+                        request_error(&context, request_id, error)
                     }
+                    other => other,
+                });
+                if let Err(error) = worker_sender
+                    .send(TaskResult::from_backend_task_result(context, result))
+                    .await
+                {
+                    tracing::error!(%error, "Could not deliver backend request completion");
                 }
-            });
+            }
         },
         move |joined| report_interrupted(joined, join_pending, join_sender),
     );
@@ -179,6 +176,93 @@ pub(super) fn spawn(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_request_waiting_on_core_leaves_the_async_worker_free() {
+        use crate::backend_task::platform_info::{
+            PlatformInfoTaskRequestType, PlatformInfoTaskResult,
+        };
+        use crate::context::test_support::test_app_context;
+        use dash_sdk::dashcore_rpc::{Client, jsonrpc};
+        use dash_sdk::dpp::dashcore::Network;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct HeldCore {
+            entered: std::sync::mpsc::Sender<()>,
+            release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+
+        impl jsonrpc::Transport for HeldCore {
+            fn send_request(
+                &self,
+                request: jsonrpc::Request<'_>,
+            ) -> Result<jsonrpc::Response, jsonrpc::Error> {
+                assert_eq!(request.method, "getbestchainlock");
+                self.entered.send(()).unwrap();
+                let _ = self.release.lock().unwrap().recv();
+                Err(jsonrpc::Error::Transport("Core offline".into()))
+            }
+
+            fn send_batch(
+                &self,
+                _: &[jsonrpc::Request<'_>],
+            ) -> Result<Vec<jsonrpc::Response>, jsonrpc::Error> {
+                unreachable!("expected a single Core request")
+            }
+
+            fn fmt_target(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("held")
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_app_context(dir.path());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *ctx.core_client.write().unwrap() =
+            Client::from_jsonrpc(jsonrpc::Client::with_transport(HeldCore {
+                entered: entered_tx,
+                release: Mutex::new(release_rx),
+            }));
+        let manager = TaskManager::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let sender = SenderAsync::new(tx, egui::Context::default());
+        let task = BackendTask::PlatformInfo(PlatformInfoTaskRequestType::BasicPlatformInfo);
+        let context = BackendTaskContext::for_dispatch_on(&task, Network::Testnet);
+        let refused = spawn(
+            ctx,
+            &manager,
+            sender,
+            vec![(task, context)],
+            BackendTasksExecutionMode::Sequential,
+        );
+        assert!(refused.is_empty());
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the request reached Core");
+
+        // Keep Core blocked until the worker has had a chance to serve the timer.
+        let (served_tx, served_rx) = mpsc::channel();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = served_tx.send(());
+        });
+        let served = served_rx.recv_timeout(Duration::from_secs(5));
+        release_tx.send(()).unwrap();
+
+        let Some(TaskResult::Success { result, .. }) = rx.recv().await else {
+            panic!("expected basic platform info even when Core is offline");
+        };
+        assert!(matches!(
+            *result,
+            BackendTaskSuccessResult::PlatformInfo(PlatformInfoTaskResult::BasicPlatformInfo {
+                core_chain_lock_height: None,
+                ..
+            })
+        ));
+        served.expect("the only worker stayed free for another task and its timer");
+    }
 
     #[tokio::test]
     async fn sequential_panic_stops_later_work_but_reports_every_item() {

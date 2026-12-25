@@ -5,6 +5,7 @@ use dash_evo_tool::backend_task::error::TaskError;
 use dash_evo_tool::backend_task::{BackendTask, BackendTaskSuccessResult};
 use dash_evo_tool::context::AppContext;
 use dash_evo_tool::utils::egui_mpsc::SenderAsync;
+use dash_evo_tool::utils::tasks::run_on_blocking_thread;
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -51,30 +52,21 @@ pub async fn run_task(
         .await
 }
 
-/// Drive an owned future to completion on the large-stack [`sdk_runtime`].
+/// Drive an owned future to completion on a blocking thread of the
+/// large-stack [`sdk_runtime`], the way the app runs a backend request.
 ///
-/// The future is built and `block_on`-driven on a 32 MB blocking thread of
-/// `sdk_runtime`, so the deep synchronous SDK `block_on` runs on a guaranteed
-/// large stack regardless of `RUST_MIN_STACK`. Constructing the future via
-/// `make_fut` *on* the target thread means no future crosses a thread boundary,
-/// sidestepping the higher-ranked `Send` bound of `tokio::spawn` (the backend
-/// future holds lifetime-bound borrows that are not `Send` for all lifetimes).
-/// The async caller awaits the result via a oneshot without blocking the shared
-/// runtime. Tasks requiring `tokio::task::block_in_place` are not driven through
-/// this path; the SDK proof-verify path that overflows does not use it.
+/// The runtime's threads have 32 MB stacks for deep SDK proof verification.
 async fn drive_on_large_stack<F, Fut, T>(make_fut: F) -> T
 where
     F: FnOnce() -> Fut + Send + 'static,
-    Fut: Future<Output = T>,
+    Fut: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    sdk_runtime().spawn_blocking(move || {
-        let out = tokio::runtime::Handle::current().block_on(make_fut());
-        let _ = tx.send(out);
-    });
-    rx.await
+    sdk_runtime()
+        .spawn(run_on_blocking_thread(Box::pin(make_fut())))
+        .await
         .expect("large-stack task panicked or was cancelled")
+        .expect("the large-stack runtime shut down before the task started")
 }
 
 /// Drive an arbitrary SDK-bearing future on the large-stack [`sdk_runtime`].
@@ -85,12 +77,12 @@ where
 /// verification on the default `tokio_shared_rt` worker-thread stack and can
 /// overflow without `RUST_MIN_STACK`. Wrapping it here runs it on the 32 MB
 /// [`sdk_runtime`], matching the guarantee [`run_task`] gives backend tasks.
-/// Build the future inside `make_fut` — it runs on the target thread, so no
-/// future crosses a thread boundary.
+/// The factory runs on the caller. Keep synchronous SDK work inside the async block
+/// so it runs on the large stack when polled.
 pub async fn run_on_large_stack<F, Fut, T>(make_fut: F) -> T
 where
     F: FnOnce() -> Fut + Send + 'static,
-    Fut: Future<Output = T>,
+    Fut: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
     drive_on_large_stack(make_fut).await

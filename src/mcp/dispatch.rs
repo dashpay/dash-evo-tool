@@ -6,22 +6,23 @@ use crate::context::AppContext;
 use crate::utils::egui_mpsc::SenderAsync;
 use std::sync::Arc;
 
-async fn run_blocking_dispatch<T, F>(
+/// Run `request` as a task the manager joins at shutdown, and return what it returns.
+async fn run_tracked_dispatch<T, Fut>(
     task_manager: Arc<crate::utils::tasks::TaskManager>,
-    task: F,
+    request: Fut,
 ) -> Result<T, TaskError>
 where
     T: Send + 'static,
-    F: FnOnce() -> T + Send + 'static,
+    Fut: std::future::Future<Output = T> + Send + 'static,
 {
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     let reply = Arc::new(std::sync::Mutex::new(Some(reply_tx)));
     let task_reply = Arc::clone(&reply);
     let join_reply = Arc::clone(&reply);
-    let registration = task_manager.spawn_blocking_sync(
+    let registration = task_manager.spawn_request_sync(
         "mcp_backend_task",
-        move || {
-            let result = task();
+        async move {
+            let result = request.await;
             if let Some(reply) = task_reply
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
@@ -63,9 +64,9 @@ where
 /// sender for the life of the context, so it is never one made for a request.
 /// The outcome is the result returned by the async call alone.
 ///
-/// Uses TaskManager-tracked blocking work plus `block_on` to avoid `Send`
-/// bound issues with platform SDK types across await points. This matches
-/// `AppState::handle_backend_task` and participates in the same shutdown barrier.
+/// Runs as a spawned task the `TaskManager` joins at shutdown, on a thread
+/// of the blocking pool, as `AppState::handle_backend_task` does, behind
+/// the same shutdown barrier.
 pub(crate) async fn dispatch_task(
     app_context: &Arc<AppContext>,
     task: BackendTask,
@@ -82,16 +83,13 @@ pub(crate) async fn dispatch_task_with<T, F, Fut>(
 where
     T: Send + 'static,
     F: FnOnce(BackendTaskSuccessResult) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = T>,
+    Fut: std::future::Future<Output = T> + Send,
 {
     let app_context = app_context.clone();
-    let handle = tokio::runtime::Handle::current();
-    run_blocking_dispatch(app_context.subtasks.clone(), move || {
-        handle.block_on(async move {
-            let sender = task_reporter(&app_context);
-            let result = app_context.run_backend_task(task, sender).await?;
-            Ok(lifecycle_tail(result).await)
-        })
+    run_tracked_dispatch(app_context.subtasks.clone(), async move {
+        let sender = task_reporter(&app_context);
+        let result = Box::pin(app_context.run_backend_task(task, sender)).await?;
+        Ok(lifecycle_tail(result).await)
     })
     .await?
 }
@@ -115,21 +113,45 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_dispatched_request_waiting_synchronously_leaves_the_async_worker_free() {
+        let task_manager = Arc::new(TaskManager::new());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (served_tx, served_rx) = std::sync::mpsc::channel::<()>();
+        let dispatch = tokio::spawn(run_tracked_dispatch(task_manager, async move {
+            started_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            7
+        }));
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the request started");
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = served_tx.send(());
+        });
+        let served = served_rx.recv_timeout(Duration::from_secs(5));
+        release_tx.send(()).unwrap();
+        assert_eq!(dispatch.await.unwrap().unwrap(), 7);
+        served.expect("the only worker stayed free for another task and its timer");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shutdown_waits_for_in_flight_mcp_dispatch() {
         let task_manager = Arc::new(TaskManager::new());
-        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
-        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let dispatch_manager = Arc::clone(&task_manager);
         let dispatch = tokio::spawn(async move {
-            run_blocking_dispatch(dispatch_manager, move || {
+            run_tracked_dispatch(dispatch_manager, async move {
                 started_tx.send(()).expect("report dispatch start");
-                release_rx.recv().expect("wait for dispatch release");
+                release_rx.await.expect("wait for dispatch release");
                 42
             })
             .await
         });
-        started_rx.recv().expect("dispatch started");
+        started_rx.await.expect("dispatch started");
 
         let mut shutdown = task_manager.shutdown_async();
         let shutdown_stayed_pending =
@@ -393,24 +415,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_after_shutdown_is_rejected_without_running() {
+    async fn dispatch_during_shutdown_is_rejected_without_running() {
         let task_manager = Arc::new(TaskManager::new());
-        assert_eq!(
-            task_manager
-                .shutdown_async()
-                .await
-                .expect("shutdown outcome"),
-            TaskShutdownOutcome::Complete
-        );
+        // Admission closes immediately, while joins for existing work are still accepted.
+        let shutdown = task_manager.shutdown_async();
         let ran = Arc::new(AtomicBool::new(false));
         let task_ran = Arc::clone(&ran);
 
-        let result = run_blocking_dispatch(task_manager, move || {
+        let result = run_tracked_dispatch(task_manager, async move {
             task_ran.store(true, Ordering::Release);
         })
         .await;
 
         assert!(matches!(result, Err(TaskError::TaskManagerShuttingDown)));
+        assert_eq!(
+            shutdown.await.expect("shutdown outcome"),
+            TaskShutdownOutcome::Complete
+        );
         assert!(!ran.load(Ordering::Acquire));
     }
 

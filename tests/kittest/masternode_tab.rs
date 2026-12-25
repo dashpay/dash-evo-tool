@@ -2186,12 +2186,10 @@ fn left_nav_return_preserves_pending_masternode_load_form_fields() {
     with_isolated_data_dir(|| {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .max_blocking_threads(1)
             .build()
             .expect("Failed to create tokio runtime");
+        // Enter the current-thread runtime without driving it so the spawned load stays pending.
         let _guard = rt.enter();
-        let (blocking_release, blocking_wait) = std::sync::mpsc::channel::<()>();
-        let _blocking_task = tokio::task::spawn_blocking(move || blocking_wait.recv());
 
         let mut harness = mount_app(RootScreenType::RootScreenIdentityHub);
         let app_context = harness.state().current_app_context().clone();
@@ -2271,12 +2269,6 @@ fn left_nav_return_preserves_pending_masternode_load_form_fields() {
             Some(Toggled::True),
             "the pending load must retain its entered node type"
         );
-
-        drop(blocking_release);
-        for _ in 0..10 {
-            harness.step();
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
     });
 }
 

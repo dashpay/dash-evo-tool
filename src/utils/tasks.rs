@@ -1,4 +1,5 @@
 use futures::FutureExt;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use tokio::time::{Duration, timeout};
 use tokio_util::sync::CancellationToken;
@@ -155,6 +156,33 @@ impl TaskManager {
         Ok(())
     }
 
+    /// Spawn a task that runs the request on the blocking pool via [`run_on_blocking_thread`].
+    /// Shutdown tracks its join like [`Self::spawn_blocking_sync`].
+    /// Once shutdown begins, return the request and callback to the caller.
+    /// Only [`Self::spawn_tracked_sync`] can still register joins for existing work.
+    pub fn spawn_request_sync<F, T, C, Fut>(
+        &self,
+        name: &'static str,
+        task: F,
+        on_join: C,
+    ) -> Result<(), (F, C)>
+    where
+        F: std::future::Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+        C: FnOnce(Result<(), tokio::task::JoinError>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut state = self.task_state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.accepting {
+            tracing::debug!(task = name, "Rejected request registration during shutdown");
+            return Err((task, on_join));
+        }
+
+        let completion = request_completion(tokio::spawn(run_on_blocking_thread(task)));
+        self.register_tracked_completion(&mut state, name, completion, on_join);
+        Ok(())
+    }
+
     /// Spawn async work whose join must survive ordinary-task shutdown.
     pub fn spawn_tracked_sync<F, T, C, Fut>(
         &self,
@@ -299,6 +327,49 @@ impl TaskManager {
             task_state: Arc::clone(&self.task_state),
         }
     }
+}
+
+/// Runs `future` to its end on a thread of the blocking pool and returns its
+/// output.
+///
+/// A backend request may block its thread: it holds locks across synchronous
+/// calls, reads and writes local databases, resolves host names, calls Core
+/// through a synchronous client and builds proofs. On an async worker any of
+/// that keeps the worker from every other task, and when that worker is the
+/// one serving the runtime's sockets and timers, they wait too, until the
+/// work ends.
+///
+/// The future is built by the caller and moved to that thread, so it must be
+/// `Send`. A panic in it continues in the caller. Dropping the caller does not
+/// stop a future that has started, and once the runtime shuts down nothing
+/// guarantees that it finishes. `Err` means the runtime shut down before the
+/// future could start.
+pub async fn run_on_blocking_thread<F>(future: F) -> Result<F::Output, tokio::task::JoinError>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let runtime = tokio::runtime::Handle::current();
+    match tokio::task::spawn_blocking(move || runtime.block_on(future)).await {
+        Ok(output) => Ok(output),
+        Err(join_error) => match join_error.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(join_error) => Err(join_error),
+        },
+    }
+}
+
+/// The completion of a request: the join result of its task and that of its
+/// blocking thread, as one.
+fn request_completion<T>(
+    task: tokio::task::JoinHandle<Result<T, tokio::task::JoinError>>,
+) -> TaskCompletion
+where
+    T: Send + 'static,
+{
+    async move { Arc::new(Mutex::new(Some(task.await.and_then(|ran| ran).map(|_| ())))) }
+        .boxed()
+        .shared()
 }
 
 fn task_completion<T>(task: tokio::task::JoinHandle<T>) -> TaskCompletion
@@ -470,6 +541,193 @@ impl Default for TaskManager {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    use std::panic::AssertUnwindSafe;
+    use std::sync::mpsc;
+
+    /// With one worker, anything else runs only if the future does not hold
+    /// it. The deadline is a channel's: a held worker serves no timer either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_future_waiting_synchronously_leaves_the_async_worker_free() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (served_tx, served_rx) = mpsc::channel::<()>();
+        let blocked = tokio::spawn(run_on_blocking_thread(async move {
+            started_tx.send(()).unwrap();
+            // A synchronous wait inside the future, as a proof or a Core RPC is.
+            let _ = release_rx.recv();
+            7
+        }));
+        started_rx.await.unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = served_tx.send(());
+        });
+        let served = served_rx.recv_timeout(Duration::from_secs(5));
+        release_tx.send(()).unwrap();
+        assert_eq!(blocked.await.unwrap().unwrap(), 7);
+        served.expect("the only worker stayed free for another task and its timer");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_panic_in_the_future_continues_in_the_caller() {
+        let caught = AssertUnwindSafe(run_on_blocking_thread(async {
+            panic!("request panic");
+        }))
+        .catch_unwind()
+        .await;
+        let panic = caught.expect_err("the panic reached the caller");
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"request panic"));
+    }
+
+    /// The default test runtime is current-thread: its own thread keeps
+    /// serving the future's timers and the tasks it spawns.
+    #[tokio::test]
+    async fn the_future_runs_on_a_current_thread_runtime_too() {
+        let value = run_on_blocking_thread(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::spawn(async { 3 }).await.unwrap()
+        })
+        .await;
+        assert_eq!(value.unwrap(), 3);
+    }
+
+    /// A blocking bridge inside the future, as the quorum key lookup is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_blocking_bridge_inside_the_future_still_works() {
+        let value = run_on_blocking_thread(async {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    9
+                })
+            })
+        })
+        .await;
+        assert_eq!(value.unwrap(), 9);
+    }
+
+    /// With one worker, anything else runs only if the request does not hold
+    /// it: the request runs on a thread of the blocking pool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn spawn_request_sync_runs_the_request_off_the_async_workers() {
+        let manager = TaskManager::new();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (served_tx, served_rx) = mpsc::channel::<()>();
+        let (joined_tx, joined_rx) = tokio::sync::oneshot::channel();
+        assert!(
+            manager
+                .spawn_request_sync(
+                    "held-request",
+                    async move {
+                        started_tx.send(()).unwrap();
+                        // A synchronous wait inside the request.
+                        let _ = release_rx.recv();
+                    },
+                    move |result| async move { joined_tx.send(result).unwrap() },
+                )
+                .is_ok()
+        );
+        started_rx.await.unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = served_tx.send(());
+        });
+        let served = served_rx.recv_timeout(Duration::from_secs(5));
+        release_tx.send(()).unwrap();
+        joined_rx.await.unwrap().expect("the request finished");
+        served.expect("the only worker stayed free for another task and its timer");
+    }
+
+    /// The blocking thread's own join result is part of the request's.
+    #[tokio::test]
+    async fn a_request_whose_blocking_thread_never_ran_is_reported_as_cancelled() {
+        let cancelled = tokio::spawn(std::future::pending::<()>());
+        cancelled.abort();
+        let join_error = cancelled.await.unwrap_err();
+        let request = request_completion(tokio::spawn(async move { Err::<(), _>(join_error) }));
+        let reported = request.await.lock().unwrap().take().expect("one observer");
+        assert!(reported.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn spawn_request_sync_returns_work_and_callback_when_shutdown_begins() {
+        let manager = TaskManager::new();
+        let shutdown = manager.shutdown_async();
+        let (task, on_join) = manager
+            .spawn_request_sync("late-request", async { 42 }, |result| async move {
+                result.expect("successful join");
+            })
+            .expect_err("new requests are refused while joins are still tracked");
+
+        assert_eq!(shutdown.await.unwrap(), TaskShutdownOutcome::Complete);
+        assert_eq!(task.await, 42);
+        on_join(Ok(())).await;
+    }
+
+    #[tokio::test]
+    async fn spawn_request_sync_keeps_shutdown_pending_until_the_request_finishes() {
+        let manager = TaskManager::new();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (joined_tx, mut joined_rx) = tokio::sync::oneshot::channel();
+        assert!(
+            manager
+                .spawn_request_sync(
+                    "in-flight-request",
+                    async move {
+                        started_tx.send(()).unwrap();
+                        release_rx.await.unwrap();
+                    },
+                    move |result| async move { joined_tx.send(result).unwrap() },
+                )
+                .is_ok()
+        );
+        started_rx.await.unwrap();
+        let shutdown = shutdown_all_inner(
+            manager.begin_shutdown(),
+            &manager.active_names,
+            "test",
+            Duration::from_millis(10),
+            Duration::from_secs(5),
+        );
+        tokio::pin!(shutdown);
+        // After the ordinary phase aborts the observer, the tracked join must still wait.
+        assert!(
+            timeout(Duration::from_millis(100), &mut shutdown)
+                .await
+                .is_err()
+        );
+
+        release_tx.send(()).unwrap();
+        assert_eq!(shutdown.await.1, TaskShutdownOutcome::Complete);
+        joined_rx
+            .try_recv()
+            .expect("shutdown waited for the callback")
+            .expect("request finished");
+    }
+
+    #[tokio::test]
+    async fn spawn_request_sync_reports_a_panic_to_on_join() {
+        let manager = TaskManager::new();
+        let (joined_tx, joined_rx) = tokio::sync::oneshot::channel();
+        assert!(
+            manager
+                .spawn_request_sync(
+                    "panicking-request",
+                    async { panic!("synthetic request panic") },
+                    move |result| async move { joined_tx.send(result).unwrap() },
+                )
+                .is_ok()
+        );
+
+        assert_eq!(
+            manager.shutdown_async().await.unwrap(),
+            TaskShutdownOutcome::Complete
+        );
+        assert!(joined_rx.await.unwrap().unwrap_err().is_panic());
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn completed_blocking_entry_is_pruned_on_next_registration() {

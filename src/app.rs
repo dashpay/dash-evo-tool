@@ -1609,10 +1609,7 @@ impl AppState {
         tracing::debug!("MCP server enabled");
     }
 
-    // Handle the backend task and send the result through the channel.
-    //
-    // Uses spawn_blocking + block_on to avoid Send bound issues with platform
-    // SDK types (DataContract/Sdk references across await points).
+    // The task manager joins spawned tasks that run backend requests on the blocking pool.
     fn handle_backend_task(&mut self, task: BackendTask) {
         let context = BackendTaskContext::for_task_on(&task, self.current_app_context().network);
         self.handle_backend_task_with_context(task, context);
@@ -2156,7 +2153,7 @@ impl App for AppState {
                                 "Task shutdown failed; closing with degraded teardown"
                             ),
                             ShutdownOutcome::BackendTasksTimedOut => tracing::warn!(
-                                "Backend task blocking work exceeded its deadline; closing with degraded teardown"
+                                "Backend tasks exceeded their shutdown deadline. Closing with degraded teardown"
                             ),
                             ShutdownOutcome::WalletBackendTimedOut => tracing::warn!(
                                 "Wallet backend shutdown exceeded its deadline; closing with degraded teardown"

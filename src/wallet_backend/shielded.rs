@@ -9,6 +9,7 @@
 
 use crate::backend_task::error::{BackendTaskJoinError, TaskError};
 use crate::model::wallet::WalletSeedHash;
+use crate::utils::tasks::run_on_blocking_thread;
 use std::sync::Arc;
 
 use super::{
@@ -494,26 +495,28 @@ impl WalletBackend {
     /// them is refused. The pass refreshes upstream's balances and fires the
     /// push that rewrites DET's, which moves the send form's quote key.
     ///
-    /// Best-effort: the pass runs on its own thread, so an expired wait ends
+    /// The pass runs in its own task on a blocking thread. A timeout ends
     /// only the wait, and nothing here can fail the spend. While another pass
-    /// is in flight this one is skipped; the background loop's next pass
-    /// catches up.
+    /// is in flight this one is skipped. The background loop's next pass catches up.
     pub(crate) async fn sync_platform_addresses_after_spend(&self, wait: std::time::Duration) {
         let coordinator = self.inner.pwm.platform_address_sync_arc();
-        // rustc cannot prove the pass's future `Send` (rust#100013), so it
-        // runs the way upstream's own loop runs it: `block_on` on a thread
-        // of its own.
-        let runtime = tokio::runtime::Handle::current();
-        let pass = tokio::task::spawn_blocking(move || runtime.block_on(coordinator.sync_now()));
+        // The pass runs the way upstream's own loop runs it: `block_on` on a
+        // thread of its own.
+        let pass = tokio::spawn(run_on_blocking_thread(async move {
+            coordinator.sync_now().await
+        }));
         await_post_spend_sync(pass, wait).await;
     }
 }
 
 /// Wait up to `wait` for a post-spend sync pass; its outcome is only logged.
-async fn await_post_spend_sync<T>(pass: tokio::task::JoinHandle<T>, wait: std::time::Duration) {
+async fn await_post_spend_sync<T>(
+    pass: tokio::task::JoinHandle<Result<T, tokio::task::JoinError>>,
+    wait: std::time::Duration,
+) {
     match tokio::time::timeout(wait, pass).await {
-        Ok(Ok(_summary)) => {}
-        Ok(Err(error)) => {
+        Ok(Ok(Ok(_summary))) => {}
+        Ok(Ok(Err(error))) | Ok(Err(error)) => {
             let error = BackendTaskJoinError::from(error);
             tracing::warn!(?error, "Platform-address sync after a spend did not finish");
         }
@@ -533,9 +536,9 @@ mod tests {
     async fn panicked_post_spend_sync_is_logged_without_its_panic_message() {
         let panic_text = "synthetic-seed-words-for-a-sync-pass";
         let log = crate::test_support::CapturedLog::start();
-        let pass = tokio::task::spawn_blocking(move || {
+        let pass = tokio::spawn(run_on_blocking_thread(async move {
             panic!("{panic_text}");
-        });
+        }));
 
         await_post_spend_sync(pass, std::time::Duration::from_secs(30)).await;
         let text = log.text();
